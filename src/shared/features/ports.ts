@@ -112,6 +112,10 @@ import type {
 } from "./types";
 import type { AgentInstallReadinessPort } from "./agent-install-readiness";
 import type { AgentAuthPort } from "./agent-auth";
+import type {
+  ExperimentalSubscriptionsPort,
+  XaiManagedModelsScope,
+} from "./experimental-subscriptions";
 import type { ManagedAuthPort } from "./managed-auth";
 import type { ChangePlansPort } from "./change-plans";
 import type { ChangeSnapshotsPort } from "./change-snapshots";
@@ -273,7 +277,10 @@ export interface ProvidersPort {
   bindManagedProxy(
     request: BindManagedProxyRequest,
   ): Promise<BindManagedProxyResult>;
-  fetchXaiManagedModels(accountId: string): Promise<WorkBuddyFetchModelsResult>;
+  fetchXaiManagedModels(
+    accountId: string,
+    scope?: XaiManagedModelsScope,
+  ): Promise<WorkBuddyFetchModelsResult>;
 }
 
 export interface WorkBuddyPort {
@@ -416,6 +423,7 @@ export interface FeaturePorts {
   databaseRecovery: import("./database-recovery").DatabaseRecoveryPort;
   catalog: AgentCatalogPort;
   agentAuth: AgentAuthPort;
+  experimentalSubscriptions: ExperimentalSubscriptionsPort;
   managedAuth: ManagedAuthPort;
   agentInstallReadiness: AgentInstallReadinessPort;
   changePlans: ChangePlansPort;

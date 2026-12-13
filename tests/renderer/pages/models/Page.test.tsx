@@ -423,9 +423,60 @@ describe("Models page", () => {
     expect(ports.providers.restoreManagedProxy).toHaveBeenCalledOnce();
   });
 
+  const enableExperimentalSubscriptions = (
+    ports: ReturnType<typeof createBrowserFeaturePorts>,
+  ) => {
+    const snapshot = {
+      visible: true,
+      riskVersion: "2026-04-v1",
+      capabilities: (
+        ["claude", "codex", "grokbuild", "opencode", "workbuddy"] as const
+      ).flatMap((target) => [
+        {
+          provider: "openai" as const,
+          target,
+          policy: "opt_in_with_consent" as const,
+        },
+        {
+          provider: "xai" as const,
+          target,
+          policy: "opt_in_with_consent" as const,
+        },
+      ]),
+    };
+    ports.experimentalSubscriptions.get = vi.fn(async () => snapshot);
+    ports.experimentalSubscriptions.setVisible = vi.fn(async (visible) => ({
+      ...snapshot,
+      visible,
+    }));
+    ports.experimentalSubscriptions.accept = vi.fn(async (request) => ({
+      consentId: "55555555-5555-4555-8555-555555555555",
+      riskVersion: request.riskVersion,
+    }));
+  };
+
+  const confirmExperimentalRiskGate = async () => {
+    fireEvent.click(
+      await screen.findByRole("button", { name: "了解风险并继续" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "实验性订阅 · 风险确认",
+    });
+    fireEvent.click(within(dialog).getByRole("checkbox"));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "确认风险并继续" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "实验性订阅 · 风险确认" }),
+      ).toBeNull(),
+    );
+  };
+
   it("keeps an unconfirmed OpenCode subscription blocked across target changes", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    enableExperimentalSubscriptions(ports);
     ports.managedAuth.getOverview = vi.fn(async () =>
       managedAuthOverviewFixture(),
     );
@@ -453,6 +504,7 @@ describe("Models page", () => {
     await user.click(
       await screen.findByRole("radio", { name: "ChatGPT · Personal" }),
     );
+    await confirmExperimentalRiskGate();
     await user.type(
       screen.getByLabelText("订阅模型 ID"),
       "chatgpt-fixture-model",
@@ -486,6 +538,7 @@ describe("Models page", () => {
   it("keeps Grok subscription selections isolated when switching provider targets", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    enableExperimentalSubscriptions(ports);
     ports.managedAuth.getOverview = vi.fn(async () =>
       managedAuthOverviewFixture(),
     );
@@ -509,6 +562,7 @@ describe("Models page", () => {
         name: "xAI 设备码 · xai@example.com",
       }),
     );
+    await confirmExperimentalRiskGate();
     await user.click(
       await screen.findByRole("button", { name: "grok-selected-fixture" }),
     );
@@ -996,6 +1050,7 @@ describe("Models page", () => {
 
   it("preserves separate WorkBuddy drafts and locks API writes during subscription preview", async () => {
     const ports = workBuddyPorts();
+    enableExperimentalSubscriptions(ports);
     ports.managedAuth.getOverview = vi.fn(async () =>
       managedAuthOverviewFixture(),
     );
@@ -1026,6 +1081,7 @@ describe("Models page", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "账号订阅" }));
     fireEvent.click(await screen.findByRole("radio", { name: /ChatGPT/ }));
+    await confirmExperimentalRiskGate();
     fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
       target: { value: "gpt-subscription" },
     });
@@ -1033,9 +1089,11 @@ describe("Models page", () => {
     expect(screen.getByLabelText("API Key")).toHaveValue("api-draft-secret");
     expect(screen.getByLabelText("自定义模型 ID")).toHaveValue("api-model");
     fireEvent.click(screen.getByRole("button", { name: "账号订阅" }));
-    expect(screen.getByLabelText("订阅模型 ID")).toHaveValue(
-      "gpt-subscription",
-    );
+    expect(screen.getByLabelText("订阅模型 ID")).toBeDisabled();
+    await confirmExperimentalRiskGate();
+    fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
+      target: { value: "gpt-subscription" },
+    });
     fireEvent.click(
       screen.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
     );
@@ -1057,6 +1115,7 @@ describe("Models page", () => {
 
   it("ignores WorkBuddy preview arriving after changing Agent and never writes QoderWork or TRAE", async () => {
     const ports = workBuddyPorts();
+    enableExperimentalSubscriptions(ports);
     ports.managedAuth.getOverview = vi.fn(async () =>
       managedAuthOverviewFixture(),
     );
@@ -1078,6 +1137,7 @@ describe("Models page", () => {
     await screen.findByText("已有第三方模型数量");
     fireEvent.click(screen.getByRole("button", { name: "账号订阅" }));
     fireEvent.click(await screen.findByRole("radio", { name: /ChatGPT/ }));
+    await confirmExperimentalRiskGate();
     fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
       target: { value: "gpt-test" },
     });

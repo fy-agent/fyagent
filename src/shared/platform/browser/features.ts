@@ -244,6 +244,11 @@ export function createBrowserFeaturePorts(): FeaturePorts {
     catalog: {
       get: rejectNativeOnly,
     },
+    experimentalSubscriptions: {
+      get: rejectNativeOnly,
+      setVisible: rejectNativeOnly,
+      accept: rejectNativeOnly,
+    },
     managedAuth: {
       getOverview: rejectNativeOnly,
       getAccountQuota: rejectNativeOnly,

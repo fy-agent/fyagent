@@ -1,4 +1,4 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
@@ -6,6 +6,21 @@ import {
   appendAgentReturnToPath,
   agentReturnDescriptorFromManagementSearch,
 } from "../../shared/features/agent-navigation";
+import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
+import { formatSnapshotAppLabel } from "../../shared/features/change-snapshots-ui/formatters";
+import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
+import {
+  EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
+  EXPERIMENTAL_TARGET_LABELS,
+  experimentalPolicyStatusSuffix,
+  experimentalSubscriptionErrorCode,
+  experimentalSubscriptionsQueryOptions,
+  isConsentId,
+  isConsentValidForSelection,
+  resolveExperimentalPolicy,
+  type ActiveExperimentalConsent,
+  type ExperimentalSubscriptionProvider,
+} from "../../shared/features/experimental-subscriptions";
 import type {
   BindManagedProxyRequest,
   BindManagedProxyResult,
@@ -14,9 +29,6 @@ import type {
   ModelWriteTarget,
   ProviderAppId,
 } from "../../shared/features/models";
-import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
-import { formatSnapshotAppLabel } from "../../shared/features/change-snapshots-ui/formatters";
-import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import { useFeatures } from "../../shared/features/provider";
 import {
   featureKeys,
@@ -32,7 +44,13 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "../../shared/ui/Collapsible";
+import { usePersistentVisibility } from "../../shared/ui/PersistentSurface";
 import { InlineNotice, Input, Spinner } from "../../shared/ui/primitives";
+import {
+  ExperimentalPolicyNotice,
+  ExperimentalSubscriptionRiskGate,
+  SelectedAccountIdentityCard,
+} from "./ExperimentalSubscriptionRiskGate";
 import { FieldFeedback, type Notice } from "./feedback";
 import { GroupedModelChips } from "./modelChips";
 import { ProviderSubscriptionRestore } from "./ProviderSubscriptionRestore";
@@ -54,38 +72,68 @@ type Props = {
   | { app: "opencode"; expectedRevision: string | null }
 );
 
-const TARGET_LABELS = {
-  claude: "Claude Code",
-  codex: "Codex",
-  grokbuild: "Grok Build",
-  opencode: "OpenCode",
-};
-
 type CliBindRequest =
-  | BindManagedProxyRequest
-  | (BindOpenCodeManagedRequest & { app: "opencode" });
+  | (BindManagedProxyRequest & { consentId: string })
+  | (BindOpenCodeManagedRequest & { app: "opencode"; consentId: string });
 
 export function XaiSubscriptionSection(props: Props) {
   const { ports } = useFeatures();
   const queryClient = useQueryClient();
-  const overview = useManagedAuthOverview(props.active);
+  const surfaceVisible = usePersistentVisibility();
+  const policyQuery = useQuery(
+    experimentalSubscriptionsQueryOptions(
+      ports.experimentalSubscriptions,
+      props.active && surfaceVisible,
+    ),
+  );
+  const policyData = policyQuery.isSuccess ? policyQuery.data : undefined;
+  const experimentalVisible = Boolean(policyData?.visible);
+  const overview = useManagedAuthOverview(props.active && experimentalVisible);
   const navigate = useNavigate();
   const { search } = useLocation();
   const id = useId();
   const [expanded, setExpanded] = useState(
     props.defaultExpanded ?? !props.collapsible,
   );
-  const [accountId, setAccountId] = useState("");
-  const [modelId, setModelId] = useState("");
-  const [modelIds, setModelIds] = useState<string[]>([]);
-  const [manualModel, setManualModel] = useState(false);
-  const [busy, setBusy] = useState<"fetch" | "bind" | "restore" | null>(null);
-  const [notice, setNotice] = useState<Notice | null>(null);
-  const [saved, setSaved] = useState<
-    BindManagedProxyResult | BindOpenCodeManagedResult | null
-  >(null);
+  const [accountSelection, setAccountSelection] = useState<{
+    app: Props["app"];
+    id: string;
+  }>({ app: props.app, id: "" });
+  const [consentState, setConsentState] = useState<{
+    scopeKey: string;
+    consent: ActiveExperimentalConsent;
+  } | null>(null);
+  const [fetchedModelsState, setFetchedModelsState] = useState<{
+    scopeKey: string;
+    ids: string[];
+  } | null>(null);
+  const [modelInputState, setModelInputState] = useState<{
+    scopeKey: string;
+    value: string;
+  } | null>(null);
+  const [manualModelScope, setManualModelScope] = useState<string | null>(null);
+  const [riskOpenScope, setRiskOpenScope] = useState<string | null>(null);
+  const [riskErrorState, setRiskErrorState] = useState<{
+    scopeKey: string;
+    notice: Notice;
+  } | null>(null);
+  const [fetchingScope, setFetchingScope] = useState<string | null>(null);
+  const [busy, setBusy] = useState<"consent" | "bind" | "restore" | null>(null);
+  const [noticeState, setNoticeState] = useState<{
+    scopeKey: string;
+    notice: Notice;
+  } | null>(null);
+  const [savedState, setSavedState] = useState<{
+    scopeKey: string;
+    result: BindManagedProxyResult | BindOpenCodeManagedResult;
+  } | null>(null);
   const lock = useRef(false);
   const mounted = useRef(true);
+  const consentGen = useRef(0);
+  const catalogGen = useRef(0);
+  const latestScopeKey = useRef("");
+  const riskTriggerRef = useRef<HTMLButtonElement>(null);
+
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -93,21 +141,141 @@ export function XaiSubscriptionSection(props: Props) {
     };
   }, []);
 
-  const targetLabel = TARGET_LABELS[props.app];
+  const targetLabel = EXPERIMENTAL_TARGET_LABELS[props.app];
   const showBody = !props.collapsible || expanded;
+  const accountId =
+    accountSelection.app === props.app ? accountSelection.id : "";
   const accounts =
     overview.data?.accounts.filter(
       (item) => item.provider === "xai" || item.provider === "openai",
     ) ?? [];
   const selected = accounts.find((item) => item.accountId === accountId);
+  const selectedProvider: ExperimentalSubscriptionProvider | null =
+    selected && (selected.provider === "openai" || selected.provider === "xai")
+      ? selected.provider
+      : null;
   const accountReady = !overview.isError && selected?.health === "ready";
+  const selectedPolicy = selectedProvider
+    ? resolveExperimentalPolicy(policyData, selectedProvider, props.app)
+    : null;
+
+  const [sessionEpoch, setSessionEpoch] = useState(0);
+  const liveSessionKey = `${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${props.app}|${showBody ? "1" : "0"}|${policyData?.riskVersion ?? ""}`;
+  const [prevSessionKey, setPrevSessionKey] = useState(liveSessionKey);
+  if (prevSessionKey !== liveSessionKey) {
+    setPrevSessionKey(liveSessionKey);
+    setSessionEpoch((epoch) => epoch + 1);
+  }
+
+  const panelScopeKey = `${sessionEpoch}|${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${props.app}|${showBody ? "1" : "0"}|${accountId}`;
+  const consentScopeKey = `${panelScopeKey}|${selectedProvider ?? ""}|${accountReady ? "1" : "0"}|${selectedPolicy ?? ""}|${policyData?.riskVersion ?? ""}`;
+
+  useEffect(() => {
+    latestScopeKey.current = consentScopeKey;
+    consentGen.current++;
+    catalogGen.current++;
+  }, [consentScopeKey]);
+
+  const activeConsent =
+    consentState !== null &&
+    consentState.scopeKey === consentScopeKey &&
+    isConsentValidForSelection(consentState.consent, {
+      snapshot: policyData,
+      provider: selectedProvider,
+      target: props.app,
+      accountId,
+      accountReady,
+    })
+      ? consentState.consent
+      : null;
+  const hasValidConsent = activeConsent !== null;
+  const activeConsentId = activeConsent?.consentId ?? null;
+
+  const modelIds =
+    hasValidConsent && fetchedModelsState?.scopeKey === consentScopeKey
+      ? fetchedModelsState.ids
+      : [];
+  const modelId =
+    hasValidConsent && modelInputState?.scopeKey === consentScopeKey
+      ? modelInputState.value
+      : "";
+  const manualModel = hasValidConsent && manualModelScope === consentScopeKey;
+  const riskOpen =
+    riskOpenScope === consentScopeKey &&
+    selectedPolicy === "opt_in_with_consent";
+  const riskError =
+    riskErrorState?.scopeKey === consentScopeKey ? riskErrorState.notice : null;
+  const fetchingModels = fetchingScope === consentScopeKey;
+  const saved =
+    savedState?.scopeKey === consentScopeKey ? savedState.result : null;
+
+  const versionUpgradedNotice: Notice | null =
+    consentState !== null &&
+    !hasValidConsent &&
+    Boolean(policyData?.visible) &&
+    policyData?.riskVersion !== consentState.consent.riskVersion &&
+    consentState.consent.accountId === accountId &&
+    consentState.consent.target === props.app &&
+    showBody &&
+    props.active
+      ? {
+          tone: "warning",
+          title: "风险确认版本已更新",
+          description:
+            "之前的确认已失效，已清空已加载的模型选项，请重新确认风险后再继续。",
+        }
+      : null;
+
+  const notice =
+    versionUpgradedNotice ??
+    (noticeState &&
+    (noticeState.scopeKey === consentScopeKey ||
+      noticeState.scopeKey === panelScopeKey)
+      ? noticeState.notice
+      : null);
+
   const locked = !props.active || props.disabled || busy !== null;
   const recoveryLocked =
     !props.active ||
     (props.recoveryDisabled ?? props.disabled) ||
     busy !== null;
   const canBind =
-    accountReady && isXaiSubscriptionModelId(modelId.trim()) && !locked;
+    accountReady &&
+    hasValidConsent &&
+    activeConsentId !== null &&
+    isXaiSubscriptionModelId(modelId.trim()) &&
+    !locked;
+
+  const restoreSection =
+    props.app !== "opencode" ? (
+      <ProviderSubscriptionRestore
+        app={props.app}
+        active={props.active}
+        disabled={recoveryLocked}
+        onBeginWrite={() => {
+          if (
+            lock.current ||
+            recoveryLocked ||
+            !(props.onBeginRecovery ?? props.onBeginWrite)()
+          )
+            return false;
+          lock.current = true;
+          setBusy("restore");
+          return true;
+        }}
+        onEndWrite={() => {
+          lock.current = false;
+          props.onEndWrite();
+          if (mounted.current) setBusy(null);
+        }}
+        onUnconfirmed={props.onUnconfirmed}
+        onRecoveryConfirmed={props.onRecoveryConfirmed}
+      />
+    ) : null;
+
+  if (!experimentalVisible) {
+    return restoreSection;
+  }
 
   const openAuth = (connections = false) => {
     const descriptor = agentReturnDescriptorFromManagementSearch(search);
@@ -119,50 +287,119 @@ export function XaiSubscriptionSection(props: Props) {
     navigate(descriptor ? appendAgentReturnToPath(path, descriptor) : path);
   };
 
-  const fetchModels = async (selectedAccountId = accountId) => {
+  const fetchModels = async (
+    targetAccountId = accountId,
+    explicitConsent?: ActiveExperimentalConsent,
+    expectedScopeKey = consentScopeKey,
+    expectedConsentGen = consentGen.current,
+  ) => {
+    const effectiveConsent = explicitConsent ?? activeConsent;
+    const effectiveAccount = accounts.find(
+      (account) => account.accountId === targetAccountId,
+    );
+    const effectiveProvider: ExperimentalSubscriptionProvider | null =
+      effectiveAccount &&
+      (effectiveAccount.provider === "openai" ||
+        effectiveAccount.provider === "xai")
+        ? effectiveAccount.provider
+        : null;
     if (
       lock.current ||
       locked ||
       overview.isError ||
-      !accounts.some(
-        (account) =>
-          account.accountId === selectedAccountId && account.health === "ready",
-      )
-    )
+      !effectiveAccount ||
+      effectiveAccount.health !== "ready" ||
+      !effectiveProvider ||
+      !isConsentValidForSelection(effectiveConsent, {
+        snapshot: policyData,
+        provider: effectiveProvider,
+        target: props.app,
+        accountId: targetAccountId,
+        accountReady: true,
+      }) ||
+      !effectiveConsent
+    ) {
       return;
-    lock.current = true;
-    setBusy("fetch");
-    setNotice(null);
+    }
+
+    if (effectiveProvider === "openai") {
+      setFetchedModelsState(null);
+      setManualModelScope(expectedScopeKey);
+      setNoticeState(null);
+      return;
+    }
+
+    const fetchAttempt = ++catalogGen.current;
+    setFetchingScope(expectedScopeKey);
+    setNoticeState(null);
     try {
+      const result = await ports.providers.fetchXaiManagedModels(
+        targetAccountId,
+        {
+          target: props.app,
+          consentId: effectiveConsent.consentId,
+        },
+      );
       if (
-        accounts.find((account) => account.accountId === selectedAccountId)
-          ?.provider === "openai"
+        !mounted.current ||
+        fetchAttempt !== catalogGen.current ||
+        expectedConsentGen !== consentGen.current ||
+        latestScopeKey.current !== expectedScopeKey
       ) {
-        setModelIds([]);
-        setManualModel(true);
-        setNotice(null);
         return;
       }
-      const result =
-        await ports.providers.fetchXaiManagedModels(selectedAccountId);
-      if (!mounted.current) return;
-      setModelIds(result.models);
-      setManualModel(result.models.length === 0);
-      setNotice({
-        tone: result.models.length ? "info" : "warning",
-        title: result.models.length
-          ? `已加载 ${result.models.length} 个模型选项`
-          : "暂无模型选项",
-        description:
-          "这些选项来自 Grok CLI 官方示例，并非你的账号模型名单。请选择一个，或手动填写订阅支持的模型 ID；实际可用性以服务返回为准。",
+      setFetchedModelsState({ scopeKey: expectedScopeKey, ids: result.models });
+      setManualModelScope(result.models.length === 0 ? expectedScopeKey : null);
+      setNoticeState({
+        scopeKey: expectedScopeKey,
+        notice: {
+          tone: result.models.length ? "info" : "warning",
+          title: result.models.length
+            ? `已加载 ${result.models.length} 个示例模型选项`
+            : "暂无示例模型选项",
+          description:
+            "这些选项来自 Grok CLI 官方示例模型，并非你的账号真实可用模型名单。请选择一个，或手动填写订阅支持的模型 ID；实际可用性以服务返回为准。",
+        },
       });
     } catch (error) {
-      if (mounted.current) {
-        setManualModel(true);
-        const raw = error instanceof Error ? error.message.toLowerCase() : "";
-        const unavailable = raw.includes("unavailable");
-        const invalid = raw.includes("invalid");
-        setNotice({
+      if (
+        !mounted.current ||
+        fetchAttempt !== catalogGen.current ||
+        expectedConsentGen !== consentGen.current ||
+        latestScopeKey.current !== expectedScopeKey
+      ) {
+        return;
+      }
+      const expCode = experimentalSubscriptionErrorCode(error);
+      if (
+        expCode === "experimental_subscription_policy_blocked" ||
+        expCode === "risk_version_mismatch"
+      ) {
+        setConsentState(null);
+        setFetchedModelsState(null);
+        setModelInputState(null);
+        setManualModelScope(null);
+        setNoticeState({
+          scopeKey: panelScopeKey,
+          notice: {
+            tone: "warning",
+            title: "当前订阅组合已被策略拦截",
+            description:
+              "该组合可能已暂停、受限或风险确认已失效。请刷新状态后重试，或改用官方登录 / API Key。",
+          },
+        });
+        void queryClient.invalidateQueries({
+          queryKey: EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
+        });
+        return;
+      }
+      setManualModelScope(expectedScopeKey);
+      const raw = error instanceof Error ? error.message.toLowerCase() : "";
+      const unavailable = raw.includes("unavailable");
+      const invalid = raw.includes("invalid");
+      setNoticeState({
+        scopeKey: expectedScopeKey,
+        notice: {
           tone: "error",
           title: unavailable
             ? "这个订阅账号当前不可用"
@@ -174,21 +411,143 @@ export function XaiSubscriptionSection(props: Props) {
             : invalid
               ? "下一步：在下方手动填写订阅支持的模型 ID。实际可用性以服务返回为准。"
               : "请检查账号登录状态。也可以手动填写订阅支持的模型 ID。",
+        },
+      });
+    } finally {
+      if (mounted.current && fetchAttempt === catalogGen.current) {
+        setFetchingScope(null);
+      }
+    }
+  };
+
+  const confirmRisk = async () => {
+    if (
+      !selected ||
+      !selectedProvider ||
+      !accountReady ||
+      !policyData?.visible ||
+      selectedPolicy !== "opt_in_with_consent" ||
+      locked ||
+      lock.current
+    ) {
+      return;
+    }
+    const submittedProvider = selectedProvider;
+    const submittedTarget = props.app;
+    const submittedAccountId = selected.accountId;
+    const submittedRiskVersion = policyData.riskVersion;
+    const submittedScopeKey = consentScopeKey;
+    const attempt = ++consentGen.current;
+    lock.current = true;
+    setBusy("consent");
+    setRiskErrorState(null);
+    let acceptedConsent: ActiveExperimentalConsent | null = null;
+    try {
+      const result = await ports.experimentalSubscriptions.accept({
+        provider: submittedProvider,
+        target: submittedTarget,
+        accountId: submittedAccountId,
+        riskVersion: submittedRiskVersion,
+      });
+      if (
+        !mounted.current ||
+        attempt !== consentGen.current ||
+        latestScopeKey.current !== submittedScopeKey ||
+        result.riskVersion !== submittedRiskVersion ||
+        !isConsentId(result.consentId)
+      ) {
+        return;
+      }
+      acceptedConsent = {
+        consentId: result.consentId,
+        provider: submittedProvider,
+        target: submittedTarget,
+        accountId: submittedAccountId,
+        riskVersion: result.riskVersion,
+      };
+      setConsentState({
+        scopeKey: submittedScopeKey,
+        consent: acceptedConsent,
+      });
+      setRiskOpenScope(null);
+      setRiskErrorState(null);
+      if (submittedProvider === "openai") {
+        setFetchedModelsState(null);
+        setManualModelScope(submittedScopeKey);
+        setNoticeState(null);
+      }
+    } catch (error) {
+      if (
+        !mounted.current ||
+        attempt !== consentGen.current ||
+        latestScopeKey.current !== submittedScopeKey
+      ) {
+        return;
+      }
+      const code = experimentalSubscriptionErrorCode(error);
+      if (
+        code === "experimental_subscription_policy_blocked" ||
+        code === "risk_version_mismatch"
+      ) {
+        void queryClient.invalidateQueries({
+          queryKey: EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
+        });
+        setRiskErrorState({
+          scopeKey: submittedScopeKey,
+          notice: {
+            tone: "warning",
+            title:
+              code === "risk_version_mismatch"
+                ? "风险确认版本已更新"
+                : "当前订阅组合暂不可启用",
+            description:
+              code === "risk_version_mismatch"
+                ? "请重新核对最新风险声明后再确认。"
+                : "该组合可能已暂停或受限。请关闭弹窗并查看最新状态，或改用官方登录 / API Key。",
+          },
+        });
+      } else if (code === "account_unavailable") {
+        setRiskErrorState({
+          scopeKey: submittedScopeKey,
+          notice: {
+            tone: "error",
+            title: "这个订阅账号当前不可用",
+            description: "请先到账号与认证检查登录状态后重试。",
+          },
+        });
+      } else {
+        setRiskErrorState({
+          scopeKey: submittedScopeKey,
+          notice: {
+            tone: "error",
+            title: "未能完成风险确认",
+            description: "请稍后重试；确认完成前不会拉取模型或修改任何配置。",
+          },
         });
       }
     } finally {
       lock.current = false;
       if (mounted.current) setBusy(null);
     }
+    if (acceptedConsent && acceptedConsent.provider === "xai") {
+      void fetchModels(
+        submittedAccountId,
+        acceptedConsent,
+        submittedScopeKey,
+        attempt,
+      );
+    }
   };
 
   const executeBind = async (request: CliBindRequest) => {
-    if (!accountReady || locked || lock.current) return;
+    if (!accountReady || !hasValidConsent || locked || lock.current) return;
     if (!props.onBeginWrite()) return;
+    const submittedScopeKey = consentScopeKey;
+    const submittedPanelScopeKey = panelScopeKey;
     lock.current = true;
     setBusy("bind");
-    setNotice(null);
-    setSaved(null);
+    setNoticeState(null);
+    setSavedState(null);
     let bindingReturned = false;
     try {
       const result =
@@ -197,8 +556,14 @@ export function XaiSubscriptionSection(props: Props) {
               accountId: request.accountId,
               modelId: request.modelId,
               expectedRevision: request.expectedRevision,
+              consentId: request.consentId,
             })
-          : await ports.providers.bindManagedProxy(request);
+          : await ports.providers.bindManagedProxy({
+              app: request.app,
+              accountId: request.accountId,
+              modelId: request.modelId,
+              consentId: request.consentId,
+            });
       bindingReturned = true;
       if (isChangeSnapshotId(result.snapshotId)) {
         notifyUndoableChange({
@@ -262,30 +627,61 @@ export function XaiSubscriptionSection(props: Props) {
       if (!confirmed) {
         props.onUnconfirmed();
         if (mounted.current)
-          setNotice({
-            tone: "warning",
-            title: "设置已保存，当前状态待确认",
-            description: "请重新读取配置后再继续设置。",
+          setNoticeState({
+            scopeKey: submittedPanelScopeKey,
+            notice: {
+              tone: "warning",
+              title: "设置已保存，当前状态待确认",
+              description: "请重新读取配置后再继续设置。",
+            },
           });
         return;
       }
       if (!mounted.current) return;
-      setSaved(result);
-      setNotice(
-        result.activated
+      setSavedState({ scopeKey: submittedScopeKey, result });
+      setNoticeState({
+        scopeKey: submittedScopeKey,
+        notice: result.activated
           ? {
               tone: "info",
-              title: `已将账号订阅应用到 ${TARGET_LABELS[request.app]}`,
+              title: `已将账号订阅应用到 ${EXPERIMENTAL_TARGET_LABELS[request.app]}`,
               description:
                 "本机配置已确认。请重新打开目标软件或新建会话；实际调用与额度使用以服务返回为准。",
             }
           : {
               tone: "info",
-              title: `已保存 ${TARGET_LABELS[request.app]} 订阅配置`,
+              title: `已保存 ${EXPERIMENTAL_TARGET_LABELS[request.app]} 订阅配置`,
               description: `请前往账号与认证，选择「${result.providerName}」并预览、确认应用。当前请求来源尚未切换。`,
             },
-      );
+      });
     } catch (error) {
+      const expCode = experimentalSubscriptionErrorCode(error);
+      if (
+        !bindingReturned &&
+        expCode === "experimental_subscription_policy_blocked"
+      ) {
+        if (mounted.current) {
+          consentGen.current++;
+          catalogGen.current++;
+          setConsentState(null);
+          setFetchedModelsState(null);
+          setModelInputState(null);
+          setManualModelScope(null);
+          setNoticeState({
+            scopeKey: submittedPanelScopeKey,
+            notice: {
+              tone: "warning",
+              title: "当前订阅组合已被策略拦截",
+              description:
+                "该组合可能已暂停、受限或风险确认已失效。已清空本次确认，请刷新后重试，或改用官方登录 / API Key。",
+            },
+          });
+        }
+        await queryClient.invalidateQueries({
+          queryKey: EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
+        });
+        return;
+      }
       const code = xaiBindErrorCode(error);
       const unconfirmed =
         bindingReturned ||
@@ -293,18 +689,21 @@ export function XaiSubscriptionSection(props: Props) {
         code === "rollback_partial_state_unknown";
       if (unconfirmed) props.onUnconfirmed();
       if (mounted.current)
-        setNotice({
-          tone: "error",
-          title: unconfirmed ? "无法确认当前设置" : "未能应用订阅配置",
-          description: unconfirmed
-            ? "已暂停继续修改此目标。请重新打开模型页面，检查当前配置。"
-            : code === "account_unavailable"
-              ? "所选账号暂时不能用于本机转发。请到账号与认证检查登录状态，必要时重新登录。"
-              : code === "provider_conflict"
-                ? "已有配置发生变化，请重新读取后再设置。"
-                : code === "apply_failed_rolled_back"
-                  ? "之前的配置已恢复。请检查本机连接服务后重试。"
-                  : "请重新选择账号和模型后再试。",
+        setNoticeState({
+          scopeKey: submittedPanelScopeKey,
+          notice: {
+            tone: "error",
+            title: unconfirmed ? "无法确认当前设置" : "未能应用订阅配置",
+            description: unconfirmed
+              ? "已暂停继续修改此目标。请重新打开模型页面，检查当前配置。"
+              : code === "account_unavailable"
+                ? "所选账号暂时不能用于本机转发。请到账号与认证检查登录状态，必要时重新登录。"
+                : code === "provider_conflict"
+                  ? "已有配置发生变化，请重新读取后再设置。"
+                  : code === "apply_failed_rolled_back"
+                    ? "之前的配置已恢复。请检查本机连接服务后重试。"
+                    : "请重新选择账号和模型后再试。",
+          },
         });
       await queryClient.invalidateQueries({
         queryKey: featureKeys.managedAuthOverview,
@@ -334,37 +733,28 @@ export function XaiSubscriptionSection(props: Props) {
         {props.collapsible ? (
           <Button
             aria-expanded={expanded}
-            onClick={() => setExpanded((current) => !current)}
+            onClick={() =>
+              setExpanded((current) => {
+                const next = !current;
+                if (!next) {
+                  setConsentState(null);
+                  setFetchedModelsState(null);
+                  setModelInputState(null);
+                  setManualModelScope(null);
+                  setRiskOpenScope(null);
+                  setRiskErrorState(null);
+                  setNoticeState(null);
+                  setSavedState(null);
+                }
+                return next;
+              })
+            }
           >
             {expanded ? "收起" : "展开设置"}
           </Button>
         ) : null}
       </div>
-      {props.app !== "opencode" ? (
-        <ProviderSubscriptionRestore
-          app={props.app}
-          active={props.active}
-          disabled={recoveryLocked}
-          onBeginWrite={() => {
-            if (
-              lock.current ||
-              recoveryLocked ||
-              !(props.onBeginRecovery ?? props.onBeginWrite)()
-            )
-              return false;
-            lock.current = true;
-            setBusy("restore");
-            return true;
-          }}
-          onEndWrite={() => {
-            lock.current = false;
-            props.onEndWrite();
-            if (mounted.current) setBusy(null);
-          }}
-          onUnconfirmed={props.onUnconfirmed}
-          onRecoveryConfirmed={props.onRecoveryConfirmed}
-        />
-      ) : null}
+      {restoreSection}
       {showBody ? (
         <>
           <details className="fy-models-details">
@@ -394,49 +784,97 @@ export function XaiSubscriptionSection(props: Props) {
               disabled={locked || overview.isError}
             >
               <legend>订阅账号</legend>
-              {accounts.map((account) => (
-                <label
-                  key={account.accountId}
-                  className="fy-models-checkbox-row"
-                >
-                  <input
-                    type="radio"
-                    name={`${id}-account`}
-                    value={account.accountId}
-                    checked={accountId === account.accountId}
-                    disabled={account.health !== "ready"}
-                    onChange={() => {
-                      if (locked) return;
-                      setAccountId(account.accountId);
-                      setModelId("");
-                      setModelIds([]);
-                      setSaved(null);
-                      setNotice(null);
-                      setManualModel(false);
-                      void fetchModels(account.accountId);
-                    }}
-                  />
-                  <span>
-                    {account.provider === "openai"
-                      ? "ChatGPT · "
-                      : "xAI 设备码 · "}
-                    {account.displayName ?? account.login}
-                    {account.health === "requires_reauth"
-                      ? "（需要重新登录）"
-                      : account.health !== "ready"
-                        ? "（暂不可用）"
-                        : ""}
-                  </span>
-                </label>
-              ))}
+              {accounts.map((account) => {
+                const accountPolicy =
+                  account.provider === "openai" || account.provider === "xai"
+                    ? resolveExperimentalPolicy(
+                        policyData,
+                        account.provider,
+                        props.app,
+                      )
+                    : "unregistered";
+                return (
+                  <label
+                    key={account.accountId}
+                    className="fy-models-checkbox-row"
+                  >
+                    <input
+                      type="radio"
+                      name={`${id}-account`}
+                      value={account.accountId}
+                      checked={accountId === account.accountId}
+                      disabled={account.health !== "ready"}
+                      onChange={() => {
+                        if (locked) return;
+                        setAccountSelection({
+                          app: props.app,
+                          id: account.accountId,
+                        });
+                        setConsentState(null);
+                        setFetchedModelsState(null);
+                        setModelInputState(null);
+                        setManualModelScope(null);
+                        setRiskOpenScope(null);
+                        setRiskErrorState(null);
+                        setNoticeState(null);
+                        setSavedState(null);
+                      }}
+                    />
+                    <span>
+                      {account.provider === "openai"
+                        ? "ChatGPT · "
+                        : "xAI 设备码 · "}
+                      {account.displayName ?? account.login}
+                      {account.health === "requires_reauth"
+                        ? "（需要重新登录）"
+                        : account.health !== "ready"
+                          ? "（暂不可用）"
+                          : experimentalPolicyStatusSuffix(accountPolicy)}
+                    </span>
+                  </label>
+                );
+              })}
             </fieldset>
           ) : null}
-          {selected?.provider === "openai" ? (
+          {selected ? (
+            <SelectedAccountIdentityCard
+              account={selected}
+              target={props.app}
+            />
+          ) : null}
+          {selectedProvider &&
+          selectedPolicy &&
+          selectedPolicy !== "opt_in_with_consent" &&
+          selectedPolicy !== "hidden" ? (
+            <ExperimentalPolicyNotice
+              policy={selectedPolicy}
+              provider={selectedProvider}
+              target={props.app}
+            />
+          ) : null}
+          {selected?.provider === "openai" &&
+          selectedPolicy === "opt_in_with_consent" ? (
             <InlineNotice tone="info">
               ChatGPT
-              官方账号不能自动获取模型列表。下一步：填写该账号在目标软件里可用的模型
+              官方账号不能自动获取模型列表。下一步：完成风险确认后填写该账号在目标软件里可用的模型
               ID。这不会向模型目录发送登录凭据。
             </InlineNotice>
+          ) : null}
+          {accountReady &&
+          selectedPolicy === "opt_in_with_consent" &&
+          !hasValidConsent ? (
+            <div className="fy-models-inline-fields">
+              <Button
+                ref={riskTriggerRef}
+                disabled={locked}
+                onClick={() => {
+                  setRiskErrorState(null);
+                  setRiskOpenScope(consentScopeKey);
+                }}
+              >
+                了解风险并继续
+              </Button>
+            </div>
           ) : null}
           <div className="fy-models-inline-fields">
             <Button disabled={locked} onClick={() => openAuth()}>
@@ -449,10 +887,12 @@ export function XaiSubscriptionSection(props: Props) {
               刷新订阅账号
             </Button>
             <Button
-              disabled={locked || !accountReady}
+              disabled={
+                locked || fetchingModels || !accountReady || !hasValidConsent
+              }
               onClick={() => void fetchModels()}
             >
-              {busy === "fetch" ? "加载中…" : "查看模型选项"}
+              {fetchingModels ? "加载中…" : "查看模型选项"}
             </Button>
           </div>
           {modelIds.length > 0 ? (
@@ -460,23 +900,30 @@ export function XaiSubscriptionSection(props: Props) {
               ids={modelIds}
               selectedId={modelId}
               onSelect={
-                locked
+                locked || !hasValidConsent
                   ? undefined
                   : (value) => {
-                      setModelId(value);
-                      setSaved(null);
+                      setModelInputState({ scopeKey: consentScopeKey, value });
+                      setSavedState(null);
                     }
               }
-              emptyLabel="尚未加载模型选项"
+              emptyLabel="尚未加载示例模型选项"
             />
           ) : null}
           {modelId ? (
             <p className="fy-models-muted">已选模型：{modelId}</p>
           ) : null}
-          <Collapsible open={manualModel} onOpenChange={setManualModel}>
+          <Collapsible
+            open={manualModel}
+            onOpenChange={(next) => {
+              if (hasValidConsent) {
+                setManualModelScope(next ? consentScopeKey : null);
+              }
+            }}
+          >
             <CollapsibleTrigger asChild>
               <Button
-                disabled={locked || !accountReady}
+                disabled={locked || !accountReady || !hasValidConsent}
                 aria-expanded={manualModel}
               >
                 {manualModel ? "收起手动输入" : "手动填写模型 ID"}
@@ -488,11 +935,14 @@ export function XaiSubscriptionSection(props: Props) {
                 <Input
                   id={`${id}-model`}
                   value={modelId}
-                  disabled={locked || !accountReady}
+                  disabled={locked || !accountReady || !hasValidConsent}
                   maxLength={128}
                   onChange={(event) => {
-                    setModelId(event.target.value);
-                    setSaved(null);
+                    setModelInputState({
+                      scopeKey: consentScopeKey,
+                      value: event.target.value,
+                    });
+                    setSavedState(null);
                   }}
                   aria-invalid={
                     modelId.length > 0 &&
@@ -509,7 +959,8 @@ export function XaiSubscriptionSection(props: Props) {
           <div className="fy-models-inline-fields">
             <Button
               disabled={!canBind || props.writeTargets.length === 0}
-              onClick={() =>
+              onClick={() => {
+                if (!activeConsentId) return;
                 void executeBind(
                   props.app === "opencode"
                     ? {
@@ -517,14 +968,16 @@ export function XaiSubscriptionSection(props: Props) {
                         accountId,
                         modelId: modelId.trim(),
                         expectedRevision: props.expectedRevision,
+                        consentId: activeConsentId,
                       }
                     : {
                         app: props.app,
                         accountId,
                         modelId: modelId.trim(),
+                        consentId: activeConsentId,
                       },
-                )
-              }
+                );
+              }}
             >
               {busy === "bind"
                 ? props.app === "codex"
@@ -541,6 +994,23 @@ export function XaiSubscriptionSection(props: Props) {
               继续预览 {targetLabel} 配置
             </Button>
           ) : null}
+          <ExperimentalSubscriptionRiskGate
+            open={riskOpen}
+            originRef={riskTriggerRef}
+            account={selected ?? null}
+            provider={selectedProvider}
+            target={props.app}
+            riskVersion={policyData?.riskVersion ?? null}
+            submitting={busy === "consent"}
+            errorNotice={riskError}
+            onCancel={() => {
+              if (busy !== "consent") {
+                setRiskOpenScope(null);
+                setRiskErrorState(null);
+              }
+            }}
+            onConfirm={() => void confirmRisk()}
+          />
         </>
       ) : null}
     </section>

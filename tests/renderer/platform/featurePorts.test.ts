@@ -523,6 +523,20 @@ describe("Renderer feature ports", () => {
   it("keeps native observations unavailable in browsers and rejects writes", async () => {
     const ports = createBrowserFeaturePorts();
     await expect(ports.catalog.get()).rejects.toThrow(NATIVE_ONLY_ERROR);
+    await expect(ports.experimentalSubscriptions.get()).rejects.toThrow(
+      NATIVE_ONLY_ERROR,
+    );
+    await expect(
+      ports.experimentalSubscriptions.setVisible(true),
+    ).rejects.toThrow(NATIVE_ONLY_ERROR);
+    await expect(
+      ports.experimentalSubscriptions.accept({
+        provider: "openai",
+        target: "codex",
+        accountId: `ma1:${"1".repeat(32)}`,
+        riskVersion: "2026-04-v1",
+      }),
+    ).rejects.toThrow(NATIVE_ONLY_ERROR);
     await expect(ports.agentInstallReadiness.get("codex")).rejects.toThrow(
       NATIVE_ONLY_ERROR,
     );

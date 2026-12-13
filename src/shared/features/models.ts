@@ -149,6 +149,7 @@ export interface BindManagedProxyRequest {
   app: "claude" | "codex" | "grokbuild";
   accountId: string;
   modelId: string;
+  consentId?: string;
 }
 
 export interface BindManagedProxyResult
@@ -160,6 +161,7 @@ export interface BindOpenCodeManagedRequest {
   accountId: string;
   modelId: string;
   expectedRevision: string | null;
+  consentId?: string;
 }
 
 export interface BindOpenCodeManagedResult
@@ -326,6 +328,7 @@ export interface WorkBuddySubscriptionPlanRequest {
   modelId: string;
   expectedRevision: string | null;
   expectedBindingVersion: number | null;
+  consentId?: string;
 }
 
 export interface WorkBuddySubscriptionSourceResult {

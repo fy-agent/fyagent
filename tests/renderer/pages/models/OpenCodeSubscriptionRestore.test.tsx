@@ -145,6 +145,9 @@ describe("OpenCode subscription restoration", () => {
     expect(
       within(dialog).getByText(/恢复完成后，请重新打开 OpenCode/),
     ).toBeVisible();
+    expect(dialog).toHaveTextContent(
+      "退出仅解除本机转发与配置，不等于在服务商侧撤销账号授权",
+    );
     await user.click(within(dialog).getByRole("button", { name: "取消" }));
     expect(ports.opencodeModels.restoreManagedProxy).not.toHaveBeenCalled();
     expect(ports.opencodeModels.getSnapshot).not.toHaveBeenCalled();

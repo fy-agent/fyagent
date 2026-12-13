@@ -56,6 +56,12 @@ export function createTauriFeaturePorts(): FeaturePorts {
     );
     return createWorkspaceTransferPort();
   });
+  const experimentalSubscriptions = memoizePort(async () => {
+    const { createExperimentalSubscriptionsPort } = await import(
+      "./feature-ports/experimentalSubscriptions"
+    );
+    return createExperimentalSubscriptionsPort();
+  });
   const managedAuth = memoizePort(async () => {
     const { createManagedAuthPort } = await import(
       "./feature-ports/managedAuth"
@@ -135,6 +141,13 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await databaseRecovery()).checkReadability(),
     },
     agentAuth: createAgentAuthPort(),
+    experimentalSubscriptions: {
+      get: async () => (await experimentalSubscriptions()).get(),
+      setVisible: async (visible) =>
+        (await experimentalSubscriptions()).setVisible(visible),
+      accept: async (request) =>
+        (await experimentalSubscriptions()).accept(request),
+    },
     managedAuth: {
       getOverview: async () => (await managedAuth()).getOverview(),
       getAccountQuota: async (...args) =>
@@ -167,8 +180,10 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await changePlans()).createCodexProviderSwitchPlan(...args),
       createCodexProviderUpsertPlan: async (...args) =>
         (await changePlans()).createCodexProviderUpsertPlan(...args),
-      createWorkBuddySubscriptionPlan: async (...args) =>
-        (await changePlans()).createWorkBuddySubscriptionPlan(...args),
+      createWorkBuddySubscriptionPlan: async (request) =>
+        (
+          await import("./feature-ports/experimentalSubscriptions")
+        ).invokeCreateWorkBuddySubscriptionPlan(request),
       createWorkBuddySavePlan: async (...args) =>
         (await changePlans()).createWorkBuddySavePlan(...args),
       applyChangePlan: async (...args) =>

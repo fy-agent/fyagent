@@ -1559,13 +1559,13 @@ export function createModelFeaturePorts(): Pick<
           await import("./managedSubscriptions")
         ).managedProviderPorts.bindXaiManaged(request),
       bindManagedProxy: async (request) =>
+        (await import("./experimentalSubscriptions")).invokeBindManagedProxy(
+          request,
+        ),
+      fetchXaiManagedModels: async (accountId, scope) =>
         (
-          await import("./managedSubscriptions")
-        ).managedProviderPorts.bindManagedProxy(request),
-      fetchXaiManagedModels: async (accountId) =>
-        (
-          await import("./managedSubscriptions")
-        ).managedProviderPorts.fetchXaiManagedModels(accountId),
+          await import("./experimentalSubscriptions")
+        ).invokeFetchXaiManagedModels(accountId, scope),
     },
     workbuddy: {
       getSubscriptionSource: async () =>
@@ -1587,9 +1587,9 @@ export function createModelFeaturePorts(): Pick<
           await import("./managedSubscriptions")
         ).managedOpenCodePorts.restoreManagedProxy(),
       bindManagedProxy: async (request) =>
-        (
-          await import("./managedSubscriptions")
-        ).managedOpenCodePorts.bindManagedProxy(request),
+        (await import("./experimentalSubscriptions")).invokeBindOpenCodeManaged(
+          request,
+        ),
       getSnapshot: async () =>
         parseOpenCodeModelSnapshot(
           await invoke<unknown>("get_opencode_model_snapshot"),

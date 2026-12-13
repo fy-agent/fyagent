@@ -168,12 +168,49 @@ describe("Provider subscription exit", () => {
     expect(dialog).toHaveTextContent("使用接管前保存的配置恢复");
     expect(dialog).not.toHaveTextContent("backup");
     expect(dialog).toHaveTextContent("重新打开软件或新建会话");
+    expect(dialog).toHaveTextContent(
+      "退出仅解除本机转发与配置，不等于在服务商侧撤销账号授权",
+    );
     await user.click(within(dialog).getByRole("button", { name: "取消" }));
     expect(ports.providers.restoreManagedProxy).not.toHaveBeenCalled();
     expect(ports.providers.getSummary).not.toHaveBeenCalled();
     expect(ports.managedAuth.getOverview).not.toHaveBeenCalled();
     expect(onBegin).not.toHaveBeenCalled();
   });
+
+  it.each(["hidden", "paused", "policy-error"] as const)(
+    "keeps restore visible and functional when experimental subscription policy is %s (AC-4/AC-5/AC-6)",
+    async (mode) => {
+      const user = userEvent.setup();
+      const ports = configuredPorts();
+      ports.experimentalSubscriptions.get =
+        mode === "policy-error"
+          ? vi.fn(async () => {
+              throw new Error("SENTINEL-POLICY-ERR");
+            })
+          : vi.fn(async () => ({
+              visible: mode === "paused",
+              riskVersion: "2026-04-v1",
+              capabilities: [
+                {
+                  provider: "openai" as const,
+                  target: "codex" as const,
+                  policy:
+                    mode === "paused"
+                      ? ("paused_by_maintainer" as const)
+                      : ("opt_in_with_consent" as const),
+                },
+              ],
+            }));
+      renderRestore(ports, "codex");
+      if (mode === "paused") {
+        expect(await screen.findByText(/已被暂停并阻断转发/)).toBeVisible();
+      }
+      await confirm(user, "Codex");
+      expect(await screen.findByText(/已退出 Codex 代理并校验/)).toBeVisible();
+      expect(document.body).not.toHaveTextContent("SENTINEL-POLICY-ERR");
+    },
+  );
 
   it.each([
     ["claude", "Claude Code"],
@@ -440,6 +477,22 @@ describe("Provider subscription exit", () => {
   it("uses the independent recovery callbacks without reopening subscription binding on failure", async () => {
     const user = userEvent.setup();
     const ports = configuredPorts();
+    ports.experimentalSubscriptions.get = vi.fn(async () => ({
+      visible: true,
+      riskVersion: "2026-04-v1",
+      capabilities: [
+        {
+          provider: "openai" as const,
+          target: "codex" as const,
+          policy: "opt_in_with_consent" as const,
+        },
+        {
+          provider: "xai" as const,
+          target: "codex" as const,
+          policy: "opt_in_with_consent" as const,
+        },
+      ],
+    }));
     vi.spyOn(ports.providers, "bindManagedProxy");
     const restore = ports.providers.restoreManagedProxy;
     ports.providers.restoreManagedProxy = vi
