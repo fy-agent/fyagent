@@ -94,6 +94,18 @@ pub(crate) fn assignment_current(id: &str, domain: &dyn SnapshotDomain) -> Resul
     {
         return Ok(false);
     }
+    if document.get("kind").and_then(Value::as_str) == Some("skillAssignment") {
+        for (path, _) in
+            crate::services::skill::bulk_assignment::SkillAssignmentDomain::observed_trees(
+                &document,
+                &Value::Null,
+            )?
+        {
+            if newer_skill_owner(&db, &config::display_user_path(&path), id)? {
+                return Ok(false);
+            }
+        }
+    }
     let mut stmt = db.prepare("SELECT path,posthash FROM files WHERE id=?")?;
     let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
@@ -107,6 +119,16 @@ pub(crate) fn assignment_current(id: &str, domain: &dyn SnapshotDomain) -> Resul
         }
     }
     Ok(true)
+}
+
+fn newer_skill_owner(db: &rusqlite::Connection, path: &str, id: &str) -> Result<bool, AppError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history h, json_each(h.paths) path
+         WHERE h.action='skill_batch_assign' AND h.seq>(SELECT seq FROM history WHERE id=?1)
+          AND h.published IN (1,2) AND h.undone IS NULL AND path.value=?2)",
+        rusqlite::params![id, path],
+        |row| row.get(0),
+    )?)
 }
 
 fn newer_file_owner(db: &rusqlite::Connection, path: &str, id: &str) -> Result<bool, AppError> {
@@ -147,10 +169,17 @@ struct ReportedConflicts {
 }
 static REPORTED: Mutex<VecDeque<ReportedConflicts>> = Mutex::new(VecDeque::new());
 
-fn remember_conflicts(id: &str, paths: &[String], retry: bool, writes: &[ChangeSnapshotFileEntry]) {
+fn remember_conflicts(
+    id: &str,
+    paths: &[String],
+    retry: bool,
+    writes: &[ChangeSnapshotFileEntry],
+    trees: &[(PathBuf, Option<String>)],
+) {
     let images: Vec<_> = writes
         .iter()
         .map(|w| (w.path.clone(), w.observed.clone()))
+        .chain(trees.iter().cloned())
         .collect();
     let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = reported.iter_mut().find(|entry| entry.id == id) {
@@ -338,6 +367,32 @@ pub(super) fn undo_at(
             Err(err) => return Err(err),
         }
     }
+    let mut trees = Vec::new();
+    if document.get("kind").and_then(Value::as_str) == Some("skillAssignment") {
+        trees = crate::services::skill::bulk_assignment::SkillAssignmentDomain::observed_trees(
+            &document,
+            &current_domain,
+        )?;
+        for image in &trees {
+            let display = config::display_user_path(&image.0);
+            // Confirming a path neither releases another snapshot's ownership
+            // nor authorizes a second external edit at the very same path.
+            if newer_skill_owner(&db, &display, id)?
+                || (force
+                    && conflicts.contains(&display)
+                    && confirmed.contains(&display)
+                    && !REPORTED
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .find(|e| e.id == id)
+                        .is_some_and(|e| e.images.contains(image)))
+            {
+                conflicts.push(display);
+                unrestorable = true;
+            }
+        }
+    }
     // Guarded catalogue writes never overwrite an external edit, including
     // when an older renderer resubmits a confirmed list of conflict paths.
     if document.get("kind").and_then(Value::as_str) == Some("configWrite") && !conflicts.is_empty()
@@ -347,8 +402,8 @@ pub(super) fn undo_at(
     if unrestorable || conflicts.iter().any(|path| !confirmed.contains(path)) {
         conflicts.sort();
         conflicts.dedup();
-        if expected_conflict_paths.is_none() {
-            remember_conflicts(id, &conflicts, force, &writes);
+        if expected_conflict_paths.is_none() || !trees.is_empty() {
+            remember_conflicts(id, &conflicts, force, &writes, &trees);
         }
         return Ok(UndoChangeSnapshotResult {
             status: "conflict".into(),

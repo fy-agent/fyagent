@@ -1102,6 +1102,41 @@ impl SkillAssignmentDomain<'_> {
         serde_json::from_value(domain["assignment"].clone())
             .map_err(|_| AppError::InvalidInput("Skill 快照无效".into()))
     }
+    // Skill projections are whole directory trees. They are not regular files
+    // in the snapshot file table, but confirmations must bind to their bytes too.
+    pub(crate) fn observed_trees(
+        document: &Value,
+        current: &Value,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, AppError> {
+        let domain = Self::decode(document)?;
+        let captured = if current.is_null() {
+            None
+        } else {
+            Some(
+                serde_json::from_value::<State>(current.clone())
+                    .map_err(|_| AppError::Config("Skill 快照无效".into()))?,
+            )
+        };
+        domain
+            .selection
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let hash = if let Some(state) = &captured {
+                    state
+                        .trees
+                        .get(i)
+                        .ok_or_else(|| AppError::Config("Skill 快照无效".into()))?
+                        .digest()
+                } else {
+                    path.capture().and_then(|tree| tree.digest())
+                }
+                .map_err(err)?;
+                Ok((path.bound.clone(), Some(hash)))
+            })
+            .collect()
+    }
     fn verify_database_path(&self, domain: &Domain) -> Result<(), AppError> {
         let Some(recorded) = domain.database_path.as_deref() else {
             return Ok(());
