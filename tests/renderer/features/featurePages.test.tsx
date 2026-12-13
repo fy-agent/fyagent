@@ -2635,8 +2635,21 @@ describe("Skills management", () => {
     const ports = createBrowserFeaturePorts();
     ports.skills.pickZip = vi.fn(async () => "C:/skills/review.zip");
     const created = installedSkill("zip-skill", "Zip Skill");
+    created.apps = createAssignments(["workbuddy"]);
     const installFromZip = vi.fn(async () => [created]);
     const toggleApp = vi.fn(async () => true);
+    ports.skills.getInstalled = vi.fn(async () =>
+      installFromZip.mock.calls.length
+        ? [{ ...structuredClone(created), sourceRevision: "a".repeat(64) }]
+        : [],
+    );
+    const assign = vi.fn<FeaturePorts["changeSnapshots"]["assign"]>(
+      async (_, args) => {
+        created.apps.claude = true;
+        return confirmedAssignReceipt(args);
+      },
+    );
+    ports.changeSnapshots.assign = assign;
     ports.skills.installFromZip = installFromZip;
     ports.skills.toggleApp = toggleApp;
 
@@ -2664,6 +2677,10 @@ describe("Skills management", () => {
     expect(picker).toHaveTextContent("~/.workbuddy/skills");
     expect(picker).toHaveTextContent("~/.claude/skills");
     expect(picker).toHaveTextContent("具体文件夹名由 ZIP 内的 Skill 决定。");
+    mockReadiness(ports, {
+      workbuddy: "installed",
+      "claude-code": "installed",
+    });
     await user.click(within(picker).getByRole("button", { name: "安装" }));
     await waitFor(() =>
       expect(installFromZip).toHaveBeenCalledWith(
@@ -2672,8 +2689,18 @@ describe("Skills management", () => {
       ),
     );
     await waitFor(() =>
-      expect(toggleApp).toHaveBeenCalledWith("zip-skill", "claude", true),
+      expect(assign).toHaveBeenCalledWith(
+        "skill.bulk",
+        expect.objectContaining({
+          ids: ["zip-skill"],
+          target: "claude",
+          enabled: true,
+          operationId: expect.any(String),
+          expectedVersions: { "zip-skill": "a".repeat(64) },
+        }),
+      ),
     );
+    expect(toggleApp).not.toHaveBeenCalled();
   });
 
   it("picks a backup restore target with AssignmentPanel", async () => {
