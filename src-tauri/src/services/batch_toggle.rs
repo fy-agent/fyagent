@@ -23,6 +23,8 @@ pub(crate) struct Observation {
     pub(crate) changes: Vec<bool>,
     pub(crate) drift: Vec<bool>,
     identities: Vec<Option<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) skill_sources: BTreeMap<String, (std::path::PathBuf, String)>,
     pub(crate) files: BTreeMap<std::path::PathBuf, Option<String>>,
 }
 

@@ -6564,9 +6564,13 @@ mod tests {
                 write_skill(&dest, "User-created");
             }
             let original = SkillService::scan_vendor_tree(&dest).unwrap();
-            SkillService::toggle_target(&db, &id, &target, false).unwrap();
+            let error = SkillService::toggle_target(&db, &id, &target, false).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<crate::error::AppError>(),
+                Some(crate::error::AppError::Conflict(_))
+            ));
             assert_eq!(original, SkillService::scan_vendor_tree(&dest).unwrap());
-            assert!(!db
+            assert!(db
                 .get_installed_skill(&id)
                 .unwrap()
                 .unwrap()
@@ -7187,9 +7191,11 @@ mod tests {
         good.apps = SkillApps::only(&AppType::Claude);
         db.save_skill(&good).expect("seed good row");
 
+        let app_dir = SkillService::get_app_skills_dir(&AppType::Claude).expect("app dir");
+        // Background sync only operates on an existing application root.
+        fs::create_dir_all(app_dir.parent().unwrap()).unwrap();
         SkillService::sync_to_app(&db, &AppType::Claude).expect("sync must not abort");
 
-        let app_dir = SkillService::get_app_skills_dir(&AppType::Claude).expect("app dir");
         assert!(
             app_dir.join("good-skill").exists(),
             "the healthy skill must still be synced despite the poisoned row"

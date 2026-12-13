@@ -37,6 +37,8 @@ pub struct ObservedInstalledSkill {
     skill: InstalledSkill,
     read_only: bool,
     read_only_targets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_revision: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -62,6 +64,7 @@ pub fn get_installed_skills(
                 .is_some_and(|path| SkillService::observed_read_only(std::path::Path::new(path)));
             let read_only_targets = SkillService::observed_read_only_targets(&skill.directory);
             ObservedInstalledSkill {
+                source_revision: SkillService::assignment_source_revision(&skill).ok(),
                 skill,
                 read_only,
                 read_only_targets,
