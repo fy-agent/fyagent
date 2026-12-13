@@ -1749,6 +1749,8 @@ mod tests {
             include_str!("../../permissions/usage-quota-dashboard.toml"),
             include_str!("../../permissions/skill-discovery-preview.toml"),
             include_str!("../../permissions/allow-app-updater.toml"),
+            include_str!("../../permissions/workbench-project.toml"),
+            include_str!("../../permissions/workbench-task.toml"),
         ] {
             let commands = allowed_commands(manifest);
             assert!(allowed.is_disjoint(&commands));
@@ -1863,7 +1865,7 @@ mod tests {
         ] {
             assert!(registered.contains(command));
         }
-        assert_eq!(registered.len(), 470, "review intentional handler changes");
+        assert_eq!(registered.len(), 520, "review intentional handler changes");
         assert_eq!(
             allowed, registered,
             "every registered application command must be granted exactly once while an app ACL manifest exists"
