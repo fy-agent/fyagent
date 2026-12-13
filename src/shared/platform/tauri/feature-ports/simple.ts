@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { initialRead } from "./initialRead";
 
 import type { FeaturePorts } from "../../../features/ports";
 import { parseFirstUseGuideState } from "../../../features/first-use-guide";
@@ -320,7 +321,7 @@ export function createSimpleFeaturePorts(): Pick<
       save: (settings) => invoke("save_settings", { settings }),
       getFirstUseGuideState: async () =>
         parseFirstUseGuideState(
-          await invoke<unknown>("get_first_use_guide_state"),
+          await initialRead(invoke<unknown>("get_first_use_guide_state")),
         ),
       dismissFirstUseGuide: async () => {
         const state = parseFirstUseGuideState(

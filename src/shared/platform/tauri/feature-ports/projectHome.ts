@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { initialRead } from "./initialRead";
 
 import {
   AGENT_CATALOG_IDS,
@@ -782,11 +783,14 @@ export function createProjectHomePort(): ProjectHomePort {
       const seq = ++requestSeq;
       let raw: unknown;
       try {
-        raw = await invoke<unknown>("read_workbench_project", {
+        const pending = invoke<unknown>("read_workbench_project", {
           request: {
             projectId: targetProjectId,
           },
         });
+        raw = await (authoritativeView === null && targetProjectId === null
+          ? initialRead(pending)
+          : pending);
       } catch {
         throw new Error("Project home read failed");
       }

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { initialRead } from "./initialRead";
 
 import { directoryEntry } from "../../../features/directory";
 import type { FeaturePorts } from "../../../features/ports";
@@ -289,7 +290,9 @@ export function createAgentFeaturePorts(): Pick<
   return {
     catalog: {
       get: async () =>
-        parseAgentCatalog(await invoke<unknown>("get_agent_catalog")),
+        parseAgentCatalog(
+          await initialRead(invoke<unknown>("get_agent_catalog")),
+        ),
     },
     externalAgents: {
       getStatus: async (agentId) => {
