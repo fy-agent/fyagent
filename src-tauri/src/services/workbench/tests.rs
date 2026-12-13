@@ -730,7 +730,11 @@ async fn task510_definite_rejection_preserves_previous_review_across_restart() {
     assert_eq!(view["completed"]["outputText"], "改后");
     recovered.confirm(serde_json::from_value(json!({"requestId":id,"type":"real_task_confirmed","interactiveAtMs":t,"confirmedAtMs":now(),"environment":"ready"})).unwrap()).unwrap();
     assert!(recovered.review().unwrap().is_none());
-    for expected in ["原始", "reject", "reject"] {
+    assert_eq!(&**recovered.confirmed_result(id).unwrap(), "改后");
+    let replacement = Uuid::new_v4();
+    submit(replacement, "新成果").unwrap();
+    assert!(recovered.confirmed_result(id).is_err());
+    for expected in ["原始", "reject", "reject", "新成果"] {
         assert_eq!(seen.try_recv().unwrap()["input"], expected)
     }
     assert!(seen.try_recv().is_err());
@@ -775,6 +779,10 @@ async fn task510_manually_checked_unknown_keeps_the_previous_unconfirmed_complet
     assert_eq!(view["requestId"], first.to_string());
     assert_eq!(view["interactiveAtMs"], t);
     assert_eq!(view["completed"]["outputText"], "改后");
+    assert!(reopened.confirmed_result(first).is_err());
+    reopened.confirm(serde_json::from_value(json!({"requestId":first,"type":"real_task_confirmed","interactiveAtMs":t,"confirmedAtMs":now(),"environment":"ready"})).unwrap()).unwrap();
+    assert_eq!(&**reopened.confirmed_result(first).unwrap(), "改后");
+    assert!(reopened.confirmed_result(second).is_err());
     assert_eq!(seen.try_recv().unwrap()["input"], "已完成");
     assert_eq!(seen.try_recv().unwrap()["input"], "incomplete");
     assert!(seen.try_recv().is_err());
