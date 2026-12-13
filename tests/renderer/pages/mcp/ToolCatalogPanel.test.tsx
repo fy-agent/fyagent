@@ -122,7 +122,7 @@ describe("ToolCatalogPanel", () => {
     expect(screen.getByText("完整")).toBeVisible();
     expect(screen.getByText(/UTF-8 字节保守估算/)).toBeVisible();
     expect(screen.getByText(/计费以服务为准/)).toBeVisible();
-    expect(screen.getByText(/仅含工作台已登记目录/)).toBeVisible();
+    expect(screen.getByText(/本机已分配的服务/)).toBeVisible();
     expect(screen.getByText(/不能执行任何工具/)).toBeVisible();
     expect(screen.getByText(/不附带本机环境/)).toBeVisible();
     expect(screen.getByText(/未验证第三方软件自主读取和执行/)).toBeVisible();

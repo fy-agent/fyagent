@@ -34,6 +34,8 @@ import {
 } from "../../shared/features/workbench-task";
 import { useFrontendReady } from "../../shared/platform/useFrontendReady";
 import { Button } from "../../shared/ui/Button";
+import { MethodsDialog } from "./methods/MethodsDialog";
+import type { WorkbenchMethodUseRun } from "../../shared/features/workbench-methods";
 import { ConfirmDialog, Dialog } from "../../shared/ui/Dialog";
 import { Badge, InlineNotice, Spinner } from "../../shared/ui/primitives";
 import { usePersistentVisibility } from "../../shared/ui/PersistentSurface";
@@ -391,6 +393,17 @@ export function FirstUseGuide({
   );
 
   const taskScope = useTaskScope();
+  const methodRun = useRef<(WorkbenchMethodUseRun & { scope: string }) | null>(
+    null,
+  );
+  useEffect(() => {
+    if (
+      !visible ||
+      methodRun.current?.scope !== taskScope ||
+      methodRun.current?.text !== draft
+    )
+      methodRun.current = null;
+  }, [taskScope, draft, visible]);
   const context = useTaskContext(
     pendingConfirmation,
     taskDelivery ? null : taskScope,
@@ -1009,6 +1022,7 @@ export function FirstUseGuide({
   // Track window focus & visibility to prevent out-of-focus / background dispatch and auto re-scan on return
   useEffect(() => {
     const handleBlur = () => {
+      methodRun.current = null;
       windowFocusedRef.current = false;
       if (pendingConfirmationRef.current !== null) {
         updatePendingConfirmation(null);
@@ -1808,8 +1822,22 @@ export function FirstUseGuide({
         return;
       }
 
+      const method = methodRun.current;
+      methodRun.current = null;
+      const runToken =
+        method &&
+        method.scope === taskScope &&
+        method.text === confirmation.promptText
+          ? method.runToken
+          : undefined;
       const completed = await activePort.submitTask({
-        ...(context?.approval ? { context: context.approval } : {}),
+        ...(context?.approval
+          ? {
+              context: runToken
+                ? { ...context.approval, runToken }
+                : context.approval,
+            }
+          : {}),
         requestId,
         promptText: confirmation.promptText,
         sourceRevision: confirmation.source.revision,
@@ -2421,7 +2449,7 @@ export function FirstUseGuide({
                 {probeSnapshot?.installedMissingAccount
                   .map((item) => item.entry.displayName)
                   .join("、")}
-                ），但尚未确认可用的模型或账号连接。
+                ），但还没找到可用的模型或账号连接。
               </p>
               <p className="fy-first-use-env-hint">
                 可先写下你的任务草稿，滑出抽屉完成接通；无论配完还是取消，原文都会完整保留。
@@ -2528,6 +2556,7 @@ export function FirstUseGuide({
           placeholder="例如，把会议记录整理成三条行动项"
           onChange={(event) => {
             draftDirtyRef.current = true;
+            methodRun.current = null;
             draftRef.current = event.target.value;
             setDraft(event.target.value);
             if (pendingConfirmationRef.current !== null) {
@@ -2566,6 +2595,28 @@ export function FirstUseGuide({
           </div>
 
           <div className="fy-first-use-canvas-actions">
+            {inWorkbench && taskScope && !taskDelivery && visible && (
+              <MethodsDialog
+                key={taskScope}
+                scope={taskScope}
+                port={ports.workbenchMethods}
+                draft={draft}
+                disabled={
+                  isPending || draftBusy || submitting || !canWriteDraft
+                }
+                onApply={(run) => {
+                  updatePendingConfirmation(null);
+                  draftDirtyRef.current = true;
+                  draftRef.current = run.text;
+                  setDraft(run.text);
+                  methodRun.current = { ...run, scope: taskScope };
+                  setDeliveryNotice({
+                    tone: "info",
+                    text: "已放入草稿。请核对后再发送。修改正文或切换窗口后，将按普通任务发送。",
+                  });
+                }}
+              />
+            )}
             {phase !== "offline" ? (
               <Button
                 disabled={isPending || draftBusy || !canWriteDraft || !visible}

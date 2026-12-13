@@ -34,7 +34,7 @@ const errors: Record<RewriteError, string> = {
   offline: "当前离线，请使用已接通的本地模型或保存草稿。",
   needs_auth: "改写需要登录，请先保存草稿，再检查账号连接。",
   failed: "本次改写未完成，请检查模型连接后再试。",
-  pending_verification: "尚未确认上次请求的结果，请核对后再继续。",
+  pending_verification: "还不能确定上次请求的结果，请核对后再继续。",
   storage: "无法确认本机草稿，请检查存储空间后重新核对。",
   invalid_result: "没有收到有效的改写结果，请检查模型后再试。",
 };
@@ -490,7 +490,7 @@ export function SelectionRewritePanel({
       </div>
       {pending && (
         <InlineNotice tone="warning">
-          上次请求的结果尚未确认。请核对模型记录，避免重复计费。
+          还不能确定上次请求的结果。请核对模型记录，避免重复计费。
           <Button
             disabled={Boolean(busy) || Boolean(unverified)}
             onClick={save}

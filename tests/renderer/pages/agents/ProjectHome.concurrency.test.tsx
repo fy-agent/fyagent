@@ -391,7 +391,9 @@ describe("ProjectHome concurrency, integrity, and P1/P2 regressions", () => {
     await waitFor(() => {
       expect(screen.queryByText("共享条目甲")).toBeNull();
     });
-    expect(screen.getByText(/已重新读取当前项目并确认/)).toBeVisible();
+    expect(
+      screen.getByText(/已重新读取当前项目，确认该条记录已移除/),
+    ).toBeVisible();
   });
 
   it("P1-3: blocks export(A) while switching to B and prevents export(A) from bleeding onto B in both directions", async () => {
@@ -469,7 +471,7 @@ describe("ProjectHome concurrency, integrity, and P1/P2 regressions", () => {
     exportARejectDeferred.reject(new Error("late failure from A"));
     await waitFor(() => {
       expect(screen.queryByText("未能导出本地历史，请稍后重试。")).toBeNull();
-      expect(screen.queryByText(/导出结果尚未确认/)).toBeNull();
+      expect(screen.queryByText(/还不能确定是否已导出/)).toBeNull();
     });
   });
 
@@ -532,7 +534,7 @@ describe("ProjectHome concurrency, integrity, and P1/P2 regressions", () => {
     await user.click(screen.getByRole("button", { name: "创建项目" }));
     expect(
       await screen.findByText(
-        "创建回读结果与新建项目不一致，请刷新核对后再试。",
+        "当前显示的项目与刚创建的不一致，请刷新核对后再试。",
       ),
     ).toBeVisible();
     expect(screen.getByRole("heading", { name: "项目C" })).toBeVisible();
@@ -885,18 +887,24 @@ describe("ProjectHome concurrency, integrity, and P1/P2 regressions", () => {
     // Transport abort / dropped ACK -> unconfirmed state (check target file, NEVER "未能导出...请重试" or "已取消导出")!
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
     expect(
-      await screen.findByText("导出结果尚未确认，请先核对目标文件是否已写入。"),
+      await screen.findByText(
+        "还不能确定是否已导出，请先核对目标文件是否已写入。",
+      ),
     ).toBeVisible();
     expect(screen.queryByText(/未能导出|未导出|请重试|请稍后重试/)).toBeNull();
     expect(screen.queryByText("已取消导出。")).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
-    expect(await screen.findByText(/导出回执无效.*核对目标文件/)).toBeVisible();
+    expect(
+      await screen.findByText(/导出结果不完整.*核对目标文件/),
+    ).toBeVisible();
     expect(screen.queryByText("本地历史已导出。")).toBeNull();
     expect(screen.queryByText(/请重试|后重试/)).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
-    expect(await screen.findByText(/导出回执无效.*核对目标文件/)).toBeVisible();
+    expect(
+      await screen.findByText(/导出结果不完整.*核对目标文件/),
+    ).toBeVisible();
 
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
     expect(await screen.findByText("已取消导出。")).toBeVisible();

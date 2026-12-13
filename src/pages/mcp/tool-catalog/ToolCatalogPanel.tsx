@@ -442,7 +442,7 @@ export function ToolCatalogPanel({
                         确认执行一次只读目录检查？
                       </p>
                       <p className="fy-tool-catalog-note">
-                        将仅申请一次只读连接并列出当前服务的工具目录，不能执行任何工具，不附带本机环境或认证信息；未验证第三方软件自主读取和执行工具的边界。
+                        将仅申请一次只读连接并列出当前服务的工具目录，不能执行任何工具，不附带本机环境或认证信息。若是远程服务，会直接连接，不经过代理。项目要求使用代理时请取消。未验证第三方软件自主读取和执行工具的边界。
                       </p>
                       {isApprovalInvalidatedState(data.state) ? (
                         <p className="fy-tool-catalog-note">

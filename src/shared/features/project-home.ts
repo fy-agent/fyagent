@@ -205,7 +205,7 @@ export const PROJECT_OUTCOME_STAGE_META: Readonly<
   saved: {
     label: "已保存",
     tone: "neutral",
-    evidenceHint: "本地持久化回读一致，尚未进入完成态",
+    evidenceHint: "已核对本机保存的内容，任务仍未完成",
   },
   adopted: {
     label: "已采用",

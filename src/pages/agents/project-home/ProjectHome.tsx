@@ -906,7 +906,7 @@ function ProjectHomeWorkspace({
           updateNeedsTargetlessRead(true);
           setFeedback({
             tone: "warning",
-            text: "切换结果尚未确认，重新核对返回的数据不完整，请点击刷新核对。",
+            text: "还不能确定是否已切换，读取到的信息不完整，请点击刷新核对。",
           });
           return;
         }
@@ -914,7 +914,7 @@ function ProjectHomeWorkspace({
           applyView(readback);
           setFeedback({
             tone: "info",
-            text: "切换回执丢失，已重新核对本地项目并切换到目标项目。",
+            text: "已重新核对，当前项目已切换。",
           });
           return;
         }
@@ -931,7 +931,7 @@ function ProjectHomeWorkspace({
         updateNeedsTargetlessRead(true);
         setFeedback({
           tone: "error",
-          text: "切换结果尚未确认，且未能重新核对本地项目状态，请点击刷新核对。",
+          text: "还不能确定是否已切换，且未能重新核对本地项目状态，请点击刷新核对。",
         });
       }
     } finally {
@@ -1002,7 +1002,7 @@ function ProjectHomeWorkspace({
         return;
       }
       if (!verifyCreateProjectReadback(nextView, trimmed)) {
-        setCreateError("创建回读结果与新建项目不一致，请刷新核对后再试。");
+        setCreateError("当前显示的项目与刚创建的不一致，请刷新核对后再试。");
         return;
       }
       resetProjectScopedUi();
@@ -1035,7 +1035,7 @@ function ProjectHomeWorkspace({
           setCreateError(null);
           setFeedback({
             tone: "warning",
-            text: "创建结果尚未确认，重新核对返回的数据不完整，请点击刷新核对。",
+            text: "还不能确定是否已创建，读取到的信息不完整，请点击刷新核对。",
           });
           return;
         }
@@ -1050,7 +1050,7 @@ function ProjectHomeWorkspace({
           applyView(readback);
           setFeedback({
             tone: "info",
-            text: "创建回执丢失，已重新核对本地记录并切换到新建项目。",
+            text: "已重新核对，新项目已创建并打开。",
           });
           return;
         }
@@ -1067,7 +1067,7 @@ function ProjectHomeWorkspace({
           applyView(readback);
           setFeedback({
             tone: "info",
-            text: "创建回执丢失，已重新核对本地记录，新建项目已在列表中。",
+            text: "已重新核对，新建项目已在列表中。",
           });
           return;
         }
@@ -1089,7 +1089,7 @@ function ProjectHomeWorkspace({
         setCreateError(null);
         setFeedback({
           tone: "error",
-          text: "创建结果尚未确认，且未能重新核对本地项目列表，请点击刷新核对。",
+          text: "还不能确定是否已创建，且未能重新核对本地项目列表，请点击刷新核对。",
         });
       }
     } finally {
@@ -1099,6 +1099,32 @@ function ProjectHomeWorkspace({
       }
     }
   };
+
+  const previousPageButton = useRef<HTMLButtonElement>(null);
+  const nextPageButton = useRef<HTMLButtonElement>(null);
+  const pageOrigin = useRef<{ id: string; button: HTMLButtonElement } | null>(
+    null,
+  );
+  useEffect(() => {
+    const origin = pageOrigin.current;
+    if (!origin || isPaging) return;
+    pageOrigin.current = null;
+    if (
+      !active ||
+      origin.id !== current?.id ||
+      !historyPageMeta ||
+      isMutationLocked
+    )
+      return;
+    const focused = document.activeElement;
+    if (focused !== document.body && focused !== origin.button) return;
+    const button = origin.button.disabled
+      ? origin.button === nextPageButton.current
+        ? previousPageButton.current
+        : nextPageButton.current
+      : origin.button;
+    if (button?.isConnected && !button.disabled) button.focus();
+  }, [active, current?.id, historyPageMeta, isMutationLocked, isPaging]);
 
   const handleReadHistoryPage = async (targetOffset: number) => {
     if (
@@ -1134,6 +1160,13 @@ function ProjectHomeWorkspace({
     const pageToken = ++pageTokenRef.current;
     const scopeEpoch = scopeEpochRef.current;
 
+    const focused = document.activeElement;
+    pageOrigin.current =
+      focused instanceof HTMLButtonElement &&
+      (focused === previousPageButton.current ||
+        focused === nextPageButton.current)
+        ? { id: current.id, button: focused }
+        : null;
     isPagingRef.current = true;
     setIsPaging(true);
     openTokenRef.current += 1;
@@ -1344,7 +1377,7 @@ function ProjectHomeWorkspace({
       ) {
         setFeedback({
           tone: "warning",
-          text: "索引删除回读返回的数据不完整，无法确认本地索引是否已改动，请刷新核对。",
+          text: "项目信息不完整，无法确认记录是否已移除，请刷新核对。",
         });
         return;
       }
@@ -1360,7 +1393,7 @@ function ProjectHomeWorkspace({
           tone: "warning",
           text:
             reason === "dropped_receipt"
-              ? "删除回执丢失；重新读取当前项目后该条索引仍在记录中，请核对后重试。"
+              ? "重新读取当前项目后，该条记录仍在列表中，请核对后重试。"
               : "索引删除结果未确认，请核对当前记录后重试。",
         });
         return;
@@ -1388,14 +1421,14 @@ function ProjectHomeWorkspace({
           tone: "info",
           text:
             reason === "dropped_receipt"
-              ? "删除回执丢失，已重新读取当前项目并确认该条索引已移除，磁盘原文件未受影响。"
+              ? "已重新读取当前项目，确认该条记录已移除，磁盘原文件未受影响。"
               : "返回结果异常，已重新读取当前项目并确认该条索引已移除，磁盘原文件未受影响。",
         });
         return;
       }
       setFeedback({
         tone: "warning",
-        text: "索引删除回读未能核验同项目新版本，无法确认本地索引是否已改动，请刷新核对。",
+        text: "未能获取该项目的最新记录，无法确认是否已移除，请刷新核对。",
       });
     } catch {
       if (
@@ -1407,7 +1440,7 @@ function ProjectHomeWorkspace({
       }
       setFeedback({
         tone: "error",
-        text: "删除回执丢失且未能重新读取当前项目，无法确认本地索引是否已改动，请刷新核对后再试。",
+        text: "未能重新读取当前项目，无法确认记录是否已移除，请刷新核对后再试。",
       });
     }
   };
@@ -1984,7 +2017,7 @@ function ProjectHomeWorkspace({
       }
       if (!verifySaveNextStepReadback(nextView, request, previousCurrent)) {
         setCorrectionError(
-          "保存回读未能确认新内容，已保留当前编辑，请核对后重试。",
+          "还不能确定新内容是否已保存，已保留当前编辑，请核对后重试。",
         );
         return;
       }
@@ -2077,8 +2110,8 @@ function ProjectHomeWorkspace({
         {current && unverifiedExport?.projectId === current.id ? (
           <InlineNotice tone="warning">
             {unverifiedExport.kind === "invalid_receipt"
-              ? "导出回执无效，无法确认本地历史是否已导出，请先核对目标文件。"
-              : "导出结果尚未确认，请先核对目标文件是否已写入。"}
+              ? "导出结果不完整，无法确认本地历史是否已导出，请先核对目标文件。"
+              : "还不能确定是否已导出，请先核对目标文件是否已写入。"}
           </InlineNotice>
         ) : null}
 
@@ -2666,6 +2699,7 @@ function ProjectHomeWorkspace({
                         </span>
                         <div className="fy-project-home-pagination-actions">
                           <Button
+                            ref={previousPageButton}
                             disabled={
                               typeof port.readPage !== "function" ||
                               !historyPageMeta.hasPrev ||
@@ -2683,6 +2717,7 @@ function ProjectHomeWorkspace({
                             上一页
                           </Button>
                           <Button
+                            ref={nextPageButton}
                             disabled={
                               typeof port.readPage !== "function" ||
                               !historyPageMeta.hasNext ||

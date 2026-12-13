@@ -589,6 +589,15 @@ export function createBrowserFeaturePorts(): FeaturePorts {
     workbenchContext: { inspect: rejectNativeOnly },
     stateDiagnostics: { read: rejectNativeOnly },
     workbenchRules: { preview: rejectNativeOnly, confirm: rejectNativeOnly },
+    workbenchMethods: {
+      read: rejectNativeOnly,
+      update: rejectNativeOnly,
+      preview: rejectNativeOnly,
+      previewExport: rejectNativeOnly,
+      export: rejectNativeOnly,
+      import: rejectNativeOnly,
+    },
+    toolCatalog: { read: rejectNativeOnly, probe: rejectNativeOnly },
     workbenchMemory: { read: rejectNativeOnly, update: rejectNativeOnly },
     projectHome: {
       read: rejectNativeOnly,

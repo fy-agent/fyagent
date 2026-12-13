@@ -236,9 +236,9 @@ function formatHealthOutcomeDisplay(
     }
     return {
       badgeTone: "warning",
-      badgeLabel: "已写入（未含读回回执）",
+      badgeLabel: "已写入，仍需核对",
       summary:
-        "仅收到写入返回，未附带读回校验回执，不能确认读回一致或目标软件已真实采用；请核对配置文件并在目标软件中新建会话验证。",
+        "写入后未能核对文件内容，也无法确认目标软件是否已采用。请核对配置文件并在目标软件中新建会话验证。",
     };
   }
   return {

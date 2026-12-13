@@ -40,6 +40,6 @@ it("keeps an uncertain export tied to its project after a failed switch", async 
   expect(await screen.findByText(/仍停留在当前项目/)).toBeVisible();
   expect(screen.getByRole("button", { name: "导出中…" })).toBeDisabled();
   fail("pending_verification");
-  expect(await screen.findByText(/导出结果尚未确认/)).toBeVisible();
+  expect(await screen.findByText(/还不能确定是否已导出/)).toBeVisible();
   expect(button).toBeEnabled();
 });

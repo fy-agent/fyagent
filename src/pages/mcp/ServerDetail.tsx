@@ -27,6 +27,9 @@ import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
 import { CopyablePath } from "../../shared/features/controls/CopyablePath";
 import { ExternalLinkButton } from "../../shared/features/controls/ExternalLinkButton";
 import { findCatalogItem, MCP_PROVENANCE_LABEL } from "./catalog";
+import { useActiveProject } from "../../shared/features/active-project";
+import { usePersistentVisibility } from "../../shared/ui/PersistentSurface";
+import { ToolCatalogPanel } from "./tool-catalog";
 import { transportOf } from "./constants";
 
 const REMOTE_PROBE_LABELS: Readonly<Record<RemoteMcpProbeCategory, string>> = {
@@ -86,6 +89,8 @@ export function ServerDetail({
   assignmentPanel?: ReactNode;
 }) {
   const { ports } = useFeatures();
+  const visible = usePersistentVisibility();
+  const project = useActiveProject(visible);
   const [installationOpen, setInstallationOpen] = useState(false);
   const spec = server.server;
   const transport = transportOf(server);
@@ -429,6 +434,15 @@ export function ServerDetail({
           </section>
         </Collapsible>
       </div>
+      {project.data?.scope && !project.isError && (
+        <ToolCatalogPanel
+          key={project.data.scope + server.id}
+          port={ports.toolCatalog}
+          scope={project.data.scope}
+          serverId={server.id}
+          active={visible && !busy}
+        />
+      )}
       {showAssignment && (
         <div className="fy-feature-inline-assignment">
           {assignmentPanel ?? (

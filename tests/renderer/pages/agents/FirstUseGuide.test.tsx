@@ -22,7 +22,7 @@ import {
   type FirstUseTaskDeliveryPort,
   type SelectionRewriteHostProps,
 } from "@/pages/agents/FirstUseGuide";
-import { FeatureProvider } from "@/shared/features/provider";
+import { FeatureProvider, ProjectTaskScope } from "@/shared/features/provider";
 import { useFirstUseGuideState } from "@/shared/features/queries";
 import { PersistentSurface } from "@/shared/ui/PersistentSurface";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
@@ -252,6 +252,39 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
       </MemoryRouter>,
     );
   }
+
+  it("opens personal methods only on request and leaves the project draft in place", async () => {
+    const scope = "c0000000-a001-8000-a000-000000000001";
+    ports.workbenchTask.forProject = () => ports.workbenchTask;
+    ports.workbenchTask.getDraft = vi.fn(async () => ({
+      draft: null,
+      revision: null,
+    }));
+    ports.workbenchMethods.read = vi
+      .fn()
+      .mockRejectedValue(new Error("not available"));
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <ProjectTaskScope scope={scope}>
+              <FirstUseGuide entries={mockCatalogEntries} inWorkbench />
+            </ProjectTaskScope>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    const draft = await screen.findByPlaceholderText(/例如，把会议记录/);
+    fireEvent.change(draft, { target: { value: "不要覆盖" } });
+    expect(ports.workbenchMethods.read).not.toHaveBeenCalled();
+    const open = screen.getByRole("button", { name: "工作方法与指令" });
+    await waitFor(() => expect(open).toBeEnabled());
+    fireEvent.click(open);
+    await waitFor(() =>
+      expect(ports.workbenchMethods.read).toHaveBeenCalledWith(scope),
+    );
+    expect(draft).toHaveValue("不要覆盖");
+  });
 
   beforeEach(() => {
     window.localStorage.clear();

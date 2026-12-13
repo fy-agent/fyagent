@@ -319,7 +319,9 @@ describe("ProjectHome native integration: onView, real saveNextStep, and read-on
     await user.click(
       within(resumeRegion).getByRole("button", { name: "应用更正" }),
     );
-    expect(await within(resumeRegion).findByText(/未能确认/)).toBeVisible();
+    expect(
+      await within(resumeRegion).findByText(/还不能确定新内容是否已保存/),
+    ).toBeVisible();
     expect(screen.getByRole("heading", { name: "首页重构" })).toBeVisible();
     expect(within(resumeRegion).getByLabelText("更正下一步")).toHaveValue(
       "核对回读并完成验收",
@@ -496,7 +498,7 @@ describe("ProjectHome native integration: onView, real saveNextStep, and read-on
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
     expect(
       await screen.findByText(
-        "导出回执无效，无法确认本地历史是否已导出，请先核对目标文件。",
+        "导出结果不完整，无法确认本地历史是否已导出，请先核对目标文件。",
       ),
     ).toBeVisible();
     expect(screen.queryByText(/\/Users\/secret/)).toBeNull();
@@ -509,7 +511,7 @@ describe("ProjectHome native integration: onView, real saveNextStep, and read-on
 
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
     expect(await screen.findByText("本地历史已导出。")).toBeVisible();
-    expect(screen.queryByText(/导出回执无效/)).toBeNull();
+    expect(screen.queryByText(/导出结果不完整/)).toBeNull();
   });
 
   it("clears read-only outcome dialog on revision change or deactivation, rejects oversized >65536 UTF-8 text, and never claims saved on legacy mock without saveNextStep", async () => {
@@ -685,7 +687,7 @@ describe("ProjectHome #511 regression suite (switch/create ACK loss, export pend
     ).length;
 
     await user.click(screen.getByRole("button", { name: "首页重构" }));
-    expect(await screen.findByText(/尚未确认/)).toBeVisible();
+    expect(await screen.findByText(/还不能确定是否已切换/)).toBeVisible();
     // Manual Refresh MUST stay enabled so user can recover.
     expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled();
 
@@ -727,7 +729,7 @@ describe("ProjectHome #511 regression suite (switch/create ACK loss, export pend
     await user.click(screen.getByRole("button", { name: "新建项目" }));
     await user.type(screen.getByLabelText("新项目名称"), "新项目D");
     await user.click(screen.getByRole("button", { name: "创建项目" }));
-    expect(await screen.findByText(/创建结果尚未确认/)).toBeVisible();
+    expect(await screen.findByText(/还不能确定是否已创建/)).toBeVisible();
 
     const refreshBtn = screen.getByRole("button", { name: "刷新" });
     expect(refreshBtn).toBeEnabled();
@@ -755,7 +757,7 @@ describe("ProjectHome #511 regression suite (switch/create ACK loss, export pend
     // A. Native pending_verification -> unconfirmed state, prompts checking target file, NO "未导出" or "请重试"!
     invoke.mockRejectedValueOnce("pending_verification");
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
-    expect(await screen.findByText(/导出结果尚未确认/)).toBeVisible();
+    expect(await screen.findByText(/还不能确定是否已导出/)).toBeVisible();
     expect(screen.getByText(/核对目标文件/)).toBeVisible();
     expect(screen.queryByText(/未导出|未能导出|请重试|请稍后重试/)).toBeNull();
 
@@ -767,26 +769,26 @@ describe("ProjectHome #511 regression suite (switch/create ACK loss, export pend
         request: { projectId: null },
       });
     });
-    expect(screen.getByText(/导出结果尚未确认/)).toBeVisible();
+    expect(screen.getByText(/还不能确定是否已导出/)).toBeVisible();
 
     rerender(<ProjectHome port={nativePort} active={false} />);
     rerender(<ProjectHome port={nativePort} active={true} />);
     await waitFor(() => {
-      expect(screen.getByText(/导出结果尚未确认/)).toBeVisible();
+      expect(screen.getByText(/还不能确定是否已导出/)).toBeVisible();
     });
 
     // B. Confirmed export clears the unconfirmed state!
     invoke.mockResolvedValueOnce({ projectId: PROJ_A_ID, status: "exported" });
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
     expect(await screen.findByText("本地历史已导出。")).toBeVisible();
-    expect(screen.queryByText(/导出结果尚未确认/)).toBeNull();
+    expect(screen.queryByText(/还不能确定是否已导出/)).toBeNull();
 
     // C. Dropped ACK after submit (arbitrary transport error with secret) -> unconfirmed state, NO secret leak, NO "未导出/请重试"!
     invoke.mockRejectedValueOnce(
       new Error("IPC lost /Users/secret/export.json"),
     );
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
-    expect(await screen.findByText(/导出结果尚未确认/)).toBeVisible();
+    expect(await screen.findByText(/还不能确定是否已导出/)).toBeVisible();
     expect(screen.queryByText(/\/Users\/secret/)).toBeNull();
     expect(
       screen.queryByText(/未导出|未能导出|请重试|请稍后重试|已取消导出/),
@@ -798,7 +800,7 @@ describe("ProjectHome #511 regression suite (switch/create ACK loss, export pend
       .mockResolvedValueOnce(viewA);
     await user.click(screen.getByRole("button", { name: "发布校验" }));
     expect(await screen.findByText(/仍停留在当前项目/)).toBeVisible();
-    expect(screen.getByText(/导出结果尚未确认/)).toBeVisible();
+    expect(screen.getByText(/还不能确定是否已导出/)).toBeVisible();
 
     // Switching to Project B clears Project A's unconfirmed export banner!
     invoke.mockResolvedValueOnce(viewB);
@@ -806,7 +808,7 @@ describe("ProjectHome #511 regression suite (switch/create ACK loss, export pend
     expect(
       await screen.findByRole("heading", { name: "发布校验" }),
     ).toBeVisible();
-    expect(screen.queryByText(/导出结果尚未确认/)).toBeNull();
+    expect(screen.queryByText(/还不能确定是否已导出/)).toBeNull();
 
     // D. Provably not-written native pre-write error ("unsafe_input") -> advises retry without leaking raw error!
     invoke.mockRejectedValueOnce("unsafe_input");
@@ -1076,7 +1078,7 @@ describe("ProjectHome #511 regression suite (switch/create ACK loss, export pend
 
     await user.type(screen.getByLabelText("新项目名称"), "首个项目");
     await user.click(screen.getByRole("button", { name: "创建项目" }));
-    expect(await screen.findByText(/创建结果尚未确认/)).toBeVisible();
+    expect(await screen.findByText(/还不能确定是否已创建/)).toBeVisible();
 
     // Empty state exposes manual Refresh button -> targetless read() reconciles to created project without resending create!
     const refreshBtn = screen.getByRole("button", { name: "刷新" });
@@ -1516,6 +1518,9 @@ describe("ProjectHome #511 regression suite (switch/create ACK loss, export pend
       },
     });
     expect(within(pagination).getByText(/第 2 \/ 2 页/)).toBeVisible();
+    expect(
+      within(pagination).getByRole("button", { name: "上一页" }),
+    ).toHaveFocus();
     expect(
       within(pagination).getByRole("button", { name: "上一页" }),
     ).toBeEnabled();
