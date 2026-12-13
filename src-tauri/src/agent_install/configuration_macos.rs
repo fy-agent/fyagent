@@ -83,8 +83,12 @@ pub(super) fn desktop_installed(agent: Agent) -> bool {
             None => return false,
         },
     };
+    desktop_at(id, desktop::macos_application_roots())
+}
+
+fn desktop_at(id: &str, roots: Vec<PathBuf>) -> bool {
     let mut found = HashSet::new();
-    for root in desktop::macos_application_roots() {
+    for root in roots {
         let Ok(entries) = fs::read_dir(root) else {
             continue;
         };
@@ -136,7 +140,10 @@ fn package_matches(path: &Path, name: &str, tool: &str) -> bool {
 }
 
 pub(crate) fn cli_installed(agent: Agent) -> bool {
-    let home = crate::config::get_home_dir();
+    cli_in(agent, crate::config::get_home_dir(), true)
+}
+
+fn cli_in(agent: Agent, home: PathBuf, extra_roots: bool) -> bool {
     let (tool, package, native) = match agent {
         Agent::ClaudeCode => (
             "claude",
@@ -152,16 +159,18 @@ pub(crate) fn cli_installed(agent: Agent) -> bool {
         home.join(".bun/bin"),
         home.join(native),
     ];
-    if let Some(path) = std::env::var_os("PATH") {
-        roots.extend(std::env::split_paths(&path));
+    if extra_roots {
+        if let Some(path) = std::env::var_os("PATH") {
+            roots.extend(std::env::split_paths(&path));
+        }
+        if agent == Agent::GrokBuild {
+            roots.extend(std::env::var_os("GROK_BIN_DIR").map(PathBuf::from));
+        }
+        roots.extend([
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+        ]);
     }
-    if agent == Agent::GrokBuild {
-        roots.extend(std::env::var_os("GROK_BIN_DIR").map(PathBuf::from));
-    }
-    roots.extend([
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/opt/homebrew/bin"),
-    ]);
     let mut seen = HashSet::new();
     for dir in roots {
         if !dir.is_absolute() || dir.starts_with("/Volumes") || dir.starts_with("/Network") {
@@ -212,5 +221,38 @@ mod tests {
         assert!(bundle_matches(&app, "other").is_none());
         write_info("../MacOS/Fixture");
         assert!(bundle_matches(&app, "demo").is_none());
+    }
+
+    #[test]
+    fn review499_grok_internal_link_must_reach_an_official_native_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let link = home.join(".grok/bin/grok");
+        let download = home.join(".grok/downloads/grok-macos-aarch64");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        fs::create_dir_all(download.parent().unwrap()).unwrap();
+        fs::copy("/usr/bin/true", &download).unwrap();
+        std::os::unix::fs::symlink(&download, &link).unwrap();
+        assert!(cli_in(Agent::GrokBuild, home.clone(), false));
+        fs::remove_file(&link).unwrap();
+        let foreign = download.with_file_name("unrelated");
+        fs::rename(download, &foreign).unwrap();
+        std::os::unix::fs::symlink(foreign, link).unwrap();
+        assert!(!cli_in(Agent::GrokBuild, home, false));
+    }
+
+    #[test]
+    fn review499_no_desktop_install_from_a_redirected_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let foreign = root.join("share");
+        let link = root.join("Applications");
+        let contents = foreign.join("Fixture.app/Contents");
+        fs::create_dir_all(contents.join("MacOS")).unwrap();
+        fs::copy("/usr/bin/true", contents.join("MacOS/Fixture")).unwrap();
+        fs::write(contents.join("Info.plist"),r#"<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>demo</string><key>CFBundleExecutable</key><string>Fixture</string></dict></plist>"#).unwrap();
+        std::os::unix::fs::symlink(&foreign, &link).unwrap();
+        assert!(desktop_at("demo", vec![foreign]));
+        assert!(!desktop_at("demo", vec![link]));
     }
 }

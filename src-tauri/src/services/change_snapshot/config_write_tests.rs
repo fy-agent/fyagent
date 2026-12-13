@@ -638,11 +638,14 @@ fn prefs499_existing_editor_preserves_residual_files_when_installation_is_unknow
         server: server.clone(),
         create_only: false,
     };
-    request.apply(&state, None).unwrap();
+    assert!(matches!(
+        request.apply(&state, None),
+        Err(AppError::Conflict(_))
+    ));
     assert_eq!(fs::read_to_string(path).unwrap(), prior);
     assert_eq!(
         json!(state.db.get_mcp_server("managed").unwrap()),
-        json!(server)
+        json!(old)
     );
 }
 
