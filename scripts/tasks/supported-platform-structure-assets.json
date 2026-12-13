@@ -518,6 +518,10 @@
       "4c42d4ce5b410faff7999c2729d0d5b364850864f363034b67a415a5e0349b22"
     ],
     [
+      "src-tauri/src/services/workbench/memory/rules/tests.rs",
+      "68429f1ae0a8637a3b318eb740a932a01f1662f74a8ea7230d43dd075de4aaa1"
+    ],
+    [
       "src-tauri/src/services/workbuddy/config.rs",
       "2f646f368cacc058a25a61ebdfcd31a10637a391117080123929ca597e245267"
     ],
