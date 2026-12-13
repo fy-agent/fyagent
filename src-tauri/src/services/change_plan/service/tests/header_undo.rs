@@ -226,3 +226,30 @@ fn headers_502_legacy_snapshot_cannot_force_away_a_later_header() {
     assert_eq!(forced.status, "conflict");
     assert!(std::fs::read(&path).unwrap() == before);
 }
+
+#[test]
+#[serial]
+fn headers_502_unchanged_external_headers_and_comments_allow_ordinary_undo() {
+    let (_home, _guard, db, state, current, _) = setup_switch_state();
+    db.ensure_route_incarnation().unwrap();
+    std::fs::create_dir_all(crate::config::get_app_config_dir()).unwrap();
+    let path = crate::codex_config::get_codex_config_path();
+    let initial = std::fs::read_to_string(&path).unwrap();
+    for suffix in ["# http_headers is just a comment".to_string(),format!(
+        "[model_providers.custom.http_headers]\nX-External='manual'\n'{}'='{}'\n[model_providers.custom.env_http_headers]\nX-Trace='FIXTURE_TRACE'",
+        crate::codex_config::CODEX_IMAGE_EXTENSION_HEADER,
+        crate::codex_config::CODEX_IMAGE_EXTENSION_VALUE
+    )] {
+        let before=format!("{initial}\n{suffix}\n");
+        std::fs::write(&path,&before).unwrap();
+        let id={
+            let _scope=crate::config::file_mutation_scope();
+            let snapshot=crate::services::provider::snapshot::Capture::start(&state,"codex","model_save",false,None,&[&current.id],false).unwrap();
+            crate::config::atomic_write(&path,before.replace("gpt-current","gpt-other").as_bytes()).unwrap();
+            snapshot.finish(&state).unwrap().unwrap()
+        };
+        let owner=crate::services::provider::snapshot::ProviderDomain(&state);
+        assert_eq!(crate::services::change_snapshot::undo(&id,false,None,&owner).unwrap().status,"undone");
+        assert!(std::fs::read_to_string(&path).unwrap()==before);
+    }
+}
