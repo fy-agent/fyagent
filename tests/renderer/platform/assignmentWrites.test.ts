@@ -255,13 +255,12 @@ const pending = {
 };
 it("discovers the same resource under two matrix targets after a restart and acknowledges only the bound operation", async () => {
   const port = createChangeSnapshotsPort();
-  invoke
-    .mockResolvedValueOnce([pending])
-    .mockResolvedValueOnce({
-      operationId,
-      acknowledged: true,
-      record: pending,
-    });
+  invoke.mockResolvedValueOnce([pending]).mockResolvedValueOnce({
+    operationId,
+    acknowledged: true,
+    deliveryId: "a".repeat(64),
+    record: pending,
+  });
   await expect(port.pendingAssignments("mcp")).resolves.toEqual([pending]);
   await expect(port.acknowledgeAssignment(operationId)).resolves.toEqual(
     pending,
@@ -304,6 +303,7 @@ it("accepts partial changedIndices on confirmed rows and missingCount>0 with sub
     .mockResolvedValueOnce({
       operationId,
       acknowledged: true,
+      deliveryId: "a".repeat(64),
       record: partialConflict,
     });
   await expect(port.pendingAssignments("mcp")).resolves.toEqual([
@@ -445,17 +445,21 @@ it.each(
 it("rejects acknowledgements for another operation, legacy void-like replies, pending records, and invalid keys", async () => {
   const port = createChangeSnapshotsPort();
   const invalidReplies = [
+    { operationId, acknowledged: true, record: pending },
+    { operationId, acknowledged: true, record: pending, deliveryId: "wrong" },
     { operationId: snapshotId, acknowledged: true, record: pending },
     { operationId, acknowledged: true },
     { operationId, acknowledged: true, record: null },
     {
       operationId,
       acknowledged: true,
+      deliveryId: "a".repeat(64),
       record: { ...pending, operationId: snapshotId },
     },
     {
       operationId,
       acknowledged: true,
+      deliveryId: "a".repeat(64),
       record: {
         ...pending,
         state: "pending_verification",
@@ -466,11 +470,13 @@ it("rejects acknowledgements for another operation, legacy void-like replies, pe
     {
       operationId,
       acknowledged: true,
+      deliveryId: "a".repeat(64),
       record: { ...pending, changedIndices: [] },
     },
     {
       operationId,
       acknowledged: true,
+      deliveryId: "a".repeat(64),
       record: { ...pending, missingCount: 1 },
     },
   ];
@@ -504,4 +510,27 @@ it("browser mock port returns recorded preview assignment on acknowledge and nul
   await expect(port.acknowledgeAssignment(operationId)).resolves.toBeNull();
   await expect(port.acknowledgeAssignment(snapshotId)).resolves.toBeNull();
   await expect(port.acknowledgeAssignment("bad")).rejects.toThrow();
+});
+
+it("only confirms delivery for the exact final native receipt after readback", async () => {
+  const port = createChangeSnapshotsPort();
+  const deliveryId = "e".repeat(64);
+  invoke
+    .mockResolvedValueOnce({
+      operationId,
+      acknowledged: true,
+      deliveryId,
+      record: pending,
+    })
+    .mockResolvedValueOnce({ operationId, delivered: true, deliveryId });
+  const observed = await port.acknowledgeAssignment(operationId);
+  expect(invoke).toHaveBeenCalledTimes(1);
+  await expect(
+    port.confirmAssignmentDelivery!({ ...observed! }),
+  ).rejects.toThrow();
+  await port.confirmAssignmentDelivery!(observed!);
+  expect(invoke.mock.calls[1]).toEqual([
+    "acknowledge_assignment",
+    { operationId, deliveryId },
+  ]);
 });

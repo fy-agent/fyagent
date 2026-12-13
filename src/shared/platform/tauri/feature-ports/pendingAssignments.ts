@@ -102,7 +102,15 @@ export async function pendingAssignments(
   });
 }
 
+const deliveryKey = z.string().check(z.regex(/^[0-9a-f]{64}$/));
+const deliveries = new WeakMap<PendingAssignment, string>();
+const delivered = z.strictObject({
+  operationId: uuid,
+  deliveryId: deliveryKey,
+  delivered: z.literal(true),
+});
 const ack = z.strictObject({
+  deliveryId: deliveryKey,
   operationId: uuid,
   acknowledged: z.literal(true),
   record: pending,
@@ -123,5 +131,30 @@ export async function acknowledgeAssignment(
   ) {
     invalid();
   }
-  return parseRow(result.data.record);
+  const row = parseRow(result.data.record);
+  deliveries.set(row, result.data.deliveryId);
+  return row;
+}
+
+// The native journal stays discoverable until the renderer accepts this
+// exact response. A lost first reply must survive a complete application exit.
+export async function confirmAssignmentDelivery(
+  record: PendingAssignment,
+): Promise<void> {
+  const deliveryId = deliveries.get(record);
+  if (!deliveryId) invalid();
+  const operationId = record.operationId;
+  const result = delivered.safeParse(
+    await invoke<unknown>("acknowledge_assignment", {
+      operationId,
+      deliveryId,
+    }),
+  );
+  if (
+    !result.success ||
+    result.data.operationId !== operationId ||
+    result.data.deliveryId !== deliveryId
+  )
+    invalid();
+  deliveries.delete(record);
 }

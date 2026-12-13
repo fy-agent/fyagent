@@ -29,8 +29,8 @@ import { InlineNotice } from "../../ui/primitives";
 type ReadPage = () => Promise<BulkAssignmentItem[]>;
 const pending = "pending_verification" as const;
 
-// The inbox no longer contains an acknowledged operation, even if its reply
-// never reached the renderer. Keep just the original cells until final readback.
+// Retain submitted identities when a directory disappears or the renderer is
+// remounted. Native recovery still works after a full process restart.
 const awaitingByPort = new WeakMap<
   ChangeSnapshotsPort,
   Record<BulkAssignmentKind, Map<string, PendingAssignment>>
@@ -214,11 +214,42 @@ export function useAssignmentRecovery(
   const [count, setCount] = useState(0);
   const [report, setReport] = useState<"conflict" | "checked" | null>(null);
   const [ackFailed, setAckFailed] = useState(false);
+  // Confirm delivery after React commits the accepted result. An unmounted
+  // page, stale scan or invalid reply must leave the native entry intact.
+  const accepted = useRef(new Map<string, PendingAssignment>());
+  const [deliveryRevision, setDeliveryRevision] = useState(0);
+  const deliver = useCallback(
+    (record: PendingAssignment) => {
+      if (!port.confirmAssignmentDelivery) return;
+      accepted.current.set(record.operationId, record);
+      setDeliveryRevision((n) => n + 1);
+    },
+    [port],
+  );
+  useEffect(() => {
+    if (!visible || !port.confirmAssignmentDelivery) return;
+    const rows = [...accepted.current.values()];
+    accepted.current.clear();
+    void (async () => {
+      for (const row of rows) {
+        if (!activePage.current) break;
+        try {
+          await port.confirmAssignmentDelivery!(row);
+        } catch {
+          if (activePage.current) setAckFailed(true);
+        }
+      }
+    })();
+  }, [deliveryRevision, port, visible]);
   const ack = useCallback(
     async (
       operationId: string,
       expected?: PendingAssignment,
-      options: { trackOnFailure?: boolean; allowUnrecorded?: boolean } = {},
+      options: {
+        trackOnFailure?: boolean;
+        allowUnrecorded?: boolean;
+        fromScan?: boolean;
+      } = {},
     ): Promise<AssignmentAckOutcome> => {
       const prior = expected ?? tracked.current.get(operationId);
       const remember = options.trackOnFailure && expected;
@@ -254,12 +285,13 @@ export function useAssignmentRecovery(
         )
           return retry();
         if (remember) awaiting.delete(operationId);
+        if (!options.fromScan) deliver(reply);
         return { ok: true, record: reply };
       } catch {
         return retry();
       }
     },
-    [awaiting, expectedKind, kind, port],
+    [awaiting, deliver, expectedKind, kind, port],
   );
 
   const scan = useCallback(
@@ -373,7 +405,9 @@ export function useAssignmentRecovery(
             continue;
           // Register before IPC: the page can unmount after native commit.
           awaiting.set(operationId, reference);
-          const ackResult = await ack(operationId, reference);
+          const ackResult = await ack(operationId, reference, {
+            fromScan: true,
+          });
           if (!current()) return settled;
           if (!ackResult.ok || !ackResult.record) continue;
           let acked = ackResult.record;
@@ -394,6 +428,7 @@ export function useAssignmentRecovery(
             setAckFailed(true);
             continue;
           }
+          deliver(ackResult.record);
           releaseOperationLocks(kind, operationId, [prior, record, acked]);
           tracked.current.delete(operationId);
           awaiting.delete(operationId);
@@ -425,7 +460,7 @@ export function useAssignmentRecovery(
       }
       return settled;
     },
-    [ack, awaiting, expectedKind, kind, port, readPage],
+    [ack, awaiting, deliver, expectedKind, kind, port, readPage],
   );
 
   const cancelScan = useCallback(() => {

@@ -87,6 +87,8 @@ export interface PendingAssignment {
 export interface ChangeSnapshotsPort {
   pendingAssignments(kind: "mcp" | "skill"): Promise<PendingAssignment[]>;
   acknowledgeAssignment(operationId: string): Promise<PendingAssignment | null>;
+  /** Only durable ports have an inbox that survives a renderer restart. */
+  confirmAssignmentDelivery?(record: PendingAssignment): Promise<void>;
   verifyAssignment(
     targetId: AssignmentKind,
     args: BatchAssignmentMutationArgs,
@@ -256,6 +258,23 @@ export function isConsistentPendingAssignment(
   const beforeTotal = before.operations.length + before.missingCount;
   const nextTotal = next.operations.length + next.missingCount;
   if (beforeTotal !== nextTotal) return false;
+  // Two incomplete conflict observations can expose different members
+  // of the original batch. They may only settle as conflict. Never expand
+  // a complete submission or accept an inverted intent for a known cell.
+  if (
+    before.missingCount &&
+    next.missingCount &&
+    before.state === "conflict" &&
+    next.state === "conflict"
+  ) {
+    const seen = new Map<string, boolean>();
+    for (const op of [...before.operations, ...next.operations]) {
+      const key = JSON.stringify([op.id, op.target]);
+      if (seen.has(key) && seen.get(key) !== op.enabled) return false;
+      seen.set(key, op.enabled);
+    }
+    return seen.size <= beforeTotal;
+  }
   if (next.missingCount === before.missingCount) {
     return (
       before.operations.length === next.operations.length &&

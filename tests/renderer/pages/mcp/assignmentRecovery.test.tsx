@@ -1165,3 +1165,54 @@ it.each(["lost", "mismatch", "null"] as const)(
     expect(ports.changeSnapshots.batchToggleMcpApp).not.toHaveBeenCalled();
   },
 );
+
+it("冷启动核对期间两项的缺失位置互换，只能报告冲突并解除旧锁", async () => {
+  const { ports, ack, list, pending, mount } = fixture("skill");
+  const first: PendingAssignment = {
+    ...pending,
+    state: "conflict",
+    missingCount: 1,
+  };
+  const second: PendingAssignment = {
+    ...first,
+    operations: [{ ...first.operations[0], id: "other" }],
+  };
+  list.mockResolvedValueOnce([first]);
+  ack.mockResolvedValueOnce(second);
+  mount();
+  expect(await screen.findByText(/冲突.*重新预览/)).toBeVisible();
+  expect(getUndoToastsSnapshot()).toHaveLength(0);
+  expect(Object.keys(getBulkAssignmentPendingLocksSnapshot())).toHaveLength(0);
+  expect(ports.changeSnapshots.assign).not.toHaveBeenCalled();
+});
+
+it("确认回复丢失并完全重启，使用新端口再次收到同一条记录，显示后才移除", async () => {
+  const first = fixture();
+  const record: PendingAssignment = {
+    ...first.pending,
+    state: "confirmed",
+    snapshotId,
+    changedIndices: [0],
+  };
+  const delivered = vi.fn(async (_row: PendingAssignment) => {});
+  first.service.apps.codex = true;
+  first.list.mockResolvedValue([record]);
+  first.ack.mockRejectedValueOnce(new Error("LOST-ACK"));
+  first.ports.changeSnapshots.confirmAssignmentDelivery = delivered;
+  const view = first.mount();
+  await screen.findByRole("button", { name: "重新读取分配结果" });
+  expect(delivered).not.toHaveBeenCalled();
+  view.unmount();
+  resetBulkAssignmentPendingLocks();
+  const second = fixture();
+  second.service.apps.codex = true;
+  second.list.mockResolvedValueOnce([record]);
+  second.ports.changeSnapshots.confirmAssignmentDelivery = delivered;
+  second.mount();
+  expect(await screen.findByText(/已核对上次分配/)).toBeVisible();
+  await waitFor(() =>
+    expect(delivered).toHaveBeenCalledExactlyOnceWith(record),
+  );
+  expect(second.ports.changeSnapshots.assign).not.toHaveBeenCalled();
+  expect(getUndoToastsSnapshot()).toHaveLength(1);
+});
