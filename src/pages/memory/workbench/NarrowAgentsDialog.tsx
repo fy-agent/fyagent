@@ -89,7 +89,7 @@ function NarrowAgentsForm({
       )}
 
       <InlineNotice tone="warning">
-        缩小授权后，被移除的软件将不再使用这条记忆；已发送到外部软件的历史记录不会被删除。
+        缩小授权后，被移除的软件将不再使用这条记忆，并尝试自动清理对应规则文件中的该项受管区段（若文件断开或被手改会持续提示待清理）；已发送到外部软件的历史记录不会被删除。
       </InlineNotice>
 
       <div className="fy-wm-dialog-footer">

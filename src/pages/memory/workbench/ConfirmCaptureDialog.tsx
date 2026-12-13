@@ -21,6 +21,7 @@ import { InlineNotice, Input } from "../../../shared/ui/primitives";
 import {
   EXPIRY_PRESET_OPTIONS,
   MEMORY_AGENT_OPTIONS,
+  describeMemoryOrigin,
   resolveExpiryTimestampMs,
   type ExpiryPreset,
 } from "./helpers";
@@ -61,6 +62,7 @@ function ConfirmCaptureForm({
   const [expiryPreset, setExpiryPreset] = useState<ExpiryPreset>("manual");
   const [customDate, setCustomDate] = useState("");
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const originDisplay = describeMemoryOrigin(capture.origin, capture.locator);
 
   const textChars = countUnicodeChars(text);
   const textSensitive = containsSuspectedSensitiveContent(text);
@@ -150,6 +152,7 @@ function ConfirmCaptureForm({
         if (canSubmit) handleSubmit();
       }}
     >
+      <p className="fy-wm-meta">来源：{originDisplay.label}</p>
       <div className="fy-wm-field">
         <div className="fy-wm-field-header">
           <label htmlFor="wm-confirm-text" className="fy-wm-label">

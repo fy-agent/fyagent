@@ -241,6 +241,95 @@
   padding-top: 4px;
 }
 
+.fy-wm-rules-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.fy-wm-rules-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+
+.fy-wm-rules-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fy-wm-rules-pane h3,
+.fy-wm-rules-disclosures h3 {
+  margin: 0;
+}
+
+.fy-wm-rules-code,
+.fy-wm-rules-empty {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--fy-border-subtle);
+  border-radius: var(--fy-radius-control);
+  background: var(--fy-surface-inset);
+  color: var(--fy-text-primary);
+  font-size: var(--fy-font-caption);
+  line-height: 1.55;
+}
+
+.fy-wm-rules-code {
+  max-height: min(36dvh, 280px);
+  overflow: auto;
+  font-family: ui-monospace, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  overscroll-behavior: contain;
+}
+
+.fy-wm-rules-code:focus-visible {
+  outline: 2px solid var(--fy-focus);
+  outline-offset: 2px;
+}
+
+.fy-wm-rules-empty {
+  color: var(--fy-text-secondary);
+}
+
+.fy-wm-rules-disclosures {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--fy-border-subtle);
+  border-radius: var(--fy-radius-control);
+  background: var(--fy-surface-subtle);
+}
+
+.fy-wm-rules-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-caption);
+  line-height: 1.5;
+}
+
+.fy-wm-rules-confirm-box .fy-wm-agent-option {
+  align-items: flex-start;
+  line-height: 1.5;
+}
+
+@container fy-dialog (max-width: 640px) {
+  .fy-wm-rules-compare {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 760px) {
   .fy-wm-panel {
     padding: 12px;
@@ -260,6 +349,10 @@
   }
 
   .fy-wm-agent-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .fy-wm-rules-compare {
     grid-template-columns: minmax(0, 1fr);
   }
 }

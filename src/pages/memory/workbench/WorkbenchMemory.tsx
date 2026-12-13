@@ -17,6 +17,24 @@ import {
   type WorkbenchMemoryPort,
   type WorkbenchMemorySnapshot,
 } from "../../../shared/features/workbench-memory";
+import {
+  WORKBENCH_RULES_PREVIEW_TTL_MS,
+  WORKBENCH_RULES_REQUEST_TIMEOUT_MS,
+  expectedConfirmStatusForDecision,
+  extractWorkbenchRulesErrorCode,
+  getEligibleRulesFilenames,
+  isItemEligibleForRulesFilename,
+  isWorkbenchRulesPreviewCurrent,
+  parseWorkbenchRulesConfirmResult,
+  parseWorkbenchRulesPreview,
+  resolveWorkbenchRulesDecision,
+  sanitizeWorkbenchRulesConfirmRequest,
+  sanitizeWorkbenchRulesPreviewRequest,
+  type WorkbenchRulesDecision,
+  type WorkbenchRulesFilename,
+  type WorkbenchRulesPort,
+  type WorkbenchRulesPreview,
+} from "../../../shared/features/workbench-rules";
 import { Button } from "../../../shared/ui/Button";
 import { ConfirmDialog } from "../../../shared/ui/Dialog";
 import { usePersistentVisibility } from "../../../shared/ui/PersistentSurface";
@@ -33,16 +51,20 @@ import {
 } from "./ConfirmCaptureDialog";
 import {
   describeMemoryError,
+  describeMemoryOrigin,
+  describeRulesError,
   excerptUnicode,
   formatExpiryDate,
   formatMemoryTimestamp,
   getMemoryAgentOption,
 } from "./helpers";
 import { NarrowAgentsDialog } from "./NarrowAgentsDialog";
+import { RulesSyncDialog } from "./RulesSyncDialog";
 import "./workbench-memory.css";
 
 export interface WorkbenchMemoryProps {
   readonly port: WorkbenchMemoryPort;
+  readonly rules?: WorkbenchRulesPort;
   readonly scope: string;
   readonly active: boolean;
   readonly onDirtyChange?: (dirty: boolean) => void;
@@ -53,16 +75,25 @@ type FeedbackNotice = {
   readonly message: string;
 };
 
+interface ActiveRulesPreview {
+  readonly preview: WorkbenchRulesPreview;
+  readonly expectedRevision: string;
+  readonly itemVersion: number;
+  readonly expiresAtMs: number;
+}
+
 const REQUEST_TIMEOUT_MS = 60_000;
 
 function WorkbenchMemoryWorkspace({
   port,
+  rules,
   scope,
   visible,
   onDirtyChange,
 }: {
   readonly onDirtyChange?: (dirty: boolean) => void;
   readonly port: WorkbenchMemoryPort;
+  readonly rules?: WorkbenchRulesPort;
   readonly scope: string;
   readonly visible: boolean;
 }) {
@@ -90,6 +121,8 @@ function WorkbenchMemoryWorkspace({
   );
   const [narrowTarget, setNarrowTarget] = useState<Item | null>(null);
   const [withdrawTarget, setWithdrawTarget] = useState<Item | null>(null);
+  const [activeRulesPreview, setActiveRulesPreview] =
+    useState<ActiveRulesPreview | null>(null);
 
   const [prevVisible, setPrevVisible] = useState(visible);
   if (prevVisible !== visible) {
@@ -99,6 +132,7 @@ function WorkbenchMemoryWorkspace({
       setConfirmServerError(null);
       setNarrowTarget(null);
       setWithdrawTarget(null);
+      setActiveRulesPreview(null);
       setBusyLabel(null);
     }
   }
@@ -109,6 +143,7 @@ function WorkbenchMemoryWorkspace({
       const epoch = requestEpochRef.current + 1;
       requestEpochRef.current = epoch;
       inFlightRef.current = true;
+      setActiveRulesPreview(null);
       setBusyLabel("正在读取项目记忆…");
       setLoadError(null);
       if (notifyRefreshed) {
@@ -147,6 +182,7 @@ function WorkbenchMemoryWorkspace({
         setConfirmServerError(null);
         setNarrowTarget(null);
         setWithdrawTarget(null);
+        setActiveRulesPreview(null);
         if (notifyRefreshed) {
           setFeedback({ tone: "info", message: "已重新读取当前记忆。" });
         }
@@ -183,6 +219,26 @@ function WorkbenchMemoryWorkspace({
     };
   }, [visible, runRead]);
 
+  useEffect(() => {
+    if (!activeRulesPreview || !visible) return;
+    const targetToken = activeRulesPreview.preview.token;
+    const remainingMs = Math.max(
+      0,
+      activeRulesPreview.expiresAtMs - Date.now(),
+    );
+    const timer = window.setTimeout(() => {
+      if (inFlightRef.current) return;
+      setActiveRulesPreview((current) =>
+        current?.preview.token === targetToken ? null : current,
+      );
+      setFeedback({
+        tone: "warning",
+        message: "规则同步预览已超时失效，请重新发起预览。",
+      });
+    }, remainingMs);
+    return () => window.clearTimeout(timer);
+  }, [activeRulesPreview, visible]);
+
   const runUpdate = useCallback(
     async (
       label: string,
@@ -206,6 +262,7 @@ function WorkbenchMemoryWorkspace({
       const epoch = requestEpochRef.current + 1;
       requestEpochRef.current = epoch;
       inFlightRef.current = true;
+      setActiveRulesPreview(null);
       setBusyLabel(label);
       setFeedback(null);
 
@@ -220,6 +277,7 @@ function WorkbenchMemoryWorkspace({
         setConfirmServerError(null);
         setNarrowTarget(null);
         setWithdrawTarget(null);
+        setActiveRulesPreview(null);
         setFeedback({
           tone: "error",
           message:
@@ -239,6 +297,7 @@ function WorkbenchMemoryWorkspace({
           setConfirmServerError(null);
           setNarrowTarget(null);
           setWithdrawTarget(null);
+          setActiveRulesPreview(null);
           setFeedback({
             tone: "error",
             message: "无法确认本次更改结果，请先重新读取核对，不会自动重发。",
@@ -259,6 +318,7 @@ function WorkbenchMemoryWorkspace({
           setConfirmServerError(null);
           setNarrowTarget(null);
           setWithdrawTarget(null);
+          setActiveRulesPreview(null);
         }
         setFeedback({ tone: "error", message: described.message });
         onRejected?.(described.message, described.requiresVerification);
@@ -384,7 +444,9 @@ function WorkbenchMemoryWorkspace({
     void runUpdate(
       nextPaused ? "正在暂停记忆…" : "正在恢复记忆…",
       { kind: "pause", id: item.id, version: item.version, paused: nextPaused },
-      nextPaused ? "已暂停这条记忆。" : "已恢复这条记忆。",
+      nextPaused
+        ? "已暂停这条记忆，并尝试自动清理对应规则文件中的该项受管区段（若文件断开或被手改会持续提示待清理）。"
+        : "已恢复这条记忆。",
     );
   };
 
@@ -428,6 +490,313 @@ function WorkbenchMemoryWorkspace({
       { kind: "retryCleanup" },
       "已提交本地清理重试。",
     );
+  };
+
+  const handleRequestRulesPreview = useCallback(
+    async (item: Item, filename: WorkbenchRulesFilename) => {
+      if (
+        !rules ||
+        !snapshot ||
+        snapshot.revision === null ||
+        inFlightRef.current ||
+        verificationRequired ||
+        !isItemEligibleForRulesFilename(item, filename)
+      ) {
+        return;
+      }
+
+      const sanitized = sanitizeWorkbenchRulesPreviewRequest({
+        expectedRevision: snapshot.revision,
+        itemId: item.id,
+        version: item.version,
+        filename,
+      });
+      if (!sanitized.ok) {
+        const described = describeRulesError(sanitized.error, "preview");
+        setFeedback({ tone: "error", message: described.message });
+        return;
+      }
+
+      const expectedRevision = snapshot.revision;
+      const epoch = requestEpochRef.current + 1;
+      requestEpochRef.current = epoch;
+      inFlightRef.current = true;
+      setActiveRulesPreview(null);
+      setBusyLabel(`正在等待选择 ${filename} 文件夹并生成预览…`);
+      setFeedback(null);
+
+      let timedOut = false;
+      const timer = window.setTimeout(() => {
+        if (requestEpochRef.current !== epoch) return;
+        timedOut = true;
+        inFlightRef.current = false;
+        setBusyLabel(null);
+        setActiveRulesPreview(null);
+        setFeedback({
+          tone: "error",
+          message: "等待规则文件预览超时，请重新发起预览。",
+        });
+      }, WORKBENCH_RULES_REQUEST_TIMEOUT_MS);
+
+      try {
+        const raw = await rules.preview(scope, sanitized.value);
+        if (requestEpochRef.current !== epoch || timedOut) return;
+        const parsed = parseWorkbenchRulesPreview(raw, {
+          scope,
+          itemId: item.id,
+          filename,
+        });
+        if (!parsed.ok) {
+          const described = describeRulesError(parsed.error, "preview");
+          setFeedback({ tone: "error", message: described.message });
+          return;
+        }
+        if (parsed.value === null) {
+          setFeedback({
+            tone: "info",
+            message: "已取消选择目录，未改动任何文件。",
+          });
+          return;
+        }
+        setActiveRulesPreview({
+          preview: parsed.value,
+          expectedRevision,
+          itemVersion: item.version,
+          expiresAtMs: Date.now() + WORKBENCH_RULES_PREVIEW_TTL_MS,
+        });
+      } catch (error) {
+        if (requestEpochRef.current !== epoch || timedOut) return;
+        const code = extractWorkbenchRulesErrorCode(error);
+        const described = describeRulesError(code, "preview");
+        if (described.requiresVerification) {
+          setVerificationRequired(true);
+        }
+        setFeedback({ tone: "error", message: described.message });
+      } finally {
+        window.clearTimeout(timer);
+        if (requestEpochRef.current === epoch && !timedOut) {
+          inFlightRef.current = false;
+          setBusyLabel(null);
+        }
+      }
+    },
+    [rules, scope, snapshot, verificationRequired],
+  );
+
+  const handleConfirmRules = useCallback(
+    async (decision: WorkbenchRulesDecision) => {
+      if (
+        !rules ||
+        !snapshot ||
+        !activeRulesPreview ||
+        inFlightRef.current ||
+        verificationRequired
+      ) {
+        return;
+      }
+
+      if (
+        !isWorkbenchRulesPreviewCurrent({
+          preview: activeRulesPreview.preview,
+          expectedRevision: activeRulesPreview.expectedRevision,
+          itemVersion: activeRulesPreview.itemVersion,
+          snapshot,
+          nowMs: Date.now(),
+          expiresAtMs: activeRulesPreview.expiresAtMs,
+        })
+      ) {
+        setActiveRulesPreview(null);
+        setFeedback({
+          tone: "warning",
+          message: "规则同步预览已失效，请重新发起预览。",
+        });
+        return;
+      }
+
+      if (
+        resolveWorkbenchRulesDecision(activeRulesPreview.preview.status) !==
+        decision
+      ) {
+        setActiveRulesPreview(null);
+        return;
+      }
+
+      const sanitized = sanitizeWorkbenchRulesConfirmRequest({
+        token: activeRulesPreview.preview.token,
+        decision,
+      });
+      if (!sanitized.ok) {
+        setActiveRulesPreview(null);
+        const described = describeRulesError(sanitized.error, "confirm");
+        setFeedback({ tone: "error", message: described.message });
+        return;
+      }
+
+      const { token, filename, folder } = activeRulesPreview.preview;
+      const expectedStatus = expectedConfirmStatusForDecision(decision);
+      const epoch = requestEpochRef.current + 1;
+      requestEpochRef.current = epoch;
+      inFlightRef.current = true;
+      setBusyLabel(
+        decision === "import"
+          ? `正在导入 ${filename} 受管区段到待审…`
+          : `正在同步 ${filename} 受管区段…`,
+      );
+      setFeedback(null);
+
+      let timedOut = false;
+      let phase: "confirm" | "refresh" = "confirm";
+      let confirmStatus: "verified" | "captured" | null = null;
+      let timer = window.setTimeout(() => {
+        if (requestEpochRef.current !== epoch) return;
+        timedOut = true;
+        inFlightRef.current = false;
+        setBusyLabel(null);
+        setActiveRulesPreview(null);
+        setVerificationRequired(true);
+        setFeedback({
+          tone: phase === "refresh" ? "warning" : "error",
+          message:
+            phase === "refresh"
+              ? confirmStatus === "captured"
+                ? `已将 ${filename} 的受管区段加入待审，但重新读取项目记忆超时，请点击重新读取核对。`
+                : `已核实同步到 ${filename}，但重新读取项目记忆超时，请点击重新读取核对。`
+              : "等待超时，无法确认本次规则同步是否已完成，请先重新读取核对，不会自动重发。",
+        });
+      }, WORKBENCH_RULES_REQUEST_TIMEOUT_MS);
+
+      try {
+        const rawConfirm = await rules.confirm(scope, sanitized.value);
+        if (requestEpochRef.current !== epoch || timedOut) return;
+        const parsedConfirm = parseWorkbenchRulesConfirmResult(rawConfirm, {
+          scope,
+          token,
+          expectedStatus,
+        });
+        if (!parsedConfirm.ok) {
+          setActiveRulesPreview(null);
+          setVerificationRequired(true);
+          setFeedback({
+            tone: "error",
+            message:
+              "无法确认本次规则同步结果，请先重新读取核对，不会自动重发。",
+          });
+          return;
+        }
+
+        confirmStatus = parsedConfirm.value.status;
+        setActiveRulesPreview(null);
+
+        phase = "refresh";
+        window.clearTimeout(timer);
+        setBusyLabel("正在重新读取项目记忆…");
+        timer = window.setTimeout(() => {
+          if (requestEpochRef.current !== epoch) return;
+          timedOut = true;
+          inFlightRef.current = false;
+          setBusyLabel(null);
+          setVerificationRequired(true);
+          setFeedback({
+            tone: "warning",
+            message:
+              confirmStatus === "captured"
+                ? `已将 ${filename} 的受管区段加入待审，但重新读取项目记忆超时，请点击重新读取核对。`
+                : `已核实同步到 ${filename}，但重新读取项目记忆超时，请点击重新读取核对。`,
+          });
+        }, REQUEST_TIMEOUT_MS);
+
+        try {
+          const rawSnapshot = await port.read(scope);
+          if (requestEpochRef.current !== epoch || timedOut) return;
+          const parsedSnapshot = parseWorkbenchMemorySnapshot(
+            rawSnapshot,
+            scope,
+            { requireRevision: false },
+          );
+          if (!parsedSnapshot.ok) {
+            setVerificationRequired(true);
+            setFeedback({
+              tone: "warning",
+              message:
+                confirmStatus === "captured"
+                  ? `已将 ${filename} 的受管区段加入待审，但重新读取项目记忆失败，请点击重新读取核对。`
+                  : `已核实同步到 ${filename}，但重新读取项目记忆失败，请点击重新读取核对。`,
+            });
+            return;
+          }
+          setSnapshot(parsedSnapshot.value);
+          setVerificationRequired(false);
+          setLoadError(null);
+          setFeedback({
+            tone: "info",
+            message:
+              confirmStatus === "captured"
+                ? `已加入待审：已导入「${folder}」中 ${filename} 的受管区段，未改动原文件。`
+                : `已核实同步：已更新「${folder}」的 ${filename} 受管区段。`,
+          });
+        } catch {
+          if (requestEpochRef.current !== epoch || timedOut) return;
+          setVerificationRequired(true);
+          setFeedback({
+            tone: "warning",
+            message:
+              confirmStatus === "captured"
+                ? `已将 ${filename} 的受管区段加入待审，但重新读取项目记忆失败，请点击重新读取核对。`
+                : `已核实同步到 ${filename}，但重新读取项目记忆失败，请点击重新读取核对。`,
+          });
+        }
+      } catch (error) {
+        if (requestEpochRef.current !== epoch || timedOut) return;
+        setActiveRulesPreview(null);
+        const code = extractWorkbenchRulesErrorCode(error);
+        const described = describeRulesError(code, "confirm");
+        if (described.requiresVerification) {
+          setVerificationRequired(true);
+        }
+        setFeedback({ tone: "error", message: described.message });
+      } finally {
+        window.clearTimeout(timer);
+        if (requestEpochRef.current === epoch && !timedOut) {
+          inFlightRef.current = false;
+          setBusyLabel(null);
+        }
+      }
+    },
+    [activeRulesPreview, port, rules, scope, snapshot, verificationRequired],
+  );
+
+  const validRulesPreview =
+    visible &&
+    activeRulesPreview !== null &&
+    isWorkbenchRulesPreviewCurrent({
+      preview: activeRulesPreview.preview,
+      expectedRevision: activeRulesPreview.expectedRevision,
+      itemVersion: activeRulesPreview.itemVersion,
+      snapshot,
+      nowMs: activeRulesPreview.expiresAtMs - 1,
+      expiresAtMs: activeRulesPreview.expiresAtMs,
+    })
+      ? activeRulesPreview
+      : null;
+
+  const handleRetryRulesPreview = () => {
+    if (!validRulesPreview || !snapshot) {
+      setActiveRulesPreview(null);
+      return;
+    }
+    const targetItem = snapshot.items.find(
+      (entry) => entry.id === validRulesPreview.preview.itemId,
+    );
+    const filename = validRulesPreview.preview.filename;
+    if (!targetItem || !isItemEligibleForRulesFilename(targetItem, filename)) {
+      setActiveRulesPreview(null);
+      setFeedback({
+        tone: "warning",
+        message: "当前记忆状态已变化，请重新读取后再发起预览。",
+      });
+      return;
+    }
+    void handleRequestRulesPreview(targetItem, filename);
   };
 
   if (!visible) {
@@ -511,7 +880,7 @@ function WorkbenchMemoryWorkspace({
           <div className="fy-wm-notice-row">
             <span>
               有 {snapshot.cleanupPending}{" "}
-              项本地清理待完成，不影响已撤回记忆的停用状态。
+              项本地清理待完成（包含已断开或被手改的规则文件受管区段），不影响已撤回或暂停记忆的停用状态。
             </span>
             <Button disabled={writesLocked} onClick={handleRetryCleanup}>
               重试清理
@@ -580,41 +949,50 @@ function WorkbenchMemoryWorkspace({
           <p className="fy-wm-empty-text">暂无待审记忆。</p>
         ) : (
           <div className="fy-wm-list">
-            {captures.map((capture) => (
-              <article key={capture.id} className="fy-wm-card">
-                <div className="fy-wm-card-head">
-                  <div className="fy-wm-badges">
-                    <Badge tone="warning">待审核（未使用）</Badge>
-                    {capture.reviewDue ? (
-                      <Badge tone="danger">需要尽快审核</Badge>
-                    ) : null}
+            {captures.map((capture) => {
+              const originDisplay = describeMemoryOrigin(
+                capture.origin,
+                capture.locator,
+              );
+              return (
+                <article key={capture.id} className="fy-wm-card">
+                  <div className="fy-wm-card-head">
+                    <div className="fy-wm-badges">
+                      <Badge tone="warning">待审核（未使用）</Badge>
+                      <Badge tone={originDisplay.tone}>
+                        {originDisplay.label}
+                      </Badge>
+                      {capture.reviewDue ? (
+                        <Badge tone="danger">需要尽快审核</Badge>
+                      ) : null}
+                    </div>
+                    <span className="fy-wm-meta">
+                      {formatMemoryTimestamp(capture.capturedAtMs)}
+                    </span>
                   </div>
-                  <span className="fy-wm-meta">
-                    手动记录 · {formatMemoryTimestamp(capture.capturedAtMs)}
-                  </span>
-                </div>
-                <p className="fy-wm-card-text">{capture.text}</p>
-                <div className="fy-wm-card-actions">
-                  <Button
-                    className="fy-control-button-primary"
-                    dialogOriginRef={dialogOriginRef}
-                    disabled={writesLocked}
-                    onClick={() => {
-                      setConfirmServerError(null);
-                      setConfirmTarget(capture);
-                    }}
-                  >
-                    审核并确认
-                  </Button>
-                  <Button
-                    disabled={writesLocked}
-                    onClick={() => handleDismiss(capture)}
-                  >
-                    丢弃
-                  </Button>
-                </div>
-              </article>
-            ))}
+                  <p className="fy-wm-card-text">{capture.text}</p>
+                  <div className="fy-wm-card-actions">
+                    <Button
+                      className="fy-control-button-primary"
+                      dialogOriginRef={dialogOriginRef}
+                      disabled={writesLocked}
+                      onClick={() => {
+                        setConfirmServerError(null);
+                        setConfirmTarget(capture);
+                      }}
+                    >
+                      审核并确认
+                    </Button>
+                    <Button
+                      disabled={writesLocked}
+                      onClick={() => handleDismiss(capture)}
+                    >
+                      丢弃
+                    </Button>
+                  </div>
+                </article>
+              );
+            })}
           </div>
         )}
       </section>
@@ -635,6 +1013,14 @@ function WorkbenchMemoryWorkspace({
                 item.ruleKey !== null &&
                 (ruleKeyCounts.get(item.ruleKey) ?? 0) > 1;
               const canNarrow = !writesLocked && item.allowedAgents.length > 1;
+              const originDisplay = describeMemoryOrigin(
+                item.origin,
+                item.locator,
+              );
+              const eligibleRuleFiles =
+                rules && snapshot?.revision !== null
+                  ? getEligibleRulesFilenames(item)
+                  : [];
               return (
                 <article
                   key={item.id}
@@ -658,6 +1044,9 @@ function WorkbenchMemoryWorkspace({
                       ) : (
                         <Badge tone="ok">生效中</Badge>
                       )}
+                      <Badge tone={originDisplay.tone}>
+                        {originDisplay.label}
+                      </Badge>
                       {item.ruleKey !== null ? (
                         <Badge tone="neutral">规则键：{item.ruleKey}</Badge>
                       ) : null}
@@ -691,6 +1080,18 @@ function WorkbenchMemoryWorkspace({
                   </div>
 
                   <div className="fy-wm-card-actions">
+                    {eligibleRuleFiles.map((filename) => (
+                      <Button
+                        key={filename}
+                        dialogOriginRef={dialogOriginRef}
+                        disabled={writesLocked}
+                        onClick={() =>
+                          void handleRequestRulesPreview(item, filename)
+                        }
+                      >
+                        预览同步 {filename}
+                      </Button>
+                    ))}
                     {!item.expired ? (
                       <Button
                         disabled={writesLocked}
@@ -754,7 +1155,7 @@ function WorkbenchMemoryWorkspace({
         pending={isBusy}
         danger
         title="撤回这条记忆？"
-        description="撤回后工作台将停止使用并清理本地记录。撤回不会删除已发送到外部软件的历史记录。"
+        description="撤回后工作台将停止使用、清理本地记录，并尝试自动清理已关联规则文件中的该项受管区段（若文件断开或被手改会持续提示待清理）。撤回不会删除已发送到外部软件的历史记录。"
         confirmLabel="确认撤回"
         onCancel={() => setWithdrawTarget(null)}
         onConfirm={handleWithdrawConfirm}
@@ -765,12 +1166,23 @@ function WorkbenchMemoryWorkspace({
           </p>
         ) : null}
       </ConfirmDialog>
+
+      <RulesSyncDialog
+        preview={validRulesPreview ? validRulesPreview.preview : null}
+        pending={isBusy}
+        canRetryPreview={!writesLocked}
+        originRef={dialogOriginRef}
+        onCancel={() => setActiveRulesPreview(null)}
+        onConfirm={(decision) => void handleConfirmRules(decision)}
+        onRetryPreview={handleRetryRulesPreview}
+      />
     </div>
   );
 }
 
 export function WorkbenchMemory({
   port,
+  rules,
   scope,
   active,
   onDirtyChange,
@@ -793,6 +1205,7 @@ export function WorkbenchMemory({
     <WorkbenchMemoryWorkspace
       key={validatedScope.value}
       port={port}
+      rules={rules}
       scope={validatedScope.value}
       visible={visible}
       onDirtyChange={onDirtyChange}

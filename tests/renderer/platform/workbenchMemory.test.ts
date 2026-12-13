@@ -149,14 +149,33 @@ describe("createWorkbenchMemoryPort Tauri contract", () => {
       ]);
     });
 
-    it("reads populated captures and items and returns defensive clones", async () => {
-      invoke.mockResolvedValueOnce(populatedSnapshot);
+    it("reads populated manual and repository captures/items and returns defensive clones", async () => {
+      const repoCapture: Capture = {
+        ...validCapture,
+        id: "d4444444-4444-4444-8444-44444444444e",
+        origin: "repository",
+        locator: "AGENTS.md",
+      };
+      const repoItem: Item = {
+        ...validItem,
+        id: "e5555555-5555-4555-8555-55555555555f",
+        origin: "repository",
+        locator: "CLAUDE.md",
+      };
+      const mixedSnapshot: WorkbenchMemorySnapshot = {
+        ...populatedSnapshot,
+        captures: [validCapture, repoCapture],
+        items: [validItem, repoItem],
+      };
+      invoke.mockResolvedValueOnce(mixedSnapshot);
 
       const snapshot = await port.read(SCOPE_A);
 
-      expect(snapshot).toEqual(populatedSnapshot);
+      expect(snapshot).toEqual(mixedSnapshot);
       expect(snapshot.captures[0]).not.toBe(validCapture);
+      expect(snapshot.captures[1]).not.toBe(repoCapture);
       expect(snapshot.items[0]).not.toBe(validItem);
+      expect(snapshot.items[1]).not.toBe(repoItem);
       expect(snapshot.items[0]?.allowedAgents).not.toBe(
         validItem.allowedAgents,
       );
@@ -211,6 +230,56 @@ describe("createWorkbenchMemoryPort Tauri contract", () => {
         {
           ...populatedSnapshot,
           captures: [{ ...validCapture, origin: "auto" }],
+        },
+      ],
+      [
+        "capture with uppercase repository origin",
+        {
+          ...populatedSnapshot,
+          captures: [{ ...validCapture, origin: "REPOSITORY" }],
+        },
+      ],
+      [
+        "capture with empty locator",
+        {
+          ...populatedSnapshot,
+          captures: [{ ...validCapture, locator: "" }],
+        },
+      ],
+      [
+        "capture with untrimmed locator",
+        {
+          ...populatedSnapshot,
+          captures: [
+            { ...validCapture, origin: "repository", locator: " AGENTS.md " },
+          ],
+        },
+      ],
+      [
+        "capture with newline in locator",
+        {
+          ...populatedSnapshot,
+          captures: [
+            {
+              ...validCapture,
+              origin: "repository",
+              locator: "AGENTS.md\nnext",
+            },
+          ],
+        },
+      ],
+      [
+        "item with wrong origin",
+        {
+          ...populatedSnapshot,
+          items: [{ ...validItem, origin: "import" }],
+        },
+      ],
+      [
+        "item with empty locator",
+        {
+          ...populatedSnapshot,
+          items: [{ ...validItem, origin: "repository", locator: "   " }],
         },
       ],
       [

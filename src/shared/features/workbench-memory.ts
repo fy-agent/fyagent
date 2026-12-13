@@ -7,6 +7,11 @@ export const WORKBENCH_MEMORY_DIRECT_AGENT_ID: AgentCatalogId = "codex";
 export const WORKBENCH_MEMORY_SCOPES = ["project", "personal"] as const;
 export type MemoryScope = (typeof WORKBENCH_MEMORY_SCOPES)[number];
 
+export const WORKBENCH_MEMORY_ORIGINS = ["manual", "repository"] as const;
+export type MemoryOrigin = (typeof WORKBENCH_MEMORY_ORIGINS)[number];
+
+export const WORKBENCH_MEMORY_MAX_LOCATOR_CHARS = 256 as const;
+
 export const WORKBENCH_MEMORY_ERRORS = [
   "unsafe_input",
   "too_long",
@@ -27,7 +32,7 @@ export interface Capture {
   id: string;
   version: number;
   text: string;
-  origin: "manual";
+  origin: MemoryOrigin;
   locator: string;
   capturedAtMs: number;
   confidence: "unknown";
@@ -38,7 +43,7 @@ export interface Item {
   id: string;
   version: number;
   text: string;
-  origin: "manual";
+  origin: MemoryOrigin;
   locator: string;
   capturedAtMs: number;
   confidence: "user_confirmed";
@@ -191,6 +196,27 @@ function hasLoneSurrogate(text: string): boolean {
 
 function hasUnsafeStringScalar(text: string): boolean {
   return text.includes("\u0000") || hasLoneSurrogate(text);
+}
+
+function hasControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isValidMemoryLocator(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.trim() === value &&
+    !hasUnsafeStringScalar(value) &&
+    !hasControlChar(value) &&
+    countUnicodeChars(value) <= WORKBENCH_MEMORY_MAX_LOCATOR_CHARS
+  );
 }
 
 export function isLowercaseUuid(value: unknown): value is string {
@@ -550,9 +576,8 @@ function parseCapture(value: unknown): Capture | null {
     hasUnsafeStringScalar(value.text) ||
     value.text.trim().length === 0 ||
     countUnicodeChars(value.text) > WORKBENCH_MEMORY_MAX_TEXT_CHARS ||
-    value.origin !== "manual" ||
-    typeof value.locator !== "string" ||
-    hasUnsafeStringScalar(value.locator) ||
+    !isOneOf(value.origin, WORKBENCH_MEMORY_ORIGINS) ||
+    !isValidMemoryLocator(value.locator) ||
     !isNonNegativeSafeInt(value.capturedAtMs) ||
     value.confidence !== "unknown" ||
     typeof value.reviewDue !== "boolean"
@@ -563,7 +588,7 @@ function parseCapture(value: unknown): Capture | null {
     id: value.id,
     version: value.version,
     text: value.text,
-    origin: "manual",
+    origin: value.origin,
     locator: value.locator,
     capturedAtMs: value.capturedAtMs,
     confidence: "unknown",
@@ -582,9 +607,8 @@ function parseItem(value: unknown): Item | null {
     hasUnsafeStringScalar(value.text) ||
     value.text.trim().length === 0 ||
     countUnicodeChars(value.text) > WORKBENCH_MEMORY_MAX_TEXT_CHARS ||
-    value.origin !== "manual" ||
-    typeof value.locator !== "string" ||
-    hasUnsafeStringScalar(value.locator) ||
+    !isOneOf(value.origin, WORKBENCH_MEMORY_ORIGINS) ||
+    !isValidMemoryLocator(value.locator) ||
     !isNonNegativeSafeInt(value.capturedAtMs) ||
     value.confidence !== "user_confirmed" ||
     !isOneOf(value.scope, WORKBENCH_MEMORY_SCOPES) ||
@@ -621,7 +645,7 @@ function parseItem(value: unknown): Item | null {
     id: value.id,
     version: value.version,
     text: value.text,
-    origin: "manual",
+    origin: value.origin,
     locator: value.locator,
     capturedAtMs: value.capturedAtMs,
     confidence: "user_confirmed",
