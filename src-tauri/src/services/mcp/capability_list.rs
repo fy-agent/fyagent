@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 mod tests;
 mod wire;
 
+pub(super) const ESTIMATOR_VERSION: &str = "mcp-utf8-byte-upper-v1";
 const VERSION: &str = "2025-11-25";
 const DEADLINE: Duration = Duration::from_secs(8);
 const BODY_LIMIT: usize = 64 * 1024;
@@ -24,8 +25,8 @@ const PAGE_LIMIT: usize = 32;
 const TOOL_LIMIT: usize = 512;
 const CURSOR_LIMIT: usize = 1024;
 
-#[derive(Debug, Clone, Copy, Serialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, Serialize, serde::Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum UnknownReason {
     ApprovalRequired,
     ApprovalChanged,
@@ -39,31 +40,55 @@ pub(crate) enum UnknownReason {
 use UnknownReason::*;
 type Result<T> = std::result::Result<T, UnknownReason>;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SourceKind {
+    Stdio,
+    Http,
+    Sse,
+    Unknown,
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct Preflight {
+    pub(crate) source_kind: SourceKind,
+    pub(crate) supports_catalog: bool,
+    pub(crate) source_digest: String,
+    pub(crate) unknown_reason: Option<UnknownReason>,
+}
+
+/// Native evidence. Never accept a renderer-supplied report for budgeting or grants.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ProbeReport {
     pub(crate) target_id: String,
+    pub(crate) source_digest: String,
+    pub(crate) tool_names_digest: Option<String>,
     pub(crate) tool_count: Option<u32>,
     pub(crate) pagination_complete: bool,
     pub(crate) schema_digest: Option<String>,
     pub(crate) estimated_tokens: Option<u32>,
     pub(crate) schema_bytes: Option<u32>,
-    pub(crate) estimator_version: &'static str,
+    pub(crate) estimator_version: String,
     pub(crate) verified_at: i64,
     pub(crate) unknown_reason: Option<UnknownReason>,
 }
 
 struct Catalog {
     count: u32,
+    names_digest: String,
     digest: String,
     bytes: u32,
 }
 
 impl ProbeReport {
-    fn from_result(target_id: &str, result: Result<Catalog>) -> Self {
+    fn from_result(server: &McpServer, result: Result<Catalog>) -> Self {
         let catalog = result.as_ref().ok();
         Self {
-            target_id: target_id.into(),
+            target_id: server.id.clone(),
+            source_digest: source_digest(server),
+            tool_names_digest: catalog.map(|c| c.names_digest.clone()),
             tool_count: catalog.map(|c| c.count),
             pagination_complete: catalog.is_some(),
             schema_digest: catalog.map(|c| c.digest.clone()),
@@ -71,11 +96,47 @@ impl ProbeReport {
             // An empty catalogue contributes no tool descriptions to the prompt.
             estimated_tokens: catalog.map(|c| if c.count == 0 { 0 } else { c.bytes }),
             schema_bytes: catalog.map(|c| c.bytes),
-            estimator_version: "mcp-utf8-byte-upper-v1",
+            estimator_version: ESTIMATOR_VERSION.into(),
             verified_at: chrono::Utc::now().timestamp_millis(),
             unknown_reason: result.err(),
         }
     }
+
+    /// Validate the accounting invariants of a previously authenticated complete report.
+    pub(super) fn verified_cost(&self) -> Option<u64> {
+        let count = self.tool_count? as usize;
+        let bytes = self.schema_bytes? as usize;
+        let tokens = self.estimated_tokens? as usize;
+        let names = self.tool_names_digest.as_deref()?;
+        if !self.pagination_complete
+            || self.unknown_reason.is_some()
+            || self.estimator_version != ESTIMATOR_VERSION
+            || count > TOOL_LIMIT
+            || bytes > TOTAL_LIMIT
+            || ![&self.source_digest, names, self.schema_digest.as_deref()?]
+                .iter()
+                .all(|h| {
+                    h.len() == 64
+                        && h.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+        {
+            return None;
+        }
+        if count == 0 {
+            return (bytes == 2 && tokens == 0 && names == names_digest(&[])).then_some(0);
+        }
+        // Each tool needs a comma or closing bracket in addition to the opening '['.
+        const MIN_TOOL_WITH_DELIMITER: usize =
+            r#"{"name":"a","inputSchema":{"type":"object"}},"#.len();
+        (bytes > count * MIN_TOOL_WITH_DELIMITER && bytes == tokens && names != names_digest(&[]))
+            .then_some(tokens as u64)
+    }
+}
+
+fn names_digest(sorted: &[&String]) -> String {
+    let payload = json!(["fyagent.mcp.names.v1", sorted]);
+    format!("{:x}", Sha256::digest(payload.to_string()))
 }
 
 /// Keep this binding in the native approval record. Names and assignment flags
@@ -86,10 +147,45 @@ pub(crate) fn source_digest(server: &McpServer) -> String {
     format!("{:x}", Sha256::digest(source.to_string()))
 }
 
-fn endpoint(server: &McpServer, approved: Option<&str>) -> Result<SocketAddr> {
-    if approved.ok_or(ApprovalRequired)? != source_digest(server) {
+/// A local structural check only. Even a matching digest never initiates a probe.
+pub(crate) fn preflight(server: &McpServer, approved_digest: Option<&str>) -> Preflight {
+    let spec = &server.server;
+    let source_kind = match spec.get("type").and_then(Value::as_str) {
+        Some("stdio") => SourceKind::Stdio,
+        None if spec.get("command").is_some_and(Value::is_string) => SourceKind::Stdio,
+        Some("http" | "streamable-http") => SourceKind::Http,
+        Some("sse") => SourceKind::Sse,
+        _ => SourceKind::Unknown,
+    };
+    let source_digest = source_digest(server);
+    let route = catalog_route(server);
+    let supports_catalog = route.is_ok();
+    let unknown_reason = match binding(&source_digest, approved_digest) {
+        Err(ApprovalChanged) => Some(ApprovalChanged),
+        _ if !supports_catalog => Some(UnsupportedSource),
+        result => result.err(),
+    };
+    Preflight {
+        source_kind,
+        supports_catalog,
+        source_digest,
+        unknown_reason,
+    }
+}
+
+fn binding(digest: &str, approved: Option<&str>) -> Result<()> {
+    if approved.ok_or(ApprovalRequired)? != digest {
         return Err(ApprovalChanged);
     }
+    Ok(())
+}
+
+fn endpoint(server: &McpServer, approved: Option<&str>) -> Result<SocketAddr> {
+    binding(&source_digest(server), approved)?;
+    catalog_route(server)
+}
+
+fn catalog_route(server: &McpServer) -> Result<SocketAddr> {
     let spec = server.server.as_object().ok_or(UnsupportedSource)?;
     if spec.get("type").and_then(Value::as_str) != Some("http")
         || !spec.iter().all(|(k, v)| match k.as_str() {
@@ -143,7 +239,7 @@ where
     let result = tokio::time::timeout(DEADLINE, run)
         .await
         .unwrap_or(Err(Timeout));
-    ProbeReport::from_result(&server.id, result)
+    ProbeReport::from_result(server, result)
 }
 
 fn text(value: &Value) -> Result<&str> {
@@ -227,6 +323,7 @@ async fn collect(mut channel: wire::Channel) -> Result<Catalog> {
         // Preserve every tool field (including unknown annotations), without
         // trusting any publisher-supplied hint as an execution permission.
         let count = tools.len() as u32;
+        let names_digest = names_digest(&tools.keys().collect::<Vec<_>>());
         let mut catalogue = Value::Array(tools.into_values().collect());
         catalogue.sort_all_objects();
         let encoded = catalogue.to_string();
@@ -235,6 +332,7 @@ async fn collect(mut channel: wire::Channel) -> Result<Catalog> {
         digest.update(&encoded);
         return Ok(Catalog {
             count,
+            names_digest,
             digest: format!("{:x}", digest.finalize()),
             bytes: encoded.len() as u32,
         });

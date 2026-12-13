@@ -450,3 +450,134 @@ async fn oversized_chunked_stream_without_declared_length_is_never_parsed() {
     wire.push(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{frame}{frame}0\r\n\r\n"));
     unknown(&exchange(wire).await.0, UnknownReason::LimitExceeded);
 }
+
+#[tokio::test(start_paused = true)]
+async fn report_is_bound_to_the_saved_source_and_never_exposes_tool_names() {
+    let (r, _) = pages(vec![json!({"tools":[tool("private-sensitive-name")]})]).await;
+    let value = serde_json::to_value(&r).unwrap();
+    assert!(!value.to_string().contains("private-"));
+    assert_eq!(value["sourceDigest"], source_digest(&fixture()));
+    assert_eq!(value["toolNamesDigest"].as_str().unwrap().len(), 64);
+}
+
+#[tokio::test(start_paused = true)]
+async fn exact_name_set_is_stable_across_paging_and_independent_of_schema() {
+    let (r, _) = pages(vec![
+        json!({"tools":[tool("bc")],"nextCursor":"p2"}),
+        json!({"tools":[tool("a")]}),
+    ])
+    .await;
+    let (same, _) = pages(vec![json!({"tools":[tool("a"),tool("bc")]})]).await;
+    let mut changed = tool("a");
+    changed["annotations"] = json!({"readOnlyHint":true});
+    let (new_schema, _) = pages(vec![json!({"tools":[changed,tool("bc")]})]).await;
+    let (new_names, _) = pages(vec![json!({"tools":[tool("ab"),tool("c")]})]).await;
+    let names =
+        |report: &ProbeReport| serde_json::to_value(report).unwrap()["toolNamesDigest"].clone();
+    assert_eq!(r.schema_digest, same.schema_digest);
+    assert_ne!(r.schema_digest, new_schema.schema_digest);
+    assert_eq!(names(&r), names(&same));
+    assert_eq!(names(&r), names(&new_schema));
+    assert_ne!(names(&r), names(&new_names));
+}
+
+#[test]
+fn preflight_discloses_structure_without_consent_or_sensitive_transport_fields() {
+    let mut server = fixture();
+    let digest = source_digest(&server);
+    let unapproved = preflight(&server, None);
+    assert!(unapproved.supports_catalog);
+    assert_eq!(unapproved.source_kind, SourceKind::Http);
+    assert_eq!(unapproved.source_digest, digest);
+    assert_eq!(unapproved.unknown_reason, Some(ApprovalRequired));
+    assert!(!serde_json::to_string(&unapproved)
+        .unwrap()
+        .contains("127.0.0.1"));
+    assert_eq!(preflight(&server, Some(&digest)).unknown_reason, None);
+    server.server["url"] = json!("http://127.0.0.1:33333/mcp");
+    let changed = preflight(&server, Some(&digest));
+    assert_eq!(changed.unknown_reason, Some(ApprovalChanged));
+    assert_ne!(changed.source_digest, digest);
+    server.name = "private-name".into();
+    server.id = "private-id".into();
+    for (declared, kind) in [
+        (
+            json!({"type":"stdio","command":"/private-command","env":{"secret":"private-value"}}),
+            SourceKind::Stdio,
+        ),
+        (
+            json!({"command":"/private-command","args":["--private-argument"]}),
+            SourceKind::Stdio,
+        ),
+        (
+            json!({"type":"sse","url":"https://private-host/mcp"}),
+            SourceKind::Sse,
+        ),
+        (
+            json!({"type":"http","url":"http://user:private-password@127.0.0.1:1234/mcp?private-query=1"}),
+            SourceKind::Http,
+        ),
+        (
+            json!({"type":"http","url":BASE,"headers":{"Authorization":"private-credential"}}),
+            SourceKind::Http,
+        ),
+        (
+            json!({"type":"private-transport","path":"private-path"}),
+            SourceKind::Unknown,
+        ),
+    ] {
+        server.server = declared;
+        let view = preflight(&server, Some(&source_digest(&server)));
+        assert_eq!(view.source_kind, kind);
+        assert!(!view.supports_catalog);
+        assert_eq!(view.unknown_reason, Some(UnsupportedSource));
+        let safe = serde_json::to_string(&view).unwrap();
+        assert!(!safe.contains("private-") && !safe.contains("127.0.0.1"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_observed_complete_empty_set_can_cost_zero_after_restore() {
+    let (empty, _) = pages(vec![json!({"tools":[]})]).await;
+    let value = serde_json::to_value(&empty).unwrap();
+    let mut restored: ProbeReport = serde_json::from_value(value).unwrap();
+    assert_eq!(restored.verified_cost(), Some(0));
+    restored.tool_names_digest = None;
+    assert_eq!(restored.verified_cost(), None);
+    let (mut one, _) = pages(vec![json!({"tools":[tool("one")]})]).await;
+    assert_eq!(one.verified_cost(), one.estimated_tokens.map(u64::from));
+    one.tool_count = Some(0);
+    one.estimated_tokens = Some(0);
+    one.schema_bytes = Some(2);
+    assert_eq!(one.verified_cost(), None);
+}
+
+#[test]
+fn changed_source_remains_visible_even_when_its_new_route_is_unsupported() {
+    let mut server = fixture();
+    let old = source_digest(&server);
+    server.server = json!({"type":"stdio","command":"/private-program"});
+    let changed = preflight(&server, Some(&old));
+    assert!(!changed.supports_catalog);
+    assert_eq!(changed.unknown_reason, Some(ApprovalChanged));
+    assert_eq!(
+        preflight(&server, None).unknown_reason,
+        Some(UnsupportedSource)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn smallest_legal_schema_and_partial_results_do_not_collapse_to_zero() {
+    let (r, _) = pages(vec![
+        json!({"tools":[{"name":"a","inputSchema":{"type":"object"}}]}),
+    ])
+    .await;
+    assert_eq!(r.verified_cost(), Some(46));
+    let (failed, _) = pages(vec![
+        json!({"tools":[],"nextCursor":"next"}),
+        json!({"tools":[{}]}),
+    ])
+    .await;
+    assert!(failed.tool_names_digest.is_none());
+    assert_eq!(failed.verified_cost(), None);
+}
