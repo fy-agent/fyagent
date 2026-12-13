@@ -556,7 +556,7 @@ fn gate507_exit_distinguishes_an_originally_absent_file_from_later_removal() {
                 br#"{"models":[{"id":"ordinary","url":"https://example.test/v1"}]}"#,
             )
             .unwrap();
-            request.expected_revision = config::load_readonly_config_at(&paths).unwrap().revision;
+            request.expected_revision = subscription::read_subscription_source(state).unwrap().revision;
         }
         let plan = ChangePlanService::plan_workbuddy_subscription(state, request).unwrap();
         let _ = apply(state, &plan, plan.created_at);
