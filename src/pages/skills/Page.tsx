@@ -47,9 +47,17 @@ import {
   settleMatrix,
   verifyMatrixValue,
 } from "../../shared/features/controls/matrixVerification";
+import {
+  skillMatrixIdentity,
+  skillAssignmentItem as bulkItem,
+  skillReadbackIdentity,
+} from "../../shared/features/assignment-items";
 import { useAssignmentRecovery } from "../../shared/features/controls/useAssignmentRecovery";
 import { BulkAssignmentDialog } from "../../shared/features/controls/BulkAssignmentDialog";
 import {
+  executeTrackedAssignment,
+  publishAssignmentUndo,
+  resolveFreshTargetInstallState,
   useBulkAssignmentActions,
   useSingleAssignmentAction,
   rejectUninstalledMatrixTargets,
@@ -67,7 +75,9 @@ import {
 } from "../../shared/features/controls/ResourceAssignmentMatrix";
 import {
   createBulkAssignmentOperationId,
-  type BulkAssignmentItem,
+  getBulkAssignmentInFlightLocksSnapshot,
+  getBulkAssignmentPendingLocksSnapshot,
+  type BulkAssignmentPlan,
 } from "../../shared/features/bulk-assignment";
 import {
   isChangeSnapshotId,
@@ -100,28 +110,23 @@ import {
 
 import "./page.css";
 
-function skillMatrixIdentity(skill: InstalledSkill): string {
-  return JSON.stringify({
-    ...skill,
-    apps: undefined,
-    preconfiguredTargets: undefined,
-    readOnly: undefined,
-    readOnlyTargets: undefined,
-  });
-}
-
-function skillReadbackIdentity(skill: InstalledSkill): string {
-  return JSON.stringify({
-    ...skill,
-    apps: undefined,
-    preconfiguredTargets: undefined,
-    readOnly: undefined,
-    readOnlyTargets: undefined,
-    sourceRevision: undefined,
-    path: undefined,
-    contentHash: undefined,
-    installedAt: undefined,
-    updatedAt: undefined,
+// Native installs return database timestamps and often no path. The list
+// replaces these with file metadata. Compare the stable fields and any known
+// source evidence, then freeze the observed metadata for every extra target.
+function installedItems(created: InstalledSkill[], observed: InstalledSkill[]) {
+  return created.map((skill) => {
+    const matches = observed.filter((other) => other.id === skill.id);
+    const current = matches[0];
+    if (
+      matches.length !== 1 ||
+      skillReadbackIdentity(current) !== skillReadbackIdentity(skill) ||
+      current.contentHash !== skill.contentHash ||
+      (skill.path !== undefined && current.path !== skill.path) ||
+      (skill.sourceRevision !== undefined &&
+        current.sourceRevision !== skill.sourceRevision)
+    )
+      throw new UserFacingError("安装的 Skill 已变化，请重新核对。");
+    return bulkItem(current);
   });
 }
 
@@ -324,37 +329,15 @@ export function SkillsPage() {
         );
       }
     });
-  const bulkItem = useCallback(
-    (skill: InstalledSkill): BulkAssignmentItem => ({
-      verifyLiveState: true,
-      id: skill.id,
-      name: skill.name,
-      apps: skill.apps,
-      preconfiguredTargets: skill.preconfiguredTargets,
-      version: skill.sourceRevision,
-      identity: skillMatrixIdentity(skill),
-      // Native first assignment adopts observed entries: path/hash/times become SSOT metadata.
-      allowAdoption: skill.contentHash == null,
-      readbackIdentity: skillReadbackIdentity(skill),
-      sourceLabel: isMarketSkill(skill)
-        ? "Skill 市场"
-        : skill.repoOwner && skill.repoName
-          ? "GitHub 仓库"
-          : "本地导入",
-      readOnly: skill.readOnly,
-      readOnlyTargets: skill.readOnlyTargets,
-    }),
-    [],
-  );
   const readBulkSkillItems = useCallback(
     async () => (await ports.skills.getInstalled()).map(bulkItem),
-    [bulkItem, ports.skills],
+    [ports.skills],
   );
   const refetchPage = installedQuery.refetch;
   const readPage = useCallback(
     async () =>
       ((await refetchPage({ throwOnError: true })).data ?? []).map(bulkItem),
-    [refetchPage, bulkItem],
+    [refetchPage],
   );
   const recovery = useAssignmentRecovery(
     "Skills",
@@ -721,6 +704,20 @@ export function SkillsPage() {
   }) => {
     const [first, ...rest] = targets;
     if (!first) return;
+    // The IDs of a ZIP are not known until installation. Avoid repeating
+    // the first installation while a requested destination is unresolved.
+    if (
+      rest.length &&
+      (recovery.blocked ||
+        [
+          ...Object.values(getBulkAssignmentPendingLocksSnapshot()),
+          ...Object.values(getBulkAssignmentInFlightLocksSnapshot()),
+        ].some(
+          (lock) => lock.kind === "Skills" && targets.includes(lock.target),
+        ))
+    ) {
+      throw new UserFacingError("请先核对上次的分配结果，再安装到这些软件。");
+    }
     setInstallTarget(first);
 
     // Snapshot unmanaged local directories BEFORE installFirst() registers the
@@ -765,40 +762,107 @@ export function SkillsPage() {
       resolvedSkills = fallbackSkills ? await fallbackSkills() : [];
     }
 
-    if (rest.length > 0) {
-      if (resolvedSkills.length === 0) {
-        failedTargets.push(...rest);
-      } else {
-        for (const extraTarget of rest) {
-          if (unmanagedByDir === null) {
+    const destinations = rest.filter((target) => {
+      if (!resolvedSkills.length || !unmanagedByDir) {
+        failedTargets.push(target);
+        return false;
+      }
+      if (
+        resolvedSkills.some((skill) =>
+          unmanagedByDir.get(skillDirectoryTail(skill.directory))?.has(target),
+        )
+      ) {
+        skippedConflict.push(target);
+        return false;
+      }
+      return true;
+    });
+    if (destinations.length) {
+      let items: BulkAssignmentPlan["items"];
+      try {
+        items = installedItems(
+          resolvedSkills,
+          await ports.skills.getInstalled(),
+        );
+      } catch {
+        throw new UserFacingError(
+          `未能核对刚安装的 Skill。未完成：${destinations.map(skillTargetLabel).join("、")}。请在「已安装」中核对后重新分配。`,
+        );
+      }
+      for (const [index, extraTarget] of destinations.entries()) {
+        try {
+          const plan: BulkAssignmentPlan = {
+            items,
+            target: extraTarget,
+            enabled: true,
+            operationId: createBulkAssignmentOperationId(),
+          };
+          if (items.every((item) => item.apps[extraTarget] === true)) {
+            if (await bulkActions.onVerifyUnchanged(plan))
+              installedTargets.push(extraTarget);
+            else failedTargets.push(extraTarget);
+            continue;
+          }
+          if (
+            items.some((item) => item.readOnlyTargets?.includes(extraTarget)) ||
+            (await resolveFreshTargetInstallState(ports, extraTarget)) !==
+              "installed"
+          ) {
             failedTargets.push(extraTarget);
             continue;
           }
-          const hasLocalConflict = resolvedSkills.some((skill) => {
-            const dirKey = skillDirectoryTail(skill.directory);
-            return Boolean(
-              dirKey && unmanagedByDir.get(dirKey)?.has(extraTarget),
+          const outcome = await executeTrackedAssignment(
+            "Skills",
+            plan,
+            ports,
+            readBulkSkillItems,
+            recovery,
+          );
+          if (!outcome || outcome.pendingVerificationCount) {
+            notify({
+              tone: "info",
+              title: `${skillTargetLabel(extraTarget)} 的分配结果待核对`,
+              description:
+                "已暂停后续分配。请在已安装列表核对结果，无需重复安装。",
+            });
+            return;
+          }
+          const complete =
+            outcome.results.length === items.length &&
+            outcome.results.every(
+              (row) => row.status === "confirmed" || row.status === "unchanged",
             );
-          });
-          if (hasLocalConflict) {
-            skippedConflict.push(extraTarget);
+          let presented = false;
+          const present = () => {
+            presented = true;
+            publishAssignmentUndo("Skills", plan, outcome);
+            return complete
+              ? null
+              : {
+                  tone: "warning" as const,
+                  text: "部分分配未完成，请核对最新状态后重新预览。",
+                };
+          };
+          if (outcome.present) outcome.present(present);
+          else present();
+          if (!presented) return;
+          if (outcome.conflictCount) {
+            failedTargets.push(...destinations.slice(index));
+            break;
+          }
+          if (!complete) {
+            failedTargets.push(extraTarget);
             continue;
           }
-          try {
-            for (const skill of resolvedSkills) {
-              const accepted = await ports.skills.toggleApp(
-                skill.id,
-                extraTarget,
-                true,
-              );
-              if (accepted === false) {
-                throw new UserFacingError("目标同步未确认");
-              }
-            }
-            installedTargets.push(extraTarget);
-          } catch {
-            failedTargets.push(extraTarget);
-          }
+          installedTargets.push(extraTarget);
+          // The next target must still match the original source and all
+          // assignment flags, including changes confirmed in this loop.
+          items = items.map((item) => ({
+            ...item,
+            apps: { ...item.apps, [extraTarget]: true },
+          }));
+        } catch {
+          failedTargets.push(extraTarget);
         }
       }
     }
@@ -827,7 +891,7 @@ export function SkillsPage() {
       const hint =
         skippedExisting.length > 0 && resolvedSkills.length === 0
           ? "首目标已存在同名目录或未返回新安装的 Skill，未能同步其余软件；请在「已安装」列表中直接分配目标软件。"
-          : `部分软件安装未完成。${parts.join("；")}。`;
+          : `部分软件安装未完成。${parts.join("；")}。请在「已安装」中核对后重新分配。`;
       throw new UserFacingError(hint);
     }
 

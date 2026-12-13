@@ -124,6 +124,7 @@ export interface UseSingleMcpAssignmentActionOptions<
   readonly toBulkItem: (server: T) => BulkAssignmentItem;
   readonly refresh: () => Promise<void>;
   readonly onWorkBuddyConfirmed?: (serverId: string) => void;
+  readonly onConfirmed?: (enabled: boolean) => void;
 }
 
 export type ResolvedTargetInstallState =
@@ -372,6 +373,26 @@ export async function resolveFreshTargetInstallState(
   }
 }
 
+export function publishAssignmentUndo(
+  kind: BulkAssignmentKind,
+  plan: BulkAssignmentPlan,
+  outcome: BatchAssignmentOutcome,
+) {
+  const toast = resolveUndoToastForBulkAssignment(
+    plan,
+    outcome,
+    kind,
+    assignmentTargetLabel(plan.target),
+  );
+  if (toast && isChangeSnapshotId(toast.snapshotId)) {
+    notifyUndoableChange({
+      snapshotId: toast.snapshotId,
+      summary: toast.summary,
+      apps: [...toast.apps],
+    });
+  }
+}
+
 export function useBulkAssignmentActions({
   kind,
   assignTargetId,
@@ -446,19 +467,7 @@ export function useBulkAssignmentActions({
         );
         if (installationChanged) return "installation_changed" as const;
         readbackFailed = outcome.submittedReadbackFailedCount > 0;
-        const toast = resolveUndoToastForBulkAssignment(
-          plan,
-          outcome,
-          kind,
-          assignmentTargetLabel(plan.target),
-        );
-        if (toast && isChangeSnapshotId(toast.snapshotId)) {
-          notifyUndoableChange({
-            snapshotId: toast.snapshotId,
-            summary: toast.summary,
-            apps: [...toast.apps],
-          });
-        }
+        publishAssignmentUndo(kind, plan, outcome);
         if (!plan.preconfigureOnly && outcome.confirmedNetChangedCount > 0) {
           const confirmedIds = outcome.results
             .filter((entry) => entry.status === "confirmed")
@@ -639,6 +648,49 @@ export function useBulkAssignmentActions({
   return { onExecute, onVerifyUnchanged, onVerifyPending, onRefresh };
 }
 
+/** The caller holds its page write lock. One operation covers all items at a target. */
+export async function executeTrackedAssignment(
+  kind: BulkAssignmentKind,
+  plan: BulkAssignmentPlan,
+  ports: FeaturePorts,
+  readItems: () => Promise<BulkAssignmentItem[]>,
+  recovery?: AssignmentRecovery,
+) {
+  if (
+    recovery?.blocked ||
+    plan.items.some(({ id }) => {
+      const key = bulkAssignmentPendingLockKey(kind, plan.target, id);
+      return (
+        getBulkAssignmentPendingLocksSnapshot()[key] ||
+        getBulkAssignmentInFlightLocksSnapshot()[key]
+      );
+    })
+  )
+    return null;
+  const outcomeBox: {
+    current: Awaited<ReturnType<typeof executeWithReceipt>> | null;
+  } = {
+    current: null,
+  };
+  await runTrackedBulkAssignmentExecution({
+    kind,
+    plan,
+    execute: async (trackedPlan, onResult) => {
+      const targetId = kind === "MCP" ? "mcp.toggle" : "skill.bulk";
+      outcomeBox.current = await executeWithReceipt(
+        trackedPlan,
+        targetId,
+        readItems,
+        (args) => ports.changeSnapshots.assign(targetId, args),
+        onResult,
+        recovery,
+        true,
+      );
+    },
+  });
+  return outcomeBox.current;
+}
+
 export function useSingleAssignmentAction<T extends SingleResource>({
   kind = "MCP",
   ports,
@@ -649,6 +701,7 @@ export function useSingleAssignmentAction<T extends SingleResource>({
   toBulkItem,
   refresh,
   onWorkBuddyConfirmed,
+  onConfirmed,
 }: UseSingleMcpAssignmentActionOptions<T>) {
   const allPendingLocks = useSyncExternalStore(
     subscribeBulkAssignmentPendingLocks,
@@ -735,28 +788,13 @@ export function useSingleAssignmentAction<T extends SingleResource>({
         items: [toBulkItem(server)],
         ...(preconfigureOnly ? { preconfigureOnly: true } : {}),
       };
-      const outcomeBox: {
-        current: Awaited<ReturnType<typeof executeWithReceipt>> | null;
-      } = {
-        current: null,
-      };
-      await runTrackedBulkAssignmentExecution({
+      const outcome = await executeTrackedAssignment(
         kind,
         plan,
-        execute: async (trackedPlan, onResult) => {
-          const targetId = kind === "MCP" ? "mcp.toggle" : "skill.bulk";
-          outcomeBox.current = await executeWithReceipt(
-            trackedPlan,
-            targetId,
-            readItems,
-            (args) => ports.changeSnapshots.assign(targetId, args),
-            onResult,
-            recovery,
-            true,
-          );
-        },
-      });
-      const outcome = outcomeBox.current;
+        ports,
+        readItems,
+        recovery,
+      );
       if (outcome && outcome.submittedReadbackFailedCount > 0) {
         void refresh().catch(() => {});
       } else {
@@ -785,19 +823,8 @@ export function useSingleAssignmentAction<T extends SingleResource>({
                 : `已撤销 ${targetLabel} 的预配置，软件中的分配未变。`,
             };
           }
-          const toast = resolveUndoToastForBulkAssignment(
-            plan,
-            outcome,
-            kind,
-            targetLabel,
-          );
-          if (toast && isChangeSnapshotId(toast.snapshotId)) {
-            notifyUndoableChange({
-              snapshotId: toast.snapshotId,
-              summary: toast.summary,
-              apps: [...toast.apps],
-            });
-          }
+          publishAssignmentUndo(kind, plan, outcome);
+          onConfirmed?.(enabled);
           if (app === "workbuddy" && enabled) {
             onWorkBuddyConfirmed?.(server.id);
           }
@@ -843,6 +870,7 @@ export function useSingleAssignmentAction<T extends SingleResource>({
     },
     [
       kind,
+      onConfirmed,
       onWorkBuddyConfirmed,
       ports,
       readItems,

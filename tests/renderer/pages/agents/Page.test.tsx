@@ -1,6 +1,13 @@
 import { installPreflightFixture } from "../../../fixtures/agentInstallPreflight";
 import { codexInstallPreflightFixture } from "../../../fixtures/codexInstallPreflight";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -10,7 +17,10 @@ import {
   useLocation,
   useNavigate,
 } from "react-router-dom";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { resetBulkAssignmentPendingLocks } from "@/shared/features/bulk-assignment";
+import { resetUndoToastStore } from "@/shared/features/change-snapshots-ui/undoToastStore";
+import { assignmentReceipt } from "./assignmentReceipt";
 
 import { AgentsPage } from "@/pages/agents/Page";
 import * as frontendLifecycle from "@/shared/platform/lifecycle";
@@ -43,6 +53,12 @@ import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import type { FirstUseGuideState } from "@/shared/features/first-use-guide";
 import { firstUseRecommendations } from "@/pages/agents/firstUseRecommendations";
 import { PersistentSurface } from "@/shared/ui/PersistentSurface";
+
+afterEach(() => {
+  cleanup();
+  resetBulkAssignmentPendingLocks();
+  resetUndoToastStore();
+});
 
 const capabilityIds: readonly AgentCapabilityId[] = [
   "product.open",
@@ -293,12 +309,7 @@ function configuredPorts(): FeaturePorts {
     },
   ];
   ports.skills.getInstalled = vi.fn(async () => structuredClone(skills));
-  ports.skills.toggleApp = vi.fn(async (id, app, enabled) => {
-    const skill = skills.find((item) => item.id === id);
-    if (!skill) return false;
-    skill.apps[app] = enabled;
-    return true;
-  });
+  ports.skills.toggleApp = vi.fn();
 
   const mcpServers = {
     context: {
@@ -319,10 +330,17 @@ function configuredPorts(): FeaturePorts {
     },
   };
   ports.mcp.getAll = vi.fn(async () => structuredClone(mcpServers));
-  ports.mcp.toggleApp = vi.fn(async (serverId, app, enabled) => {
-    const server = mcpServers[serverId as keyof typeof mcpServers];
-    if (!server) throw new Error("missing MCP");
-    server.apps[app] = enabled;
+  ports.mcp.toggleApp = vi.fn();
+  ports.changeSnapshots.assign = vi.fn<
+    FeaturePorts["changeSnapshots"]["assign"]
+  >(async (kind, args) => {
+    const resource =
+      kind === "skill.bulk"
+        ? skills.find((skill) => skill.id === args.ids[0])
+        : mcpServers[args.ids[0] as keyof typeof mcpServers];
+    if (!resource) throw new Error("missing assignment");
+    resource.apps[args.target] = args.enabled;
+    return assignmentReceipt(args);
   });
 
   const prompts = promptStores();
@@ -2015,10 +2033,15 @@ describe("V3 Agent directory and configuration shell", () => {
     expect(skillSwitch).not.toBeChecked();
     await user.click(skillSwitch);
     await waitFor(() => expect(skillSwitch).toBeChecked());
-    expect(ports.skills.toggleApp).toHaveBeenCalledWith(
-      "review",
-      "workbuddy",
-      true,
+    expect(ports.skills.toggleApp).not.toHaveBeenCalled();
+    expect(ports.changeSnapshots.assign).toHaveBeenCalledWith(
+      "skill.bulk",
+      expect.objectContaining({
+        ids: ["review"],
+        target: "workbuddy",
+        enabled: true,
+        operationId: expect.any(String),
+      }),
     );
     expect(
       await screen.findByText("已在 WorkBuddy 中启用此 Skill。"),
@@ -2032,10 +2055,15 @@ describe("V3 Agent directory and configuration shell", () => {
     expect(mcpSwitch).not.toBeChecked();
     await user.click(mcpSwitch);
     await waitFor(() => expect(mcpSwitch).toBeChecked());
-    expect(ports.mcp.toggleApp).toHaveBeenCalledWith(
-      "context",
-      "workbuddy",
-      true,
+    expect(ports.mcp.toggleApp).not.toHaveBeenCalled();
+    expect(ports.changeSnapshots.assign).toHaveBeenCalledWith(
+      "mcp.toggle",
+      expect.objectContaining({
+        ids: ["context"],
+        target: "workbuddy",
+        enabled: true,
+        operationId: expect.any(String),
+      }),
     );
     expect(
       await screen.findByText("已在 WorkBuddy 中启用此 MCP。"),
@@ -2059,8 +2087,9 @@ describe("V3 Agent directory and configuration shell", () => {
   it("fails closed when Skill or MCP assignment readback does not match", async () => {
     const user = userEvent.setup();
     const ports = configuredPorts();
-    ports.skills.toggleApp = vi.fn(async () => true);
-    ports.mcp.toggleApp = vi.fn(async () => undefined);
+    ports.changeSnapshots.assign = vi.fn<
+      FeaturePorts["changeSnapshots"]["assign"]
+    >(async (_, args) => assignmentReceipt(args));
     renderPage(ports, "/agents?target=workbuddy&section=skills");
 
     const skillSwitches = await screen.findAllByRole("switch", {
@@ -2069,7 +2098,9 @@ describe("V3 Agent directory and configuration shell", () => {
     const skillSwitch = skillSwitches[0];
     await user.click(skillSwitch);
     expect(
-      await screen.findByText("无法确认 Skill 设置是否已更新。请刷新后重试。"),
+      await screen.findByText(
+        "无法确认 Skill 设置是否已更新。请先核对分配结果。",
+      ),
     ).toBeVisible();
     expect(skillSwitch).not.toBeChecked();
 
@@ -2080,7 +2111,9 @@ describe("V3 Agent directory and configuration shell", () => {
     const mcpSwitch = mcpSwitches[0];
     await user.click(mcpSwitch);
     expect(
-      await screen.findByText("无法确认 MCP 设置是否已更新。请刷新后重试。"),
+      await screen.findByText(
+        "无法确认 MCP 设置是否已更新。请先核对分配结果。",
+      ),
     ).toBeVisible();
     expect(mcpSwitch).not.toBeChecked();
   });
@@ -2120,9 +2153,12 @@ describe("V3 Agent directory and configuration shell", () => {
       const readMcp = ports.mcp.getAll;
       let skillChanged = false;
       let mcpChanged = false;
-      ports.skills.toggleApp = vi.fn(async () => {
-        skillChanged = true;
-        return true;
+      ports.changeSnapshots.assign = vi.fn<
+        FeaturePorts["changeSnapshots"]["assign"]
+      >(async (kind, args) => {
+        if (kind === "skill.bulk") skillChanged = true;
+        else mcpChanged = true;
+        return assignmentReceipt(args);
       });
       ports.skills.getInstalled = vi.fn(async () => {
         const skills = await readSkills();
@@ -2133,9 +2169,6 @@ describe("V3 Agent directory and configuration shell", () => {
           Reflect.deleteProperty(skills[0].apps, "claude");
         }
         return skills;
-      });
-      ports.mcp.toggleApp = vi.fn(async () => {
-        mcpChanged = true;
       });
       ports.mcp.getAll = vi.fn(async () => {
         const servers = await readMcp();
@@ -2156,7 +2189,7 @@ describe("V3 Agent directory and configuration shell", () => {
       await user.click(skillSwitch);
       expect(
         await screen.findByText(
-          "无法确认 Skill 设置是否已更新。请刷新后重试。",
+          "无法确认 Skill 设置是否已更新。请先核对分配结果。",
         ),
       ).toBeVisible();
 
@@ -2167,7 +2200,9 @@ describe("V3 Agent directory and configuration shell", () => {
       expect(mcpSwitch).toBeChecked();
       await user.click(mcpSwitch);
       expect(
-        await screen.findByText("无法确认 MCP 设置是否已更新。请刷新后重试。"),
+        await screen.findByText(
+          "无法确认 MCP 设置是否已更新。请先核对分配结果。",
+        ),
       ).toBeVisible();
     },
   );

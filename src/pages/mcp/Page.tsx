@@ -52,6 +52,10 @@ import {
   settleMatrix,
   verifyMatrixValue,
 } from "../../shared/features/controls/matrixVerification";
+import {
+  mcpMatrixIdentity,
+  mcpAssignmentItem as bulkItem,
+} from "../../shared/features/assignment-items";
 import { useAssignmentRecovery } from "../../shared/features/controls/useAssignmentRecovery";
 import { BulkAssignmentDialog } from "../../shared/features/controls/BulkAssignmentDialog";
 import {
@@ -70,10 +74,7 @@ import {
   type ResourceMatrixItem,
   type ResourceMatrixTarget,
 } from "../../shared/features/controls/ResourceAssignmentMatrix";
-import {
-  createBulkAssignmentOperationId,
-  type BulkAssignmentItem,
-} from "../../shared/features/bulk-assignment";
+import { createBulkAssignmentOperationId } from "../../shared/features/bulk-assignment";
 import {
   isChangeSnapshotId,
   type BatchToggleAssignmentResult,
@@ -93,15 +94,6 @@ import { transportOf } from "./constants";
 import "./page.css";
 
 const INSTALLED_SPLIT_LABELS = ["调整列表与详情的宽度", "调整详情与分配的宽度"];
-
-function mcpMatrixIdentity(server: McpServer): string {
-  // Kept in memory for drift comparison; never rendered, logged or exported.
-  return JSON.stringify({
-    ...server,
-    apps: undefined,
-    preconfiguredTargets: undefined,
-  });
-}
 
 export function McpPage({
   creationTarget,
@@ -279,21 +271,9 @@ export function McpPage({
       ...new Set([...current, ...serverIds]),
     ]);
   }, []);
-  const bulkItem = useCallback(
-    (server: McpServer): BulkAssignmentItem => ({
-      verifyLiveState: true,
-      id: server.id,
-      name: server.name,
-      apps: server.apps,
-      preconfiguredTargets: server.preconfiguredTargets,
-      identity: mcpMatrixIdentity(server),
-      sourceLabel: transportOf(server) === "stdio" ? "本地" : "远程",
-    }),
-    [],
-  );
   const readBulkMcpItems = useCallback(
     async () => Object.values(await ports.mcp.getAll()).map(bulkItem),
-    [bulkItem, ports.mcp],
+    [ports.mcp],
   );
   const handleBulkConfirmedActive = useCallback(
     (
@@ -320,7 +300,7 @@ export function McpPage({
       Object.values((await refetchPage({ throwOnError: true })).data ?? {}).map(
         bulkItem,
       ),
-    [refetchPage, bulkItem],
+    [refetchPage],
   );
   const recovery = useAssignmentRecovery(
     "MCP",

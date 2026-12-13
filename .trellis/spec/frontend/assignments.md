@@ -10,8 +10,9 @@ Primary owners are:
 
 - `src/shared/features/directory.ts` for the closed seven-target IDs/order;
 - `src/shared/features/assignments.ts` for Skill/MCP assignment projection;
-- `src/shared/features/authoritative-assignment.ts` for serialized mutation
-  and readback confirmation;
+- `src/shared/features/assignment-items.ts` for the shared resource identities,
+  and `controls/useAssignmentActions.ts` and `controls/useAssignmentRecovery.tsx`
+  for recorded assignments and read-only receipt recovery;
 - `src/shared/ui/AssignmentPanel.tsx` for shared switch/radio rendering;
 - `src/shared/ui/BulkAssignmentPanel.tsx` for shared bulk action presentation;
 - `src/shared/features/controls/BulkAssignmentDialog.tsx` and
@@ -67,7 +68,7 @@ type AssignmentPanelProps =
 list, `disabled?`, `onToggle(target:T, enabled:boolean):void` and optional
 `dialogOriginRef`. It has no state/port authority.
 
-The mutation owner is:
+The standalone legacy mutation helper retains this signature.
 
 ```ts
 useAuthoritativeAssignmentMutation<TItemId, TSnapshot>({
@@ -85,7 +86,7 @@ useAuthoritativeAssignmentMutation<TItemId, TSnapshot>({
 }
 ```
 
-Resource mutations remain domain-specific:
+The simple ports retain their legacy signatures. Agent switches and additional installation targets use the recorded assignment contract below.
 
 ```text
 SkillsPort.toggleApp(skillId, targetId, enabled) -> boolean
@@ -135,7 +136,7 @@ McpPort.toggleApp(serverId, targetId, enabled) -> void
   split independently and labels may wrap naturally. `features.css` owns the
   rule; spacing uses `--fy-assignment-row-gap` and shared space tokens.
 
-### Serialized authoritative mutation
+### Standalone legacy mutation helper
 
 - One hook instance permits only one pending item. `pendingRef` rejects a
   concurrent `run` with `{status:"busy"}` before calling the native mutation.
@@ -163,17 +164,27 @@ McpPort.toggleApp(serverId, targetId, enabled) -> void
   target is refused; a linked source alone is readable for ordinary projection.
   Per-row failed/drift/read-only/unreported items need a fresh preview; no
   optimistic state or atomic rollback is claimed. This does not change the
-  presentational `BulkAssignmentPanel` contract or the Agent hook below.
-
-- `AgentSkillsSection` binds `entry.assignmentId` as the target, uses the Skill
-  ID as the pending item, calls `ports.skills.toggleApp`, refetches installed
-  Skills, and reads that Skill's `apps[target]` flag.
-- `AgentMcpSection` binds the same closed Agent assignment target, uses the MCP
-  server ID as the pending item, calls `ports.mcp.toggleApp`, refetches the MCP
-  map, and reads `server.apps[target]`.
-- Both `readValue` adapters preserve `undefined` for a missing item or target
-  flag. Confirmation requires the saved boolean to match the requested value;
-  a missing row or flag uses the existing rejection feedback, including on disable.
+  presentational `BulkAssignmentPanel` contract.
+- `AgentSkillsSection` and `AgentMcpSection` bind `entry.assignmentId` and
+  call `useSingleAssignmentAction` in explicit apply mode. Recheck installation
+  on the click. Missing or unknown installation never saves a preference.
+  Route Skills through `changeSnapshots.assign("skill.bulk", args)` and MCP
+  through `changeSnapshots.assign("mcp.toggle", args)` with a fresh operation
+  ID, the displayed identity and the observed source revision when available.
+- On entry, check pending assignments before enabling writes. Require an explicit
+  readback flag for the exact item, including when disabling. A lost reply,
+  missing item or flag, or uncertain acknowledgement keeps the cell locked for
+  read-only verification. Never include a raw exception in feedback. Keep the
+  existing success and WorkBuddy trust messages for confirmed changes only.
+- ZIP and discovery installs retain the initial install command. Check for
+  unmanaged directory conflicts before that install. Match returned records
+  against a fresh Skills list by stable identity and content hash, preserving
+  any known path and source revision. Installation timestamps and observed file
+  times have different meanings. Freeze observed metadata for the remaining
+  targets. Submit one recorded `skill.bulk` per changed target. Verify an
+  entirely matching target via read-only `verifyAssignment`. A pending result
+  stops subsequent targets. Reopening or checking a receipt cannot repeat the
+  installation or assignment.
 - Each section header owns its management action, including when its list is empty.
 - Management pages may use `AssignmentPanel` for a resource-wide target matrix,
   but the panel remains presentation-only. Real mutations still require the
@@ -203,12 +214,10 @@ McpPort.toggleApp(serverId, targetId, enabled) -> void
 
 ## 5. Good / Base / Bad Cases
 
-- **Good:** toggle one Skill for the current Agent target, wait for the native
-  boolean result, reread installed Skills, confirm only when the target flag
-  matches, then clear the pending row.
-- **Good:** an MCP enable returns an error after its durable flag changed; the
-  failure reread shows current durable state while the page still reports the
-  projection failure and offers repair/retry.
+- Toggle one Skill for the current Agent target. Confirm only after the native
+  receipt and the explicit readback flag agree.
+- When a response is lost after an MCP flag changes, show the observed state
+  and the pending notice. Recheck the original operation without resubmitting.
 - **Base:** a radio panel changes local install-target selection only; it uses
   the shared semantic radio UI but does not invoke the authoritative mutation
   helper until a real native write occurs.
@@ -231,9 +240,12 @@ Required assertion owners include:
 - `BulkAssignmentPanel.test.tsx`: seven-target order, two actions per target,
   one callback with correct ID/value/source, and disabled behavior. Browser
   density tests verify actual sizing, grouping and repeated transitions;
-- Agent Skill/MCP section tests: domain Port wiring, fixed assignment target,
-  stable resource IDs, explicit disabled readback, missing records/target flags,
-  feature-specific reread/readValue, warning copy, and no direct native invocation;
+- Agent Skill/MCP section tests cover recorded assignments, fixed targets,
+  stable resource IDs, explicit disabled readback, missing records/flags,
+  safe warnings, pending locks on reopen, and read-only verification.
+- `tests/renderer/pages/skills/installationAssignments.test.tsx` covers ZIP
+  follow-up assignments, native metadata differences, source changes, unchanged
+  target verification and lost replies.
 - `tests/renderer/features/bulkAssignment.test.ts` and
   `bulkAssignmentDialog.test.tsx`: preview drift, selected-target read-only,
   all-flag/identity confirmation, same-tick exclusion and partial recovery;
