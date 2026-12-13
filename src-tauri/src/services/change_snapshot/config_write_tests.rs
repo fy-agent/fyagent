@@ -504,3 +504,57 @@ fn prefs499_mcp_old_image_keeps_its_two_field_encoding() {
     let image: Image = serde_json::from_value(old.clone()).unwrap();
     assert_eq!(json!(image), old);
 }
+
+#[test]
+#[serial_test::serial]
+fn prefs499_editor_cannot_enable_absent_targets_or_recreate_a_removed_client() {
+    let (_home, state) = setup();
+    let mut server = preference_server();
+    server.apps.workbuddy = true;
+    let path = mcp::live_config_path(McpTargetId::WorkBuddy).unwrap();
+    let directory = path.parent().unwrap();
+    assert!(!mcp::target_ready_for_assignment(McpTargetId::WorkBuddy).unwrap());
+    let request = |create_only| UserConfigWrite::McpUpsert {
+        server: server.clone(),
+        create_only,
+    };
+    for create_only in [true, false] {
+        assert!(matches!(
+            request(create_only).plan(&state),
+            Err(AppError::Conflict(_))
+        ));
+        assert!(request(create_only).apply(&state, None).is_err());
+        assert!(!path.exists());
+        assert!(state.db.get_mcp_server("managed").unwrap().is_none());
+    }
+    fs::create_dir_all(directory).unwrap();
+    let preview = preview_user_config_write(&state, request(true)).unwrap();
+    fs::remove_dir(directory).unwrap();
+    assert!(request(true).apply(&state, Some(&preview)).is_err());
+    assert!(state.db.get_mcp_server("managed").unwrap().is_none());
+    assert!(!directory.exists());
+    state.db.save_mcp_server(&preference_server()).unwrap();
+    assert!(request(false).apply(&state, None).is_err());
+    assert!(
+        !state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .workbuddy
+    );
+    state.db.save_mcp_server(&server).unwrap();
+    let mut update = server.clone();
+    update.description = Some("library edit".into());
+    let plan = UserConfigWrite::McpUpsert {
+        server: update.clone(),
+        create_only: false,
+    };
+    assert!(plan.plan(&state).unwrap().record.targets.is_empty());
+    plan.apply(&state, None).unwrap();
+    let row = state.db.get_mcp_server("managed").unwrap().unwrap();
+    assert!(row.apps.workbuddy);
+    assert_eq!(row.description, update.description);
+    assert!(!directory.exists());
+}
