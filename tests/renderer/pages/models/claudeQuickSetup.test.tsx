@@ -232,6 +232,58 @@ describe("Claude Models native silent snapshot apply", () => {
       );
     },
   );
+  it("keeps a partial Claude write restricted until both files are checked and confirmed", async () => {
+    let covered = 1;
+    const { ports, user } = setup((ports) => {
+      ports.providers.getSummary = async () => ({
+        providers: {},
+        currentId: "fyagent-v2-quick-setup-claude",
+        writeTargets: preview.writeTargets.slice(0, 1),
+        recoveryRevision: "c".repeat(64),
+        recoveryPaths: preview.writeTargets
+          .slice(0, covered)
+          .map((item) => item.path),
+        live: {
+          target: "claude",
+          state: "not_configured",
+          exists: true,
+          connection: null,
+        },
+      });
+      ports.providers.applyClaudeQuickSetupPreview = vi.fn(async () => ({
+        ...applied,
+        overall: "partial" as const,
+        files: [
+          applied.files[0]!,
+          { target: "claude_mcp" as const, state: "conflict" as const },
+        ],
+      }));
+    });
+    await draft(user);
+    await save(user);
+    await screen.findByText("模型条目已保存，部分文件未完成");
+    const check = () =>
+      user.click(screen.getByRole("button", { name: "重新检查" }));
+    await check();
+    expect(
+      screen.getByRole("button", { name: "暂时无法确认当前设置" }),
+    ).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: "我已核对文件，解除限制" }),
+    ).toBeNull();
+    covered = 2;
+    await check();
+    await user.click(
+      await screen.findByRole("button", { name: "我已核对文件，解除限制" }),
+    );
+    expect(
+      screen.queryByRole("button", { name: "暂时无法确认当前设置" }),
+    ).toBeNull();
+    expect(ports.providers.applyClaudeQuickSetupPreview).toHaveBeenCalledTimes(
+      1,
+    );
+  });
+
   it("does not upgrade a partial result from matching currentId", async () => {
     const { ports, user } = setup();
     ports.providers.applyClaudeQuickSetupPreview = vi.fn(
