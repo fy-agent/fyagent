@@ -657,3 +657,32 @@ async fn task510_restart_must_not_send_a_new_request_while_review_is_pending() {
     assert!(seen.try_recv().is_ok());
     assert!(seen.try_recv().is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn memory513_detected_credentials_block_before_delivery_and_are_not_recoverable_as_content() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let (url, mut seen) = server().await;
+    let ctx = workspace(&url);
+    let source = ctx.source().unwrap().unwrap().selection().revision;
+    let id = Uuid::new_v4();
+    let r = ctx.submit(
+        main_focus(),
+        Submission {
+            request_id: id,
+            prompt_text: "请整理\nAPI_KEY=fixture_private_do_not_send".into(),
+            source_revision: source,
+            explicit_user_dispatch: true,
+            environment: delivery::Environment::Ready,
+            interactive_at_ms: now(),
+        },
+    );
+    assert!(
+        seen.try_recv().is_err(),
+        "a sensitive test value reached the simulated provider"
+    );
+    assert!(matches!(r, Err(UnsafeInput)));
+    assert!(ctx.lookup(id, None).unwrap().is_none());
+    assert!(ctx.review().unwrap().is_none());
+}

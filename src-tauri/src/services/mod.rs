@@ -16,6 +16,8 @@ pub(crate) mod env_manager;
 pub(crate) mod experimental_subscriptions;
 pub(crate) mod external_agents;
 pub(crate) mod managed_auth;
+pub(crate) mod managed_block;
+pub(crate) mod memory_policy;
 pub(crate) mod mcp;
 pub(crate) mod mcp_remote_probe;
 pub(crate) mod model_fetch;
