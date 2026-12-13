@@ -94,22 +94,15 @@ fn get_system_info() -> String {
     let arch = std::env::consts::ARCH;
     let family = std::env::consts::FAMILY;
 
-    // 安全获取当前工作目录
-    let cwd = std::env::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
-
-    // 安全获取当前线程信息
+    // 工作目录与线程名可由外部输入决定，仅保留进程内分配的线程编号。
     let thread = std::thread::current();
-    let thread_name = thread.name().unwrap_or("unnamed");
     let thread_id = format!("{:?}", thread.id());
 
     format!(
         "OS: {os} ({family})\n\
          Arch: {arch}\n\
          App Version: {APP_VERSION}\n\
-         Working Dir: {cwd}\n\
-         Thread: {thread_name} (ID: {thread_id})"
+         Thread ID: {thread_id}"
     )
 }
 
@@ -119,18 +112,13 @@ fn get_system_info() -> String {
 /// 日志格式包含：
 /// - 时间戳
 /// - 应用版本和系统信息
-/// - Panic 信息
+/// - 固定错误类别，省略可能含登录信息的异常原文
 /// - 发生位置（文件:行号）
 /// - Backtrace（完整调用栈）
 pub fn setup_panic_hook() {
-    // 启用 backtrace（确保 release 模式也能捕获）
-    if std::env::var("RUST_BACKTRACE").is_err() {
-        std::env::set_var("RUST_BACKTRACE", "1");
-    }
-
-    let default_hook = panic::take_hook();
-
-    panic::set_hook(Box::new(move |panic_info| {
+    // 默认钩子会再次把原始异常和线程名写入标准错误。
+    // 只输出下方的受限报告，force_capture 独立于进程回溯环境设置。
+    panic::set_hook(Box::new(|panic_info| {
         let log_path = get_crash_log_path();
 
         // 确保目录存在
@@ -155,16 +143,6 @@ pub fn setup_panic_hook() {
         // 获取系统信息
         let system_info = std::panic::catch_unwind(get_system_info)
             .unwrap_or_else(|_| "Failed to get system info".to_string());
-
-        // 获取 panic 消息（尝试多种方式提取）
-        let message = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
-            s.to_string()
-        } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            // 尝试使用 Display trait
-            format!("{panic_info}")
-        };
 
         // 获取位置信息
         let location = if let Some(loc) = panic_info.location() {
@@ -199,7 +177,7 @@ System Information
 {sub_separator}
 Error Details
 {sub_separator}
-Message: {message}
+Message: panic (details withheld)
 
 Location: {location}
 
@@ -218,25 +196,12 @@ Stack Trace (Backtrace)
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = rotate_crash_log_if_needed(&log_path);
-        let saved =
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
-                let _ = file.write_all(crash_entry.as_bytes());
-                let _ = file.flush();
-                true
-            } else {
-                false
-            };
-        drop(crash_log_guard);
-
-        if saved {
-            eprintln!("\n[FyAgent] Crash log saved to: {}", log_path.display());
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = file.write_all(crash_entry.as_bytes());
+            let _ = file.flush();
         }
-
-        // 同时输出到 stderr（便于开发调试）
-        eprintln!("{crash_entry}");
-
-        // 调用默认 hook
-        default_hook(panic_info);
+        drop(crash_log_guard);
+        let _ = std::io::stderr().write_all(crash_entry.as_bytes());
     }));
 }
 
