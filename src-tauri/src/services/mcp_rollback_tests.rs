@@ -1196,7 +1196,8 @@ fn review_499_recover_when_process_exits_between_publish_and_receipt() {
     lose_next_assignment_result();
     assert!(request.execute(&state, &ticket).is_err());
     let after = snapshot_ids();
-    assert_eq!(after.len(), history.len() + 1);
+    let added: Vec<_> = after.iter().filter(|id| !history.contains(id)).collect();
+    assert_eq!(added.len(), 1);
     let staged = lookup_operation(&request.operation_id).unwrap().unwrap();
     assert_eq!(staged.pending_verification_count, 1);
     let restarted = AppState::new(state.db.clone());
@@ -1206,6 +1207,6 @@ fn review_499_recover_when_process_exits_between_publish_and_receipt() {
     assert_eq!(recovered["receipt"]["state"], "confirmed");
     assert_eq!(recovered["receipt"]["confirmedNetChangedCount"], 1);
     assert_eq!(recovered["receipt"]["pendingVerificationCount"], 0);
-    assert!(recovered["receipt"]["snapshotId"].is_string());
+    assert_eq!(recovered["receipt"]["snapshotId"], *added[0]);
     assert_eq!(snapshot_ids(), after);
 }
