@@ -35,6 +35,8 @@ struct Row {
     report: ProbeReport,
     previous_verified: Option<(String, String)>,
     drift: bool,
+    #[serde(default)]
+    superseded: bool,
 }
 #[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -103,23 +105,28 @@ impl Workspace {
             .iter()
             .find(|r| r.project == project && r.report.target_id == id);
         let current = prior.filter(|r| r.report.source_digest == info.source_digest);
-        let report = current.map(|r| &r.report);
+        let report = current.filter(|r| !r.superseded).map(|r| &r.report);
         let digests: BTreeMap<_, _> = servers
             .iter()
             .map(|(k, s)| (k.as_str(), list::source_digest(s)))
             .collect();
-        let active: Vec<_> = data
-            .entries
+        // App assignments are global. For the projected project and machine
+        // totals include each enabled server once, even if never inspected.
+        // Never infer activation from past requests or borrow another project's evidence.
+        let active: Vec<_> = servers
             .iter()
-            .filter_map(|row| {
-                let source_id = row.report.target_id.as_str();
-                let digest = digests.get(source_id)?;
-                Some(Entry {
-                    project_id: &row.project,
-                    source_id,
-                    source_digest: digest,
-                    report: Some(&row.report),
-                })
+            .filter(|(_, s)| !s.apps.enabled_targets().is_empty())
+            .map(|(key, _)| {
+                let known = data
+                    .entries
+                    .iter()
+                    .find(|r| r.project == project && r.report.target_id == *key);
+                Entry {
+                    project_id: &project,
+                    source_id: key,
+                    source_digest: &digests[key.as_str()],
+                    report: known.filter(|r| !r.superseded).map(|r| &r.report),
+                }
             })
             .collect();
         let budget = cost::evaluate(
@@ -136,6 +143,7 @@ impl Workspace {
         let state = match current {
             None if prior.is_some() => "source_changed",
             None => "unverified",
+            Some(r) if r.superseded => "schema_changed",
             Some(r) if r.report.unknown_reason.is_some() => "unknown",
             Some(_) if budget.single.is_none() => "expired",
             Some(r) if r.drift => "schema_changed",
@@ -233,6 +241,7 @@ impl Workspace {
             .map_err(storage)?
             .ok_or(Stale)?;
         if list::source_digest(&fresh) != *digest
+            || !current(&f)
             || report.source_digest != *digest
             || !self.active()
         {
@@ -248,14 +257,31 @@ impl Workspace {
             .tool_names_digest
             .clone()
             .zip(report.schema_digest.clone());
-        let drift = old.is_some_and(|r| r.drift || r.report.source_digest != report.source_digest)
+        let mut drift = old
+            .is_some_and(|r| r.drift || r.report.source_digest != report.source_digest)
             || matches!((&prior,&latest),(Some(a),Some(b)) if a!=b);
+        // An unauthenticated catalogue has no project input. A different
+        // verified schema invalidates older copies, never overwrites evidence
+        // for other projects or grants them the new observation.
+        if let Some(latest) = &latest {
+            for row in rows.iter_mut().filter(|r| {
+                r.report.source_digest == report.source_digest
+                    && r.report.target_id == req.server_id
+            }) {
+                if row.previous_verified.as_ref().is_some_and(|v| v != latest) {
+                    row.superseded = true;
+                    row.drift = true;
+                    drift = true;
+                }
+            }
+        }
         rows.retain(|r| r.project != project || r.report.target_id != req.server_id);
         rows.push(Row {
             project,
             report,
             drift,
             previous_verified: latest.or(prior),
+            superseded: false,
         });
         self.anchor()?;
         let stamp = store::write(&self.catalogue_key(), doc.stamp, &doc.value, || {

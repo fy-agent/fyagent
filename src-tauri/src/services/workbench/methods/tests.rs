@@ -432,3 +432,23 @@ fn partial_rebinding_cannot_supply_handles_or_be_counted_as_complete() {
             .requires_rebind
     );
 }
+
+#[test]
+fn methods516_package_rejects_unrenderable_values_and_private_labels() {
+    for (field, test) in [
+        ("shortcutTag", "\u{feff}"),
+        ("template", "账号名称：样例甲"),
+        ("template", "验证码：000000"),
+    ] {
+        let mut content = json!({"kind":"instruction","title":"概括","template":"摘要","inputs":[],"shortcutTag":"简写"});
+        content[field] = json!(test);
+        let pkg = json!({"format":"fyagent-method-v1","content":content});
+        let mut book = Book::default();
+        assert!(
+            book.import(&serde_json::to_vec(&pkg).unwrap(), uid(1), NOW)
+                .is_err(),
+            "should refuse {field}"
+        );
+        assert!(book.items.is_empty());
+    }
+}

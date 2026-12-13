@@ -11,7 +11,8 @@ pub(super) fn read_content<'de, D: serde::Deserializer<'de>>(
 }
 
 fn text(s: &str) -> Result<()> {
-    if s.trim().is_empty()
+    if s.contains('\u{feff}')
+        || s.trim().is_empty()
         || s.chars()
             .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
     {

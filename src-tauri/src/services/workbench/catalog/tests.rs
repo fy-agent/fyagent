@@ -81,16 +81,45 @@ async fn catalog514_one_use_project_consent_real_loopback_and_persistent_schema_
         assert_eq!(rx.try_recv().unwrap(), expected);
     }
     assert!(rx.try_recv().is_err());
+    let original = checked.clone();
+    let mut y = server.clone();
+    y.id = "unprobed".into();
+    y.apps.codex = true;
+    w.db.save_mcp_server(&y).unwrap();
+    let pending = w.catalog(&host, "fixture").unwrap();
+    assert_eq!(pending["budget"]["project"]["status"], "unknown");
+    assert_eq!(pending["budget"]["global"]["status"], "unknown");
+    y.apps.codex = false;
+    w.db.save_mcp_server(&y).unwrap();
     changed.store(true, Ordering::SeqCst);
+    let mut other = w.clone();
+    other.id = Uuid::new_v4();
+    other.scope = Some(Uuid::new_v4());
+    let fresh = other.catalog(&host, "fixture").unwrap();
+    let check = other
+        .probe_catalog(
+            &host,
+            main_focus(),
+            Probe {
+                server_id: "fixture".into(),
+                token: token(&fresh),
+                explicit_consent: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(check["state"], "schema_changed");
+    let checked = w.catalog(&host, "fixture").unwrap();
+    assert_eq!(checked["state"], "schema_changed");
+    assert!(checked["budget"]["single"].is_null());
     let drift = probe(&host, token(&checked), true).unwrap();
     assert_eq!(drift["state"], "schema_changed");
     assert_eq!(
         drift["report"]["toolNamesDigest"],
-        checked["report"]["toolNamesDigest"]
+        original["report"]["toolNamesDigest"]
     );
     assert_ne!(
         drift["report"]["schemaDigest"],
-        checked["report"]["schemaDigest"]
+        original["report"]["schemaDigest"]
     );
     let reread = Workspace::open(w.db.clone())
         .unwrap()
