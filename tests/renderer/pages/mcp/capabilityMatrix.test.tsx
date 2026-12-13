@@ -1806,4 +1806,129 @@ describe("FyAgent #514 AC-C4: 禁止未验证显示成功", () => {
       await expectMatrixUnconfirmed(matrix);
     },
   );
+
+  it("mismatch 首扫原生 pending_verification 且页面仍旧，重挂载后收到错 snapshotId 的 confirmed 时禁止投递与提前撤销", async () => {
+    const env = createAlphaMatrixEnv();
+    let capturedOpId = "";
+    const deliver = vi.fn(async (record: PendingAssignment) => {
+      const idx = env.rows.findIndex(
+        (r) => r.operationId === record.operationId,
+      );
+      if (idx >= 0) env.rows.splice(idx, 1);
+    });
+    env.ports.changeSnapshots.confirmAssignmentDelivery = deliver;
+    env.ack.mockImplementation(
+      async (id) => env.rows.find((r) => r.operationId === id) ?? null,
+    );
+    env.ports.changeSnapshots.batchToggleMcpApp = vi.fn(async (args) => {
+      capturedOpId = args.operationId!;
+      env.rows.splice(
+        0,
+        env.rows.length,
+        bulkReceipt(capturedOpId, {
+          state: "pending_verification",
+          snapshotId: null,
+          changedIndices: [],
+        }),
+      );
+      return { snapshotId: SNAPSHOT_A, changedIndices: [0] };
+    });
+
+    const { matrix, codexBox, confirm } = await env.stageCodexRevoke();
+    await confirm();
+
+    await expectMatrixUnconfirmed(matrix);
+    await waitFor(() => expect(codexBox).toBeDisabled());
+    expect(env.ack).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+
+    // 重挂载后页面读回已收敛，但原生 confirmed 回执携带错误的 snapshotId。
+    env.servers.alpha.apps.codex = false;
+    env.rows.splice(
+      0,
+      env.rows.length,
+      bulkReceipt(capturedOpId, { snapshotId: SNAPSHOT_B }),
+    );
+    const listBeforeRemount = env.list.mock.calls.length;
+    cleanup();
+    env.mount();
+
+    const claudeSwitch = await screen.findByRole("switch", {
+      name: "Claude Code MCP 分配",
+    });
+    await waitFor(() =>
+      expect(env.list.mock.calls.length).toBeGreaterThan(listBeforeRemount),
+    );
+    await waitFor(() => expect(claudeSwitch).toBeEnabled());
+
+    expect(deliver).not.toHaveBeenCalled();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    expect(screen.queryByText(/已核对上次分配/)).toBeNull();
+    expect(
+      screen.getByRole("switch", { name: "Codex MCP 分配" }),
+    ).toBeDisabled();
+  });
+
+  it.each(["bad-snap", "no-receipt"] as const)(
+    "mcp.bulk 响应有 snapshotId 无 changedIndices 且直连 ack 超时后，重扫（%s）不得错投递且无记录时应解锁",
+    async (scenario) => {
+      const env = createAlphaMatrixEnv();
+      let capturedOpId = "";
+      const deliver = vi.fn(async (record: PendingAssignment) => {
+        const idx = env.rows.findIndex(
+          (r) => r.operationId === record.operationId,
+        );
+        if (idx >= 0) env.rows.splice(idx, 1);
+      });
+      env.ports.changeSnapshots.confirmAssignmentDelivery = deliver;
+      env.ack
+        .mockRejectedValueOnce(new Error("ack timeout"))
+        .mockImplementation(
+          async (id) => env.rows.find((r) => r.operationId === id) ?? null,
+        );
+      env.ports.changeSnapshots.batchToggleMcpApp = vi.fn(async (args) => {
+        capturedOpId = args.operationId!;
+        env.servers.alpha.apps.codex = false;
+        if (scenario === "bad-snap") {
+          env.rows.splice(
+            0,
+            env.rows.length,
+            bulkReceipt(capturedOpId, { snapshotId: SNAPSHOT_B }),
+          );
+        }
+        return { snapshotId: SNAPSHOT_A };
+      });
+
+      const { matrix, codexBox, confirm } = await env.stageCodexRevoke();
+      await confirm();
+
+      await expectMatrixUnconfirmed(matrix);
+      await waitFor(() => expect(codexBox).toBeDisabled());
+      expect(deliver).not.toHaveBeenCalled();
+      const retryBtn = await screen.findByRole("button", {
+        name: "重新读取分配结果",
+      });
+
+      const listBeforeScan = env.list.mock.calls.length;
+      await env.user.click(retryBtn);
+      await waitFor(() =>
+        expect(env.list.mock.calls.length).toBeGreaterThan(listBeforeScan),
+      );
+      await waitFor(() =>
+        expect(
+          matrix.getByRole("checkbox", { name: "Alpha · Claude Code" }),
+        ).toBeEnabled(),
+      );
+
+      expect(deliver).not.toHaveBeenCalled();
+      expect(getUndoToastsSnapshot()).toHaveLength(0);
+      expect(screen.queryByText(/已核对上次分配/)).toBeNull();
+      if (scenario === "bad-snap") {
+        expect(codexBox).toBeDisabled();
+      } else {
+        expect(codexBox).toBeEnabled();
+        expect(getBulkAssignmentPendingLocksSnapshot()).toEqual({});
+      }
+    },
+  );
 });
