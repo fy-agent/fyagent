@@ -701,8 +701,8 @@ pub(crate) fn prepare_subscription(
         expected_revision: request.expected_revision.clone(),
         overwrite_token: None,
     };
-    let published = super::config::project_subscription_file(&before, &file_request)
-        .map_err(|_| invalid_request())?;
+    let published =
+        super::config::project_save_file(&before, &file_request).map_err(|_| invalid_request())?;
     Ok(SubscriptionDraft {
         request,
         previous,

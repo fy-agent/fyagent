@@ -1,0 +1,2 @@
+{"file":".trellis/spec/backend/change-plan-executor.md","reason":"唯一执行入口与凭据边界"}
+{"file":".trellis/spec/frontend/change-plan-workspaces.md","reason":"既有计划、读回与确认语义"}

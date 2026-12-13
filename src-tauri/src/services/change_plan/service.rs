@@ -1,3 +1,4 @@
+use super::workbuddy_merge::Draft as WorkBuddyDraft;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -173,19 +174,30 @@ fn subscription_drafts() -> &'static Mutex<HashMap<String, SubscriptionDraft>> {
     DRAFTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn workbuddy_drafts() -> &'static Mutex<HashMap<String, SaveWorkBuddyModelsRequest>> {
-    static DRAFTS: OnceLock<Mutex<HashMap<String, SaveWorkBuddyModelsRequest>>> = OnceLock::new();
+fn workbuddy_drafts() -> &'static Mutex<HashMap<String, WorkBuddyDraft>> {
+    static DRAFTS: OnceLock<Mutex<HashMap<String, WorkBuddyDraft>>> = OnceLock::new();
     DRAFTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn store_workbuddy_draft(
     plan_id: String,
-    request: SaveWorkBuddyModelsRequest,
+    draft: WorkBuddyDraft,
+    now: i64,
 ) -> Result<(), ChangePlanErrorCode> {
-    workbuddy_drafts()
+    let mut drafts = workbuddy_drafts()
         .lock()
-        .map_err(|_| ChangePlanErrorCode::Internal)?
-        .insert(plan_id, request);
+        .map_err(|_| ChangePlanErrorCode::Internal)?;
+    drafts.retain(|_, entry| entry.expires_at > now);
+    if drafts.len() >= 16 {
+        if let Some(oldest) = drafts
+            .iter()
+            .min_by_key(|(_, entry)| entry.expires_at)
+            .map(|(id, _)| id.clone())
+        {
+            drafts.remove(&oldest);
+        }
+    }
+    drafts.insert(plan_id, draft);
     Ok(())
 }
 
@@ -196,12 +208,10 @@ fn clone_workbuddy_draft(
         .lock()
         .map_err(|_| ChangePlanErrorCode::Internal)?
         .get(plan_id)
-        .cloned())
+        .map(|draft| draft.request.clone()))
 }
 
-fn take_workbuddy_draft(
-    plan_id: &str,
-) -> Result<Option<SaveWorkBuddyModelsRequest>, ChangePlanErrorCode> {
+fn take_workbuddy_draft(plan_id: &str) -> Result<Option<WorkBuddyDraft>, ChangePlanErrorCode> {
     Ok(workbuddy_drafts()
         .lock()
         .map_err(|_| ChangePlanErrorCode::Internal)?
@@ -494,8 +504,49 @@ impl ChangePlanService {
 
     pub(crate) fn plan_workbuddy_save_at(
         state: &AppState,
+        request: SaveWorkBuddyModelsRequest,
+        now: i64,
+    ) -> Result<ChangePlan, ChangePlanErrorCode> {
+        Self::issue_workbuddy_save(state, request, now, None)
+    }
+
+    pub(crate) fn repreview_workbuddy_save(
+        state: &AppState,
+        request: SaveWorkBuddyModelsRequest,
+        plan_id: &str,
+        digest: &str,
+    ) -> Result<ChangePlan, ChangePlanErrorCode> {
+        let _transaction = crate::services::change_snapshot::transaction_lock()
+            .map_err(|_| ChangePlanErrorCode::Internal)?;
+        let _guard = write_lock().blocking_lock();
+        let stored = state
+            .db
+            .get_stored_change_plan(plan_id)
+            .map_err(|_| ChangePlanErrorCode::Internal)?
+            .ok_or(ChangePlanErrorCode::PlanNotFound)?;
+        let now = chrono::Utc::now().timestamp();
+        if stored.public.operation != ChangeOperation::WorkbuddyModelsSave
+            || stored.public.status != ChangePlanStatus::Ready
+            || stored.contract_digest != CHANGE_PLAN_CONTRACT_VERSION
+            || stored.public.plan_digest != digest
+            || approval_for(&stored.public) != digest
+        {
+            return Err(ChangePlanErrorCode::Stale);
+        }
+        // Consume first, including on conflict. A subsequent edit must begin
+        // from an explicit new preview, never the superseded confirmation.
+        let prior = take_workbuddy_draft(plan_id)?.ok_or(ChangePlanErrorCode::Stale)?;
+        if now >= stored.public.expires_at || now >= prior.expires_at {
+            return Err(ChangePlanErrorCode::Expired);
+        }
+        Self::issue_workbuddy_save(state, request, now, Some(&prior))
+    }
+
+    fn issue_workbuddy_save(
+        state: &AppState,
         mut request: SaveWorkBuddyModelsRequest,
         now: i64,
+        prior: Option<&WorkBuddyDraft>,
     ) -> Result<ChangePlan, ChangePlanErrorCode> {
         request.overwrite_token = None;
         let adapter = WorkBuddySaveAdapter::for_plan(request.clone());
@@ -507,19 +558,16 @@ impl ChangePlanService {
         }
         let plan_fields = adapter.plan(&inspection);
         let secret_capability = SecretCapabilityResult::NoNewCredentialMaterial;
+        let draft =
+            WorkBuddyDraft::capture(request, &inspection, now + CHANGE_PLAN_TTL_SECONDS, prior)?;
+        let plan_id = uuid::Uuid::new_v4().to_string();
         let public = ChangePlan {
             request_header_preview: None,
-            plan_id: uuid::Uuid::new_v4().to_string(),
+            plan_id: plan_id.clone(),
             operation: ChangeOperation::WorkbuddyModelsSave,
             target_provider_id: WORKBUDDY_MODELS_TARGET_ID.to_string(),
             target_provider_name: plan_fields.target_provider_name,
-            plan_digest: plan_approval_digest(
-                ChangeOperation::WorkbuddyModelsSave,
-                WORKBUDDY_MODELS_TARGET_ID,
-                &inspection.baseline_digest,
-                secret_capability,
-                &descriptor,
-            ),
+            plan_digest: workbuddy_approval(&plan_id, &inspection.baseline_digest, &descriptor),
             baseline_digest: inspection.baseline_digest.clone(),
             db_baseline_provider_id: None,
             device_baseline_provider_id: None,
@@ -544,7 +592,7 @@ impl ChangePlanService {
                 contract_digest: CHANGE_PLAN_CONTRACT_VERSION.to_string(),
             })
             .map_err(|_| ChangePlanErrorCode::Internal)?;
-        store_workbuddy_draft(public.plan_id.clone(), request)?;
+        store_workbuddy_draft(plan_id, draft, now)?;
         Ok(public)
     }
 
@@ -693,15 +741,7 @@ impl ChangePlanService {
                 ChangePlanErrorCode::Stale,
             )));
         }
-        if stored.public.plan_digest
-            != plan_approval_digest(
-                stored.public.operation,
-                &stored.public.target_provider_id,
-                &stored.public.baseline_digest,
-                stored.public.secret_capability,
-                &stored.public.adapter,
-            )
-        {
+        if stored.public.plan_digest != approval_for(&stored.public) {
             return Ok(Some(ApplyChangePlanOutcome::rejected(
                 ChangePlanErrorCode::Stale,
             )));
@@ -766,15 +806,7 @@ impl ChangePlanService {
         if stored.public.adapter != descriptor_for_operation(stored.public.operation) {
             return Ok(ApplyChangePlanOutcome::rejected(ChangePlanErrorCode::Stale));
         }
-        if stored.public.plan_digest
-            != plan_approval_digest(
-                stored.public.operation,
-                &stored.public.target_provider_id,
-                &stored.public.baseline_digest,
-                stored.public.secret_capability,
-                &stored.public.adapter,
-            )
-        {
+        if stored.public.plan_digest != approval_for(&stored.public) {
             return Ok(ApplyChangePlanOutcome::rejected(ChangePlanErrorCode::Stale));
         }
 
@@ -1143,15 +1175,7 @@ impl ChangePlanService {
         if stored.public.adapter != descriptor_for_operation(stored.public.operation) {
             return Ok(ApplyChangePlanOutcome::rejected(ChangePlanErrorCode::Stale));
         }
-        if stored.public.plan_digest
-            != plan_approval_digest(
-                stored.public.operation,
-                &stored.public.target_provider_id,
-                &stored.public.baseline_digest,
-                stored.public.secret_capability,
-                &stored.public.adapter,
-            )
-        {
+        if stored.public.plan_digest != approval_for(&stored.public) {
             return Ok(ApplyChangePlanOutcome::rejected(ChangePlanErrorCode::Stale));
         }
         let draft = subscription_drafts()
@@ -1413,15 +1437,7 @@ impl ChangePlanService {
         if stored.public.adapter != descriptor_for_operation(stored.public.operation) {
             return Ok(ApplyChangePlanOutcome::rejected(ChangePlanErrorCode::Stale));
         }
-        if stored.public.plan_digest
-            != plan_approval_digest(
-                stored.public.operation,
-                &stored.public.target_provider_id,
-                &stored.public.baseline_digest,
-                stored.public.secret_capability,
-                &stored.public.adapter,
-            )
-        {
+        if stored.public.plan_digest != approval_for(&stored.public) {
             return Ok(ApplyChangePlanOutcome::rejected(ChangePlanErrorCode::Stale));
         }
         let Some(request) = clone_workbuddy_draft(&stored.public.plan_id)? else {
@@ -2207,6 +2223,38 @@ fn validate_optional_provider_id(
         return Err(ChangePlanErrorCode::Internal);
     }
     Ok(value)
+}
+
+fn approval_for(plan: &ChangePlan) -> String {
+    if plan.operation == ChangeOperation::WorkbuddyModelsSave
+        && plan.target_provider_id == WORKBUDDY_MODELS_TARGET_ID
+        && plan.secret_capability == SecretCapabilityResult::NoNewCredentialMaterial
+    {
+        return workbuddy_approval(&plan.plan_id, &plan.baseline_digest, &plan.adapter);
+    }
+    plan_approval_digest(
+        plan.operation,
+        &plan.target_provider_id,
+        &plan.baseline_digest,
+        plan.secret_capability,
+        &plan.adapter,
+    )
+}
+
+// The unique native plan reference binds the confirmation to one immutable
+// payload, including edits whose cleartext must not appear in the digest.
+fn workbuddy_approval(plan_id: &str, baseline: &str, adapter: &ChangeAdapterDescriptor) -> String {
+    let approval = plan_approval_digest(
+        ChangeOperation::WorkbuddyModelsSave,
+        WORKBUDDY_MODELS_TARGET_ID,
+        baseline,
+        SecretCapabilityResult::NoNewCredentialMaterial,
+        adapter,
+    );
+    digest_json(
+        "fyagent.change-plan.workbuddy-approval.v1",
+        &json!([plan_id, approval]),
+    )
 }
 
 fn plan_approval_digest(
@@ -4921,6 +4969,135 @@ mod tests {
         let saved = std::fs::read_to_string(home.path().join(".workbuddy/models.json")).unwrap();
         assert!(saved.contains("https://api.example.test/v1"));
         assert!(home.path().join(".workbuddy/models.json.backup").exists());
+    }
+
+    #[test]
+    #[serial]
+    fn workbuddy_confirmation_is_unique_and_no_change_cannot_be_confirmed() {
+        let (home, _guard, _db, state, _current, _target) = setup_switch_state();
+        let issue =
+            || ChangePlanService::plan_workbuddy_save(&state, workbuddy_save_request(None, None));
+        let first = issue().unwrap();
+        let second = issue().unwrap();
+        assert_ne!(first.plan_digest, second.plan_digest);
+        write_workbuddy_models(
+            home.path(),
+            r#"{"models":[{"id":"model-a","url":"https://api.example.test/v1","apiKey":"TEST-SECRET-WORKBUDDY-KEY"}]}"#,
+        );
+        assert_eq!(
+            issue().unwrap_err(),
+            ChangePlanErrorCode::TargetAlreadyCurrent
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn workbuddy_repreview_preserves_external_changes_and_retires_old_confirmation() {
+        let (home, _guard, db, state, _current, _target) = setup_switch_state();
+        let original = r#"{"models":[{"id":"model-a","url":"https://before.example"}]}"#;
+        let external = r#"{"models":[{"id":"model-a","url":"https://before.example","custom":true},{"id":"user-edit"}],"note":"EXT-SECRET"}"#;
+        write_workbuddy_models(home.path(), original);
+        let request = || workbuddy_save_request(None, None);
+        let first = ChangePlanService::plan_workbuddy_save(&state, request()).unwrap();
+        write_workbuddy_models(home.path(), external);
+        let regenerate = || {
+            ChangePlanService::repreview_workbuddy_save(
+                &state,
+                request(),
+                &first.plan_id,
+                &first.plan_digest,
+            )
+        };
+        let next = regenerate().unwrap();
+        assert_ne!(first.plan_id, next.plan_id);
+        assert_ne!(first.plan_digest, next.plan_digest);
+        assert_eq!(regenerate().unwrap_err(), ChangePlanErrorCode::Stale);
+        let path = home.path().join(".workbuddy/models.json");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+        for secret in ["EXT-SECRET", "TEST-SECRET-WORKBUDDY-KEY"] {
+            assert!(!workbuddy_plan_blob(&db, &next.plan_id).contains(secret));
+            assert!(!serde_json::to_string(&next).unwrap().contains(secret));
+        }
+        let apply = |plan: &ChangePlan| {
+            ChangePlanService::apply_with_writers(
+                &state,
+                &plan.plan_id,
+                &plan.plan_digest,
+                |_| Err::<WriterReceipt, ()>(()),
+                |_| Err::<WriterReceipt, ()>(()),
+                write_workbuddy_save_locked,
+                |_| {},
+            )
+            .unwrap()
+        };
+        // Reverting the bytes does not revive superseded approval.
+        write_workbuddy_models(home.path(), original);
+        assert_eq!(apply(&first).error_code, Some(ChangePlanErrorCode::Stale));
+        write_workbuddy_models(home.path(), external);
+        assert_eq!(apply(&next).job.unwrap().status, ChangeJobStatus::Succeeded);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["models"][0]["url"], "https://api.example.test/v1");
+        assert_eq!(saved["models"][0]["custom"], true);
+        assert_eq!(saved["models"][1]["id"], "user-edit");
+        assert_eq!(saved["note"], "EXT-SECRET");
+        assert_eq!(apply(&next).kind, ChangeApplyOutcomeKind::IdempotentReplay);
+    }
+
+    #[test]
+    #[serial]
+    fn workbuddy_repreview_rejects_conflicts_draft_substitution_expiry_and_second_drift() {
+        let (home, _guard, _db, state, _current, _target) = setup_switch_state();
+        let base = r#"{"models":[{"id":"model-a","url":"https://before.example"}]}"#;
+        let edited = r#"{"models":[{"id":"model-a","url":"https://external.example"}]}"#;
+        let request = || workbuddy_save_request(None, None);
+        let issue = || ChangePlanService::plan_workbuddy_save(&state, request()).unwrap();
+        let reissue = |plan: &ChangePlan, input| {
+            ChangePlanService::repreview_workbuddy_save(
+                &state,
+                input,
+                &plan.plan_id,
+                &plan.plan_digest,
+            )
+        };
+        write_workbuddy_models(home.path(), base);
+        let expired = ChangePlanService::plan_workbuddy_save_at(
+            &state,
+            request(),
+            chrono::Utc::now().timestamp() - CHANGE_PLAN_TTL_SECONDS,
+        )
+        .unwrap();
+        assert_eq!(
+            reissue(&expired, request()).unwrap_err(),
+            ChangePlanErrorCode::Expired
+        );
+        let mut changed = request();
+        changed.api_key = "DIFFERENT-SECRET".into();
+        assert_eq!(
+            reissue(&issue(), changed).unwrap_err(),
+            ChangePlanErrorCode::Stale
+        );
+        let conflict = issue();
+        let harmless = issue();
+        write_workbuddy_models(home.path(), edited);
+        assert_eq!(
+            reissue(&conflict, request()).unwrap_err(),
+            ChangePlanErrorCode::Stale
+        );
+        write_workbuddy_models(home.path(), &format!(" {base}"));
+        let merged = reissue(&harmless, request()).unwrap();
+        write_workbuddy_models(home.path(), &format!("  {base}"));
+        let result = ChangePlanService::apply_with_writers(
+            &state,
+            &merged.plan_id,
+            &merged.plan_digest,
+            |_| Err::<WriterReceipt, ()>(()),
+            |_| Err::<WriterReceipt, ()>(()),
+            |_| -> Result<WriterReceipt, ()> { panic!("second drift must not reach writer") },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(result.error_code, Some(ChangePlanErrorCode::Stale));
+        assert!(!home.path().join(".workbuddy/models.json.backup").exists());
     }
 
     #[test]

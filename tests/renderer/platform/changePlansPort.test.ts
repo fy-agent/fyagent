@@ -14,6 +14,41 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 describe("Tauri Change Plans port", () => {
   beforeEach(() => invoke.mockReset());
 
+  it("binds regeneration to the previous ID and digest only", async () => {
+    invoke.mockResolvedValue(changePlanWorkBuddyWire);
+    const port = createChangePlansPort();
+    const request = {
+      baseUrl: "https://api.example.test/v1",
+      apiKey: "secret",
+      allowNoApiKey: false,
+      selectedModelIds: ["model-a"],
+      manualModelIds: [],
+      removedModelIds: [],
+      clearExistingApiKeys: false,
+      expectedRevision: null,
+    };
+    const previous = {
+      planId: "plan-1",
+      planDigest: "a".repeat(64),
+      unsafe: "never",
+    };
+    await port.createWorkBuddySavePlan(request, previous);
+    expect(invoke).toHaveBeenCalledWith("create_workbuddy_save_plan", {
+      request,
+      previousPlan: {
+        planId: previous.planId,
+        planDigest: previous.planDigest,
+      },
+    });
+    await expect(
+      port.createWorkBuddySavePlan(request, {
+        ...previous,
+        planDigest: "invalid",
+      }),
+    ).rejects.toThrow();
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
   it("uses the seven native commands and bounded payloads", async () => {
     invoke
       .mockResolvedValueOnce(changePlanWire)

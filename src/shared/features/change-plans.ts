@@ -202,6 +202,7 @@ export interface ChangePlansPort {
   ): Promise<ChangePlan>;
   createWorkBuddySavePlan(
     request: WorkBuddySaveModelsRequest,
+    previousPlan?: Pick<ChangePlan, "planId" | "planDigest">,
   ): Promise<ChangePlan>;
   applyChangePlan(input: {
     readonly planId: string;

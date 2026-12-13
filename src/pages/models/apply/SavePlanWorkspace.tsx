@@ -57,7 +57,7 @@ export function SavePlanWorkspace<Request>({
   description,
   descriptionTone = "muted",
 }: SavePlanWorkspaceProps<Request> & {
-  create: (request: Request) => Promise<ChangePlan>;
+  create: (request: Request, previous?: ChangePlan) => Promise<ChangePlan>;
   label: string;
   title: string;
   description: string;
@@ -130,7 +130,7 @@ export function SavePlanWorkspace<Request>({
     setJob(null);
     terminalNotified.current = null;
     try {
-      const next = await create(request);
+      const next = await create(request, plan ?? undefined);
       if (requestRevision.current === revision) onPlanChange(next);
     } catch (cause) {
       if (requestRevision.current === revision)

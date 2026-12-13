@@ -153,12 +153,21 @@ export function createChangePlansPort(): ChangePlansPort {
           request: assertSubscriptionRequest(request),
         }),
       ),
-    createWorkBuddySavePlan: async (request) =>
-      parseChangePlan(
+    createWorkBuddySavePlan: async (request, previous) => {
+      if (previous && !DIGEST.test(previous.planDigest)) {
+        throw new Error("Change Plan reference is invalid");
+      }
+      const previousPlan = previous && {
+        planId: assertOpaqueId(previous.planId, "Change Plan ID"),
+        planDigest: previous.planDigest,
+      };
+      return parseChangePlan(
         await invoke<unknown>("create_workbuddy_save_plan", {
           request: assertWorkBuddySaveRequest(request),
+          ...(previousPlan ? { previousPlan } : {}),
         }),
-      ),
+      );
+    },
     applyChangePlan: async (input) => {
       if (
         typeof input !== "object" ||

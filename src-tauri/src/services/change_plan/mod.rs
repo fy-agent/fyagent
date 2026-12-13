@@ -1,7 +1,9 @@
 mod adapter;
 mod domain;
+mod merge;
 mod projection;
 mod sanitize;
+mod workbuddy_merge;
 pub(crate) use sanitize::{is_safe_opaque_id, sanitize_display_name};
 mod service;
 

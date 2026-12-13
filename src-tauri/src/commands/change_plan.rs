@@ -106,16 +106,32 @@ pub(crate) async fn create_codex_provider_upsert_plan(
     .map_err(|_| ChangePlanErrorCode::Internal)?
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviousPlan {
+    plan_id: String,
+    plan_digest: String,
+}
+
 #[tauri::command]
 pub async fn create_workbuddy_save_plan(
     app_handle: AppHandle,
     request: SaveWorkBuddyModelsRequest,
+    previous_plan: Option<PreviousPlan>,
 ) -> Result<ChangePlan, ChangePlanErrorCode> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle
             .try_state::<AppState>()
             .ok_or(ChangePlanErrorCode::Internal)?;
-        ChangePlanService::plan_workbuddy_save(&state, request)
+        match previous_plan {
+            Some(previous) => ChangePlanService::repreview_workbuddy_save(
+                &state,
+                request,
+                &previous.plan_id,
+                &previous.plan_digest,
+            ),
+            None => ChangePlanService::plan_workbuddy_save(&state, request),
+        }
     })
     .await
     .map_err(|_| ChangePlanErrorCode::Internal)?
