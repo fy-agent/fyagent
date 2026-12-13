@@ -1440,3 +1440,45 @@ fn codex_drift_first_connection_then_logout_is_also_unknown() {
     );
     assert!(!path.exists());
 }
+
+#[test]
+fn codex_drift_selector_is_restored_before_retiring_an_uncertain_projection() {
+    let f = Switch::new();
+    f.switch().unwrap();
+    let home = f.service.codex_home();
+    let config = home.join("config.toml");
+    let before = b"model_provider = 'third-party'\n";
+    std::fs::write(&config, before).unwrap();
+    let external = f.replace_externally();
+    let request = f.drift_request(true);
+    let (proof, _) = f.service.codex_resolution_preview(&request).unwrap();
+    crate::services::managed_auth::consumers::codex::FAIL_AFTER_REPLACE.set(true);
+    assert!(f
+        .service
+        .resolve_external_codex(&request, &proof, || false)
+        .is_err());
+    assert_ne!(std::fs::read(&config).unwrap(), before);
+    std::fs::write(auth_path_in(&home), &external).unwrap();
+    f.service.recover_codex_handoff_with(|| false).unwrap();
+    assert_eq!(std::fs::read(config).unwrap(), before);
+    assert_eq!(
+        f.credential(&f.outgoing).status,
+        CredentialStatus::RequiresReauth
+    );
+    assert!(std::fs::read(auth_path_in(&home)).unwrap() == external);
+}
+
+#[test]
+fn codex_drift_kept_native_session_has_an_explicit_preservation_receipt() {
+    let f = Switch::new();
+    f.switch().unwrap();
+    f.replace_externally();
+    let request = f.drift_request(false);
+    let (proof, _) = f.service.codex_resolution_preview(&request).unwrap();
+    f.service
+        .resolve_external_codex(&request, &proof, || false)
+        .unwrap();
+    let current = f.codex_connection();
+    assert_eq!(current.official_session_preserved, Some(true));
+    assert!(current.account_id.is_none());
+}
