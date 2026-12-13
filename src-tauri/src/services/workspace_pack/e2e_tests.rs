@@ -159,6 +159,9 @@ async fn spawn_mock_gateway(
 #[tokio::test]
 #[serial_test::serial]
 async fn wave1_e2e_health_probe_clone_and_key_rotation_against_live_loopback_gateway() {
+    let _installed = crate::agent_install::mock_configuration_targets(|_| {
+        crate::agent_install::InstallationInventoryState::Single
+    });
     let home = IsolatedHomeGuard::new("fyagent-e2e-wave1-");
     let state = AppState::new(Arc::new(Database::memory().expect("in-memory db")));
 
@@ -372,6 +375,9 @@ async fn wave1_e2e_health_probe_clone_and_key_rotation_against_live_loopback_gat
 #[test]
 #[serial_test::serial]
 fn wave2_e2e_old_pc_to_encrypted_pack_under_100mib_to_fresh_new_pc() {
+    let _installed = crate::agent_install::mock_configuration_targets(|_| {
+        crate::agent_install::InstallationInventoryState::Single
+    });
     let pack_dir = tempfile::tempdir().expect("pack exchange dir");
     let pack_path = pack_dir.path().join("portable-hardware.fyagent-pack");
 

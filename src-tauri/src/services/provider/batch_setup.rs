@@ -45,6 +45,19 @@ pub enum BatchSetupTargetId {
 }
 
 impl BatchSetupTargetId {
+    fn installed(self, state: &AppState) -> bool {
+        use crate::services::external_agents::AgentCatalogId;
+        let agent = match self {
+            Self::Workbuddy => AgentCatalogId::WorkBuddy,
+            Self::Codex => AgentCatalogId::Codex,
+            Self::Claude => AgentCatalogId::ClaudeCode,
+            Self::Opencode => AgentCatalogId::OpenCode,
+            Self::Omp => AgentCatalogId::Omp,
+            Self::Grokbuild => AgentCatalogId::GrokBuild,
+        };
+        crate::agent_install::configuration_target_installed(agent, state)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Workbuddy => "workbuddy",
@@ -238,11 +251,23 @@ fn baseline(spec: &BatchSetupTargetSpec) -> Option<Baseline> {
     })
 }
 
-pub(crate) fn issue_preview(request: BatchProviderPreviewRequest) -> Result<BatchPreview, String> {
-    let mut preview = preview_batch_provider_setup(request.clone())?;
+pub(crate) fn issue_preview(
+    state: &AppState,
+    request: BatchProviderPreviewRequest,
+) -> Result<BatchPreview, String> {
+    let mut preview = preview_batch_provider_setup(state, request.clone())?;
     let mut targets = Vec::with_capacity(request.targets.len());
     for (item, spec) in preview.items.iter_mut().zip(&request.targets) {
-        if let Some(current) = baseline(spec).filter(|b| item.ready && b.paths == item.paths) {
+        if !item.ready {
+            continue;
+        }
+        if !spec.target.installed(state) {
+            item.ready = false;
+            item.paths.clear();
+            item.warning = Some(INSTALL_WARNING.into());
+            continue;
+        }
+        if let Some(current) = baseline(spec).filter(|b| b.paths == item.paths) {
             if current.overwrite {
                 item.warning = Some("已有同名模型或配置，确认后会更新服务地址和密钥".into());
             }
@@ -312,7 +337,9 @@ pub(crate) fn apply_preview(
                 .targets
                 .iter()
                 .zip(&ticket.targets)
-                .all(|(spec, expected)| baseline(spec).as_ref() == Some(expected))
+                .all(|(spec, expected)| {
+                    spec.target.installed(state) && baseline(spec).as_ref() == Some(expected)
+                })
     }) else {
         return Ok(BatchProviderApplyResult {
             outcomes: request.targets.iter().map(stale_target).collect(),
@@ -322,6 +349,7 @@ pub(crate) fn apply_preview(
 }
 
 pub fn preview_batch_provider_setup(
+    state: &AppState,
     request: BatchProviderPreviewRequest,
 ) -> Result<BatchProviderPreviewResult, String> {
     if request.targets.is_empty() || request.targets.len() > 8 {
@@ -329,14 +357,29 @@ pub fn preview_batch_provider_setup(
     }
     let mut items = Vec::with_capacity(request.targets.len());
     for spec in request.targets {
-        items.push(preview_single_target(&spec));
+        items.push(preview_single_target(state, &spec));
     }
     Ok(BatchProviderPreviewResult { items })
 }
 
-fn preview_single_target(spec: &BatchSetupTargetSpec) -> BatchProviderPreviewItem {
+const INSTALL_WARNING: &str = "未确认目标软件已安装，请检查安装状态后重新预览";
+
+fn preview_single_target(
+    state: &AppState,
+    spec: &BatchSetupTargetSpec,
+) -> BatchProviderPreviewItem {
     let base_url = spec.base_url.trim().to_string();
     let model_id = spec.model_id.trim().to_string();
+    if !spec.target.installed(state) {
+        return BatchProviderPreviewItem {
+            target: spec.target,
+            paths: Vec::new(),
+            base_url,
+            model_id,
+            ready: false,
+            warning: Some(INSTALL_WARNING.into()),
+        };
+    }
     match spec.target {
         BatchSetupTargetId::Workbuddy => {
             match futures::executor::block_on(get_workbuddy_status()) {
@@ -635,6 +678,12 @@ fn apply_single_target(
     api_key: &str,
     expected: Option<&Baseline>,
 ) -> BatchTargetOutcome {
+    if !spec.target.installed(state) {
+        return BatchTargetOutcome {
+            message: INSTALL_WARNING.into(),
+            ..stale_target(spec)
+        };
+    }
     if expected.is_some() && baseline(spec).as_ref() != expected {
         return stale_target(spec);
     }
@@ -1187,6 +1236,8 @@ fn apply_omp_checked(
 mod tests {
     use super::*;
 
+    mod targets;
+
     fn review_spec() -> BatchSetupTargetSpec {
         BatchSetupTargetSpec {
             target: BatchSetupTargetId::Omp,
@@ -1230,6 +1281,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn review_preview_before_same_name_creation_is_stale() {
+        let _installed = crate::agent_install::mock_configuration_targets(|_| {
+            crate::agent_install::InstallationInventoryState::Single
+        });
         let temp = tempfile::tempdir().unwrap();
         let _home = crate::config::TestHomeGuard::set(temp.path());
         let state = AppState::new(std::sync::Arc::new(
@@ -1237,9 +1291,12 @@ mod tests {
         ));
         let mut spec = review_spec();
         spec.target = BatchSetupTargetId::Opencode;
-        let preview = issue_preview(BatchProviderPreviewRequest {
-            targets: vec![spec.clone()],
-        })
+        let preview = issue_preview(
+            &state,
+            BatchProviderPreviewRequest {
+                targets: vec![spec.clone()],
+            },
+        )
         .unwrap();
         assert!(preview.preview.items[0].ready);
         assert_eq!(
@@ -1264,6 +1321,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn review_native_ticket_is_single_use_and_binds_the_ordered_request() {
+        let _installed = crate::agent_install::mock_configuration_targets(|_| {
+            crate::agent_install::InstallationInventoryState::Single
+        });
         let _env = crate::omp_config::test_support::TestOmpEnv::new();
         let state = AppState::new(std::sync::Arc::new(
             crate::database::Database::memory().unwrap(),
@@ -1275,7 +1335,7 @@ mod tests {
             targets: request.targets.clone(),
             api_key: "synthetic-test-credential".into(),
         };
-        let first = issue_preview(request.clone()).unwrap();
+        let first = issue_preview(&state, request.clone()).unwrap();
         let json = serde_json::to_value(&first).unwrap();
         assert_eq!(json["previewId"], first.preview_id);
         assert_eq!(json["items"][0]["ready"], true);
@@ -1287,7 +1347,7 @@ mod tests {
                 .outcome,
             Outcome::Confirmed
         );
-        let next = issue_preview(request.clone()).unwrap();
+        let next = issue_preview(&state, request.clone()).unwrap();
         assert!(next.preview.items[0].warning.is_some());
         let mut changed = apply.clone();
         changed.targets[0].base_url = "https://other.example.test/v1".into();
@@ -1307,7 +1367,7 @@ mod tests {
                 .reason,
             "preview_stale"
         );
-        let expired = issue_preview(request).unwrap();
+        let expired = issue_preview(&state, request).unwrap();
         PREVIEWS
             .lock()
             .unwrap()
@@ -1349,6 +1409,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn batch_failure_compensates_prior_omp_target() {
+        let _installed = crate::agent_install::mock_configuration_targets(|_| {
+            crate::agent_install::InstallationInventoryState::Single
+        });
         let _env = crate::omp_config::test_support::TestOmpEnv::new();
         let state = AppState::new(std::sync::Arc::new(
             crate::database::Database::memory().unwrap(),
@@ -1386,6 +1449,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn omp_target_applies_and_rolls_back_cleanly_in_isolation() {
+        let _installed = crate::agent_install::mock_configuration_targets(|_| {
+            crate::agent_install::InstallationInventoryState::Single
+        });
         let home = tempfile::tempdir().unwrap();
         let models_path = home.path().join(".omp").join("agent").join("models.yml");
         let _env = crate::omp_config::test_support::TestOmpEnv::with_input(
@@ -1400,9 +1466,15 @@ mod tests {
             extra_model_ids: vec!["deepseek-flash".to_string()],
             protocol: Some(ApiProtocol::Chat),
         };
-        let preview = preview_batch_provider_setup(BatchProviderPreviewRequest {
-            targets: vec![spec.clone()],
-        })
+        let state = AppState::new(std::sync::Arc::new(
+            crate::database::Database::memory().unwrap(),
+        ));
+        let preview = preview_batch_provider_setup(
+            &state,
+            BatchProviderPreviewRequest {
+                targets: vec![spec.clone()],
+            },
+        )
         .unwrap();
         assert!(preview.items[0].ready);
 

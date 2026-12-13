@@ -766,10 +766,14 @@ fn parse_provider_draft_app(app: &str) -> Result<AppType, String> {
 
 #[tauri::command]
 pub async fn preview_batch_provider_setup(
+    app_handle: tauri::AppHandle,
     request: crate::services::provider::BatchProviderPreviewRequest,
 ) -> Result<crate::services::provider::BatchPreview, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        crate::services::provider::batch_setup::issue_preview(request)
+        let state = app_handle
+            .try_state::<AppState>()
+            .ok_or_else(|| "应用状态尚未就绪".to_string())?;
+        crate::services::provider::batch_setup::issue_preview(state.inner(), request)
     })
     .await
     .map_err(|e| e.to_string())?

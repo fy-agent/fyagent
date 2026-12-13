@@ -886,7 +886,8 @@ pub fn preview_clone_model_config(
         .filter_map(|item| item.warning.clone().map(|w| (item.spec.target, w)))
         .collect();
     let specs: Vec<BatchSetupTargetSpec> = planned.into_iter().map(|item| item.spec).collect();
-    let mut preview = preview_batch_provider_setup(BatchProviderPreviewRequest { targets: specs })?;
+    let mut preview =
+        preview_batch_provider_setup(state, BatchProviderPreviewRequest { targets: specs })?;
     for item in &mut preview.items {
         if item.warning.is_none() {
             if let Some(extra_warn) = warnings.get(&item.target) {
@@ -987,9 +988,12 @@ pub fn preview_api_key_rotation(
     let mut items = if ready_specs.is_empty() {
         Vec::new()
     } else {
-        preview_batch_provider_setup(BatchProviderPreviewRequest {
-            targets: ready_specs,
-        })?
+        preview_batch_provider_setup(
+            state,
+            BatchProviderPreviewRequest {
+                targets: ready_specs,
+            },
+        )?
         .items
     };
     items.extend(blocked_items);
