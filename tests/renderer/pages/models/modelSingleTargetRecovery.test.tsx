@@ -385,3 +385,63 @@ it.each(["omp", "opencode"] as const)(
     );
   },
 );
+describe.each(["omp", "opencode"] as const)("500 late %s", (target) => {
+  it.each([false, true])(
+    "rollback_failed remains actionable when an unknown intervenes = %s",
+    async (intervenes) => {
+      const { click, ports, read, setRecord, block, recover } =
+        await panel(target);
+      let rejectWrite!: (error: Error) => void;
+      const pending = new Promise<never>((_, reject) => {
+        rejectWrite = reject;
+      });
+      const started = vi.fn(() => pending);
+      if (target === "omp") {
+        prepareOmp(ports);
+        ports.ompModels.applySave = started;
+      } else {
+        ports.opencodeModels.saveModels = started;
+        fireEvent.change(screen.getByLabelText("自定义模型 ID"), {
+          target: { value: "new-model" },
+        });
+      }
+      await click("保存并应用");
+      await waitFor(() => expect(started).toHaveBeenCalledOnce());
+      if (intervenes)
+        setRecord({
+          target,
+          outcome: "unknown",
+          paths:
+            target === "omp"
+              ? ["sample/models.yml", "sample/config.yml"]
+              : ["sample/opencode.json"],
+        });
+      const receipt = {
+        targetId: target,
+        stage: "Rollback",
+        reason: "rollback_failed",
+        outcome: "rollback_failed",
+        beforeRevision: target === "omp" ? "B|config" : "B",
+      } as const;
+      read.mockResolvedValue("C");
+      await act(async () =>
+        rejectWrite(
+          target === "omp"
+            ? new OmpPortError("unknown", receipt)
+            : new WriteReceiptCommandError({ receipt }),
+        ),
+      );
+      const record = block.mock.calls[0]?.[0];
+      if (record) setRecord({ target, ...record });
+      const check = () =>
+        screen
+          .getAllByRole("button", { name: "重新检查" })
+          .find((el) => !el.hasAttribute("disabled"));
+      await waitFor(() => expect(check()).toBeDefined());
+      await userEvent.setup().click(check()!);
+      expect(recover).not.toHaveBeenCalled();
+      expect(record?.outcome).toBe("rollback_failed");
+      expect(screen.getAllByRole("button", { name: confirm })[0]).toBeEnabled();
+    },
+  );
+});
