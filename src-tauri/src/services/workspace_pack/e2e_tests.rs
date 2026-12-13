@@ -1131,6 +1131,97 @@ fn mcp_import_preserves_existing_rows_when_only_secret_maps_are_missing() {
 
 #[test]
 #[serial_test::serial]
+fn assignment_fence_pack_keeps_pending_mcp_before_directory_creation_and_imports_sibling() {
+    use crate::{
+        app_config::McpTargetId::Codex,
+        services::{
+            batch_toggle::{recorded::Request, BatchToggleOperation},
+            change_snapshot::receipts::{lookup_operation, lose_next_assignment_result, ItemState},
+        },
+    };
+
+    let home = IsolatedHomeGuard::new("fyagent-pack-pending-mcp-");
+    let source = AppState::new(Arc::new(Database::memory().unwrap()));
+    let mut replacement = mcp_row("managed", json!({"command":"packed-tool"}));
+    replacement.apps.claude = true;
+    let sibling = mcp_row("sibling", json!({"command":"independent-tool"}));
+    source.db.save_mcp_server(&replacement).unwrap();
+    source.db.save_mcp_server(&sibling).unwrap();
+    let path = home.path().join("migration.fyagent-pack");
+    export_workspace_pack(
+        &source,
+        WorkspacePackExportRequest {
+            target_path: path.to_str().unwrap().into(),
+            options: mcp_export_options(false),
+            passphrase: None,
+        },
+    )
+    .unwrap();
+    let payload = decode_pack_container(&fs::read(&path).unwrap())
+        .unwrap()
+        .payload;
+    assert_eq!(payload.mcp_servers.len(), 2);
+    assert!(payload.stripped_mcp_maps.unwrap().is_empty());
+
+    let dest = AppState::new(Arc::new(Database::memory().unwrap()));
+    dest.db.ensure_route_incarnation().unwrap();
+    let local = mcp_row("managed", json!({"command":"local-tool"}));
+    dest.db.save_mcp_server(&local).unwrap();
+    let codex = crate::mcp::live_config_path(Codex).unwrap();
+    let claude = crate::config::get_claude_config_dir();
+    let claude_file = crate::config::get_claude_mcp_path();
+    for target in [&codex, &claude, &claude_file] {
+        assert!(target.starts_with(home.path()));
+    }
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    fs::write(&codex, "# local settings\n").unwrap();
+    let request = Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "mcp.bulk".into(),
+        operations: vec![BatchToggleOperation {
+            id: local.id.clone(),
+            target: Codex.as_str().into(),
+            enabled: true,
+            expected_identity: None,
+        }],
+        preconfigure_only: false,
+    };
+    let preview = request.preview(&dest).unwrap();
+    lose_next_assignment_result();
+    assert!(request.execute(&dest, &preview).is_err());
+    let pending = lookup_operation(&request.operation_id).unwrap().unwrap();
+    assert_eq!(pending.state, ItemState::PendingVerification);
+    assert!(pending.items[0].committed);
+    let prior = fs::read(&codex).unwrap();
+    assert!(McpService::live_definition_matches(Codex, &local).unwrap());
+    assert!(!claude.exists());
+    assert!(!claude_file.exists());
+
+    let imported = apply_workspace_pack_import(&dest, mcp_import(&path, None)).unwrap();
+    assert!(
+        !claude.exists(),
+        "blocked replacement created a target root"
+    );
+    assert!(!claude_file.exists());
+    assert_eq!(fs::read(&codex).unwrap(), prior);
+    let kept = dest.db.get_mcp_server(&local.id).unwrap().unwrap();
+    assert_eq!(kept.server, local.server);
+    assert!(kept.apps.codex);
+    assert!(!kept.apps.claude);
+    assert_eq!(imported.mcp_imported, 1, "{:?}", imported.warnings);
+    assert!(imported.warnings.iter().any(|w| w.contains(&local.id)));
+    assert_eq!(
+        dest.db.get_mcp_server(&sibling.id).unwrap().unwrap().server,
+        sibling.server
+    );
+    assert_eq!(
+        lookup_operation(&request.operation_id).unwrap().unwrap(),
+        pending
+    );
+}
+
+#[test]
+#[serial_test::serial]
 fn stripped_mcp_import_preserves_handwritten_live_entry_without_database_row() {
     let home = IsolatedHomeGuard::new("fyagent-pack-handwritten-mcp-");
     let source = AppState::new(Arc::new(Database::memory().unwrap()));
