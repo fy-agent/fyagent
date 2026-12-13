@@ -195,7 +195,11 @@ export function useManagedAuthAccountQuota(
       accountId ?? "",
       revision ?? "",
     ),
-    queryFn: () => ports.managedAuth.getAccountQuota(accountId!),
+    queryFn: async ({ signal }) => {
+      const reading = await ports.managedAuth.getAccountQuota(accountId!);
+      signal.throwIfAborted();
+      return reading;
+    },
     enabled: useVisibleEnabled(
       enabled && accountId !== null && revision !== null,
     ),

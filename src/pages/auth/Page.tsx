@@ -14,6 +14,7 @@ import {
   type ManagedAuthLoginPurpose,
   type ManagedAuthLoginSessionSnapshot,
   type ManagedAuthMutationResult,
+  type ManagedAuthOverview,
   type ManagedAuthProvider,
 } from "../../shared/features/managed-auth";
 import { useFeatures } from "../../shared/features/provider";
@@ -39,6 +40,7 @@ import {
 import { ConnectionActionDialog, RemoveAccountDialog } from "./MutationDialogs";
 import { ReasonList } from "./common";
 import {
+  accountQuotaCopy,
   formatVerifiedAt,
   managedAuthCommandErrorCopy,
   managedAuthConsumerLabel,
@@ -148,11 +150,11 @@ export function AuthPage() {
     requestedView ?? (requestedConsumer ? "connections" : "accounts");
   const requestedAccountId = searchParams.get("account");
   const quotaAccount =
-    overviewQuery.data?.accounts.find(
-      (account) => account.accountId === requestedAccountId,
-    ) ??
-    overviewQuery.data?.accounts[0] ??
-    null;
+    requestedAccountId === null
+      ? overviewQuery.data?.accounts[0]
+      : overviewQuery.data?.accounts.find(
+          (account) => account.accountId === requestedAccountId,
+        );
   const quotaQuery = useManagedAuthAccountQuota(
     quotaAccount?.accountId ?? null,
     quotaAccount?.revision ?? null,
@@ -160,6 +162,75 @@ export function AuthPage() {
       view === "accounts" &&
       (quotaAccount?.provider === "openai" || quotaAccount?.provider === "xai"),
   );
+  const selectedAccountId = quotaAccount?.accountId ?? null;
+  const quotaReason = parseManagedAuthCommandError(quotaQuery.error);
+  const mayKeepQuota =
+    !quotaQuery.isError ||
+    quotaReason === "observer_unavailable" ||
+    quotaReason === "refresh_rate_limited";
+  const quota =
+    mayKeepQuota &&
+    quotaQuery.data?.accountId === selectedAccountId &&
+    quotaQuery.data?.provider === quotaAccount?.provider
+      ? quotaQuery.data
+      : null;
+  const quotaRevision = quotaAccount?.revision;
+  useEffect(() => {
+    if (
+      !visible ||
+      view !== "accounts" ||
+      !selectedAccountId ||
+      !quotaRevision ||
+      (!quota && !quotaQuery.isError)
+    )
+      return;
+    const planSummary = quota?.planSummary ?? null;
+    const quotaSummary = accountQuotaCopy({
+      quota,
+      pending: false,
+      reason: quotaReason,
+      compact: true,
+    });
+    // A refresh may finish after login, removal or selection changed. Patch only
+    // the existing row from this query's revision. Never replace the overview.
+    queryClient.setQueryData<ManagedAuthOverview>(
+      featureKeys.managedAuthOverview,
+      (current) => {
+        const row = current?.accounts.find(
+          (account) =>
+            account.accountId === selectedAccountId &&
+            account.revision === quotaRevision,
+        );
+        if (
+          !current ||
+          !row ||
+          (row.planSummary === planSummary && row.quotaSummary === quotaSummary)
+        )
+          return undefined;
+        return {
+          ...current,
+          accounts: current.accounts.map((account) =>
+            account === row
+              ? { ...account, planSummary, quotaSummary }
+              : account,
+          ),
+        };
+      },
+      {
+        updatedAt: queryClient.getQueryState(featureKeys.managedAuthOverview)
+          ?.dataUpdatedAt,
+      },
+    );
+  }, [
+    queryClient,
+    quota,
+    quotaQuery.isError,
+    quotaReason,
+    quotaRevision,
+    selectedAccountId,
+    view,
+    visible,
+  ]);
   const [accountSearch, setAccountSearch] = useState("");
   const [providerFilter, setProviderFilter] = useState<
     ManagedAuthProvider | "all"
@@ -827,12 +898,6 @@ export function AuthPage() {
     }
     activeConnectionResults[connectionId] = entry;
   }
-  const selectedAccountId =
-    overview.accounts.find(
-      (account) => account.accountId === requestedAccountId,
-    )?.accountId ??
-    overview.accounts[0]?.accountId ??
-    null;
   const summary = summarizeAuthOverview(overview);
   const visibleConsumers = summary.connections.visibleConsumers;
   const selectedConsumer =
@@ -1038,14 +1103,9 @@ export function AuthPage() {
             sourceBusy ||
             overviewQuery.isError
           }
-          quota={
-            quotaQuery.isError ||
-            quotaQuery.data?.accountId !== selectedAccountId
-              ? null
-              : quotaQuery.data
-          }
+          quota={quota}
           quotaPending={quotaQuery.isFetching}
-          quotaReason={parseManagedAuthCommandError(quotaQuery.error)}
+          quotaReason={quotaReason}
           onSearchChange={setAccountSearch}
           onProviderFilterChange={(next) => {
             if (next === "all" || MANAGED_AUTH_PROVIDERS.includes(next)) {

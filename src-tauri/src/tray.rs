@@ -8,6 +8,7 @@ use tauri::{Emitter, Manager};
 
 use crate::app_config::AppType;
 use crate::error::AppError;
+use crate::services::managed_auth::ManagedAuthProvider;
 use crate::services::usage_cache::UsageCache;
 use crate::store::AppState;
 
@@ -360,6 +361,51 @@ fn tray_usage_source(
     .then_some(TrayUsageSource::Script)
 }
 
+// Subscription proxy bindings may target any consumer. Only the exact
+// managed identity may supply a label, regardless of the active CLI account.
+fn managed_subscription(
+    provider: &crate::provider::Provider,
+) -> Option<(ManagedAuthProvider, String)> {
+    let (kind, key) = if provider.is_codex_oauth() {
+        (ManagedAuthProvider::Openai, "codex_oauth")
+    } else if provider.is_xai_oauth() {
+        (ManagedAuthProvider::Xai, "xai_oauth")
+    } else {
+        return None;
+    };
+    let id = provider.meta.as_ref()?.managed_account_id_for(key)?;
+    Some((kind, id))
+}
+
+fn live_usage_suffix(
+    app: &tauri::AppHandle,
+    usage_cache: &UsageCache,
+    app_type: &AppType,
+    provider: &crate::provider::Provider,
+    provider_id: &str,
+) -> Option<String> {
+    if provider.uses_subscription_proxy() {
+        if provider
+            .meta
+            .as_ref()?
+            .usage_script
+            .as_ref()
+            .is_some_and(|s| !s.enabled)
+        {
+            return None;
+        }
+        let summary = managed_subscription(provider)
+            .and_then(|(kind, id)| {
+                app.try_state::<crate::commands::ManagedAuthState>()?
+                    .0
+                    .tray_quota_summary(kind, &id)
+            })
+            .unwrap_or_else(|| "暂不可查".into());
+        return Some(format!(" · {summary}"));
+    }
+    format_usage_suffix(usage_cache, app_type, provider, provider_id)
+}
+
 fn format_usage_suffix(
     usage_cache: &UsageCache,
     app_type: &AppType,
@@ -659,7 +705,8 @@ pub fn create_tray_menu(
             let current_provider = providers.get(&current_id);
             let submenu_label = match current_provider {
                 Some(p) => {
-                    let suffix = format_usage_suffix(
+                    let suffix = live_usage_suffix(
+                        app,
                         &app_state.usage_cache,
                         &section.app_type,
                         p,
@@ -881,7 +928,8 @@ fn update_tray_usage_labels(app: &tauri::AppHandle) {
         let Some(provider) = providers.get(&current_id) else {
             continue;
         };
-        let suffix = format_usage_suffix(
+        let suffix = live_usage_suffix(
+            app,
             &app_state.usage_cache,
             &section.app_type,
             provider,
@@ -1068,6 +1116,11 @@ pub(crate) async fn refresh_all_usage_in_tray(app: &tauri::AppHandle) {
             }
         };
 
+        // Hover can refresh labels, never managed credentials or billing requests.
+        if current.uses_subscription_proxy() {
+            schedule_tray_refresh(app);
+            continue;
+        }
         if let Some(source) = tray_usage_source(&section.app_type, &current) {
             let app_clone = app.clone();
             let state = app.state::<AppState>();
@@ -1113,8 +1166,8 @@ pub(crate) async fn refresh_all_usage_in_tray(app: &tauri::AppHandle) {
 mod tests {
     use super::{
         format_script_summary, format_subscription_summary, format_usage_suffix,
-        provider_uses_official_subscription, tray_usage_source, TrayUsageSource, TRAY_ID,
-        TRAY_SECTIONS,
+        managed_subscription, provider_uses_official_subscription, tray_usage_source,
+        ManagedAuthProvider, TrayUsageSource, TRAY_ID, TRAY_SECTIONS,
     };
     use crate::app_config::AppType;
     use crate::provider::{Provider, UsageData, UsageResult};
@@ -1153,6 +1206,30 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn managed_subscription_tray_requires_an_explicit_matching_account() {
+        let mut p = codex_provider(Some("bound"), None);
+        let meta = p.meta.as_mut().unwrap();
+        meta.provider_type = Some("codex_oauth".into());
+        assert_eq!(
+            managed_subscription(&p),
+            Some((ManagedAuthProvider::Openai, "bound".into()))
+        );
+        p.meta.as_mut().unwrap().provider_type = Some("xai_oauth".into());
+        assert_eq!(managed_subscription(&p), None);
+        p.meta
+            .as_mut()
+            .unwrap()
+            .auth_binding
+            .as_mut()
+            .unwrap()
+            .auth_provider = Some("xai_oauth".into());
+        assert_eq!(
+            managed_subscription(&p),
+            Some((ManagedAuthProvider::Xai, "bound".into()))
+        );
     }
 
     #[test]

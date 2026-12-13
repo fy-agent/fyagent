@@ -177,6 +177,10 @@ describe("UsageQuotaPanel four-state semantics (#498)", () => {
     expect(screen.getByRole("group", { name: "统计时间范围" })).toBeVisible();
     expect(screen.getByRole("combobox", { name: "软件筛选" })).toBeVisible();
     expect(screen.getByTestId("uq-kpi-tokens")).toHaveTextContent("0 次请求");
+    expect(screen.getByTestId("uq-kpi-cost")).toHaveTextContent("本地估算");
+    expect(screen.getByTestId("uq-quota-section")).toHaveTextContent(
+      /订阅窗口.*网关账单/,
+    );
     expect(screen.getByTestId("uq-trend-bar-2026-12-12")).toBeVisible();
   });
 

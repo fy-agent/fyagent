@@ -158,6 +158,7 @@ export type ManagedAuthMutationOutcome =
 
 export const MANAGED_AUTH_QUOTA_STATUSES = [
   "available",
+  "stale",
   "unavailable",
   "requires_reauth",
   "native_refresh_required",
@@ -191,7 +192,19 @@ export interface ManagedAuthQuotaWindow {
   resetsAt: string | null;
 }
 
+const ACCOUNT_PLANS = [
+  "ChatGPT Free",
+  "ChatGPT Go",
+  "ChatGPT Plus",
+  "ChatGPT Pro",
+  "ChatGPT Team",
+  "ChatGPT Business",
+  "ChatGPT Enterprise",
+  "ChatGPT Edu",
+] as const;
+
 export interface ManagedAuthAccountQuota {
+  planSummary?: (typeof ACCOUNT_PLANS)[number];
   contractVersion: typeof MANAGED_AUTH_CONTRACT_VERSION;
   accountId: string;
   provider: ManagedAuthQuotaProvider;
@@ -1223,10 +1236,16 @@ export function parseManagedAuthAccountQuota(
       "status",
       "reasonCode",
       "windows",
+      ...(Object.prototype.hasOwnProperty.call(value, "planSummary")
+        ? ["planSummary"]
+        : []),
     ]) ||
     value.contractVersion !== MANAGED_AUTH_CONTRACT_VERSION ||
     value.accountId !== accountId ||
     !isOneOf(value.provider, MANAGED_AUTH_QUOTA_PROVIDERS) ||
+    (Object.prototype.hasOwnProperty.call(value, "planSummary") &&
+      (value.provider !== "openai" ||
+        !isOneOf(value.planSummary, ACCOUNT_PLANS))) ||
     !isIsoTimestamp(value.checkedAt) ||
     !isOneOf(value.status, MANAGED_AUTH_QUOTA_STATUSES) ||
     (value.reasonCode !== null &&
@@ -1245,6 +1264,10 @@ export function parseManagedAuthAccountQuota(
   if (
     (value.status === "available" &&
       (value.reasonCode !== null || windows.length === 0)) ||
+    (value.status === "stale" &&
+      (windows.length === 0 ||
+        (value.reasonCode !== "observer_unavailable" &&
+          value.reasonCode !== "refresh_rate_limited"))) ||
     (value.status === "native_refresh_required" &&
       (value.reasonCode !== null || windows.length > 0)) ||
     ((value.status === "unavailable" || value.status === "requires_reauth") &&
@@ -1259,6 +1282,9 @@ export function parseManagedAuthAccountQuota(
     checkedAt: value.checkedAt,
     status: value.status,
     reasonCode: value.reasonCode,
+    ...(isOneOf(value.planSummary, ACCOUNT_PLANS)
+      ? { planSummary: value.planSummary }
+      : {}),
     windows,
   };
 }
