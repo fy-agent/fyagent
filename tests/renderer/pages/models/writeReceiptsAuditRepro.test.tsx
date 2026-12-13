@@ -1,4 +1,9 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { featureKeys } from "@/shared/features/queries";
+import {
+  QueryClient,
+  QueryClientProvider,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
@@ -45,7 +50,7 @@ import {
 } from "@/shared/features/write-receipts";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import { TooltipProvider } from "@/shared/ui/primitives";
-import { mockReadiness } from "../mcp/assignmentReadiness";
+import { mockReadiness, readinessFixture } from "../mcp/assignmentReadiness";
 
 const SNAPSHOT_ID = "cccccccc-cccc-4ccc-8ccc-ccccccccccc9";
 
@@ -625,6 +630,7 @@ describe("#500 independent review audit reproductions", () => {
   it("[Issue #5] discards stale preview response when targets change mid-flight and rejects missing target rows instead of defaulting ready to true", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { "claude-code": "installed", codex: "installed" });
 
     let resolveStalePreview!: (value: BatchProviderPreviewResult) => void;
     ports.providers.previewBatchSetup = vi.fn(
@@ -635,23 +641,23 @@ describe("#500 independent review audit reproductions", () => {
     );
     ports.providers.applyBatchSetup = vi.fn();
 
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
+    let queryClient!: QueryClient;
+    function Probe() {
+      queryClient = useQueryClient();
+      return null;
+    }
     render(
       <MemoryRouter>
-        <QueryClientProvider client={queryClient}>
-          <FeatureProvider ports={ports}>
-            <PresetBatchDrawer open onOpenChange={vi.fn()} />
-          </FeatureProvider>
-        </QueryClientProvider>
+        <FeatureProvider ports={ports}>
+          <Probe />
+          <PresetBatchDrawer open onOpenChange={vi.fn()} />
+        </FeatureProvider>
       </MemoryRouter>,
     );
 
-    // Uncheck codex, opencode, omp so only claude (A) is checked
-    await user.click(screen.getByRole("checkbox", { name: "Codex" }));
-    await user.click(screen.getByRole("checkbox", { name: "OpenCode" }));
-    await user.click(screen.getByRole("checkbox", { name: "Oh My Pi (omp)" }));
+    const claude = screen.getByRole("checkbox", { name: "Claude Code" });
+    await waitFor(() => expect(claude).toBeEnabled());
+    await user.click(claude);
     await user.type(
       screen.getByPlaceholderText(/粘贴 .* API Key/),
       "sk-stale-preview-race",
@@ -662,8 +668,14 @@ describe("#500 independent review audit reproductions", () => {
       expect(ports.providers.previewBatchSetup).toHaveBeenCalledTimes(1),
     );
 
-    // While A's preview is in-flight, user checks Codex (B)
-    await user.click(screen.getByRole("checkbox", { name: "Codex" }));
+    // User toggles are locked, but installation evidence can still change mid-flight.
+    expect(screen.getByRole("checkbox", { name: "Codex" })).toBeDisabled();
+    const readinessKey = featureKeys.agentInstallReadiness("claude-code");
+    queryClient.setQueryData(
+      readinessKey,
+      readinessFixture("claude-code", "not_installed"),
+    );
+    await waitFor(() => expect(claude).not.toBeChecked());
 
     // Stale preview containing ONLY A resolves -> must be discarded!
     await act(async () => {
@@ -681,6 +693,13 @@ describe("#500 independent review audit reproductions", () => {
       });
     });
 
+    expect(screen.queryByRole("button", { name: "确认一键写入" })).toBeNull();
+    queryClient.setQueryData(
+      readinessKey,
+      readinessFixture("claude-code", "installed"),
+    );
+    await waitFor(() => expect(claude).toBeEnabled());
+    expect(claude).not.toBeChecked();
     expect(screen.queryByRole("button", { name: "确认一键写入" })).toBeNull();
     expect(ports.providers.applyBatchSetup).not.toHaveBeenCalled();
   });
@@ -963,6 +982,7 @@ describe("#500 independent review audit reproductions", () => {
   it("[Issue #5] rejects batch preview when any selected target row is missing instead of defaulting ready to true", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { "claude-code": "installed", codex: "installed" });
     ports.providers.previewBatchSetup = vi.fn(async () => ({
       previewId: "native-repro-missing-row-1",
       items: [
@@ -991,6 +1011,10 @@ describe("#500 independent review audit reproductions", () => {
       </MemoryRouter>,
     );
 
+    const claude = screen.getByRole("checkbox", { name: "Claude Code" });
+    await waitFor(() => expect(claude).toBeEnabled());
+    await user.click(claude);
+    await user.click(screen.getByRole("checkbox", { name: "Codex" }));
     await user.type(
       screen.getByPlaceholderText(/粘贴 .* API Key/),
       "sk-missing-row-guard",

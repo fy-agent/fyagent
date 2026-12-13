@@ -397,6 +397,18 @@ export function PresetBatchDrawer({
     ],
   );
 
+  // Readiness can change independently of the disabled controls. A later
+  // reinstall must not revive a previous selection or its preview ticket.
+  const installedSelections = checkedTargets.filter(
+    (id) => readinessByTarget[id].eligible,
+  );
+  if (installedSelections.length !== checkedTargets.length) {
+    setCheckedTargets(installedSelections);
+    setApiKeyRevision((value) => value + 1);
+    setPreviewBusy(false);
+    setPreviewState(null);
+  }
+
   const signatureFor = (targets: readonly BatchSetupTargetId[]) =>
     JSON.stringify([presetBinding, apiKeyRevision, targets]);
   const draftSignature = signatureFor(effectiveTargets);

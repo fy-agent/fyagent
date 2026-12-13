@@ -1,10 +1,14 @@
+import { mockReadiness } from "../mcp/assignmentReadiness";
 import { QueryClient, useQueryClient } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { classifyModelType, groupModelIds } from "@/domain/configuration/modelFamilies";
+import {
+  classifyModelType,
+  groupModelIds,
+} from "@/domain/configuration/modelFamilies";
 import { DESKTOP_PRESET_TEMPLATES } from "@/domain/configuration/presets/desktopPresetTemplates";
 import { buildCloneFieldPlans } from "@/pages/models/cloneFieldPlan";
 import { GroupedModelChips } from "@/pages/models/modelChips";
@@ -184,14 +188,9 @@ describe("#501 AC-4: model dialogs, presets, chips, icons, and honest copy", () 
     ]);
 
     render(
-      <GroupedModelChips
-        ids={["gpt-4o", "gpt-image-1"]}
-        emptyLabel="empty"
-      />,
+      <GroupedModelChips ids={["gpt-4o", "gpt-image-1"]} emptyLabel="empty" />,
     );
-    expect(
-      screen.getByRole("button", { name: /生图模型 分组/ }),
-    ).toBeVisible();
+    expect(screen.getByRole("button", { name: /生图模型 分组/ })).toBeVisible();
   });
 
   it("collapses 26+ model chips to the first 6 plus selected items and expands via 展开全部 (N)", async () => {
@@ -270,7 +269,9 @@ describe("#501 AC-4: model dialogs, presets, chips, icons, and honest copy", () 
     const dialog = await screen.findByRole("dialog");
 
     // Pre-selected form model + preflight disclosure of target, protocol, request count & cost
-    expect(within(dialog).getByRole("button", { name: "开始测试" })).toBeEnabled();
+    expect(
+      within(dialog).getByRole("button", { name: "开始测试" }),
+    ).toBeEnabled();
     expect(dialog).toHaveTextContent("Codex");
     expect(dialog).toHaveTextContent("OpenAI Responses");
     expect(dialog).toHaveTextContent(/最多 2 次/);
@@ -324,7 +325,9 @@ describe("#501 AC-4: model dialogs, presets, chips, icons, and honest copy", () 
     const ports = createBrowserFeaturePorts();
     let overviewVersion = 1;
     ports.providers.getModelHealthOverview = vi.fn(async () =>
-      sampleOverview(overviewVersion === 1 ? "deepseek-chat" : "gpt-5.4-drifted"),
+      sampleOverview(
+        overviewVersion === 1 ? "deepseek-chat" : "gpt-5.4-drifted",
+      ),
     );
     ports.providers.probeSavedModel = vi.fn(
       async (req: SavedModelProbeRequest) => ({
@@ -461,6 +464,7 @@ describe("#501 AC-4: model dialogs, presets, chips, icons, and honest copy", () 
     }
 
     const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed" });
     ports.providers.previewBatchSetup = vi.fn(
       async (req: BatchProviderPreviewRequest) => ({
         previewId: "ollama-preview-1",
@@ -500,6 +504,9 @@ describe("#501 AC-4: model dialogs, presets, chips, icons, and honest copy", () 
     );
 
     await user.click(screen.getByRole("radio", { name: /Ollama/ }));
+    const installed = screen.getByRole("checkbox", { name: "Codex" });
+    await waitFor(() => expect(installed).toBeEnabled());
+    await user.click(installed);
     // Leave API key blank for local Ollama -> preview & apply must succeed with local placeholder
     await user.click(screen.getByRole("button", { name: "预览改动范围" }));
     expect(await screen.findByText("即将改动的配置文件")).toBeVisible();

@@ -978,9 +978,7 @@ export function SourceSetupDialog({
                 >
                   <strong>为单款软件单独填写 API Key</strong>
                   <span>
-                    {onOpenSingleSourceCreate
-                      ? "打开与当前页面未保存草稿完全隔离的独立空白表单，仅凭本次显式填写的参数测通、预览与写入。"
-                      : "前往对应软件的模型配置页手动填写 API Key，提交前不会改动本地配置。"}
+                    打开与当前页面未保存草稿完全隔离的独立空白表单，仅凭本次显式填写的参数测通、预览与写入。
                   </span>
                 </button>
               </div>
@@ -1147,9 +1145,7 @@ export function SourceSetupDialog({
                 >
                   <strong>在单款软件中手动接入网关</strong>
                   <span>
-                    {onOpenSingleSourceCreate
-                      ? "打开与当前页面未保存草稿完全隔离的独立空白网关表单，不继承旧密钥或旧请求头，仅按本次显式输入预览与写入。"
-                      : "前往对应软件的模型配置页手动接入网关，提交前不会改动本地配置。"}
+                    打开与当前页面未保存草稿完全隔离的独立空白网关表单，不继承旧密钥或旧请求头，仅按本次显式输入预览与写入。
                   </span>
                 </button>
               </div>

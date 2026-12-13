@@ -407,21 +407,29 @@ export function ModelsPage() {
     if (!visible) return;
     const token = readSourceSetupToken(location.state);
     if (token === null) return;
-    const handoff = consumeSourceSetupHandoff(token, [
-      "api-key-batch",
-      "gateway-template",
-      "single-source",
-    ]);
-    if (!handoff) return;
-    if (handoff.kind === "single-source") {
-      openSingleSource(handoff.options);
-      return;
-    }
-    openBatchDrawer(sourceSetupOriginRef.current, {
-      draft: null,
-      openTemplateEditor: handoff.kind === "gateway-template",
-      entryHint: handoff.kind === "gateway-template" ? "gateway" : "api-key",
+    // Consume only after the destination survives mounting and remains visible.
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      const handoff = consumeSourceSetupHandoff(token, [
+        "api-key-batch",
+        "gateway-template",
+        "single-source",
+      ]);
+      if (!handoff) return;
+      if (handoff.kind === "single-source") {
+        openSingleSource(handoff.options);
+        return;
+      }
+      openBatchDrawer(sourceSetupOriginRef.current, {
+        draft: null,
+        openTemplateEditor: handoff.kind === "gateway-template",
+        entryHint: handoff.kind === "gateway-template" ? "gateway" : "api-key",
+      });
     });
+    return () => {
+      cancelled = true;
+    };
   }, [location.state, openBatchDrawer, openSingleSource, visible]);
 
   const openHealthDialog = (origin: HTMLElement | null) => {

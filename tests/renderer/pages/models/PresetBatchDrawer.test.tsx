@@ -1206,6 +1206,10 @@ describe("PresetBatchDrawer", () => {
     const deepseekRadio = screen.getByRole("radio", { name: /DeepSeek/ });
     await waitFor(() => expect(deepseekRadio).toBeEnabled());
     await user.click(deepseekRadio);
+    expect(
+      screen.getByRole("checkbox", { name: "Claude Code" }),
+    ).not.toBeChecked();
+    await selectTargets(user, ["Claude Code"]);
     await user.type(
       screen.getByPlaceholderText(/粘贴 DeepSeek/),
       "sk-fresh-deepseek-2",
@@ -1350,6 +1354,15 @@ describe("PresetBatchDrawer", () => {
     });
     expect(screen.queryByText("即将改动的配置文件")).toBeNull();
     expect(screen.getByRole("checkbox", { name: "Claude Code" })).toBeEnabled();
+    expect(
+      screen.getByRole("checkbox", { name: "Claude Code" }),
+    ).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "预览改动范围" })).toBeDisabled();
+    await selectTargets(user, ["Claude Code"]);
+    await user.type(
+      screen.getByPlaceholderText(/粘贴 .* API Key/),
+      "sk-after-reopen",
+    );
     expect(screen.getByRole("button", { name: "预览改动范围" })).toBeEnabled();
   });
 });
