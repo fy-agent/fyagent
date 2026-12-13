@@ -184,7 +184,10 @@ pub(crate) fn apply_operations(
     state: &AppState,
     operations: &[BatchToggleOperation],
 ) -> Result<Option<String>, AppError> {
-    let _assignment = crate::services::change_snapshot::assignment_lease()?;
+    let _assignment = {
+        let _projection = super::projection_guard()?;
+        crate::services::change_snapshot::assignment_lease()?
+    };
     let _transaction = transaction_lock()?;
     let _targets = lock_operations(state, operations)?;
     let _restore = crate::services::database_restore::restore_mutex()

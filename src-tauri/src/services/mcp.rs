@@ -36,6 +36,17 @@ mod assignment_fence_tests;
 /// MCP 相关业务逻辑（v3.7.0 统一结构）
 pub struct McpService;
 
+// A synchronous compatibility write can arrive as the preceding projection
+// finishes its file replacement. Join that local critical section before
+// testing the OS lease. Never wait for a target while holding this mutex.
+static PROJECTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn projection_guard() -> Result<std::sync::MutexGuard<'static, ()>, AppError> {
+    PROJECTION
+        .lock()
+        .map_err(|_| AppError::Conflict("无法确认同步结果，请先核对配置。".into()))
+}
+
 /// 「重新同步到各应用」里单个应用的结果
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -520,6 +531,7 @@ impl McpService {
         target: &McpTargetId,
         after_import: bool,
     ) -> Result<Vec<(Option<String>, AppError)>, AppError> {
+        let _projection = projection_guard()?;
         // Each source transaction and later projection has its own lease.
         // Reload the catalogue only after reacquiring both locks.
         let _lease = assignment_lease()?;
