@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   bulkAssignmentPendingLockKey,
@@ -13,6 +13,7 @@ import {
   type BulkAssignmentResult,
 } from "../bulk-assignment";
 import {
+  hasReappearedPendingCells,
   isChangeSnapshotId,
   isConsistentPendingAssignment,
   isValidPendingAssignment,
@@ -27,6 +28,22 @@ import { InlineNotice } from "../../ui/primitives";
 
 type ReadPage = () => Promise<BulkAssignmentItem[]>;
 const pending = "pending_verification" as const;
+
+// The inbox no longer contains an acknowledged operation, even if its reply
+// never reached the renderer. Keep just the original cells until final readback.
+const awaitingByPort = new WeakMap<
+  ChangeSnapshotsPort,
+  Record<BulkAssignmentKind, Map<string, PendingAssignment>>
+>();
+
+function awaitingFor(port: ChangeSnapshotsPort, kind: BulkAssignmentKind) {
+  let byKind = awaitingByPort.get(port);
+  if (!byKind) {
+    byKind = { MCP: new Map(), Skills: new Map() };
+    awaitingByPort.set(port, byKind);
+  }
+  return byKind[kind];
+}
 
 export type AssignmentAckOutcome =
   | { readonly ok: true; readonly record: PendingAssignment | null }
@@ -84,6 +101,18 @@ function lockCells(kind: BulkAssignmentKind, record: PendingAssignment) {
       },
     ];
   });
+}
+
+function holdLocks(
+  kind: BulkAssignmentKind,
+  records: Iterable<PendingAssignment>,
+) {
+  const existing = getBulkAssignmentPendingLocksSnapshot();
+  upsertBulkAssignmentPendingLocks(
+    [...records]
+      .flatMap((record) => lockCells(kind, record))
+      .filter((lock) => !existing[lock.key]),
+  );
 }
 
 function releaseOperationLocks(
@@ -175,7 +204,8 @@ export function useAssignmentRecovery(
 ) {
   const expectedKind = kind === "MCP" ? "mcp" : "skill";
   const visible = usePersistentVisibility();
-  const tracked = useRef(new Map<string, PendingAssignment>());
+  const awaiting = useMemo(() => awaitingFor(port, kind), [port, kind]);
+  const tracked = useRef(new Map(awaiting));
   const notifiedOperations = useRef(new Set<string>());
   const revision = useRef(0);
   const activePage = useRef(false);
@@ -188,54 +218,60 @@ export function useAssignmentRecovery(
     async (
       operationId: string,
       expected?: PendingAssignment,
+      options: { trackOnFailure?: boolean; allowUnrecorded?: boolean } = {},
     ): Promise<AssignmentAckOutcome> => {
-      if (!activePage.current || !isChangeSnapshotId(operationId)) {
-        return { ok: false };
-      }
       const prior = expected ?? tracked.current.get(operationId);
+      const remember = options.trackOnFailure && expected;
+      if (remember) awaiting.set(operationId, remember);
+      const retry = (): AssignmentAckOutcome => {
+        if (remember && awaiting.get(operationId) === remember) {
+          tracked.current.set(operationId, remember);
+          holdLocks(kind, [remember]);
+        }
+        if (activePage.current) {
+          setAckFailed(true);
+          setCount(tracked.current.size);
+        }
+        return { ok: false };
+      };
+      if (!activePage.current || !isChangeSnapshotId(operationId))
+        return retry();
       try {
         const reply = await port.acknowledgeAssignment(operationId);
-        if (!activePage.current) return { ok: false };
-        // Never treat a void/undefined reply as a successful acknowledgement.
-        if (reply === undefined) {
-          setAckFailed(true);
-          return { ok: false };
-        }
-        // Only the browser mock fast-path (no tracked/expected pending record)
-        // may return null when no native pending ledger entry exists.
-        if (reply === null) {
-          if (prior) {
-            setAckFailed(true);
-            return { ok: false };
-          }
+        if (!activePage.current) return retry();
+        // Only browser simulations can lack a ledger entry. Native IPC rejects
+        // null; an operation already read from the inbox always needs a record.
+        if (reply === null && (!prior || options.allowUnrecorded)) {
+          if (remember) awaiting.delete(operationId);
           return { ok: true, record: null };
         }
         if (
           !isValidPendingAssignment(reply, expectedKind) ||
           reply.state === pending ||
           reply.operationId !== operationId ||
-          !isConsistentPendingAssignment(prior, reply)
-        ) {
-          setAckFailed(true);
-          return { ok: false };
-        }
+          (!isConsistentPendingAssignment(prior, reply) &&
+            !hasReappearedPendingCells(prior, reply))
+        )
+          return retry();
+        if (remember) awaiting.delete(operationId);
         return { ok: true, record: reply };
       } catch {
-        if (activePage.current) setAckFailed(true);
-        return { ok: false };
+        return retry();
       }
     },
-    [expectedKind, port],
+    [awaiting, expectedKind, kind, port],
   );
 
   const scan = useCallback(
     async ({
       local,
+      submitted,
       defer,
       only,
       received,
     }: {
       local?: PendingAssignment;
+      submitted?: PendingAssignment;
       defer?: string;
       only?: string;
       received?: boolean;
@@ -264,61 +300,92 @@ export function useAssignmentRecovery(
         }
         setUnavailable(false);
         setAckFailed(false);
+        const detached = new Set<string>();
+        const candidates = [...records];
+        for (const [id, record] of awaiting) {
+          if (!seenIds.has(id)) {
+            detached.add(id);
+            candidates.push(record);
+          }
+        }
+        if (submitted && seenIds.has(submitted.operationId)) {
+          tracked.current.set(submitted.operationId, submitted);
+        }
         // A returned write and a readable mismatch can be reviewed again if
         // the native list has no outstanding operation. Lost replies stay locked.
         if (
           local &&
           received &&
-          !records.some((r) => r.operationId === local.operationId)
+          !seenIds.has(local.operationId) &&
+          !detached.has(local.operationId)
         ) {
           tracked.current.delete(local.operationId);
         }
-        const observed = records.filter(
-          (record) =>
-            (!only || record.operationId === only) &&
-            isConsistentPendingAssignment(
-              tracked.current.get(record.operationId),
-              record,
-            ) &&
-            (!isBulkAssignmentOperationInFlight(record.operationId) ||
-              record.operationId === defer),
-        );
+        let conflicts = 0;
+        const observed = candidates.filter((record) => {
+          if (
+            (only && record.operationId !== only) ||
+            (isBulkAssignmentOperationInFlight(record.operationId) &&
+              record.operationId !== defer)
+          )
+            return false;
+          const before = tracked.current.get(record.operationId);
+          if (
+            isConsistentPendingAssignment(before, record) ||
+            hasReappearedPendingCells(before, record)
+          )
+            return true;
+          conflicts++;
+          return false;
+        });
         const priors = new Map<string, PendingAssignment | undefined>();
         for (const record of observed) {
           const prior = tracked.current.get(record.operationId);
           priors.set(record.operationId, prior);
           // Retain fuller known cells when a newer conflict record has more
           // missing entries so all original locks stay held until ack succeeds.
-          if (!prior || record.missingCount <= prior.missingCount) {
+          if (!prior || record.missingCount === prior.missingCount) {
             tracked.current.set(record.operationId, record);
           }
         }
         const needsPage = observed.some(
-          (r) => r.operationId !== defer && r.state !== pending,
+          (r) =>
+            r.operationId !== defer &&
+            (r.state !== pending || detached.has(r.operationId)),
         );
         const fresh = needsPage ? await readPage().catch(() => null) : null;
         if (!current()) return settled;
-        let conflicts = 0,
-          checked = 0,
+        let checked = 0,
           needsPostAckRefresh = false;
         for (const record of observed) {
           const { operationId, state } = record;
+          const prior = priors.get(operationId);
+          const reference = prior ?? record;
+          const reappeared = hasReappearedPendingCells(prior, record);
+          if (operationId === defer || !fresh) continue;
           if (
-            operationId === defer ||
-            state === pending ||
-            !fresh ||
-            ((state === "confirmed" || state === "unchanged") &&
-              !matches(record, fresh))
+            !detached.has(operationId) &&
+            (state === pending ||
+              (!reappeared &&
+                (state === "confirmed" || state === "unchanged") &&
+                !matches(record, fresh)))
           )
             continue;
-          const prior = priors.get(operationId);
-          const ackResult = await ack(operationId, prior ?? record);
+          // Register before IPC: the page can unmount after native commit.
+          awaiting.set(operationId, reference);
+          const ackResult = await ack(operationId, reference);
           if (!current()) return settled;
           if (!ackResult.ok || !ackResult.record) continue;
-          const acked = ackResult.record;
-          if (!isConsistentPendingAssignment(record, acked)) {
-            setAckFailed(true);
-            continue;
+          let acked = ackResult.record;
+          if (reappeared || hasReappearedPendingCells(reference, acked)) {
+            // Without a complete original identity set, a larger reply cannot
+            // prove a successful operation. Require a new preview, never undo.
+            acked = {
+              ...acked,
+              state: "conflict",
+              changedIndices: [],
+              snapshotId: null,
+            };
           }
           if (
             (acked.state === "confirmed" || acked.state === "unchanged") &&
@@ -329,6 +396,7 @@ export function useAssignmentRecovery(
           }
           releaseOperationLocks(kind, operationId, [prior, record, acked]);
           tracked.current.delete(operationId);
+          awaiting.delete(operationId);
           settled.set(operationId, acked);
           if (acked.state === "conflict" || acked.state === "failed") {
             conflicts++;
@@ -350,22 +418,14 @@ export function useAssignmentRecovery(
         if (current()) setUnavailable(true);
       } finally {
         if (current()) {
-          const locks = [...tracked.current.values()].flatMap((record) =>
-            lockCells(kind, record),
-          );
-          // Keep richer same-session baselines intact. A recovered operation is
-          // always rechecked by its full native receipt, never by an ID-only map.
-          const existing = getBulkAssignmentPendingLocksSnapshot();
-          upsertBulkAssignmentPendingLocks(
-            locks.filter((lock) => !existing[lock.key]),
-          );
+          holdLocks(kind, tracked.current.values());
           setCount(tracked.current.size);
           setChecking(false);
         }
       }
       return settled;
     },
-    [ack, expectedKind, kind, port, readPage],
+    [ack, awaiting, expectedKind, kind, port, readPage],
   );
 
   const cancelScan = useCallback(() => {
@@ -386,12 +446,20 @@ export function useAssignmentRecovery(
   }, [visible, scan, cancelScan]);
 
   const afterBatch = useCallback(
-    async (outcome: BatchAssignmentOutcome, received: boolean) => {
-      const id = outcome.operationId;
-      if (!id) return;
-      // The execution tracker owns same-session pending locks until it settles.
-      if (outcome.pendingVerificationCount) await scan({ defer: id, only: id });
-      else if (received) await ack(id);
+    async (
+      outcome: BatchAssignmentOutcome,
+      received: boolean,
+      submitted: PendingAssignment,
+    ) => {
+      const id = submitted.operationId;
+      if (outcome.pendingVerificationCount) {
+        await scan({ defer: id, only: id, submitted });
+      } else if (received) {
+        return ack(id, submitted, {
+          trackOnFailure: true,
+          allowUnrecorded: true,
+        });
+      }
     },
     [ack, scan],
   );

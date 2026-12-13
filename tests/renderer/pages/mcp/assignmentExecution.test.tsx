@@ -1179,3 +1179,102 @@ it("normal fast-path ack never treats void reply as success", async () => {
   await user.click(screen.getByRole("switch", { name: "Codex MCP 分配" }));
   expect(await screen.findByText(/未能保存核对结果，请重新读取/)).toBeVisible();
 });
+
+it.each([
+  ["single", "conflict"],
+  ["bulk", "conflict"],
+  ["single", "lost"],
+  ["bulk", "lost"],
+] as const)(
+  "首次写入成功后以最终确认回执为准（%s, %s）",
+  async (scope, reply) => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const snapshotId = "88888888-8888-4888-8888-888888888888";
+    let active = false;
+    mockReadiness(ports, { codex: "installed" });
+    ports.mcp.getAll = vi.fn(async () => ({
+      demo: mcpFixture("demo", "回执样例", active ? ["codex"] : []),
+    }));
+    const assign = vi.fn<typeof ports.changeSnapshots.assign>(
+      async (_kind, args) => {
+        active = true;
+        return {
+          operationId: args.operationId,
+          snapshotId,
+          contractVersion: 2,
+          submittedCount: 1,
+          confirmedNetChangedCount: 1,
+          items: [{ id: "demo", status: "confirmed" }],
+        };
+      },
+    );
+    ports.changeSnapshots.assign = assign;
+    const ack = vi.fn<typeof ports.changeSnapshots.acknowledgeAssignment>(
+      async (operationId) => {
+        if (reply === "lost" && ack.mock.calls.length === 1)
+          throw new Error("PRIVATE-ACK");
+        const conflict = reply === "conflict";
+        if (conflict) active = false;
+        return {
+          operationId,
+          targetId: scope === "single" ? "mcp.toggle" : "mcp.bulk",
+          state: conflict ? "conflict" : "confirmed",
+          preconfigureOnly: false,
+          snapshotId: conflict ? null : snapshotId,
+          changedIndices: conflict ? [] : [0],
+          missingCount: 0,
+          operations: [{ id: "demo", target: "codex", enabled: true }],
+        };
+      },
+    );
+    ports.changeSnapshots.acknowledgeAssignment = ack;
+    render(
+      <FeatureProvider ports={ports}>
+        <McpPage />
+      </FeatureProvider>,
+    );
+    const toggle = await screen.findByRole("switch", {
+      name: "Codex MCP 分配",
+    });
+    if (scope === "single") await user.click(toggle);
+    else {
+      await user.click(screen.getByRole("button", { name: "批量分配" }));
+      const dialog = within(
+        await screen.findByRole("dialog", { name: "MCP 批量分配" }),
+      );
+      await user.selectOptions(
+        dialog.getByRole("combobox", { name: "目标软件" }),
+        "codex",
+      );
+      await user.click(dialog.getByRole("button", { name: "选择筛选结果" }));
+      await user.click(dialog.getByRole("button", { name: "预览所选 · 1" }));
+      await user.click(dialog.getByRole("button", { name: "确认执行 · 1" }));
+    }
+    await waitFor(() =>
+      expect(ack).toHaveBeenCalledExactlyOnceWith(
+        assign.mock.calls[0][1].operationId,
+      ),
+    );
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "完成" })).toBeNull();
+    expect(document.body).not.toHaveTextContent(
+      /PRIVATE-ACK|已确认净变更 1 项/,
+    );
+    if (reply === "conflict") {
+      if (scope === "single") {
+        expect(await screen.findByText(/配置冲突/)).toBeVisible();
+        await waitFor(() => expect(toggle).not.toBeChecked());
+      } else expect(await screen.findByText(/存在冲突或只读项/)).toBeVisible();
+      expect(getUndoToastsSnapshot()).toHaveLength(0);
+    } else {
+      const verify = await screen.findByRole("button", { name: "刷新核对" });
+      if (scope === "single") expect(toggle).toBeDisabled();
+      await user.click(verify);
+      await waitFor(() => expect(ack).toHaveBeenCalledTimes(2));
+      expect(ack.mock.calls[1][0]).toBe(assign.mock.calls[0][1].operationId);
+      await waitFor(() => expect(getUndoToastsSnapshot()).toHaveLength(1));
+    }
+    expect(assign).toHaveBeenCalledOnce();
+  },
+);

@@ -948,3 +948,220 @@ it("recoverMatrix 返回 PendingAssignment | 'pending_verification' | null，仅
   });
   expect(absentResult).toBeNull();
 });
+
+it.each(["retry", "remount"] as const)(
+  "确认后已移出待核对列表，回复丢失仍按原编号只读找回（%s）",
+  async (mode) => {
+    const { ports, ack, list, pending, mount, user, service } = fixture();
+    service.apps.codex = true;
+    const confirmed: PendingAssignment = {
+      ...pending,
+      state: "confirmed",
+      snapshotId,
+      changedIndices: [0],
+    };
+    list.mockResolvedValueOnce([confirmed]).mockResolvedValue([]);
+    let rejectAck!: (error: Error) => void;
+    ack
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectAck = reject;
+          }),
+      )
+      .mockResolvedValueOnce(confirmed);
+    const view = mount();
+    await waitFor(() => expect(ack).toHaveBeenCalledOnce());
+    if (mode === "remount") view.unmount();
+    await act(async () => rejectAck(new Error("LOST-ACK")));
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    if (mode === "remount") mount();
+    else {
+      const retry = await screen.findByRole("button", {
+        name: "重新读取分配结果",
+      });
+      expect(
+        screen.getByRole("switch", { name: "Codex MCP 分配" }),
+      ).toBeDisabled();
+      await user.click(retry);
+    }
+    await waitFor(() => expect(ack).toHaveBeenCalledTimes(2));
+    expect(ack.mock.calls).toEqual([[operationId], [operationId]]);
+    expect(await screen.findByText(/已核对上次分配/)).toBeVisible();
+    expect(getUndoToastsSnapshot()).toHaveLength(1);
+    expect(
+      screen.getByRole("switch", { name: "Codex MCP 分配" }),
+    ).toBeEnabled();
+    expect(ports.changeSnapshots.assign).not.toHaveBeenCalled();
+  },
+);
+
+it.each([false, true])(
+  "缺失的同批条目再次出现，按可信原始身份核对（原记录完整 %s）",
+  async (known) => {
+    const { ports, ack, list, pending, mount, user, service } = fixture();
+    service.apps.codex = true;
+    service.apps.claude = true;
+    const full: PendingAssignment = {
+      ...pending,
+      operations: [
+        { id: "sample", target: "claude", enabled: true },
+        ...pending.operations,
+      ],
+    };
+    const partial: PendingAssignment = {
+      ...pending,
+      state: "conflict",
+      missingCount: 1,
+    };
+    const confirmed: PendingAssignment = {
+      ...full,
+      state: "confirmed",
+      snapshotId,
+      changedIndices: [0, 1],
+    };
+    if (known) list.mockResolvedValueOnce([full]);
+    list.mockResolvedValueOnce([partial]).mockResolvedValue([confirmed]);
+    if (!known) ack.mockRejectedValueOnce(new Error("LOST-ACK"));
+    ack.mockResolvedValue(confirmed);
+    mount();
+    await user.click(
+      await screen.findByRole("button", { name: "重新读取分配结果" }),
+    );
+    if (known) {
+      expect(await screen.findByText(/已核对上次分配/)).toBeVisible();
+      expect(getUndoToastsSnapshot()).toHaveLength(1);
+    } else {
+      expect(await screen.findByText(/冲突.*重新预览/)).toBeVisible();
+      expect(getUndoToastsSnapshot()).toHaveLength(0);
+    }
+    expect(
+      screen.queryByRole("button", { name: "重新读取分配结果" }),
+    ).toBeNull();
+    expect(getBulkAssignmentPendingLocksSnapshot()).toEqual({});
+    expect(ports.changeSnapshots.assign).not.toHaveBeenCalled();
+  },
+);
+
+it("同批首次读回仅一项符合时全批待核，不得先发部分成功与整批撤销", async () => {
+  const { ports, ack, list, pending, mount, user } = fixture();
+  let a = false;
+  ports.mcp.getAll = vi.fn<typeof ports.mcp.getAll>(async () =>
+    Object.fromEntries(
+      ["a", "b"].map((id) => [
+        id,
+        {
+          id,
+          name: "服务" + id,
+          apps: createMcpAssignments(id === "a" && a ? ["codex"] : []),
+          server: { type: "stdio" as const, command: id },
+        },
+      ]),
+    ),
+  );
+  let record: PendingAssignment = pending;
+  ports.changeSnapshots.assign = vi.fn<typeof ports.changeSnapshots.assign>(
+    async (targetId, args) => {
+      a = true;
+      record = {
+        ...pending,
+        targetId,
+        operationId: args.operationId!,
+        operations: args.ids.map((id) => ({
+          id,
+          target: "codex",
+          enabled: true,
+        })),
+      };
+      list.mockImplementation(async () => [record]);
+      return {
+        contractVersion: 2,
+        snapshotId,
+        operationId: record.operationId,
+        submittedCount: 2,
+        confirmedNetChangedCount: 2,
+        items: args.ids.map((id) => ({ id, status: "confirmed" as const })),
+      };
+    },
+  );
+  mount();
+  await screen.findByRole("heading", { name: "服务a" });
+  await user.click(screen.getByRole("button", { name: "批量分配" }));
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "MCP 批量分配" }),
+  );
+  await user.selectOptions(
+    dialog.getByRole("combobox", { name: "目标软件" }),
+    "codex",
+  );
+  await user.click(dialog.getByRole("button", { name: "选择筛选结果" }));
+  await user.click(dialog.getByRole("button", { name: "预览所选 · 2" }));
+  await user.click(dialog.getByRole("button", { name: "确认执行 · 2" }));
+  const retry = await dialog.findByRole("button", { name: "刷新核对" });
+  expect(getUndoToastsSnapshot()).toHaveLength(0);
+  expect(Object.keys(getBulkAssignmentPendingLocksSnapshot())).toHaveLength(2);
+  expect(dialog.queryByText(/已确认净变更 1 项/)).toBeNull();
+  a = false;
+  record = { ...record, state: "conflict" };
+  await user.click(retry);
+  expect(await dialog.findByText(/存在冲突或只读项（2 项）/)).toBeVisible();
+  expect(dialog.queryByText(/已确认净变更 1 项/)).toBeNull();
+  expect(getUndoToastsSnapshot()).toHaveLength(0);
+  expect(ports.changeSnapshots.assign).toHaveBeenCalledOnce();
+  expect(ack).toHaveBeenCalledExactlyOnceWith(record.operationId);
+});
+
+it.each(["lost", "mismatch", "null"] as const)(
+  "矩阵确认时收到 %s，先锁原单元，列表已空仍按同一编号找回",
+  async (mode) => {
+    const { ports, ack, pending, service } = fixture();
+    service.apps.codex = true;
+    const readPage = async () => [
+      {
+        id: service.id,
+        name: service.name,
+        identity: "sample",
+        apps: service.apps,
+      },
+    ];
+    let recovery!: AssignmentRecovery;
+    function Harness() {
+      recovery = useAssignmentRecovery("MCP", ports.changeSnapshots, readPage);
+      return <>{recovery.notice}</>;
+    }
+    render(<Harness />);
+    await waitFor(() => expect(recovery.blocked).toBe(false));
+    const confirmed: PendingAssignment = {
+      ...pending,
+      state: "confirmed",
+      snapshotId,
+      changedIndices: [0],
+    };
+    if (mode === "lost") ack.mockRejectedValueOnce(new Error("PRIVATE-ACK"));
+    else if (mode === "null") ack.mockResolvedValueOnce(null);
+    else
+      ack.mockResolvedValueOnce({
+        ...confirmed,
+        operations: [{ id: "sample", target: "claude", enabled: true }],
+      });
+    await act(async () =>
+      expect(
+        await recovery.ack(operationId, pending, { trackOnFailure: true }),
+      ).toEqual({ ok: false }),
+    );
+    expect(
+      Object.values(getBulkAssignmentPendingLocksSnapshot()),
+    ).toMatchObject([{ operationId, target: "codex", itemId: "sample" }]);
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    ack.mockResolvedValueOnce(confirmed);
+    await userEvent
+      .setup()
+      .click(await screen.findByRole("button", { name: "重新读取分配结果" }));
+    await waitFor(() =>
+      expect(getBulkAssignmentPendingLocksSnapshot()).toEqual({}),
+    );
+    expect(getUndoToastsSnapshot()).toHaveLength(1);
+    expect(ack.mock.calls).toEqual([[operationId], [operationId]]);
+    expect(ports.changeSnapshots.batchToggleMcpApp).not.toHaveBeenCalled();
+  },
+);

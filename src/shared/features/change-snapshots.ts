@@ -272,3 +272,16 @@ export function isConsistentPendingAssignment(
     )
   );
 }
+
+// The known cells are still present, but a previously missing cell cannot be
+// identified by its count. A complete local submission, when available, wins.
+export function hasReappearedPendingCells(
+  before: PendingAssignment | undefined,
+  next: PendingAssignment,
+): boolean {
+  return Boolean(
+    before &&
+      before.missingCount > next.missingCount &&
+      isConsistentPendingAssignment(next, before),
+  );
+}
