@@ -351,22 +351,132 @@ pub(crate) async fn restore_workbuddy_subscription<B: SecretBackend>(
     Ok(Some(record.snapshot()))
 }
 
-// 第一刀仅测试覆盖，第二刀再挂命令。
-#[cfg_attr(not(test), allow(dead_code))]
+// This operation is deliberately local. A disconnected listener, expired
+// account or revoked consent cannot prevent restoration of a verified delta.
+fn restore_offline(
+    state: &AppState,
+    record: &WorkBuddySubscriptionRecord,
+) -> Result<(), WorkBuddySubscriptionError> {
+    use crate::error::AppError;
+    use crate::services::change_snapshot::workbuddy;
+    use zeroize::Zeroizing;
+    let paths = super::config::current_paths();
+    let (live, _) = super::config::load_workbuddy_files(&paths).map_err(|_| recovery_required())?;
+    if !live.exists {
+        return Ok(());
+    }
+    let current = Zeroizing::new(live.original_bytes);
+    let mut output = Zeroizing::new(Some(current.to_vec()));
+    let mut expected = record.clone();
+    let conflict = || AppError::Conflict("workbuddy_subscription_drift".into());
+    let key = Zeroizing::new(
+        state
+            .db
+            .get_setting("proxy_access_key")
+            .map_err(|_| internal())?
+            .ok_or_else(recovery_required)?,
+    );
+    workbuddy::visit(state, |snapshot| {
+        let applied = parse_record(&snapshot.applied).map_err(|_| conflict())?;
+        if applied.account_id != expected.account_id
+            || applied.provider_id != expected.provider_id
+            || applied.model_id != expected.model_id
+            || applied.version > expected.version
+            || applied.listen_address != expected.listen_address
+            || applied.listen_port != expected.listen_port
+        {
+            return Err(conflict());
+        }
+        if !snapshot.post_hash.is_empty() {
+            let before = super::config::load_config_bytes((*snapshot.before).clone())
+                .map_err(|_| conflict())?;
+            let request = super::types::SaveWorkBuddyModelsRequest {
+                base_url: source_for(&applied).local_base_url,
+                api_key: key.to_string(),
+                allow_no_api_key: false,
+                selected_model_ids: vec![applied.model_id.clone()],
+                manual_model_ids: vec![],
+                removed_model_ids: vec![],
+                clear_existing_api_keys: false,
+                expected_revision: before.revision.clone(),
+                overwrite_token: None,
+            };
+            let projected = Zeroizing::new(
+                super::config::project_subscription_file(&before, &request)
+                    .map_err(|_| conflict())?,
+            );
+            if format!("{:x}", Sha256::digest(&*projected)) != snapshot.post_hash {
+                return Err(conflict());
+            }
+            output = Zeroizing::new(super::offline_restore::restore_projection(
+                snapshot.before.as_deref(),
+                &projected,
+                output.as_deref().ok_or_else(conflict)?,
+            )?);
+        }
+        let Some(prior) = snapshot.prior else {
+            return Ok(true);
+        };
+        expected = parse_record(&prior).map_err(|_| conflict())?;
+        Ok(!expected.desired || expected.status == STATUS_INACTIVE)
+    })
+    .map_err(|_| recovery_required())?;
+    if output.as_deref() == Some(current.as_slice()) {
+        return Ok(());
+    }
+    let hash = format!("{:x}", Sha256::digest(&*current));
+    #[cfg(target_os = "windows")]
+    super::config::restore_history_file(&paths.models, output.as_deref(), Some(&hash))
+        .map_err(|_| recovery_required())?;
+    #[cfg(not(target_os = "windows"))]
+    crate::config::restore_file_preimage_if_owned(&paths.models, output.as_deref(), Some(&hash))
+        .map_err(|_| recovery_required())?;
+    let (after, _) =
+        super::config::load_workbuddy_files(&paths).map_err(|_| recovery_required())?;
+    if after.exists.then_some(after.original_bytes.as_slice()) != output.as_deref() {
+        return Err(recovery_required());
+    }
+    Ok(())
+}
+
 pub(crate) async fn deactivate_workbuddy_subscription(
     state: &AppState,
 ) -> Result<Option<WorkBuddySubscriptionSnapshot>, WorkBuddySubscriptionError> {
-    let Some(mut record) = load_record(&state.db)? else {
+    if load_record(&state.db)?.is_none() {
         return Ok(None);
+    }
+    crate::services::experimental_subscriptions::revoke_target(&state.db, "workbuddy")
+        .map_err(|_| internal())?;
+    let summary = {
+        let _tx = crate::services::change_snapshot::transaction_lock().map_err(|_| internal())?;
+        let _write = super::config::write_lock()
+            .try_lock()
+            .map_err(|_| stale())?;
+        let raw = state
+            .db
+            .get_workbuddy_subscription_binding()
+            .map_err(|_| internal())?
+            .ok_or_else(stale)?;
+        let mut record = parse_record(&raw)?;
+        record.connected = false;
+        record.desired = false;
+        record.status = STATUS_INACTIVE.into();
+        let replacement = serde_json::to_string(&record).map_err(|_| internal())?;
+        if !state
+            .db
+            .compare_exchange_workbuddy_subscription_binding(Some(&raw), Some(&replacement))
+            .map_err(|_| internal())?
+        {
+            return Err(stale());
+        }
+        // A conflict leaves the deactivated record available for a repair retry.
+        restore_offline(state, &record)?;
+        record.snapshot()
     };
-    record.status = STATUS_INACTIVE.to_string();
-    record.desired = false;
-    record.connected = false;
-    save_record(&state.db, &record)?;
     if !other_agent_proxy_enabled(&state.db).await && state.proxy_service.is_running().await {
         let _ = state.proxy_service.stop().await;
     }
-    Ok(Some(record.snapshot()))
+    Ok(Some(summary))
 }
 
 pub(crate) fn build_provider(record: &WorkBuddySubscriptionRecord) -> Option<Provider> {
