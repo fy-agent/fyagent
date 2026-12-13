@@ -875,7 +875,7 @@ export function ModelsPage() {
           />
         </Suspense>
       ) : null}
-      <CatalogMasterDetail>
+      <CatalogMasterDetail forceStacked={compactLayout}>
         <CatalogRail as="aside" ariaLabel="模型配置目标" title="选择应用">
           <CatalogList>
             {targets.map((candidate) => {

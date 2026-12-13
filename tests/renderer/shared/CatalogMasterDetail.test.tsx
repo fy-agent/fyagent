@@ -82,6 +82,27 @@ describe("CatalogMasterDetail", () => {
     expect(select).toHaveBeenCalledTimes(1);
   });
 
+  it("disables the hidden splitter in compact mode without replacing the draft", () => {
+    const catalog = (compact: boolean) => (
+      <CatalogMasterDetail forceStacked={compact}>
+        <aside>目录</aside>
+        <input aria-label="编辑模型" />
+      </CatalogMasterDetail>
+    );
+    const { container, rerender } = render(catalog(false));
+    const group = container.querySelector(".fy-catalog-master-detail");
+    const draft = screen.getByRole("textbox");
+    expect(group).toHaveAttribute("data-stacked", "false");
+
+    rerender(catalog(true));
+    expect(group).toHaveAttribute("data-stacked", "true");
+    expect(screen.getByRole("textbox")).toBe(draft);
+
+    rerender(catalog(false));
+    expect(group).toHaveAttribute("data-stacked", "false");
+    expect(screen.getByRole("textbox")).toBe(draft);
+  });
+
   it("uses the shared resizable group rather than a second catalog drag implementation", () => {
     renderCatalog();
     expect(

@@ -36,7 +36,7 @@ describe("Models management layout", () => {
       expect(header?.split(label)).toHaveLength(3);
     }
     expect(pageSource).toMatch(
-      /<\/header>\s*<ConfigPackButton\s+hideTrigger\s+open=\{configPackOpen\}[\s\S]*?originRef=\{configPackOriginRef\}[\s\S]*?<CatalogMasterDetail>/,
+      /<\/header>\s*<ConfigPackButton\s+hideTrigger\s+open=\{configPackOpen\}[\s\S]*?originRef=\{configPackOriginRef\}[\s\S]*?<CatalogMasterDetail forceStacked=\{compactLayout\}>/,
     );
     expect(pageSource.match(/<ConfigPackButton\b/g)).toHaveLength(1);
     expect(pageCss).toMatch(
