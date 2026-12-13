@@ -20,6 +20,7 @@ export function MethodsDialog({
   disabled: boolean;
   onApply: (run: WorkbenchMethodUseRun) => void;
 }) {
+  const formalPreviewRef = useRef<HTMLButtonElement>(null);
   const origin = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [dirty, setDirty] = useState(false);
@@ -58,6 +59,7 @@ export function MethodsDialog({
       >
         {open && (
           <WorkbenchMethods
+            formalPreviewRef={formalPreviewRef}
             scope={scope}
             port={port}
             active={!disabled && !discard}
@@ -81,7 +83,7 @@ export function MethodsDialog({
       />
       <ConfirmDialog
         open={!!replacement}
-        originRef={origin}
+        originRef={formalPreviewRef}
         title="替换当前任务草稿？"
         description="现有正文会被刚才预览的内容替换。确认发送前，内容只留在本机。"
         confirmLabel="替换草稿"

@@ -50,6 +50,7 @@ import { MethodPreviewPanel } from "./MethodPreviewPanel";
 import "./WorkbenchMethods.css";
 
 export interface WorkbenchMethodsProps {
+  formalPreviewRef?: React.RefObject<HTMLButtonElement>;
   scope: string;
   active: boolean;
   port: WorkbenchMethodsPort;
@@ -78,6 +79,7 @@ export function WorkbenchMethods({
   active,
   port,
   onUse,
+  formalPreviewRef,
   onDirtyChange,
 }: WorkbenchMethodsProps) {
   const isVisible = usePersistentVisibility() && active;
@@ -1393,6 +1395,7 @@ export function WorkbenchMethods({
                 </section>
 
                 <MethodPreviewPanel
+                  formalPreviewRef={formalPreviewRef}
                   revision={selectedRevision}
                   values={varValues}
                   disabled={detailActionsBlocked}

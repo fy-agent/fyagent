@@ -8,6 +8,7 @@ import { Button } from "../../../shared/ui/Button";
 import { Badge, InlineNotice, Input } from "../../../shared/ui/primitives";
 
 export interface MethodPreviewPanelProps {
+  formalPreviewRef?: React.RefObject<HTMLButtonElement>;
   revision: WorkbenchMethodRevision;
   values: Record<string, string>;
   disabled: boolean;
@@ -20,6 +21,7 @@ export interface MethodPreviewPanelProps {
 }
 
 export function MethodPreviewPanel({
+  formalPreviewRef,
   revision,
   values,
   disabled,
@@ -87,6 +89,7 @@ export function MethodPreviewPanel({
         <Button
           className="fy-control-button-primary"
           disabled={disabled || formalDisabled || revision.requiresRebind}
+          ref={formalPreviewRef}
           onClick={() => onPreview(false)}
         >
           正式预览

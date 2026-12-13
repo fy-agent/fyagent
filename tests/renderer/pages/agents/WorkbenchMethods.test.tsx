@@ -1,3 +1,4 @@
+import { MethodsDialog } from "@/pages/agents/methods/MethodsDialog";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -531,4 +532,28 @@ describe("WorkbenchMethods 核心功能", () => {
     await user.click(screen.getByRole("button", { name: "导入分享包" }));
     expect(await screen.findByText(/已取消导入/)).toBeVisible();
   });
+});
+
+it("cancelling replacement returns to the persistent preview trigger without altering the draft", async () => {
+  const { port } = makePort();
+  const user = userEvent.setup();
+  const apply = vi.fn();
+  render(
+    <MethodsDialog
+      scope={SCOPE_A}
+      port={port}
+      disabled={false}
+      draft="已有的正文"
+      onApply={apply}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "工作方法与指令" }));
+  await user.type(await screen.findByLabelText("变量 日期"), "2026-12-13");
+  const origin = screen.getByRole("button", { name: "正式预览" });
+  await user.click(origin);
+  await user.click(await screen.findByRole("button", { name: "带到工作台" }));
+  await screen.findByRole("button", { name: "替换草稿" });
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(origin).toHaveFocus());
+  expect(apply).not.toHaveBeenCalled();
 });
