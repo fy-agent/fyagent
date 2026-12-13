@@ -303,6 +303,26 @@ describe("Codex external login changes", () => {
     expect(apply).not.toHaveBeenCalled();
   });
 
+  it("keeps the native login when the selected account itself needs fresh authorization", async () => {
+    const next = changed(["reapply_account"]);
+    const { user, getOverview, preview, apply } = setup(next, next);
+    preview.mockRejectedValueOnce({
+      contractVersion: 1,
+      reasonCode: "requires_reauth",
+    });
+    await user.click(await findButton("重新应用所选账号"));
+    await user.click(screen.getByRole("radio", { name: /chosen@example.org/ }));
+    expect(await screen.findByText(/请重新登录所选账号/)).toBeVisible();
+    expect(button("确认")).toBeDisabled();
+    expect(screen.queryByText(/退出当前外部登录/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "重新读取连接" })).toBeNull();
+    await user.click(screen.getByRole("radio", { name: /other@example.org/ }));
+    await waitFor(() => expect(button("确认")).toBeEnabled());
+    expect(preview).toHaveBeenCalledTimes(2);
+    expect(getOverview).toHaveBeenCalledTimes(1);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
   it("requires a direct choice when opened without a remembered account and waits for a manual reread after logout", async () => {
     const next = changed(["reapply_account"]);
     const { user, getOverview, preview, apply } = setup(next, next);

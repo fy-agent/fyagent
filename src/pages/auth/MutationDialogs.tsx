@@ -543,6 +543,10 @@ function ConnectionActionDialogContent({
                 </InlineNotice>
               ) : null}
             </>
+          ) : failure === "requires_reauth" && action === "reapply_account" ? (
+            <InlineNotice tone="warning">
+              无法核对所选账号的登录信息。请重新登录所选账号，或选择其他账号。Codex 当前登录未改变。
+            </InlineNotice>
           ) : preview.isError ? (
             <InlineNotice tone="warning">
               无法确认文件影响。请检查账号用途及软件状态，关闭后重新打开；尚未修改任何文件。
