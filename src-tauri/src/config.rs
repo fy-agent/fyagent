@@ -1261,6 +1261,58 @@ fn rename_staged(tmp: &Path, path: &Path, parent: &Parent) -> Result<(), AppErro
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn rules_reject_unshared_reader_on_windows_without_recording_and_recover_after_release() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("AGENTS.md");
+        fs::write(&path, b"notes").unwrap();
+        assert!(!fs::metadata(&path).unwrap().permissions().readonly());
+
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+
+        let (dest, _, _) = ExportDestination::capture_rules(&path).unwrap();
+        assert!(!dest.allows_rule_write());
+        let mut recorded = false;
+        let blocked = dest.stage_rules(b"next", |_| {
+            recorded = true;
+            Ok(())
+        });
+        assert_eq!(blocked.unwrap_err(), ExportFailure::BeforeReplace);
+        assert!(!recorded);
+        assert_eq!(fs::read(&path).unwrap(), b"notes");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+
+        drop(held);
+
+        let (dest, _, _) = ExportDestination::capture_rules(&path).unwrap();
+        assert!(dest.allows_rule_write());
+        let staged = dest
+            .stage_rules(b"next", |_| {
+                recorded = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(recorded);
+        assert_eq!(
+            staged
+                .commit_export(b"next", StagedWrite::sync_directory)
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            path.canonicalize().unwrap()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"next");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn rules_changed_to_readonly_never_record_a_staging_intent() {
         let tmp = tempfile::tempdir().unwrap();
