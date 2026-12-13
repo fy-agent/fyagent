@@ -805,10 +805,11 @@ impl RequestForwarder {
         // 单 Provider 场景下跳过熔断器检查（故障转移关闭时）；Stack 模型的请求不碰熔断器。
         let bypass_circuit_breaker = providers.len() == 1 || !self.routing_state_enabled();
 
-        // 依次尝试每个供应商
-        for provider in providers.iter() {
-            // 整流器重试标记：每个 provider 独立持有，避免标记跨 provider 短路故障转移
-            // —— 首家 provider 整流后被 5xx/timeout 击落时，下家仍能用整流后的请求体走整流流程
+        // The legacy list is not a spend authorization. Neither a skipped
+        // circuit nor a response, timeout or rectifier failure may advance it.
+        // A policy-authorized alternate must be acquired separately after a
+        // proven pre-send failure of this primary.
+        for provider in providers.iter().take(1) {
             let mut rectifier_retried = false;
             let mut budget_rectifier_retried = false;
             let mut media_rectifier_retried = false;
@@ -1260,8 +1261,7 @@ impl RequestForwarder {
 
                             last_error = Some(e);
                             last_provider = Some(provider.clone());
-                            // 继续尝试下一个供应商
-                            continue;
+                            break;
                         }
                         ErrorCategory::NonRetryable | ErrorCategory::ClientAbort => {
                             // 不可重试：客户端层错误或客户端断连 → 不污染健康度，仅释放 HalfOpen permit
@@ -7463,34 +7463,51 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn failover_to_the_second_provider_counts_a_switch() {
-            let up1 = upstream(vec![error(500, "boom")]).await;
-            let up2 = upstream(vec![ok()]).await;
+        async fn source512_status_or_legacy_queue_never_authorizes_another_payment() {
+            for status in [429, 401, 403, 451, 500, 502, 503, 504] {
+                let primary = upstream(vec![error(status, "rejected")]).await;
+                let alternate = upstream(vec![ok()]).await;
+                let fwd = forwarder(2, "p1");
+                let result = send(
+                    &fwd,
+                    vec![provider("p1", &primary), provider("p2", &alternate)],
+                    plain_body(),
+                )
+                .await;
+                assert_eq!(primary.requests.lock().await.len(), 1);
+                assert_eq!(
+                    alternate.requests.lock().await.len(),
+                    0,
+                    "unexpected second source after HTTP {status}"
+                );
+                assert!(result.is_err());
+                assert_eq!(books(&fwd).await.failover_count, 0);
+            }
+        }
+
+        #[tokio::test]
+        async fn open_primary_does_not_silently_select_a_billable_backup() {
+            let primary = upstream(vec![]).await;
+            let alternate = upstream(vec![ok()]).await;
             let fwd = forwarder(2, "p1");
-
-            let result = send(
-                &fwd,
-                vec![provider("p1", &up1), provider("p2", &up2)],
-                plain_body(),
-            )
-            .await;
-
-            assert_eq!(result.ok().map(|r| r.provider.id), Some("p2".into()));
-            assert_eq!(
-                books(&fwd).await,
-                Books {
-                    total: 1,
-                    success: 1,
-                    failed: 0,
-                    success_rate: 100.0,
-                    failover_count: 1,
-                    last_error: None,
-                    attempting: Some("p2".into()),
-                    in_use: Some("p2".into()),
-                }
+            for _ in 0..20 {
+                fwd.router
+                    .record_result("p1", "claude", false, false, Some("seed".into()))
+                    .await
+                    .unwrap();
+            }
+            let failure = expect_err(
+                send(
+                    &fwd,
+                    vec![provider("p1", &primary), provider("p2", &alternate)],
+                    plain_body(),
+                )
+                .await,
             );
-            assert_eq!(breaker(&fwd, "p1").await, Some((1, 1)));
-            assert_eq!(breaker(&fwd, "p2").await, Some((1, 0)));
+            assert!(matches!(failure.error, ProxyError::NoAvailableProvider));
+            assert!(primary.requests.lock().await.is_empty());
+            assert!(alternate.requests.lock().await.is_empty());
+            assert_eq!(books(&fwd).await.failover_count, 0);
         }
 
         #[tokio::test]
@@ -7556,7 +7573,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn every_provider_failing_records_each_failure() {
+        async fn http_failure_counts_only_against_the_attempted_primary() {
             let up1 = upstream(vec![error(500, "boom")]).await;
             let up2 = upstream(vec![error(503, "busy")]).await;
             let fwd = forwarder(2, "p1");
@@ -7570,7 +7587,7 @@ mod tests {
                 .await,
             );
 
-            assert_eq!(err.provider.map(|p| p.id), Some("p2".into()));
+            assert_eq!(err.provider.map(|p| p.id), Some("p1".into()));
             assert_eq!(
                 books(&fwd).await,
                 Books {
@@ -7580,12 +7597,13 @@ mod tests {
                     success_rate: 0.0,
                     failover_count: 0,
                     last_error: Some("所有供应商都失败".into()),
-                    attempting: Some("p2".into()),
+                    attempting: Some("p1".into()),
                     in_use: None,
                 }
             );
             assert_eq!(breaker(&fwd, "p1").await, Some((1, 1)));
-            assert_eq!(breaker(&fwd, "p2").await, Some((1, 1)));
+            assert!(up2.requests.lock().await.is_empty());
+            assert!(breaker_untouched(&fwd, "p2").await);
         }
 
         #[tokio::test]
@@ -7812,14 +7830,14 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn media_retry_success_on_the_second_provider_counts_a_switch() {
-            let up1 = upstream(vec![error(500, "boom")]).await;
+        async fn media_retry_stays_on_the_selected_primary() {
+            let up1 = upstream(vec![ok()]).await;
             let up2 = upstream(vec![error(400, "Model only supports text input"), ok()]).await;
-            let fwd = forwarder(2, "p1");
+            let fwd = forwarder(2, "p2");
 
             let result = send(
                 &fwd,
-                vec![provider("p1", &up1), provider("p2", &up2)],
+                vec![provider("p2", &up2), provider("p1", &up1)],
                 body_with_image("claude-sonnet-4-5"),
             )
             .await;
@@ -7832,13 +7850,14 @@ mod tests {
                     success: 1,
                     failed: 0,
                     success_rate: 100.0,
-                    failover_count: 1,
+                    failover_count: 0,
                     last_error: None,
                     attempting: Some("p2".into()),
                     in_use: Some("p2".into()),
                 }
             );
-            assert_eq!(breaker(&fwd, "p1").await, Some((1, 1)));
+            assert!(up1.requests.lock().await.is_empty());
+            assert!(breaker_untouched(&fwd, "p1").await);
             assert_eq!(breaker(&fwd, "p2").await, Some((1, 0)));
             let requests = up2.requests.lock().await;
             assert_eq!(requests.len(), 2);
