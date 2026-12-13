@@ -221,6 +221,29 @@ describe("Codex external login changes", () => {
     expect(button("确认")).toBeDisabled();
   });
 
+  it("shows a retained Codex login with just refresh when no other account is available", async () => {
+    const retained = changed([]);
+    retained.accounts = retained.accounts.filter(
+      (account) => account.provider !== "openai" || account.isDefault,
+    );
+    retained.accounts[0].health = "requires_reauth";
+    retained.connections[0].reasonCodes = ["native_only"];
+    const { preview, apply } = setup(retained, retained);
+    const detail = await screen.findByRole("region", {
+      name: "Codex 连接详情",
+    });
+    expect(detail).toHaveTextContent("当前登录仅保留在 Codex 中");
+    expect(detail).not.toHaveTextContent(
+      /请先登录|登录 OpenAI 账号|在外部变更|只能在 FyAgent 桌面|采用外部登录|改用已保存的账号|重新应用所选账号/,
+    );
+    const card = within(detail).getByRole("article");
+    expect(within(card).getAllByRole("button")).toEqual([
+      within(card).getByRole("button", { name: "刷新状态" }),
+    ]);
+    expect(preview).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
   it("retains an external logout without suggesting an account was imported or a conflict is pending", async () => {
     const { user, choose, confirm, apply } = setup();
     const loggedOut = changed(["connect_account"]);

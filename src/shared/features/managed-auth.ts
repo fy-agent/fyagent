@@ -806,8 +806,10 @@ export function codexExternalLogin(
   // A retained login is no longer an unresolved conflict. It cannot be adopted again.
   return connection.reasonCodes.length === 1 &&
     connection.reasonCodes[0] === "native_only" &&
-    connection.allowedActions.includes("reapply_account") &&
-    !connection.allowedActions.includes("adopt_external")
+    connection.officialSessionPreserved === true &&
+    connection.allowedActions.every(
+      (action) => action === "refresh" || action === "reapply_account",
+    )
     ? "retained"
     : null;
 }

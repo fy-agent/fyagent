@@ -606,7 +606,9 @@ export function connectionPhaseCopy(
     if (external === "retained") {
       return {
         title: "当前登录仅保留在 Codex 中",
-        next: "FyAgent 未导入该账号。你仍可改用已保存的账号。",
+        next: connection.allowedActions.includes("reapply_account")
+          ? "FyAgent 未导入该账号。你仍可改用已保存的账号。"
+          : "",
         explainedReason: "native_only",
       };
     }

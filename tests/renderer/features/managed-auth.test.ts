@@ -122,6 +122,8 @@ describe("managed auth wire contract", () => {
     });
     expect(parseManagedAuthOverview(overview).connections[0]).toEqual(slot);
     for (const patch of [
+      { officialSessionPreserved: false },
+      { officialSessionPreserved: null },
       { allowedActions: ["adopt_external"] },
       { allowedActions: ["reapply_account", "adopt_external"] },
       { consumer: "opencode" },
