@@ -1,4 +1,5 @@
 import {
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -6,10 +7,21 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { McpPage } from "@/pages/mcp/Page";
 import { SkillsPage } from "@/pages/skills/Page";
+import {
+  AGENT_INSTALL_READINESS_CONTRACT_VERSION,
+  type AgentInstallReadiness,
+  type AgentInstallState,
+} from "@/shared/features/agent-install-readiness";
+import {
+  resetBulkAssignmentPendingLocks,
+  type BatchAssignmentMutationArgs,
+  type BatchAssignmentMutationResponse,
+} from "@/shared/features/bulk-assignment";
+import { resetUndoToastStore } from "@/shared/features/change-snapshots-ui/undoToastStore";
 import type { FeaturePorts } from "@/shared/features/ports";
 import { FeatureProvider } from "@/shared/features/provider";
 import {
@@ -18,7 +30,7 @@ import {
   MCP_TARGETS,
   SKILLHUB_MARKET_OWNER,
   SKILL_TARGETS,
-  type AgentInstallReadiness,
+  type AgentCatalogId,
   type InstalledSkill,
   type McpServer,
   type SkillHubSkill,
@@ -26,6 +38,67 @@ import {
 } from "@/shared/features/types";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import type { McpImportReport } from "@/shared/features/mcp";
+
+const MCP_SNAPSHOT_ID = "44444444-4444-4444-8444-444444444444";
+
+afterEach(() => {
+  cleanup();
+  resetUndoToastStore();
+  resetBulkAssignmentPendingLocks();
+});
+
+function readinessFixture(
+  agentId: AgentCatalogId,
+  installState: AgentInstallState,
+): AgentInstallReadiness {
+  return {
+    contractVersion: AGENT_INSTALL_READINESS_CONTRACT_VERSION,
+    agentId,
+    reviewedAt: "2026-08-29",
+    installState,
+    configurationEligibility:
+      installState === "installed"
+        ? { state: "eligible", evidence: "cli_detected" }
+        : { state: "not_detected", evidence: "none" },
+    inventoryState: installState === "installed" ? "single" : "not_observed",
+    requiresTargetSelection: false,
+    updateState: "up_to_date",
+    releaseId: null,
+    localVersion: installState === "installed" ? "1.0.0" : null,
+    remoteVersion: null,
+    authOwnership: "agent_owned",
+    authState: "unknown",
+    sourceKind: "cli_tooling",
+    allowedActions: [],
+    reasonCodes: [],
+  };
+}
+
+function mockReadiness(
+  ports: FeaturePorts,
+  states: Partial<Record<AgentCatalogId, AgentInstallState>>,
+) {
+  ports.agentInstallReadiness.get = vi.fn(async (agentId: AgentCatalogId) =>
+    readinessFixture(agentId, states[agentId] ?? "not_installed"),
+  );
+}
+
+function confirmedAssignReceipt(
+  args: BatchAssignmentMutationArgs,
+  snapshotId = MCP_SNAPSHOT_ID,
+): BatchAssignmentMutationResponse {
+  return {
+    snapshotId,
+    contractVersion: 2,
+    operationId: args.operationId,
+    submittedCount: args.ids.length,
+    confirmedNetChangedCount: args.ids.length,
+    pendingVerificationCount: 0,
+    conflictCount: 0,
+    failedCount: 0,
+    items: args.ids.map((id) => ({ id, status: "confirmed" as const })),
+  };
+}
 
 function appearsBefore(first: HTMLElement, second: HTMLElement) {
   expect(
@@ -210,9 +283,10 @@ describe("MCP management", () => {
   it("keeps editor errors beside actions, focuses a correction field, and preserves the draft", async () => {
     const ports = createBrowserFeaturePorts();
     ports.mcp.getAll = async () => ({});
-    ports.mcp.upsert = vi.fn(async () => {
+    ports.mcp.create = vi.fn(async () => {
       throw new Error("IO 错误: private-path: private-secret");
     });
+    ports.mcp.upsert = vi.fn(async () => undefined);
     const user = userEvent.setup();
     renderFeature(<McpPage />, ports);
     await screen.findByText("还没有 MCP 服务");
@@ -221,6 +295,7 @@ describe("MCP management", () => {
     const fields = within(dialog);
     await user.click(fields.getByRole("button", { name: "保存" }));
     expect(fields.getByLabelText("ID", { exact: true })).toHaveFocus();
+    expect(ports.mcp.create).not.toHaveBeenCalled();
     expect(ports.mcp.upsert).not.toHaveBeenCalled();
     expect(fields.getByRole("alert").closest("footer")).not.toBeNull();
     await user.type(fields.getByLabelText("ID", { exact: true }), "draft");
@@ -233,10 +308,14 @@ describe("MCP management", () => {
       "draft-command",
     );
     await user.click(fields.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(ports.mcp.create).toHaveBeenCalledOnce());
+    expect(ports.mcp.upsert).not.toHaveBeenCalled();
     await waitFor(() =>
-      expect(fields.getByRole("alert")).toHaveTextContent("部分目标可能已更改"),
+      expect(fields.getByRole("alert")).toHaveTextContent(
+        "未能确认保存结果，请核对管理列表和目标配置后再重试。",
+      ),
     );
-    expect(fields.getByLabelText("名称", { exact: true })).toHaveFocus();
+    expect(fields.getByRole("alert").closest("footer")).not.toBeNull();
     expect(fields.getByLabelText("命令", { exact: true })).toHaveValue(
       "draft-command",
     );
@@ -244,6 +323,7 @@ describe("MCP management", () => {
     expect(document.body).not.toHaveTextContent("private-secret");
     expect(fields.getByRole("button", { name: "保存" })).toBeEnabled();
     expect(screen.queryByText("MCP 已添加失败")).not.toBeInTheDocument();
+    expect(fields.getByLabelText("名称", { exact: true })).toHaveFocus();
   });
 
   it("keeps failed single deletion open without declaring all targets removed", async () => {
@@ -272,8 +352,12 @@ describe("MCP management", () => {
   it.each([undefined, "codex"] as const)(
     "creates with only the explicit target %s",
     async (creationTarget) => {
+      const store: Record<string, McpServer> = {};
       const ports = createBrowserFeaturePorts();
-      ports.mcp.getAll = async () => ({});
+      ports.mcp.getAll = vi.fn(async () => structuredClone(store));
+      ports.mcp.create = vi.fn(async (server: McpServer) => {
+        store[server.id] = structuredClone(server);
+      });
       ports.mcp.upsert = vi.fn(async () => undefined);
       const user = userEvent.setup();
       renderFeature(<McpPage creationTarget={creationTarget} />, ports);
@@ -303,12 +387,121 @@ describe("MCP management", () => {
         "fixture-command",
       );
       await user.click(fields.getByRole("button", { name: "保存" }));
-      await waitFor(() => expect(ports.mcp.upsert).toHaveBeenCalledOnce());
-      expect(vi.mocked(ports.mcp.upsert).mock.calls[0][0].apps).toEqual(
+      await waitFor(() => expect(ports.mcp.create).toHaveBeenCalledOnce());
+      expect(ports.mcp.upsert).not.toHaveBeenCalled();
+      expect(vi.mocked(ports.mcp.create).mock.calls[0][0].apps).toEqual(
         createMcpAssignments(creationTarget ? [creationTarget] : []),
       );
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("dialog", { name: "添加 MCP" }),
+        ).not.toBeInTheDocument(),
+      );
+      expect(
+        await screen.findByRole("heading", { name: "Fixture MCP" }),
+      ).toBeVisible();
     },
   );
+
+  it("confirms pasted multi-service creations separately from rejected items and retries only unconfirmed ones without echoing secrets", async () => {
+    const store: Record<string, McpServer> = {};
+    const ports = createBrowserFeaturePorts();
+    let failSecondOnce = true;
+    const create = vi.fn(async (server: McpServer) => {
+      if (server.id === "second" && failSecondOnce) {
+        failSecondOnce = false;
+        throw new Error("create failed: paste-secret-backend");
+      }
+      store[server.id] = structuredClone(server);
+    });
+    const upsert = vi.fn(async () => undefined);
+    ports.mcp.getAll = vi.fn(async () => structuredClone(store));
+    ports.mcp.create = create;
+    ports.mcp.upsert = upsert;
+    const user = userEvent.setup();
+    renderFeature(<McpPage />, ports);
+    await screen.findByText("还没有 MCP 服务");
+
+    await user.click(screen.getAllByRole("button", { name: "添加 MCP" })[0]);
+    const dialog = screen.getByRole("dialog", { name: "添加 MCP" });
+    const fields = within(dialog);
+    const snippet = JSON.stringify({
+      mcpServers: {
+        first: {
+          command: "/paste-secret-dir/npx",
+          args: ["--token=paste-secret-arg"],
+          env: { API_KEY: "paste-secret-env" },
+        },
+        second: {
+          url: "https://paste-secret-user@mcp.example.test/paste-secret-path?key=paste-secret-query",
+          headers: { Authorization: "Bearer paste-secret-header" },
+        },
+      },
+    });
+    fireEvent.change(fields.getByLabelText("粘贴 MCP JSON 配置"), {
+      target: { value: snippet },
+    });
+    await user.click(fields.getByRole("button", { name: "解析并预览" }));
+
+    expect(fields.getByText("共 2 个服务，已选 0 个")).toBeVisible();
+    expect(fields.getByRole("button", { name: "保存" })).toBeDisabled();
+    expect(document.body).not.toHaveTextContent("paste-secret");
+
+    await user.click(fields.getByRole("checkbox", { name: "选择服务 1" }));
+    await user.click(fields.getByRole("checkbox", { name: "选择服务 2" }));
+    expect(create).not.toHaveBeenCalled();
+
+    await user.click(fields.getByRole("button", { name: "保存" }));
+    expect(
+      await fields.findByText(
+        "已确认保存 1 个服务，其余结果请在管理列表核对。",
+      ),
+    ).toBeVisible();
+    expect(screen.getByRole("dialog", { name: "添加 MCP" })).toBeVisible();
+    expect(create.mock.calls.map(([server]) => server.id)).toEqual([
+      "first",
+      "second",
+    ]);
+    expect(upsert).not.toHaveBeenCalled();
+    expect(fields.getByText("共 1 个服务，已选 1 个")).toBeVisible();
+    expect(dialog).not.toHaveTextContent("paste-secret");
+    for (const secret of [
+      "paste-secret-arg",
+      "paste-secret-env",
+      "paste-secret-user",
+      "paste-secret-path",
+      "paste-secret-query",
+      "paste-secret-header",
+      "paste-secret-backend",
+    ]) {
+      expect(document.body).not.toHaveTextContent(secret);
+    }
+
+    await user.click(fields.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "添加 MCP" }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(create.mock.calls.map(([server]) => server.id)).toEqual([
+      "first",
+      "second",
+      "second",
+    ]);
+    expect(upsert).not.toHaveBeenCalled();
+    for (const secret of [
+      "paste-secret-arg",
+      "paste-secret-env",
+      "paste-secret-user",
+      "paste-secret-query",
+      "paste-secret-header",
+      "paste-secret-backend",
+    ]) {
+      expect(document.body).not.toHaveTextContent(secret);
+    }
+    expect(await screen.findByRole("heading", { name: "first" })).toBeVisible();
+    expect(screen.getByRole("button", { name: /second/ })).toBeVisible();
+  });
 
   it("keeps import actions on the same header row as Installed/Discover", async () => {
     const ports = createBrowserFeaturePorts();
@@ -357,11 +550,14 @@ describe("MCP management", () => {
         extension: { keep: true },
       },
     };
+    const store: Record<string, McpServer> = { docs: structuredClone(server) };
+    const create = vi.fn(async () => undefined);
     const upsert = vi.fn(async (serverToSave: McpServer) => {
-      void serverToSave;
+      store[serverToSave.id] = structuredClone(serverToSave);
     });
     const ports = createBrowserFeaturePorts();
-    ports.mcp.getAll = async () => ({ docs: server });
+    ports.mcp.getAll = async () => structuredClone(store);
+    ports.mcp.create = create;
     ports.mcp.upsert = upsert;
 
     renderFeature(<McpPage />, ports);
@@ -432,6 +628,7 @@ describe("MCP management", () => {
 
     await user.click(within(dialog).getByRole("button", { name: "保存" }));
     await waitFor(() => expect(upsert).toHaveBeenCalledTimes(1));
+    expect(create).not.toHaveBeenCalled();
     expect(upsert.mock.calls[0][0]).toMatchObject({
       apps: {
         claude: true,
@@ -446,6 +643,11 @@ describe("MCP management", () => {
         secondExtension: "preserved",
       },
     });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "编辑 Docs server" }),
+      ).not.toBeInTheDocument(),
+    );
   });
 
   it("distinguishes a zero-result import", async () => {
@@ -502,9 +704,13 @@ describe("MCP management", () => {
       server: { command: "echo", env: { TOKEN: "source-secret" } },
     };
     const ports = createBrowserFeaturePorts();
-    ports.mcp.getAll = vi.fn(async () => ({ time: server }));
+    ports.mcp.getAll = vi.fn(async () => ({ time: structuredClone(server) }));
+    ports.mcp.create = vi.fn(async () => undefined);
     ports.mcp.upsert = vi.fn(async () => undefined);
     ports.mcp.toggleApp = vi.fn(async () => undefined);
+    ports.changeSnapshots.assign = vi.fn(async (_kind, args) =>
+      confirmedAssignReceipt(args),
+    );
     ports.mcp.importFromApps = vi.fn(async (): Promise<McpImportReport> => {
       server = {
         ...server,
@@ -558,8 +764,10 @@ describe("MCP management", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
     );
     expect(ports.mcp.importFromApps).not.toHaveBeenCalled();
+    expect(ports.mcp.create).not.toHaveBeenCalled();
     expect(ports.mcp.upsert).not.toHaveBeenCalled();
     expect(ports.mcp.toggleApp).not.toHaveBeenCalled();
+    expect(ports.changeSnapshots.assign).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole("button", { name: "导入现有" }));
     dialog = await screen.findByRole("dialog", { name: "选择 MCP 导入来源" });
@@ -661,18 +869,28 @@ describe("MCP management", () => {
     const server: McpServer = {
       id: "docs",
       name: "Docs server",
-      apps: createAssignments(["claude"]),
+      apps: createMcpAssignments(["claude"]),
       server: { type: "stdio", command: "npx" },
     };
-    let reads = 0;
+    let assigned = false;
     const getAll = vi.fn(async () => {
-      reads += 1;
-      if (reads === 1) return { docs: server };
+      if (!assigned) return { docs: structuredClone(server) };
       throw new Error("MCP refresh unavailable");
     });
+    const assign = vi.fn(
+      async (
+        _kind: "mcp.bulk" | "mcp.toggle" | "skill.bulk",
+        args: BatchAssignmentMutationArgs,
+      ) => {
+        assigned = true;
+        return confirmedAssignReceipt(args);
+      },
+    );
     const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { "claude-code": "installed" });
     ports.mcp.getAll = getAll;
     ports.mcp.toggleApp = vi.fn(async () => undefined);
+    ports.changeSnapshots.assign = assign;
 
     renderFeature(<McpPage />, ports);
     expect(
@@ -684,6 +902,19 @@ describe("MCP management", () => {
     });
     await user.click(assignment);
 
+    await waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+    expect(assign).toHaveBeenCalledWith(
+      "mcp.toggle",
+      expect.objectContaining({
+        ids: ["docs"],
+        target: "claude",
+        enabled: false,
+      }),
+    );
+    expect(ports.mcp.toggleApp).not.toHaveBeenCalled();
+    expect(await screen.findByText(/已提交，待核对/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "刷新核对" })).toBeEnabled();
+    expect(assignment).toBeDisabled();
     expect(
       await screen.findByText(/刷新失败，正在显示上一次成功数据/, undefined, {
         timeout: 4_000,
@@ -701,17 +932,24 @@ describe("MCP management", () => {
     const server: McpServer = {
       id: "docs",
       name: "Docs server",
-      apps: createAssignments(["claude"]),
+      apps: createMcpAssignments(["claude"]),
       server: { type: "stdio", command: "npx" },
     };
     const ports = createBrowserFeaturePorts();
-    ports.mcp.getAll = async () => ({ docs: server });
+    mockReadiness(ports, { "claude-code": "installed" });
+    ports.mcp.getAll = async () => ({ docs: structuredClone(server) });
     ports.mcp.importFromApps = vi.fn(async () => {
       throw new Error(`parser source: OPENAI_API_KEY = ${secret}`);
     });
     ports.mcp.toggleApp = vi.fn(async () => {
       throw new Error(`parser source: OPENAI_API_KEY = ${secret}`);
     });
+    const assign = vi.fn(async () => {
+      throw new Error(`parser source: OPENAI_API_KEY = ${secret}`);
+    });
+    const lookupAssignment = vi.fn(async () => null);
+    ports.changeSnapshots.assign = assign;
+    ports.changeSnapshots.lookupAssignment = lookupAssignment;
 
     renderFeature(<McpPage />, ports);
     await screen.findByRole("heading", { name: "Docs server" });
@@ -723,26 +961,69 @@ describe("MCP management", () => {
     ).toBeVisible();
     expect(document.body).not.toHaveTextContent(secret);
 
-    await user.click(
-      screen.getByRole("switch", { name: "Claude Code MCP 分配" }),
+    const claudeSwitch = screen.getByRole("switch", {
+      name: "Claude Code MCP 分配",
+    });
+    await user.click(claudeSwitch);
+    await waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+    expect(assign).toHaveBeenCalledWith(
+      "mcp.toggle",
+      expect.objectContaining({
+        ids: ["docs"],
+        target: "claude",
+        enabled: false,
+      }),
     );
-    await waitFor(() => expect(ports.mcp.toggleApp).toHaveBeenCalledTimes(1));
+    expect(ports.mcp.toggleApp).not.toHaveBeenCalled();
+    expect(await screen.findByText(/结果待核对/)).toBeVisible();
+    expect(claudeSwitch).toBeDisabled();
     expect(document.body).not.toHaveTextContent(secret);
+    expect(document.body).not.toHaveTextContent("OPENAI_API_KEY");
+
+    await user.click(screen.getByRole("button", { name: "刷新核对" }));
+    await waitFor(() => expect(lookupAssignment).toHaveBeenCalledTimes(1));
+    expect(assign).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByText(
+        "核对完成：尚未写入更改，已解除锁定，可重新操作。",
+      ),
+    ).toBeVisible();
+    expect(claudeSwitch).toBeEnabled();
+    expect(claudeSwitch).toBeChecked();
   });
 
   it("explains WorkBuddy connector trust after a successful assignment", async () => {
     const user = userEvent.setup();
-    const server: McpServer = {
-      id: "docs",
-      name: "Docs server",
-      apps: createMcpAssignments(["claude"]),
-      server: { type: "stdio", command: "npx" },
+    const store: Record<string, McpServer> = {
+      docs: {
+        id: "docs",
+        name: "Docs server",
+        apps: createMcpAssignments(["claude"]),
+        server: { type: "stdio", command: "npx" },
+      },
     };
     const ports = createBrowserFeaturePorts();
-    ports.mcp.getAll = async () => ({ docs: server });
-    ports.mcp.toggleApp = vi.fn(async (_id, target, enabled) => {
-      server.apps[target] = enabled;
+    mockReadiness(ports, {
+      "claude-code": "installed",
+      workbuddy: "installed",
     });
+    ports.mcp.getAll = vi.fn(async () => structuredClone(store));
+    ports.mcp.toggleApp = vi.fn(async () => undefined);
+    const assign = vi.fn(
+      async (
+        _kind: "mcp.bulk" | "mcp.toggle" | "skill.bulk",
+        args: BatchAssignmentMutationArgs,
+      ) => {
+        for (const id of args.ids) {
+          store[id] = {
+            ...store[id],
+            apps: { ...store[id].apps, [args.target]: args.enabled },
+          };
+        }
+        return confirmedAssignReceipt(args);
+      },
+    );
+    ports.changeSnapshots.assign = assign;
 
     renderFeature(<McpPage />, ports);
     await screen.findByRole("heading", { name: "Docs server" });
@@ -750,6 +1031,16 @@ describe("MCP management", () => {
       screen.getByRole("switch", { name: "WorkBuddy MCP 分配" }),
     );
 
+    await waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+    expect(assign).toHaveBeenCalledWith(
+      "mcp.toggle",
+      expect.objectContaining({
+        ids: ["docs"],
+        target: "workbuddy",
+        enabled: true,
+      }),
+    );
+    expect(ports.mcp.toggleApp).not.toHaveBeenCalled();
     const trust = await screen.findByRole("status", {
       name: "WorkBuddy 信任提示",
     });
@@ -934,11 +1225,13 @@ describe("MCP management", () => {
   it("installs a zero-config catalog item onto the chosen MCP target", async () => {
     const user = userEvent.setup();
     const store: Record<string, McpServer> = {};
-    const upsert = vi.fn(async (server: McpServer) => {
-      store[server.id] = server;
+    const create = vi.fn(async (server: McpServer) => {
+      store[server.id] = structuredClone(server);
     });
+    const upsert = vi.fn(async () => undefined);
     const ports = createBrowserFeaturePorts();
-    ports.mcp.getAll = vi.fn(async () => ({ ...store }));
+    ports.mcp.getAll = vi.fn(async () => structuredClone(store));
+    ports.mcp.create = create;
     ports.mcp.upsert = upsert;
     renderFeature(<McpPage />, ports);
 
@@ -972,16 +1265,23 @@ describe("MCP management", () => {
       within(picker).queryByRole("button", { name: "下一步" }),
     ).not.toBeInTheDocument();
     await user.click(within(picker).getByText("查看写入路径（1 个软件）"));
+    expect(create).not.toHaveBeenCalled();
     expect(upsert).not.toHaveBeenCalled();
     expect(picker).toHaveTextContent("~/.workbuddy/mcp.json");
     await user.click(within(picker).getByRole("button", { name: "安装" }));
 
-    await waitFor(() => expect(upsert).toHaveBeenCalledTimes(1));
-    expect(upsert.mock.calls[0]?.[0]).toMatchObject({
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(upsert).not.toHaveBeenCalled();
+    expect(create.mock.calls[0]?.[0]).toMatchObject({
       id: "time",
       apps: createMcpAssignments(["workbuddy"]),
       server: { type: "stdio", command: "uvx", args: ["mcp-server-time"] },
     });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "安装 Time" }),
+      ).not.toBeInTheDocument(),
+    );
     const trust = await screen.findByRole("status", {
       name: "WorkBuddy 信任提示",
     });
@@ -1020,12 +1320,19 @@ describe("MCP management", () => {
     const existing: McpServer = {
       id: "time",
       name: "Custom time",
-      apps: createAssignments(["claude"]),
+      apps: createMcpAssignments(["claude"]),
       server: { type: "stdio", command: "python", args: ["time.py"] },
     };
-    const upsert = vi.fn(async () => undefined);
+    const store: Record<string, McpServer> = {
+      time: structuredClone(existing),
+    };
+    const create = vi.fn(async () => undefined);
+    const upsert = vi.fn(async (server: McpServer) => {
+      store[server.id] = structuredClone(server);
+    });
     const ports = createBrowserFeaturePorts();
-    ports.mcp.getAll = async () => ({ time: existing });
+    ports.mcp.getAll = vi.fn(async () => structuredClone(store));
+    ports.mcp.create = create;
     ports.mcp.upsert = upsert;
     renderFeature(<McpPage />, ports);
 
@@ -1039,6 +1346,7 @@ describe("MCP management", () => {
       within(card as HTMLElement).getByRole("button", { name: "已存在" }),
     ).toBeDisabled();
     expect(upsert).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
 
     await user.click(
       within(card as HTMLElement).getByRole("button", { name: "重新配置" }),
@@ -1060,12 +1368,24 @@ describe("MCP management", () => {
         }),
       ),
     );
+    expect(create).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "重新配置 Time" }),
+      ).not.toBeInTheDocument(),
+    );
   });
 
   it("keeps catalog install dialogs free of launch-command details", async () => {
     const user = userEvent.setup();
+    const store: Record<string, McpServer> = {};
+    const create = vi.fn(async (server: McpServer) => {
+      store[server.id] = structuredClone(server);
+    });
     const upsert = vi.fn(async () => undefined);
     const ports = createBrowserFeaturePorts();
+    ports.mcp.getAll = vi.fn(async () => structuredClone(store));
+    ports.mcp.create = create;
     ports.mcp.upsert = upsert;
     renderFeature(<McpPage />, ports);
 
@@ -1094,7 +1414,7 @@ describe("MCP management", () => {
     );
     await confirmInstallPath(user, dialog, "~/.claude.json");
     await waitFor(() =>
-      expect(upsert).toHaveBeenCalledWith(
+      expect(create).toHaveBeenCalledWith(
         expect.objectContaining({
           id: "amap",
           server: {
@@ -1104,6 +1424,7 @@ describe("MCP management", () => {
         }),
       ),
     );
+    expect(upsert).not.toHaveBeenCalled();
     await waitFor(() =>
       expect(
         screen.queryByRole("dialog", { name: "安装 高德地图 MCP" }),
@@ -1115,12 +1436,16 @@ describe("MCP management", () => {
   it("installs a zero-config China catalog item onto the chosen MCP target", async () => {
     const user = userEvent.setup();
     const store: Record<string, McpServer> = {};
-    const upsert = vi.fn(async (server: McpServer) => {
-      store[server.id] = server;
+    const create = vi.fn(async (server: McpServer) => {
+      store[server.id] = structuredClone(server);
     });
+    const upsert = vi.fn(async () => undefined);
+    const probeRuntimes = vi.fn(async () => ({ node: true, npx: true }));
     const ports = createBrowserFeaturePorts();
-    ports.mcp.getAll = vi.fn(async () => ({ ...store }));
+    ports.mcp.getAll = vi.fn(async () => structuredClone(store));
+    ports.mcp.create = create;
     ports.mcp.upsert = upsert;
+    ports.mcp.probeRuntimes = probeRuntimes;
     renderFeature(<McpPage />, ports);
 
     await screen.findByText("还没有 MCP 服务");
@@ -1129,6 +1454,12 @@ describe("MCP management", () => {
       .getByRole("heading", { name: "AntV 图表 MCP" })
       .closest("article");
     expect(card).not.toBeNull();
+    await waitFor(() => expect(probeRuntimes).toHaveBeenCalledTimes(1));
+    expect(
+      await within(card as HTMLElement).findByText(
+        /已找到 Node\.js · 已找到 npx/,
+      ),
+    ).toBeVisible();
     await user.click(
       within(card as HTMLElement).getByRole("button", { name: "安装" }),
     );
@@ -1138,13 +1469,19 @@ describe("MCP management", () => {
     });
     await confirmDirectInstall(user, picker, "~/.claude.json");
 
-    await waitFor(() => expect(upsert).toHaveBeenCalledTimes(1));
-    const installed = upsert.mock.calls[0]?.[0];
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(upsert).not.toHaveBeenCalled();
+    const installed = create.mock.calls[0]?.[0];
     expect(installed?.id).toBe("antv-chart");
     expect(installed?.apps).toEqual(createMcpAssignments(["claude"]));
     expect(installed?.server.type).toBe("stdio");
     expect(installed?.server.args).toEqual(
       expect.arrayContaining(["-y", "@antv/mcp-server-chart"]),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "安装 AntV 图表 MCP" }),
+      ).not.toBeInTheDocument(),
     );
     expect(
       screen.queryByRole("status", { name: "WorkBuddy 信任提示" }),
@@ -2239,36 +2576,15 @@ describe("Skills management", () => {
   it("reports MCP install notice based on readback and readiness without claiming unconfigured Grok Build wrote files (P2-6)", async () => {
     const user = userEvent.setup();
     const store: Record<string, McpServer> = {};
-    const ports = createBrowserFeaturePorts();
-    ports.mcp.getAll = vi.fn(async () => ({ ...store }));
-    ports.mcp.upsert = vi.fn(async (server: McpServer) => {
-      store[server.id] = server;
+    const create = vi.fn(async (server: McpServer) => {
+      store[server.id] = structuredClone(server);
     });
-    ports.agentInstallReadiness.get = vi.fn(
-      async (agentId) =>
-        ({
-          contractVersion: 5,
-          agentId,
-          reviewedAt: "2026-04-01",
-          installState:
-            agentId === "claude-code" ? "installed" : "not_installed",
-          configurationEligibility:
-            agentId === "claude-code"
-              ? { state: "eligible", evidence: "cli_detected" }
-              : { state: "not_detected", evidence: "none" },
-          inventoryState: agentId === "claude-code" ? "single" : "not_observed",
-          requiresTargetSelection: false,
-          updateState: "up_to_date",
-          releaseId: null,
-          localVersion: null,
-          remoteVersion: null,
-          authOwnership: "agent_owned",
-          authState: "unknown",
-          sourceKind: "cli_tooling",
-          allowedActions: [],
-          reasonCodes: [],
-        }) satisfies AgentInstallReadiness,
-    );
+    const upsert = vi.fn(async () => undefined);
+    const ports = createBrowserFeaturePorts();
+    ports.mcp.getAll = vi.fn(async () => structuredClone(store));
+    ports.mcp.create = create;
+    ports.mcp.upsert = upsert;
+    mockReadiness(ports, { "claude-code": "installed" });
 
     renderFeature(<McpPage />, ports);
     await screen.findByText("还没有 MCP 服务");
@@ -2285,9 +2601,11 @@ describe("Skills management", () => {
     );
     await user.click(within(picker).getByRole("button", { name: "安装" }));
 
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(upsert).not.toHaveBeenCalled();
     expect(await screen.findByText("MCP 已保存到 Claude Code")).toBeVisible();
     expect(
-      await screen.findByText(/Grok Build 未检测到本地安装或配置目录/),
+      await screen.findByText(/Grok Build 未确认本地安装或外部配置/),
     ).toBeVisible();
     expect(
       screen.queryByText(/MCP 已安装到 .*Grok Build/),
