@@ -794,3 +794,84 @@ fn prefs499_grok_first_file_rechecked_under_the_same_user_as_the_snapshot() {
     assert!(fs::read_to_string(&path).unwrap().contains("first"));
     assert!(state.db.get_mcp_server("managed").unwrap().is_some());
 }
+
+#[test]
+#[serial_test::serial]
+fn crud508_config_loss_after_publication_is_reconciled_without_second_write() {
+    let (_home, state) = setup();
+    for protected in [false, true] {
+        let mut p = prompt(if protected { "private" } else { "normal" }, false);
+        if protected {
+            p.content = "refresh_token=PRIVATE-SENTINEL".into();
+        }
+        let request = upsert(p);
+        let write = preview_user_config_write(&state, request.clone()).unwrap();
+        let before = list(None).unwrap().len();
+        receipts::LOSE_CONFIG_RESULT.set(true);
+        assert!(request.execute(&state, &write).is_err());
+        let reopened = AppState::new(state.db.clone());
+        let old = lookup_operation(&write.operation_id).unwrap().unwrap();
+        assert_eq!(old.state, ItemState::Confirmed);
+        assert_eq!(old.snapshot_id.is_some(), !protected);
+        assert_eq!(old.items[0].snapshot_id, old.snapshot_id);
+        assert!(!json!(old).to_string().contains("PRIVATE-SENTINEL"));
+        assert_eq!(request.execute(&reopened, &write).unwrap(), old);
+        assert_eq!(apply(&reopened, request).state, ItemState::Unchanged);
+        assert_eq!(list(None).unwrap().len(), before + 1);
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_config_old_preview_invalid_after_write_and_exact_undo() {
+    let (_home, state) = setup();
+    let request = upsert(prompt("pending", false));
+    let stale = preview_user_config_write(&state, request.clone()).unwrap();
+    let id = changed(&state, request.clone());
+    restore(&state, &id);
+    let history = list(None).unwrap().len();
+    assert_eq!(
+        request.execute(&state, &stale).unwrap().state,
+        ItemState::Conflict
+    );
+    assert!(!state
+        .db
+        .get_prompts("claude")
+        .unwrap()
+        .contains_key("pending"));
+    assert_eq!(list(None).unwrap().len(), history);
+    changed(&state, request);
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_config_unpublished_checkpoint_fences_related_actions_only() {
+    let (_home, state) = setup();
+    let original = upsert(prompt("pending", false));
+    let later = upsert(prompt("later", true));
+    let stale = preview_user_config_write(&state, later.clone()).unwrap();
+    let ticket = preview_user_config_write(&state, original.clone()).unwrap();
+    STOP_AFTER_CONFIG_STAGE.set(true);
+    assert!(original.execute(&state, &ticket).is_err());
+    let reopened = AppState::new(state.db.clone());
+    assert_eq!(
+        lookup_operation(&ticket.operation_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        ItemState::PendingVerification
+    );
+    assert!(preview_user_config_write(&reopened, later.clone()).is_err());
+    assert!(later.apply(&reopened, None).is_err());
+    assert_ne!(
+        later.execute(&reopened, &stale).unwrap().state,
+        ItemState::Confirmed
+    );
+    assert!(state.db.get_prompts("claude").unwrap().is_empty());
+    let other = UserConfigWrite::PromptUpsert {
+        app: AppType::Codex,
+        id: "other".into(),
+        prompt: prompt("other", false),
+    };
+    changed(&reopened, other);
+}

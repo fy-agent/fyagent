@@ -311,6 +311,11 @@ fn rollback_projected(draft: &mut SnapshotDraft, paths: &[PathBuf]) -> Result<()
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static STOP_AFTER_CONFIG_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 const PARTIAL_DELETE: &str = "已停用部分应用，其他应用清理失败。请检查剩余配置后重试删除。";
 
 pub(crate) fn preview_user_config_write(
@@ -676,6 +681,10 @@ impl UserConfigWrite {
             !change.before.contains_authorization() && !plan.after.contains_authorization();
         draft.add_affected_paths(&[PathBuf::from(&change.database)]);
         draft.stage_recovery(&json!(change))?;
+        #[cfg(test)]
+        if STOP_AFTER_CONFIG_STAGE.replace(false) {
+            panic!("injected shutdown after staging config");
+        }
         let _scope = config::file_mutation_scope();
         let legacy_delete = write.is_none() && matches!(self, Self::McpDelete { .. });
         let partial = if legacy_delete {

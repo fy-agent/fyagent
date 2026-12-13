@@ -541,6 +541,7 @@ pub fn execute_recorded<I: Serialize>(
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static LOSE_CONFIG_RESULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STOP_BEFORE_ASSIGNMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LOSE_ASSIGNMENT_RESULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -656,7 +657,9 @@ pub(crate) fn execute_with_proof<I: Serialize>(
     let mut reply = result.checked(write, count).ok_or_else(unknown)?;
     reply.assignment = assignment;
     #[cfg(test)]
-    if reply.assignment.is_some() && LOSE_ASSIGNMENT_RESULT.replace(false) {
+    if (reply.assignment.is_some() && LOSE_ASSIGNMENT_RESULT.replace(false))
+        || (reply.assignment.is_none() && LOSE_CONFIG_RESULT.replace(false))
+    {
         return Err(unknown());
     }
     operation_journal::persist(&reply, &digest).map_err(|_| unknown())?;
