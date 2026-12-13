@@ -33,15 +33,20 @@ pub(crate) use types::{
     SecretPresence, SecretPurpose, SecretRef, SecretSummaryDto, SecretVersion,
 };
 
+pub(crate) struct TrialAdmission(uuid::Uuid);
+
 struct SessionRoute {
-    operation_id: String,
+    operation_id: uuid::Uuid,
     endpoint: [u8; 32],
     handle: session::SessionHandle,
 }
 
 #[derive(Default)]
 struct SessionState {
-    pending: Option<String>,
+    // One-use opaque IDs for this process only. A cancellation arriving
+    // before a delayed request must also retire its ID.
+    retired: std::collections::HashSet<uuid::Uuid>,
+    pending: Option<uuid::Uuid>,
     active: Option<SessionRoute>,
 }
 
@@ -60,6 +65,9 @@ pub(crate) struct CredentialStores {
 impl CredentialStores {
     pub(crate) fn lock_all(&self) {
         self.clear_session();
+        self.lock_vaults();
+    }
+    pub(crate) fn lock_vaults(&self) {
         self.local.lock();
         #[cfg(any(test, target_os = "macos"))]
         self.wrapped.lock();
@@ -76,32 +84,57 @@ impl CredentialStores {
     }
 
     pub(crate) fn end_trial(&self, owner: &str) -> Result<(), local_vault::VaultError> {
-        local_vault::validate_operation(owner)?;
-        self.clear_matching_session(Some(owner));
+        self.clear_matching_session(Some(local_vault::validate_operation(owner)?));
         Ok(())
     }
 
-    fn clear_matching_session(&self, owner: Option<&str>) {
+    fn clear_matching_session(&self, owner: Option<uuid::Uuid>) {
         let mut state = self.session_route.lock().unwrap_or_else(|e| e.into_inner());
-        if owner.is_none() || state.pending.as_deref() == owner {
+        if let Some(id) = owner {
+            state.retired.insert(id);
+        }
+        if owner.is_none() || state.pending == owner {
             state.pending = None;
         }
-        if owner.is_none() || state.active.as_ref().map(|r| r.operation_id.as_str()) == owner {
+        if owner.is_none() || state.active.as_ref().map(|r| r.operation_id) == owner {
             self.session.clear();
             state.active = None;
         }
     }
 
+    pub(crate) fn admit_trial(&self, id: &str) -> Result<TrialAdmission, local_vault::VaultError> {
+        use local_vault::VaultError;
+        let id = local_vault::validate_operation(id)?;
+        let mut state = self.session_route.lock().map_err(|_| VaultError::Busy)?;
+        if !state.retired.insert(id) {
+            return Err(VaultError::Stale);
+        }
+        state.pending = Some(id);
+        Ok(TrialAdmission(id))
+    }
+
+    pub(crate) fn owns_trial(&self, id: &str) -> bool {
+        let Ok(id) = local_vault::validate_operation(id) else {
+            return false;
+        };
+        self.session_route.lock().is_ok_and(|state| {
+            state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.operation_id == id)
+        })
+    }
+
     pub(crate) fn start_session(
         &self,
-        operation_id: String,
+        admission: TrialAdmission,
         url: &str,
         mut key: zeroize::Zeroizing<String>,
         authorize: impl FnOnce() -> Result<(), local_vault::VaultError>,
     ) -> Result<(), local_vault::VaultError> {
         use local_vault::VaultError;
         use sha2::Digest;
-        local_vault::validate_operation(&operation_id)?;
+        let TrialAdmission(operation_id) = admission;
         let parsed = url::Url::parse(url).map_err(|_| VaultError::InvalidInput)?;
         if !matches!(parsed.scheme(), "https" | "http")
             || !parsed.has_host()
@@ -117,17 +150,14 @@ impl CredentialStores {
             std::mem::take(&mut *key).into_bytes(),
             SecretPurpose::CodexApiKey,
         )?;
+        if self
+            .session_route
+            .lock()
+            .map_err(|_| VaultError::Busy)?
+            .pending
+            != Some(operation_id)
         {
-            let mut state = self.session_route.lock().map_err(|_| VaultError::Busy)?;
-            if state.pending.as_ref() == Some(&operation_id)
-                || state
-                    .active
-                    .as_ref()
-                    .is_some_and(|r| r.operation_id == operation_id)
-            {
-                return Err(VaultError::Stale);
-            }
-            state.pending = Some(operation_id.clone());
+            return Err(VaultError::Stale);
         }
         // Native probes may block. A lock, cancellation, or later trial must
         // invalidate this admission without waiting for the probe to return.

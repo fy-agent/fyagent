@@ -96,7 +96,7 @@ pub(crate) trait MigrationTarget {
 
 pub(super) mod storage;
 
-pub(super) fn validate_operation(operation: &str) -> Result<(), VaultError> {
+pub(super) fn validate_operation(operation: &str) -> Result<uuid::Uuid, VaultError> {
     let id = uuid::Uuid::parse_str(operation).map_err(|_| VaultError::InvalidInput)?;
     if id.get_version_num() != 4
         || id.get_variant() != uuid::Variant::RFC4122
@@ -104,7 +104,7 @@ pub(super) fn validate_operation(operation: &str) -> Result<(), VaultError> {
     {
         return Err(VaultError::InvalidInput);
     }
-    Ok(())
+    Ok(id)
 }
 
 use super::{backend::SecretMaterialCallback, SecretHandle, SecretMaterial};

@@ -7,7 +7,7 @@ use crate::{
         secret::{
             local_vault::{VaultError as E, VaultState, VaultStatus},
             session::{NativeState, SecretRouter, StorageChoice},
-            SecretPurpose,
+            SecretPurpose, TrialAdmission,
         },
     },
     store::AppState,
@@ -207,7 +207,38 @@ fn overview(db: &Database, reset: Option<Reset>) -> Result<VaultOverview, E> {
     })
 }
 
+// Reserve or cancel before dispatching any blocking native work. No
+// database access, credential probe or key material goes into the receipt.
+fn admit(db: &Database, request: &VaultAction) -> Result<Option<TrialAdmission>, E> {
+    let stores = &db.credential_stores;
+    match request {
+        VaultAction::SessionOnly { operation_id, .. } => {
+            return stores.admit_trial(operation_id).map(Some)
+        }
+        VaultAction::ClearSession {
+            expected_operation_id: Some(id),
+        } => stores.end_trial(id)?,
+        VaultAction::ClearSession {
+            expected_operation_id: None,
+        }
+        | VaultAction::Lock => stores.clear_session(),
+        _ => {}
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
 fn act(db: &Database, request: VaultAction) -> Result<VaultOverview, E> {
+    let ticket = admit(db, &request)?;
+    perform(db, request, ticket)
+}
+
+fn perform(
+    db: &Database,
+    request: VaultAction,
+    ticket: Option<TrialAdmission>,
+) -> Result<VaultOverview, E> {
+    let mut trial = None;
     let stores = &db.credential_stores;
     let local = &stores.local;
     let mut reset = None;
@@ -276,7 +307,7 @@ fn act(db: &Database, request: VaultAction) -> Result<VaultOverview, E> {
             let key = Zeroizing::new(api_key);
             crate::services::provider_api::ensure_generic_api_allowed(&base_url, &key)
                 .map_err(|_| E::InvalidInput)?;
-            stores.start_session(operation_id, &base_url, key, || {
+            stores.start_session(ticket.ok_or(E::Stale)?, &base_url, key, || {
                 let rows = connections(db)?;
                 SecretRouter::choose(
                     native(db)?,
@@ -286,14 +317,10 @@ fn act(db: &Database, request: VaultAction) -> Result<VaultOverview, E> {
                 )?;
                 Ok(())
             })?;
+            trial = Some(operation_id);
         }
-        VaultAction::Lock => stores.lock_all(),
-        VaultAction::ClearSession {
-            expected_operation_id,
-        } => match expected_operation_id {
-            Some(id) => stores.end_trial(&id)?,
-            None => stores.clear_session(),
-        },
+        VaultAction::Lock => stores.lock_vaults(),
+        VaultAction::ClearSession { .. } => {}
         VaultAction::SetIdle { seconds } => {
             if !(60..=3600).contains(&seconds) {
                 return Err(E::InvalidInput);
@@ -357,16 +384,33 @@ fn act(db: &Database, request: VaultAction) -> Result<VaultOverview, E> {
             stores.clear_session();
         }
     }
-    overview(db, reset)
+    let snapshot = overview(db, reset);
+    if let Some(owner) = trial {
+        if snapshot.is_err() {
+            stores.end_trial(&owner)?;
+        } else if !stores.owns_trial(&owner) {
+            return Err(E::Stale);
+        }
+    }
+    snapshot
 }
 
-async fn dispatch(db: Arc<Database>, action: Option<VaultAction>) -> Result<VaultOverview, E> {
-    tauri::async_runtime::spawn_blocking(move || match action {
-        None => overview(&db, None),
-        Some(request) => act(&db, request),
-    })
-    .await
-    .map_err(|_| E::Storage)?
+fn dispatch(
+    db: Arc<Database>,
+    action: Option<VaultAction>,
+) -> impl std::future::Future<Output = Result<VaultOverview, E>> {
+    let prepared = action
+        .map(|request| admit(&db, &request).map(|ticket| (request, ticket)))
+        .transpose();
+    async move {
+        let action = prepared?;
+        tauri::async_runtime::spawn_blocking(move || match action {
+            None => overview(&db, None),
+            Some((request, ticket)) => perform(&db, request, ticket),
+        })
+        .await
+        .map_err(|_| E::Storage)?
+    }
 }
 #[tauri::command]
 pub(crate) async fn get_credential_vault_status(
@@ -545,23 +589,36 @@ mod tests {
         let stores = &db.credential_stores;
         let url = "https://example.invalid/v1";
         let key = || Zeroizing::new("fixture-only".to_string());
-        let start = |id: &str| stores.start_session(id.to_owned(), url, key(), || Ok(()));
+        let start = |id: &str| stores.start_session(stores.admit_trial(id)?, url, key(), || Ok(()));
         let first = uuid::Uuid::new_v4().to_string();
         let second = uuid::Uuid::new_v4().to_string();
         start(&first).unwrap();
         // Cancel a still-probing replacement. The prior trial remains active.
         let pending =
-            stores.start_session(second.clone(), url, key(), || stores.end_trial(&second));
+            stores.start_session(stores.admit_trial(&second).unwrap(), url, key(), || {
+                stores.end_trial(&second)
+            });
         assert!(matches!(pending, Err(E::Stale)));
         stores.end_trial(&first).unwrap();
         assert!(!stores.has_session());
-        let pending = stores.start_session(first.clone(), url, key(), || {
-            stores.lock_all();
-            Ok(())
-        });
+        let pending = stores.start_session(
+            stores
+                .admit_trial(&uuid::Uuid::new_v4().to_string())
+                .unwrap(),
+            url,
+            key(),
+            || {
+                stores.lock_all();
+                Ok(())
+            },
+        );
         assert!(matches!(pending, Err(E::Stale)));
         assert!(!stores.has_session());
-        let pending = stores.start_session(first.clone(), url, key(), || start(&second));
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        let pending = stores.start_session(stores.admit_trial(&first).unwrap(), url, key(), || {
+            start(&second)
+        });
         assert!(matches!(pending, Err(E::Stale)));
         stores.end_trial(&first).unwrap();
         assert!(stores.has_session());
@@ -604,13 +661,7 @@ mod tests {
         let stores = &db.credential_stores;
         let id = uuid::Uuid::new_v4().to_string();
         stores.end_trial(&id).unwrap();
-        let start = stores.start_session(
-            id,
-            "https://example.invalid/v1",
-            Zeroizing::new("fixture".into()),
-            || Ok(()),
-        );
-        assert!(matches!(start, Err(E::Stale)));
+        assert!(matches!(stores.admit_trial(&id), Err(E::Stale)));
         assert!(!stores.has_session());
     }
 
