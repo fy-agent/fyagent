@@ -3,6 +3,7 @@ import {
   SKILLHUB_MARKET_OWNER,
   type InstalledSkill,
   type McpServer,
+  type SkillTargetId,
 } from "./types";
 
 export function mcpMatrixIdentity(server: McpServer): string {
@@ -52,6 +53,28 @@ export function skillReadbackIdentity(skill: InstalledSkill): string {
     installedAt: undefined,
     updatedAt: undefined,
   });
+}
+
+// Installs return database timestamps and often no path. The list replaces
+// them with file metadata. The cached content hash cannot prove the source
+// stayed unchanged between the two reads. Require both source revisions.
+export function matchesInstalledSkill(
+  installed: InstalledSkill,
+  observed: InstalledSkill,
+  first: SkillTargetId,
+): boolean {
+  return (
+    installed.apps[first] === true &&
+    observed.apps[first] === true &&
+    typeof installed.sourceRevision === "string" &&
+    /^[0-9a-f]{64}$/u.test(installed.sourceRevision) &&
+    observed.sourceRevision === installed.sourceRevision &&
+    typeof installed.contentHash === "string" &&
+    installed.contentHash.trim().length > 0 &&
+    observed.contentHash === installed.contentHash &&
+    (installed.path === undefined || observed.path === installed.path) &&
+    skillReadbackIdentity(observed) === skillReadbackIdentity(installed)
+  );
 }
 
 export function skillAssignmentItem(skill: InstalledSkill): BulkAssignmentItem {

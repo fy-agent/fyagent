@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import {
   bulkAssignmentPendingLockKey,
@@ -179,11 +186,16 @@ function formatRecoveredUndoSummary(
   return `批量更新 ${changedOps.length} 项 ${kindLabel} 分配`;
 }
 
-function notifyRecoveredUndo(
+type OnRecoveredChanges = (
+  changes: readonly PendingAssignment["operations"][number][],
+) => void;
+
+function notifyRecoveredChanges(
   kind: BulkAssignmentKind,
   record: PendingAssignment,
   items: readonly BulkAssignmentItem[],
   notifiedOperations: Set<string>,
+  onRecoveredChanges?: OnRecoveredChanges,
 ) {
   if (
     record.state !== "confirmed" ||
@@ -209,13 +221,26 @@ function notifyRecoveredUndo(
     summary: formatRecoveredUndoSummary(kind, changedOps, items),
     apps: [...new Set(changedOps.map((op) => op.target))],
   });
+  // A view may show a follow-up instruction. Its callback must not mutate
+  // the acknowledged record or interrupt delivery and release of the locks.
+  try {
+    onRecoveredChanges?.(changedOps.map((op) => ({ ...op })));
+  } catch {
+    // The recorded result remains authoritative if the view cannot display it.
+  }
 }
 
 export function useAssignmentRecovery(
   kind: BulkAssignmentKind,
   port: ChangeSnapshotsPort,
   readPage: ReadPage,
+  onRecoveredChanges?: OnRecoveredChanges,
 ) {
+  // Changing a view's notification handler must not restart an inbox scan.
+  const onRecoveredRef = useRef(onRecoveredChanges);
+  useLayoutEffect(() => {
+    onRecoveredRef.current = onRecoveredChanges;
+  }, [onRecoveredChanges]);
   const expectedKind = kind === "MCP" ? "mcp" : "skill";
   const visible = usePersistentVisibility();
   const awaiting = useMemo(() => awaitingFor(port, kind), [port, kind]);
@@ -312,6 +337,9 @@ export function useAssignmentRecovery(
               // The detail pane may have closed during refresh. Its page-level
               // notice stays mounted even if the resource disappeared.
               setReport(feedback());
+              // Retrying delivery must not reopen a just-presented trust dialog.
+              if (reply.state === "confirmed")
+                notifiedOperations.current.add(reply.operationId);
               deliver(reply);
             },
           };
@@ -472,7 +500,13 @@ export function useAssignmentRecovery(
             }
           } else {
             checked++;
-            notifyRecoveredUndo(kind, acked, fresh, notifiedOperations.current);
+            notifyRecoveredChanges(
+              kind,
+              acked,
+              fresh,
+              notifiedOperations.current,
+              onRecoveredRef.current,
+            );
           }
         }
         if (needsPostAckRefresh) {

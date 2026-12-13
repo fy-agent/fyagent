@@ -176,12 +176,23 @@ McpPort.toggleApp(serverId, targetId, enabled) -> void
   missing item or flag, or uncertain acknowledgement keeps the cell locked for
   read-only verification. Never include a raw exception in feedback. Keep the
   existing success and WorkBuddy trust messages for confirmed changes only.
-- ZIP and discovery installs retain the initial install command. Check for
-  unmanaged directory conflicts before that install. Match returned records
-  against a fresh Skills list by stable identity and content hash, preserving
-  any known path and source revision. Installation timestamps and observed file
-  times have different meanings. Freeze observed metadata for the remaining
-  targets. Submit one recorded `skill.bulk` per changed target. Verify an
+  Show that locked cells can be checked without resubmitting. Bind the result
+  to the checked item, including after remount or an intervening success.
+  Notify the WorkBuddy section once per operation for a confirmed, active MCP
+  enable in the acknowledged changed indices after a matching page read.
+  Never prompt for a preference, downgrade, failed or unverified result.
+  A notification failure cannot change the acknowledgement or block delivery.
+- ZIP and discovery install the first target once. Check the inbox and locks
+  on every selected target, including single-target installs. Inspect unmanaged
+  directory conflicts before a multi-target install and check locks again
+  after that scan. An empty reply cannot authorize distribution of a matching
+  catalogue entry. Require unique installed IDs, the first active target,
+  stable identity, matching nonempty content hashes, matching source revisions
+  (64 lowercase hex digits) and any known path before adding another target.
+  Installation timestamps and observed file times have different meanings.
+  Freeze observed metadata for the remaining targets. Carry forward only
+  confirmed target flags and newly observed managed links on that same target.
+  Submit one recorded `skill.bulk` per changed target. Verify an
   entirely matching target via read-only `verifyAssignment`. A pending result
   stops subsequent targets. Reopening or checking a receipt cannot repeat the
   installation or assignment.

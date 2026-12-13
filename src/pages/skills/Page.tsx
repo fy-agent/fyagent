@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { classNames } from "../../shared/design-system/classNames";
 import {
@@ -48,6 +48,7 @@ import {
   verifyMatrixValue,
 } from "../../shared/features/controls/matrixVerification";
 import {
+  matchesInstalledSkill,
   skillMatrixIdentity,
   skillAssignmentItem as bulkItem,
   skillReadbackIdentity,
@@ -103,62 +104,34 @@ import {
   invalidations,
   isMarketSkill,
   type DialogName,
-  type DiscoverySkill,
   type SkillsInstalledLayout,
   type SkillsTab,
 } from "./skillsShared";
 
 import "./page.css";
 
-// Native installs return database timestamps and often no path. The list
-// replaces these with file metadata. Compare the stable fields and any known
-// source evidence, then freeze the observed metadata for every extra target.
-function installedItems(created: InstalledSkill[], observed: InstalledSkill[]) {
+function installedItems(
+  created: InstalledSkill[],
+  observed: InstalledSkill[],
+  first: SkillTargetId,
+) {
+  const seen = new Set<string>();
   return created.map((skill) => {
     const matches = observed.filter((other) => other.id === skill.id);
     const current = matches[0];
     if (
+      seen.has(skill.id) ||
       matches.length !== 1 ||
-      skillReadbackIdentity(current) !== skillReadbackIdentity(skill) ||
-      current.contentHash !== skill.contentHash ||
-      (skill.path !== undefined && current.path !== skill.path) ||
-      (skill.sourceRevision !== undefined &&
-        current.sourceRevision !== skill.sourceRevision)
+      !matchesInstalledSkill(skill, current, first)
     )
       throw new UserFacingError("安装的 Skill 已变化，请重新核对。");
+    seen.add(skill.id);
     return bulkItem(current);
   });
 }
 
 function skillDirectoryTail(directory: string): string {
   return directory.split(/[/\\]/).filter(Boolean).at(-1)?.toLowerCase() ?? "";
-}
-
-function matchesDiscoverySkill(
-  entry: InstalledSkill,
-  skill: DiscoverySkill,
-  slug: string,
-): boolean {
-  const normalizedSlug = slug.toLowerCase();
-  const normalizedOwner = skill.repoOwner.toLowerCase();
-  const normalizedRepo = skill.repoName.toLowerCase();
-  const targetDir = skillDirectoryTail(
-    skill.directory || skill.slug || skill.repoName,
-  );
-  if (entry.id.toLowerCase() === `skillhub:${normalizedSlug}`) {
-    return (
-      !entry.repoOwner || entry.repoOwner.toLowerCase() === normalizedOwner
-    );
-  }
-  const entryOwner = (entry.repoOwner ?? "").toLowerCase();
-  const entryRepo = (entry.repoName ?? "").toLowerCase();
-  const entryDir = skillDirectoryTail(entry.directory);
-  return (
-    entryOwner !== "" &&
-    entryOwner === normalizedOwner &&
-    entryRepo === normalizedRepo &&
-    (!targetDir || entryDir === targetDir)
-  );
 }
 
 export function SkillsPage() {
@@ -345,6 +318,14 @@ export function SkillsPage() {
     readPage,
   );
   const assignmentBusy = busy || recovery.blocked;
+  // The directory scan can outlive the render or the page that started it.
+  const installBlocked = useRef(recovery.blocked);
+  useLayoutEffect(() => {
+    installBlocked.current = recovery.blocked;
+    return () => {
+      installBlocked.current = true;
+    };
+  }, [recovery.blocked]);
   const bulkActions = useBulkAssignmentActions({
     kind: "Skills",
     assignTargetId: "skill.bulk",
@@ -668,7 +649,7 @@ export function SkillsPage() {
     }
   };
   const pickAndInstallZip = async () => {
-    if (writeLock.current) return;
+    if (writeLock.current || recovery.blocked) return;
     writeLock.current = true;
     setBusy(true);
     let path: string | null;
@@ -694,30 +675,29 @@ export function SkillsPage() {
     singleSuccessTitle,
     targets,
     installFirst,
-    fallbackSkills,
   }: {
     subject: string;
     singleSuccessTitle: string;
     targets: readonly SkillTargetId[];
     installFirst: (first: SkillTargetId) => Promise<InstalledSkill[]>;
-    fallbackSkills?: () => Promise<InstalledSkill[]>;
   }) => {
     const [first, ...rest] = targets;
     if (!first) return;
     // The IDs of a ZIP are not known until installation. Avoid repeating
     // the first installation while a requested destination is unresolved.
-    if (
-      rest.length &&
-      (recovery.blocked ||
+    const checkTargets = () => {
+      if (
+        installBlocked.current ||
         [
           ...Object.values(getBulkAssignmentPendingLocksSnapshot()),
           ...Object.values(getBulkAssignmentInFlightLocksSnapshot()),
         ].some(
           (lock) => lock.kind === "Skills" && targets.includes(lock.target),
-        ))
-    ) {
-      throw new UserFacingError("请先核对上次的分配结果，再安装到这些软件。");
-    }
+        )
+      )
+        throw new UserFacingError("请先核对上次的分配结果，再安装到这些软件。");
+    };
+    checkTargets();
     setInstallTarget(first);
 
     // Snapshot unmanaged local directories BEFORE installFirst() registers the
@@ -744,31 +724,39 @@ export function SkillsPage() {
         // inspection fails.
         unmanagedByDir = null;
       }
+      // Another page can submit while the directory scan is in flight.
+      checkTargets();
     }
 
     const created = await installFirst(first);
 
-    const installedTargets: SkillTargetId[] = [];
-    const skippedExisting: SkillTargetId[] = [];
+    if (!created.length) {
+      notify({
+        tone: "info",
+        title: rest.length
+          ? "未向其余软件分配 Skill"
+          : `${subject}已存在，已跳过重复安装`,
+        ...(rest.length
+          ? {
+              description:
+                "首目标已存在同名目录或未返回新安装的 Skill，其余软件未同步。请在「已安装」列表中核对后分配。",
+            }
+          : {}),
+      });
+      return;
+    }
+
+    const installedTargets: SkillTargetId[] = [first];
     const skippedConflict: SkillTargetId[] = [];
     const failedTargets: SkillTargetId[] = [];
 
-    let resolvedSkills: InstalledSkill[];
-    if (created.length > 0) {
-      installedTargets.push(first);
-      resolvedSkills = created;
-    } else {
-      skippedExisting.push(first);
-      resolvedSkills = fallbackSkills ? await fallbackSkills() : [];
-    }
-
     const destinations = rest.filter((target) => {
-      if (!resolvedSkills.length || !unmanagedByDir) {
+      if (!unmanagedByDir) {
         failedTargets.push(target);
         return false;
       }
       if (
-        resolvedSkills.some((skill) =>
+        created.some((skill) =>
           unmanagedByDir.get(skillDirectoryTail(skill.directory))?.has(target),
         )
       ) {
@@ -781,13 +769,17 @@ export function SkillsPage() {
       let items: BulkAssignmentPlan["items"];
       try {
         items = installedItems(
-          resolvedSkills,
+          created,
           await ports.skills.getInstalled(),
+          first,
         );
       } catch {
-        throw new UserFacingError(
-          `未能核对刚安装的 Skill。未完成：${destinations.map(skillTargetLabel).join("、")}。请在「已安装」中核对后重新分配。`,
-        );
+        notify({
+          tone: "info",
+          title: "未能核对刚安装的 Skill",
+          description: `未完成：${destinations.map(skillTargetLabel).join("、")}。请在「已安装」中核对后重新分配，无需重复安装。`,
+        });
+        return;
       }
       for (const [index, extraTarget] of destinations.entries()) {
         try {
@@ -811,11 +803,20 @@ export function SkillsPage() {
             failedTargets.push(extraTarget);
             continue;
           }
+          let linked = new Set<string>();
           const outcome = await executeTrackedAssignment(
             "Skills",
             plan,
             ports,
-            readBulkSkillItems,
+            async () => {
+              const observed = await readBulkSkillItems();
+              linked = new Set(
+                observed
+                  .filter((item) => item.readOnlyTargets?.includes(extraTarget))
+                  .map((item) => item.id),
+              );
+              return observed;
+            },
             recovery,
           );
           if (!outcome || outcome.pendingVerificationCount) {
@@ -855,11 +856,24 @@ export function SkillsPage() {
             continue;
           }
           installedTargets.push(extraTarget);
-          // The next target must still match the original source and all
-          // assignment flags, including changes confirmed in this loop.
+          // Carry forward only this confirmed projection. A managed link
+          // becomes read-only, but unrelated drift must fail the next pre-read.
+          const confirmed = new Set(
+            outcome.results
+              .filter((row) => row.status === "confirmed")
+              .map((row) => row.id),
+          );
           items = items.map((item) => ({
             ...item,
             apps: { ...item.apps, [extraTarget]: true },
+            ...(confirmed.has(item.id) && linked.has(item.id)
+              ? {
+                  readOnlyTargets: [
+                    ...(item.readOnlyTargets ?? []),
+                    extraTarget,
+                  ],
+                }
+              : {}),
           }));
         } catch {
           failedTargets.push(extraTarget);
@@ -867,17 +881,9 @@ export function SkillsPage() {
       }
     }
 
-    const parts: string[] = [];
-    if (installedTargets.length > 0) {
-      parts.push(
-        `已完成：${installedTargets.map(skillTargetLabel).join("、")}`,
-      );
-    }
-    if (skippedExisting.length > 0) {
-      parts.push(
-        `已存在跳过：${skippedExisting.map(skillTargetLabel).join("、")}`,
-      );
-    }
+    const parts = [
+      `已完成：${installedTargets.map(skillTargetLabel).join("、")}`,
+    ];
     if (skippedConflict.length > 0) {
       parts.push(
         `存在同名本地目录已跳过（未覆盖）：${skippedConflict.map(skillTargetLabel).join("、")}（可先通过「导入本地 Skill」收录后再分配）`,
@@ -888,38 +894,19 @@ export function SkillsPage() {
     }
 
     if (failedTargets.length > 0) {
-      const hint =
-        skippedExisting.length > 0 && resolvedSkills.length === 0
-          ? "首目标已存在同名目录或未返回新安装的 Skill，未能同步其余软件；请在「已安装」列表中直接分配目标软件。"
-          : `部分软件安装未完成。${parts.join("；")}。请在「已安装」中核对后重新分配。`;
-      throw new UserFacingError(hint);
+      notify({
+        tone: "info",
+        title: "部分软件安装未完成",
+        description: `${parts.join("；")}。请在「已安装」中核对后重新分配。`,
+      });
+      return;
     }
 
     if (skippedConflict.length > 0) {
       notify({
         tone: "info",
-        title:
-          installedTargets.length > 0
-            ? `${subject}已安装到 ${installedTargets.map(skillTargetLabel).join("、")}（部分跳过）`
-            : `${subject}未覆盖同名本地目录`,
+        title: `${subject}已安装到 ${installedTargets.map(skillTargetLabel).join("、")}（部分跳过）`,
         description: `${parts.join("；")}。`,
-      });
-      return;
-    }
-
-    if (installedTargets.length === 0 && skippedExisting.length > 0) {
-      notify({
-        tone: "info",
-        title: `${subject}已存在，已跳过重复安装`,
-      });
-      return;
-    }
-
-    if (skippedExisting.length > 0) {
-      notify({
-        tone: "success",
-        title: `${subject}已同步到 ${installedTargets.map(skillTargetLabel).join("、")}`,
-        description: `${skippedExisting.map(skillTargetLabel).join("、")} 已存在同名 Skill，已跳过重复安装。`,
       });
       return;
     }
@@ -960,7 +947,7 @@ export function SkillsPage() {
             导入本地 Skill
           </Button>
           <Button
-            disabled={busy}
+            disabled={assignmentBusy}
             dialogOriginRef={dialogOriginRef}
             onClick={() => void pickAndInstallZip()}
           >
@@ -1253,7 +1240,7 @@ export function SkillsPage() {
         unmountOnExit
       >
         <SkillDiscovery
-          busy={busy}
+          busy={assignmentBusy}
           defaultTarget={installTarget}
           onInstall={(skill, targets) =>
             write(
@@ -1267,12 +1254,6 @@ export function SkillsPage() {
                     targets,
                     installFirst: (first) =>
                       ports.skills.installSkillHub(slug, first),
-                    fallbackSkills: async () => {
-                      const list = await ports.skills.getInstalled();
-                      return list.filter((entry) =>
-                        matchesDiscoverySkill(entry, skill, slug),
-                      );
-                    },
                   });
                 } else {
                   const spec = {

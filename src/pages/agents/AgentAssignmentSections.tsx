@@ -67,7 +67,19 @@ function useAgentAssignment(
     const result = await refetch({ throwOnError: true });
     return asItems(result.data ?? []);
   }, [refetch]);
-  const recovery = useAssignmentRecovery(kind, ports.changeSnapshots, readPage);
+  const recovery = useAssignmentRecovery(
+    kind,
+    ports.changeSnapshots,
+    readPage,
+    (changes) => {
+      if (
+        kind === "MCP" &&
+        target === "workbuddy" &&
+        changes.some((op) => op.target === "workbuddy" && op.enabled)
+      )
+        onWorkBuddyConfirmed?.();
+    },
+  );
   const actions = useSingleAssignmentAction<BulkAssignmentItem>({
     kind,
     ports,
@@ -113,10 +125,12 @@ function useAgentAssignment(
     pendingId: busy ? lastId : undefined,
     disabled: (id: string) =>
       busy ||
+      actions.verifyingPending ||
       recovery.blocked ||
       actions.getLockedTargetsForServer(id).includes(target),
     toggle: (item: BulkAssignmentItem, enabled: boolean) => {
-      if (writeLockRef.current || recovery.blocked) return;
+      if (writeLockRef.current || actions.verifyingPending || recovery.blocked)
+        return;
       setLastId(item.id);
       setConfirmed(undefined);
       activeId.current = item.id;
@@ -127,25 +141,33 @@ function useAgentAssignment(
     notice: (
       <>
         {recovery.notice}
-        {!busy &&
-          (pending ? (
-            <InlineNotice tone="warning">
+        {!busy && pending && (
+          <InlineNotice tone="warning">
+            {pending.itemId === lastId && feedback ? (
+              <p>{feedback.text}</p>
+            ) : (
               <p>无法确认 {label} 设置是否已更新。请先核对分配结果。</p>
-              <Button
-                disabled={recovery.blocked || actions.verifyingPending}
-                onClick={() =>
-                  void actions.verifyPendingForServer(
-                    pending.itemId,
-                    asItems(data),
-                  )
-                }
-              >
-                刷新核对
-              </Button>
-            </InlineNotice>
-          ) : confirmed !== undefined ? (
+            )}
+            <p>相关开关已锁定，刷新核对不会重复提交。</p>
+            <Button
+              disabled={recovery.blocked || actions.verifyingPending}
+              onClick={() => {
+                setLastId(pending.itemId);
+                setConfirmed(undefined);
+                void actions.verifyPendingForServer(
+                  pending.itemId,
+                  asItems(data),
+                );
+              }}
+            >
+              刷新核对
+            </Button>
+          </InlineNotice>
+        )}
+        {!busy &&
+          (!pending && confirmed !== undefined ? (
             <InlineNotice tone="info">{`已在 ${entry.displayName} 中${confirmed ? "启用" : "停用"}此 ${label}。`}</InlineNotice>
-          ) : feedback ? (
+          ) : feedback && lastId !== pending?.itemId ? (
             <InlineNotice tone={feedback.tone}>{feedback.text}</InlineNotice>
           ) : null)}
       </>
