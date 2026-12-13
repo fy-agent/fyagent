@@ -66,6 +66,7 @@ impl Workspace {
         revision: &str,
         text: &str,
         rewrite: bool,
+        approval: Option<&context::Approval>,
         deadline: Instant,
     ) -> Result<(String, String)> {
         let target = workbench_source(&self.db).ok_or(Unavailable)?;
@@ -76,6 +77,8 @@ impl Workspace {
         if rewrite {
             body["instructions"] =
                 json!("将所给文字改写得更清楚自然，保留原意、语言和事实。只返回改写后的文字。");
+        } else if let Some(instructions) = self.instructions(text, revision, approval)? {
+            body["instructions"] = json!(instructions);
         }
         let request = build_request(&target, &body)?;
         if !current(focus) {

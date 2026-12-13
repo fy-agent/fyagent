@@ -1,5 +1,6 @@
 //! Private desktop authoring. Only an explicit submit/generate can reach a
 //! transport. An interrupted delivery leaves the durable pending marker intact.
+pub(crate) mod context;
 mod delivery;
 mod draft;
 pub(crate) mod memory;

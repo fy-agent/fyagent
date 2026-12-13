@@ -481,3 +481,85 @@ mod tests {
         assert!(changed.edit_memory(stale()).is_err());
     }
 }
+#[cfg(test)]
+mod outbound {
+    use super::super::{
+        delivery,
+        tests::{main_focus, server, workspace},
+    };
+    use super::*;
+    use crate::config::TestHomeGuard;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn memory513_only_reviewed_choice_can_reach_the_provider() {
+        let root = tempfile::tempdir().unwrap();
+        let _home = TestHomeGuard::set(root.path());
+        let (url, mut seen) = server().await;
+        let a = workspace(&url);
+        let source = a.source().unwrap().unwrap().selection().revision;
+        let personal =
+            tests::add(&a, "personal", "偏好正式").get("items").unwrap()[0]["id"].clone();
+        let project = tests::add(&a, "project", "项目用口语")["items"][1]["id"].clone();
+        let inspect = |ctx: &Workspace, excluded_ids: Value, prefer_project: Value| {
+            ctx.inspect_context(serde_json::from_value(json!({"promptText":"总结","sourceRevision":source,"excludedIds":excluded_ids,"preferProject":prefer_project})).unwrap()).unwrap()
+        };
+        let conflict = inspect(&a, json!([]), json!([]));
+        assert_eq!(conflict["blocked"], true);
+        assert_eq!(conflict["conflicts"], json!(["语气"]));
+        let pref = inspect(&a, json!([]), json!(["语气"]));
+        assert_eq!(pref["blocked"], false);
+        let view = inspect(&a, json!([personal]), json!([]));
+        let submit = |ctx: &Workspace, approval: Value| {
+            ctx.submit(
+                main_focus(),
+                Submission {
+                    request_id: Uuid::new_v4(),
+                    explicit_user_dispatch: true,
+                    interactive_at_ms: now(),
+                    source_revision: source.clone(),
+                    prompt_text: "总结".into(),
+                    environment: delivery::Environment::Ready,
+                    context: serde_json::from_value(approval).unwrap(),
+                },
+            )
+        };
+        assert!(submit(&a, Value::Null).is_err());
+        let decision = json!({"digest":view["digest"],"excludedIds":[personal],"preferProject":[]});
+        let mut altered = decision.clone();
+        altered["excludedIds"] = json!([project]);
+        assert!(submit(&a, altered).is_err());
+        assert!(seen.try_recv().is_err());
+        submit(&a, decision.clone()).unwrap();
+        let body = seen.try_recv().unwrap();
+        assert_eq!(body["instructions"], "项目用口语");
+        assert_eq!(body["input"], "总结");
+        assert!(!body.to_string().contains("偏好正式"));
+        let current = a.memory().unwrap();
+        a.edit_memory(serde_json::from_value(json!({"expectedRevision":current["revision"],"change":{"kind":"withdraw","id":project,"version":current["items"][1]["version"]}})).unwrap()).unwrap();
+        assert!(submit(&a, decision).is_err());
+        assert!(seen.try_recv().is_err());
+        tests::add(&a, "project", "甲项目私有规则");
+        let v = a.project(projects::Read { project_id: None }).unwrap();
+        a.create(projects::Create {
+            scope: a.scope,
+            revision: v["current"]["revision"].as_str().unwrap().to_string(),
+            name: "另一项目".into(),
+            request_id: Uuid::new_v4(),
+        })
+        .unwrap();
+        let b = Workspace::open(a.db.clone()).unwrap();
+        let other = inspect(&b, json!([]), json!([]));
+        assert_eq!(other["memories"].as_array().unwrap().len(), 1);
+        assert!(!other.to_string().contains("甲项目"));
+        assert!(!b.memory().unwrap().to_string().contains("甲项目"));
+        submit(
+            &b,
+            json!({"digest":other["digest"],"excludedIds":[],"preferProject":[]}),
+        )
+        .unwrap();
+        let body = seen.try_recv().unwrap();
+        assert_eq!(body["instructions"], "偏好正式");
+        assert!(!body.to_string().contains("甲项目"));
+        assert!(seen.try_recv().is_err());
+    }
+}

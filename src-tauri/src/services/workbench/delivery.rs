@@ -17,6 +17,7 @@ pub(crate) struct Submission {
     pub prompt_text: String,
     pub source_revision: String,
     pub explicit_user_dispatch: bool,
+    pub context: Option<context::Approval>,
     pub interactive_at_ms: u64,
     pub environment: Environment,
 }
@@ -285,7 +286,7 @@ impl Workspace {
             NonZeroU64::MIN,
             req.prompt_text,
             req.source_revision,
-            Some(req.interactive_at_ms),
+            Some((req.interactive_at_ms, req.context)),
         )
     }
     pub(super) fn send(
@@ -295,9 +296,13 @@ impl Workspace {
         version: NonZeroU64,
         text: String,
         revision: String,
-        interactive_at: Option<u64>,
+        task: Option<(u64, Option<context::Approval>)>,
     ) -> Result<Completed> {
-        let rewrite = interactive_at.is_none();
+        let rewrite = task.is_none();
+        let (interactive_at, approval) = match task {
+            Some((at, decision)) => (Some(at), decision),
+            None => (None, None),
+        };
         if privacy::sensitive(&text)
             || id.get_version_num() != 4
             || text.trim().is_empty()
@@ -316,7 +321,7 @@ impl Workspace {
             return Err(SourceChanged);
         }
         let grant_digest = Sha256::digest(
-            serde_json::to_vec(&(self.id, id, version, rewrite, &revision, &text))
+            serde_json::to_vec(&(self.id, id, version, rewrite, &revision, &text, &approval))
                 .map_err(|_| Storage)?,
         )
         .into();
@@ -351,6 +356,8 @@ impl Workspace {
             },
         };
         let head = if interactive_at.is_some() {
+            // A changed decision is rejected before recording a new request.
+            self.instructions(&text, &revision, approval.as_ref())?;
             let head = self.review_head()?;
             if let Some(prior) = head.value {
                 if self
@@ -380,6 +387,7 @@ impl Workspace {
             revision,
             billing: src.billing_disclosure,
             rewrite,
+            approval,
             runtime: Handle::try_current().map_err(|_| Unavailable)?,
         };
         let prepared = service
@@ -530,6 +538,7 @@ struct Adapter {
     revision: String,
     billing: String,
     rewrite: bool,
+    approval: Option<context::Approval>,
     runtime: Handle,
 }
 impl DeliveryAdapter for Adapter {
@@ -575,6 +584,7 @@ impl DeliveryAdapter for Adapter {
             &self.revision,
             &self.text,
             self.rewrite,
+            self.approval.as_ref(),
             deadline,
         ));
         match result {

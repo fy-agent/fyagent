@@ -203,3 +203,35 @@ pub(crate) async fn undo_selection_rewrite(
     })
     .await
 }
+
+#[tauri::command]
+pub(crate) async fn read_workbench_memory(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+) -> Result<serde_json::Value> {
+    run(window, scope, move |_, _, ctx| ctx.memory()).await
+}
+#[tauri::command]
+pub(crate) async fn update_workbench_memory(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: memory::EditMemory,
+) -> Result<serde_json::Value> {
+    run(window, scope, move |window, host, ctx| {
+        let _dispatch = host
+            .review_gate
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
+        let _focus = focus(&window, false)?;
+        ctx.edit_memory(request)
+    })
+    .await
+}
+#[tauri::command]
+pub(crate) async fn inspect_workbench_context(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: context::InspectRequest,
+) -> Result<serde_json::Value> {
+    run(window, scope, move |_, _, ctx| ctx.inspect_context(request)).await
+}

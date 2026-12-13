@@ -11,7 +11,7 @@ pub(super) fn workspace(url: &str) -> Workspace {
     std::fs::create_dir_all(path).unwrap();
     Workspace::open(Arc::new(pair(url, "https://backup.invalid"))).unwrap()
 }
-fn main_focus() -> Focus {
+pub(super) fn main_focus() -> Focus {
     Focus {
         window_id: "main".into(),
         epoch: EPOCH.load(Ordering::SeqCst),
@@ -49,7 +49,7 @@ fn task510_draft_clear_and_concurrent_edit_are_versioned() {
     assert!(Host::default().draft(&ctx).unwrap().draft.is_none());
 }
 
-async fn server() -> (String, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+pub(super) async fn server() -> (String, tokio::sync::mpsc::UnboundedReceiver<Value>) {
     use axum::{routing::post, Json, Router};
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let app=Router::new().route("/v1/responses",post(move |headers:axum::http::HeaderMap,Json(body):Json<Value>|{
@@ -92,6 +92,7 @@ async fn task510_first_use_requires_consent_terminal_artifact_and_one_confirmati
                 source_revision: source["revision"].as_str().unwrap().into(),
                 explicit_user_dispatch: consent,
                 environment: delivery::Environment::Ready,
+                context: None,
                 interactive_at_ms: t,
             },
         )
@@ -388,7 +389,7 @@ async fn project511_switch_back_revokes_old_views_and_only_hides_the_index() {
             NonZeroU64::MIN,
             text.to_owned(),
             version.clone(),
-            Some(now()),
+            Some((now(), None)),
         )
     };
     send(id, "a-private-prompt").unwrap();
@@ -517,7 +518,7 @@ async fn project511_lookup_index_and_recovery_agree_after_crash_before_journal_a
         NonZeroU64::MIN,
         "only".into(),
         revision,
-        Some(now()),
+        Some((now(), None)),
     )
     .unwrap();
     let path = get_app_config_dir().join("delivery-v1.sqlite3");
@@ -614,6 +615,7 @@ async fn task510_restart_must_not_send_a_new_request_while_review_is_pending() {
                 source_revision: source.clone(),
                 explicit_user_dispatch: true,
                 environment: delivery::Environment::Ready,
+                context: None,
                 interactive_at_ms: now(),
             },
         )
@@ -675,6 +677,7 @@ async fn memory513_detected_credentials_block_before_delivery_and_are_not_recove
             source_revision: source,
             explicit_user_dispatch: true,
             environment: delivery::Environment::Ready,
+            context: None,
             interactive_at_ms: now(),
         },
     );
