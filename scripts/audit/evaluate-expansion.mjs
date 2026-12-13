@@ -7,6 +7,7 @@ import process from "node:process";
 
 const DAY = 86_400_000;
 const WEEK = 7 * DAY;
+const NS_PER_MS = 1_000_000;
 const MODES = ["full", "stage1", "lazy"];
 const CHECKS = ["resources", "failures", "maintenance"];
 
@@ -39,6 +40,21 @@ function decision(criteriaMet, kind, pilot = false) {
   else if (kind !== "real") status = "simulation_only";
   else status = pilot ? "pilot_only" : "review_required";
   return { criteriaMet, status };
+}
+
+// Read the original JSON decimal before binary arithmetic can move the 200 ms
+// boundary. Only whole, safely representable nanoseconds are comparable.
+function parseMeasurement(key, value, context) {
+  if (key !== "elapsedMs" || typeof value !== "number") return value;
+  if (!context?.source || value < 0 || !Number.isFinite(value)) return null;
+  const [base, exponent = "0"] = context.source.split(/[Ee]/u);
+  const [whole, fraction = ""] = base.split(".");
+  const digits = (whole + fraction).replace(/0+$/u, "");
+  if (!digits) return 0;
+  const shift = Number(exponent) + 6 + whole.length - digits.length;
+  if (shift < 0) return null;
+  const ns = Number(`${digits}e${shift}`);
+  return Number.isSafeInteger(ns) ? ns : null;
 }
 
 function assessGateway(data, kind) {
@@ -75,6 +91,7 @@ function assessGateway(data, kind) {
       expected.has(row.taskId) && MODES.includes(row.mode),
       "task_set_mismatch",
     );
+    const elapsedNs = row.elapsedMs; // converted by parseMeasurement
     requireEvidence(
       id(row.tokenizerId) &&
         row.tokenizerId === first.tokenizerId &&
@@ -82,18 +99,18 @@ function assessGateway(data, kind) {
         row.timingId === first.timingId &&
         Number.isSafeInteger(row.toolTokens) &&
         row.toolTokens >= 0 &&
-        Number.isFinite(row.elapsedMs) &&
-        row.elapsedMs >= 0,
+        Number.isSafeInteger(elapsedNs) &&
+        elapsedNs >= 0,
       "incomparable_measurement",
     );
     const group = grouped.get(row.taskId) ?? {};
     requireEvidence(!group[row.mode], "task_set_mismatch");
-    group[row.mode] = row;
+    group[row.mode] = { toolTokens: row.toolTokens, elapsedNs };
     grouped.set(row.taskId, group);
   }
 
   const toolTokens = { full: 0, stage1: 0, lazy: 0 };
-  const addedMs = [];
+  const addedNs = [];
   for (const group of grouped.values()) {
     for (const mode of MODES) {
       requireEvidence(group[mode], "task_set_mismatch");
@@ -102,14 +119,14 @@ function assessGateway(data, kind) {
     }
     // Do not silently drop a missing pair or treat an unknown denominator as zero.
     requireEvidence(group.stage1.toolTokens > 0, "missing_baseline");
-    addedMs.push(group.lazy.elapsedMs - group.stage1.elapsedMs);
+    addedNs.push(group.lazy.elapsedNs - group.stage1.elapsedNs);
   }
-  addedMs.sort((a, b) => a - b);
-  const addedP95Ms = addedMs[Math.ceil(addedMs.length * 0.95) - 1];
+  addedNs.sort((a, b) => a - b);
+  const addedP95Ns = addedNs[Math.ceil(addedNs.length * 0.95) - 1];
   const saved = toolTokens.stage1 - toolTokens.lazy;
   const numericTargetsMet =
     100n * BigInt(saved) >= 30n * BigInt(toolTokens.stage1) &&
-    addedP95Ms <= 200;
+    addedP95Ns <= 200 * NS_PER_MS;
   const review = data.costReview ?? {};
   fields(review, CHECKS);
   const costReviewPassed = CHECKS.some((key) => review[key] === false)
@@ -121,7 +138,7 @@ function assessGateway(data, kind) {
     tasks: grouped.size,
     toolTokens,
     reductionRate: saved / toolTokens.stage1,
-    addedP95Ms,
+    addedP95Ms: addedP95Ns / NS_PER_MS,
     numericTargetsMet,
     costReviewPassed,
     ...decision(numericTargetsMet && costReviewPassed, kind),
@@ -162,6 +179,35 @@ function reuseCounts(eligibleUsers, reusedUsers) {
     eligibleUsers,
     reusedUsers,
     rate: eligibleUsers ? reusedUsers / eligibleUsers : null,
+  };
+}
+
+function assessPilot(people, through, kind) {
+  const mature = people.filter(
+    (person) => person.capability && person.capability.start + WEEK <= through,
+  );
+  let repeated = 0;
+  for (const person of mature) {
+    const outcomes = [...person.capability.candidates.values()];
+    if (outcomes.every(Boolean)) repeated++;
+    else if (outcomes.some(Boolean)) {
+      // The earliest timestamp alone cannot distinguish which capability was first.
+      return {
+        eligibleUsers: mature.length,
+        reusedUsers: null,
+        rate: null,
+        ...decision(null, kind, true),
+        reason: "ambiguous_first_capability",
+      };
+    }
+  }
+  return {
+    ...reuseCounts(mature.length, repeated),
+    ...decision(
+      mature.length < 30 ? null : repeated * 4 >= mature.length,
+      kind,
+      true,
+    ),
   };
 }
 
@@ -233,8 +279,7 @@ function assessActivity(data, kind) {
   const users = new Map();
   const returning = new Set();
   const ordered = [...work.values()].sort(
-    (a, b) =>
-      a.confirmedAtMs - b.confirmedAtMs || (a.requestId < b.requestId ? -1 : 1),
+    (a, b) => a.confirmedAtMs - b.confirmedAtMs,
   );
   for (const row of ordered) {
     const { userId, projectId, capabilityId, confirmedAtMs: at } = row;
@@ -245,7 +290,6 @@ function assessActivity(data, kind) {
       projects: new Map(),
       reused: false,
       capability: null,
-      repeated: false,
     };
     // Reuse is scoped to this person and project, never to a display label.
     const previous = person.projects.get(projectId);
@@ -257,26 +301,16 @@ function assessActivity(data, kind) {
     }
     if (crossDay && at <= person.start + WEEK) person.reused = true;
     if (capabilityId !== null) {
-      person.capability ??= { id: capabilityId, start: at };
-      const first = person.capability;
-      if (
-        capabilityId === first.id &&
-        first.start < at &&
-        at <= first.start + WEEK
-      )
-        person.repeated = true;
+      person.capability ??= { start: at, candidates: new Map() };
+      const { start, candidates } = person.capability;
+      if (at === start) candidates.set(capabilityId, false);
+      else if (at <= start + WEEK && candidates.has(capabilityId))
+        candidates.set(capabilityId, true);
     }
     users.set(userId, person);
   }
 
   const people = [...users.values()];
-  const pilotUsers = people.filter(
-    (u) => u.capability && u.capability.start + WEEK <= observedThroughMs,
-  );
-  const pilot = reuseCounts(
-    pilotUsers.length,
-    pilotUsers.filter((u) => u.repeated).length,
-  );
   const cohorts = [lastMature - 7, lastMature].map((week) => {
     const members = people.filter((u) => u.cohort === week);
     return {
@@ -293,16 +327,7 @@ function assessActivity(data, kind) {
       reusedUsers: returning.size,
       rate: active.size ? returning.size / active.size : null,
     },
-    pilot: {
-      ...pilot,
-      ...decision(
-        pilot.eligibleUsers < 30
-          ? null
-          : pilot.reusedUsers * 4 >= pilot.eligibleUsers,
-        kind,
-        true,
-      ),
-    },
+    pilot: assessPilot(people, observedThroughMs, kind),
     store: {
       cohorts,
       ...decision(
@@ -367,7 +392,7 @@ function assess(input) {
 
 try {
   requireEvidence(process.argv.length === 2 && !process.stdin.isTTY);
-  const input = JSON.parse(readFileSync(0, "utf8"));
+  const input = JSON.parse(readFileSync(0, "utf8"), parseMeasurement);
   const report = assess(input);
   console.log(JSON.stringify(report, null, 2));
   const requested = [];

@@ -160,6 +160,36 @@ describe("offline expansion evidence", () => {
       evaluate({ ...prefix, gateway: gateway(triple("x", 69, 301)) }).gateway,
     ).toMatchObject({ addedP95Ms: 201, criteriaMet: false });
   });
+  it("compares paired decimal milliseconds exactly at the inclusive 200 ms limit", () => {
+    for (const [stage1, lazy, delta, met] of [
+      [56, 256, 200, true],
+      [56.1, 256.1, 200, true],
+      [56.1, 256.101, 200.001, false],
+      [56.1, 256.099, 199.999, true],
+      [0.000001, 200.000002, 200.000001, false],
+      [100.100001, 100.1, -0.000001, true],
+    ] as const) {
+      const rows = triple("precise", 70, lazy);
+      rows[1].elapsedMs = stage1;
+      expect(
+        evaluate({ ...prefix, gateway: gateway(rows) }).gateway,
+      ).toMatchObject({
+        addedP95Ms: delta,
+        numericTargetsMet: met,
+        criteriaMet: met,
+      });
+    }
+    const report = evaluate({
+      ...prefix,
+      gateway: gateway(triple("fraction", 70, 300.0000001)),
+      activity: activity(cohort(0, 32, 8)),
+    });
+    expect(report.gateway).toMatchObject({
+      status: "insufficient",
+      addedP95Ms: null,
+    });
+    expect(report.pilot.criteriaMet).toBe(true);
+  });
   it("does not prune missing, duplicate, unmeasured or differently timed tasks", () => {
     const rows = triple("w");
     for (const bad of [
@@ -373,6 +403,69 @@ describe("offline expansion evidence", () => {
       evaluate({ ...prefix, activity: activity(cohort(0, 30, 7)) }).pilot
         .criteriaMet,
     ).toBe(false);
+  });
+  it("uses no opaque ID to choose between simultaneous first capabilities and leaves project-based metrics intact", () => {
+    function tied(first: string, second: string) {
+      const events = [
+        ...cohort(0, 29, 7),
+        { ...completion("tie", 0), requestId: first },
+        { ...completion("tie", 0, "p", "b"), requestId: second },
+        completion("tie", 1),
+        completion("tie", 14),
+      ];
+      return evaluate({ ...prefix, activity: activity(events) });
+    }
+    const original = tied("left", "right");
+    const swapped = tied("right", "left");
+    expect(original).toEqual(swapped);
+    expect(original.pilot).toMatchObject({
+      eligibleUsers: 30,
+      reusedUsers: null,
+      rate: null,
+      criteriaMet: null,
+      status: "insufficient",
+      reason: "ambiguous_first_capability",
+    });
+    expect(original.weekly).toMatchObject({
+      activeUsers: 1,
+      reusedUsers: 1,
+      rate: 1,
+    });
+    expect(original.store.cohorts[0]).toMatchObject({
+      eligibleUsers: 30,
+      reusedUsers: 8,
+    });
+  });
+  it("keeps a definite count for identical first capabilities and unambiguous repeat evidence", () => {
+    const cohortEvents = [...cohort(0, 100, 30), ...cohort(7, 100, 30)];
+    const same = { ...completion("member0-0", 0), requestId: "duplicate-time" };
+    const other = {
+      ...completion("member0-0", 0, "p", "b"),
+      requestId: "distinct-time",
+    };
+    const evaluateTie = (events: unknown[]) =>
+      evaluate({
+        ...prefix,
+        activity: activity([...cohortEvents, ...events].reverse()),
+      });
+    expect(evaluateTie([same]).pilot.reusedUsers).toBe(60);
+    expect(
+      evaluateTie([other, completion("member0-0", 3, "p", "b")]).pilot
+        .reusedUsers,
+    ).toBe(60);
+    const ambiguous = evaluateTie([other]);
+    expect(ambiguous.pilot.status).toBe("insufficient");
+    expect(ambiguous.store.criteriaMet).toBe(true);
+    const recent = [
+      completion("recent", 18),
+      { ...completion("recent", 18, "p", "b"), requestId: "still-early" },
+      completion("recent", 19),
+    ];
+    expect(evaluateTie(recent).pilot).toMatchObject({
+      eligibleUsers: 200,
+      reusedUsers: 60,
+      criteriaMet: true,
+    });
   });
   it("isolates invalid activity from gateway calculations and rejects unconsented evidence without echoing input", () => {
     const first = completion("u", 0);
