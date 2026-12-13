@@ -61,9 +61,24 @@ impl Proof {
         })
     }
 
-    fn request(&self, state: &AppState, receipt: &OperationReceipt) -> Result<Request, AppError> {
+    // Missing catalogue entries are a conflict, never a licence to substitute
+    // another ID. Only the recovery UI may receive a partial list.
+    fn identify(
+        &self,
+        state: &AppState,
+        receipt: &OperationReceipt,
+    ) -> Result<(Request, usize), AppError> {
         let op = &receipt.operation_id;
-        if self.database != database(state, op)? || self.cells.len() != receipt.items.len() {
+        if self.database != database(state, op)?
+            || self.cells.len() != receipt.items.len()
+            || self.cells.len() != receipt.submitted_count
+            || !(1..=512).contains(&self.cells.len())
+            || receipt
+                .items
+                .iter()
+                .enumerate()
+                .any(|(index, item)| index != item.index)
+        {
             return Err(invalid());
         }
         let ids: Vec<_> = match receipt.target_id.as_str() {
@@ -82,24 +97,59 @@ impl Proof {
         let operations = self
             .cells
             .iter()
-            .map(|(key, target, enabled)| {
-                Ok(Cell {
-                    id: index.get(key).ok_or_else(invalid)?.clone(),
+            .filter_map(|(key, target, enabled)| {
+                Some(Cell {
+                    id: index.get(key)?.clone(),
                     target: target.clone(),
                     enabled: *enabled,
                     expected_identity: None,
                 })
             })
-            .collect::<Result<Vec<_>, AppError>>()?;
+            .collect::<Vec<_>>();
+        let missing = self.cells.len() - operations.len();
         let request = Request {
             operation_id: op.clone(),
             target_id: receipt.target_id.clone(),
             operations,
             preconfigure_only: self.preferences,
         };
-        request.validate()?;
-        Ok(request)
+        if !request.operations.is_empty() {
+            request.validate()?;
+        }
+        Ok((request, missing))
     }
+}
+
+// The caller holds the assignment locks through the final acknowledgement.
+fn projection_matches(
+    state: &AppState,
+    receipt: &OperationReceipt,
+    proof: &Proof,
+    request: &Request,
+) -> Result<bool, AppError> {
+    let snapshot = proof.snapshot.as_deref();
+    if proof.database != database(state, &receipt.operation_id)? {
+        return Err(invalid());
+    }
+    if let Some(id) = snapshot {
+        match change_snapshot::assignment_current(id, &ManagedSnapshotDomain(state)) {
+            Ok(true) => (),
+            Ok(false) | Err(AppError::Conflict(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    let observed = match request.inspect(state) {
+        Err(AppError::Conflict(_)) => return Ok(false),
+        value => value?,
+    };
+    if observed.changes.contains(&true) || observed.drift.contains(&true) {
+        return Ok(false);
+    }
+    if snapshot.is_none() {
+        let fresh = request.ticket(state, &observed, receipt.preview_id.clone())?;
+        return Ok(proof.revision.as_deref() == Some(&fresh.expected_revision));
+    }
+    Ok(true)
 }
 
 // No write, new preview, or replay is allowed while resolving a receipt.
@@ -114,31 +164,7 @@ fn resolve_receipt(
     if snapshot.is_none() && receipt.state != Unchanged {
         return Ok(());
     }
-    let current = request.locked(state, || {
-        if proof.database != database(state, &receipt.operation_id)? {
-            return Err(invalid());
-        }
-        if let Some(id) = snapshot {
-            match change_snapshot::assignment_current(id, &ManagedSnapshotDomain(state)) {
-                Ok(true) => (),
-                Ok(false) | Err(AppError::Conflict(_)) => return Ok(false),
-                Err(error) => return Err(error),
-            }
-        }
-        let observed = match request.inspect(state) {
-            Err(AppError::Conflict(_)) => return Ok(false),
-            value => value?,
-        };
-        if observed.changes.contains(&true) || observed.drift.contains(&true) {
-            return Ok(false);
-        }
-        if snapshot.is_none() {
-            let fresh = request.ticket(state, &observed, receipt.preview_id.clone())?;
-            return Ok(proof.revision.as_deref() == Some(&fresh.expected_revision));
-        }
-        Ok(true)
-    })?;
-    if !current {
+    if !projection_matches(state, receipt, proof, request)? {
         // A proved divergence releases the old verification lock and requires
         // a new preview. I/O failures above never grant permission to retry.
         receipt.state = Conflict;
@@ -192,8 +218,13 @@ pub(crate) fn lookup(state: &AppState, id: &str, resolve: bool) -> Result<Option
         }
         return Ok(Some(json!(receipt)));
     };
-    let request = proof.request(state, &receipt)?;
-    resolve_receipt(state, &mut receipt, &proof, &request)?;
+    let (request, missing) = proof.identify(state, &receipt)?;
+    if missing != 0 {
+        return Err(invalid());
+    }
+    request.locked(state, || {
+        resolve_receipt(state, &mut receipt, &proof, &request)
+    })?;
     if !resolve {
         return Ok(Some(json!(receipt)));
     }
@@ -217,42 +248,83 @@ pub(crate) fn pending(state: &AppState, kind: &str) -> Result<Vec<Value>, AppErr
         if proof.database != database(state, &id)? {
             continue;
         }
-        let request = match proof.request(state, &receipt) {
-            Ok(request) => request,
-            Err(AppError::InvalidInput(_)) if receipt.pending_verification_count == 0 => {
-                // Removed catalogue entries no longer identify a safe cell.
-                // Never reassign a missing item to a different row by position.
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        if resolve_receipt(state, &mut receipt, &proof, &request).is_err() {
-            receipt.state = ItemState::PendingVerification;
-            receipt.snapshot_id = None;
-        }
-        let operations: Vec<_> = request
-            .operations
-            .iter()
-            .map(|c| json!({"id":c.id,"target":c.target,"enabled":c.enabled}))
-            .collect();
-        let snapshot = if receipt.state == ItemState::Confirmed {
-            receipt.snapshot_id
-        } else {
-            None
-        };
-        rows.push(json!({"operationId":id,"targetId":receipt.target_id,"operations":operations,
-            "preconfigureOnly":request.preconfigure_only,"state":receipt.state,"snapshotId":snapshot}));
+        rows.push(review(state, receipt, &proof, false)?);
     }
     Ok(rows)
 }
 
-pub(crate) fn acknowledge(state: &AppState, id: &str) -> Result<(), AppError> {
-    let mut receipt = receipts::lookup_operation(id)?.ok_or_else(invalid)?;
-    let proof = receipt.assignment.take().ok_or_else(invalid)?;
-    let request = proof.request(state, &receipt)?;
-    resolve_receipt(state, &mut receipt, &proof, &request)?;
-    if receipt.state == ItemState::PendingVerification {
+// Both list and acknowledgement return the same shape. Recompute it from the
+// authenticated journal: a page that saw a successful list must still learn
+// about a later external edit. Never infer a new change from a matching flag.
+fn review(
+    state: &AppState,
+    mut receipt: OperationReceipt,
+    proof: &Proof,
+    acknowledge: bool,
+) -> Result<Value, AppError> {
+    use ItemState::*;
+    // Resolve IDs before locking: scanning unmanaged Skills needs a read lock.
+    let (request, missing) = proof.identify(state, &receipt)?;
+    request.locked(state, || {
+        if proof.database != database(state, &receipt.operation_id)? {
+            return Err(invalid());
+        }
+        if missing > 0 {
+            receipt.state = Conflict;
+        } else if resolve_receipt(state, &mut receipt, proof, &request).is_err() {
+            // Unknown is not evidence of drift. Leave the reference retriable.
+            receipt.state = PendingVerification;
+        }
+        let record = review_record(&request, &receipt, missing)?;
+        if acknowledge {
+            if receipt.state == PendingVerification {
+                return Err(invalid());
+            }
+            change_snapshot::acknowledge_assignment(&receipt.operation_id)?;
+        }
+        Ok(record)
+    })
+}
+
+fn review_record(
+    request: &Request,
+    receipt: &OperationReceipt,
+    missing: usize,
+) -> Result<Value, AppError> {
+    let confirmed = receipt.state == ItemState::Confirmed;
+    let snapshot = receipt.snapshot_id.as_deref().filter(|_| confirmed);
+    let changed: Vec<_> = receipt
+        .items
+        .iter()
+        .filter(|item| confirmed && item.state == ItemState::Confirmed && item.committed)
+        .map(|item| item.index)
+        .collect();
+    if confirmed
+        && (changed.is_empty()
+            || changed.len() != receipt.confirmed_net_changed_count
+            || snapshot.is_none())
+    {
         return Err(invalid());
     }
-    change_snapshot::acknowledge_assignment(id)
+    let operations: Vec<_> = request
+        .operations
+        .iter()
+        .map(|c| json!({"id": c.id, "target": c.target, "enabled": c.enabled}))
+        .collect();
+    Ok(json!({
+        "operationId": receipt.operation_id,
+        "targetId": receipt.target_id,
+        "operations": operations,
+        "preconfigureOnly": request.preconfigure_only,
+        "state": receipt.state,
+        "snapshotId": snapshot,
+        "changedIndices": changed,
+        "missingCount": missing
+    }))
+}
+
+pub(crate) fn acknowledge(state: &AppState, id: &str) -> Result<Value, AppError> {
+    let mut receipt = receipts::lookup_operation(id)?.ok_or_else(invalid)?;
+    let proof = receipt.assignment.take().ok_or_else(invalid)?;
+    review(state, receipt, &proof, true)
 }
