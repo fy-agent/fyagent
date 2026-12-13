@@ -170,6 +170,8 @@ export function PaletteImportSection({
 }) {
   const disclosureId = useId();
   const summaryHeadingId = useId();
+  const previewNotice = useRef<HTMLDivElement>(null);
+  const receiptNotice = useRef<HTMLDivElement>(null);
   const receiptIntro = useRef<HTMLParagraphElement>(null);
   const previewButtonRef = useRef<HTMLButtonElement>(null);
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
@@ -315,15 +317,31 @@ export function PaletteImportSection({
       restorePreviewFocusRef.current
     ) {
       restorePreviewFocusRef.current = false;
-      previewButtonRef.current?.focus();
-      previewButtonRef.current?.scrollIntoView?.({ block: "nearest" });
+      if (state.phase === "notice") {
+        previewNotice.current?.focus({ preventScroll: true });
+        previewNotice.current?.scrollIntoView?.({
+          block: "start",
+          behavior: "instant",
+        });
+      } else {
+        previewButtonRef.current?.focus();
+        previewButtonRef.current?.scrollIntoView?.({ block: "nearest" });
+      }
     }
   }, [open, state.phase, summaryHeadingId]);
 
   useEffect(() => {
-    if (!open || receiptState.status !== "loaded") return;
-    receiptIntro.current?.focus({ preventScroll: true });
-    receiptIntro.current?.scrollIntoView?.({
+    if (
+      !open ||
+      (receiptState.status !== "loaded" && receiptState.status !== "error")
+    )
+      return;
+    const target =
+      receiptState.status === "loaded"
+        ? receiptIntro.current
+        : receiptNotice.current;
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView?.({
       block: "start",
       behavior: "instant",
     });
@@ -618,9 +636,11 @@ export function PaletteImportSection({
       ) : null}
 
       {state.phase === "notice" ? (
-        <InlineNotice tone={noticeCopy(state.reason).tone}>
-          {noticeCopy(state.reason).text}
-        </InlineNotice>
+        <div ref={previewNotice} tabIndex={-1}>
+          <InlineNotice tone={noticeCopy(state.reason).tone}>
+            {noticeCopy(state.reason).text}
+          </InlineNotice>
+        </div>
       ) : null}
 
       {state.phase === "ready" ||
@@ -704,9 +724,11 @@ export function PaletteImportSection({
       ) : null}
 
       {receiptState.status === "error" ? (
-        <InlineNotice tone="error">
-          {receiptErrorCopy(receiptState.reason)}
-        </InlineNotice>
+        <div ref={receiptNotice} tabIndex={-1}>
+          <InlineNotice tone="error">
+            {receiptErrorCopy(receiptState.reason)}
+          </InlineNotice>
+        </div>
       ) : null}
 
       {receiptState.status === "loaded" ? (

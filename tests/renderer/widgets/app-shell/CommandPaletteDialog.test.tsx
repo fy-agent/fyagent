@@ -459,6 +459,7 @@ describe("CommandPaletteDialog #515 native clipboard import UX and guardrails", 
         "未能从剪贴板识别",
       );
     });
+    expect(within(d1).getByRole("alert").parentElement).toHaveFocus();
     expect(d1.textContent).not.toContain("should-never-appear");
     expect(rejectedPreviewPort.cancel).toHaveBeenCalledWith(TICKET_1);
     r1.view.unmount();
@@ -990,6 +991,7 @@ describe("CommandPaletteDialog #515 native clipboard import UX and guardrails", 
         "无法读取导入记录",
       );
     });
+    expect(within(d1).getByRole("alert").parentElement).toHaveFocus();
     expect(d1.textContent).not.toContain("never-leak-receipt");
     expect(failedPort.apply).not.toHaveBeenCalled();
     r1.view.unmount();

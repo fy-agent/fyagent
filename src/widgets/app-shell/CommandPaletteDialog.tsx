@@ -71,6 +71,7 @@ function CommandPaletteInner({
   const features = useOptionalFeatures();
   const paletteImport = features?.ports.paletteImport;
   const canImportFromClipboard = Boolean(paletteImport?.isSupported);
+  const followSelection = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const [paletteNode, setPaletteNode] = useState<HTMLDivElement | null>(null);
   const [query, setQuery] = useState("");
@@ -128,6 +129,9 @@ function CommandPaletteInner({
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    followSelection.current = ["ArrowDown", "ArrowUp", "Home", "End"].includes(
+      event.key,
+    );
     if (event.key === "ArrowDown") {
       event.preventDefault();
       if (filtered.length > 0) {
@@ -170,7 +174,9 @@ function CommandPaletteInner({
       : undefined;
 
   useEffect(() => {
-    if (!open || !activeOptionId) return;
+    // Do not scroll past search and the import actions when opening or hovering.
+    if (!open || !activeOptionId || !followSelection.current) return;
+    followSelection.current = false;
     document
       .getElementById(activeOptionId)
       ?.scrollIntoView?.({ block: "nearest" });
@@ -278,6 +284,7 @@ function CommandPaletteInner({
                 return;
               }
               setSecurityNotice(null);
+              followSelection.current = raw.length > 0;
               setQuery(raw);
               setActiveIndex(0);
             }}
@@ -288,39 +295,6 @@ function CommandPaletteInner({
         {securityNotice ? (
           <InlineNotice tone="error">{securityNotice}</InlineNotice>
         ) : null}
-
-        <ul
-          id="fy-cmd-listbox"
-          role="listbox"
-          aria-label="本地导航候选项"
-          className="fy-cmd-list"
-        >
-          {filtered.length === 0 ? (
-            <li className="fy-cmd-empty" role="presentation">
-              没有找到匹配的本地入口，当前仅支持本地页面与系统工具跳转。
-            </li>
-          ) : (
-            filtered.map((item, index) => {
-              const active = index === safeActiveIndex;
-              return (
-                <li
-                  key={item.id}
-                  id={`fy-cmd-opt-${item.id}`}
-                  role="option"
-                  aria-selected={active}
-                  className={
-                    active ? "fy-cmd-item fy-cmd-item-active" : "fy-cmd-item"
-                  }
-                  onMouseEnter={() => setActiveIndex(index)}
-                  onClick={() => executeAction(item)}
-                >
-                  <span className="fy-cmd-item-title">{item.title}</span>
-                  <span className="fy-cmd-item-group">{item.group}</span>
-                </li>
-              );
-            })
-          )}
-        </ul>
 
         {canImportFromClipboard && paletteImport ? (
           <PaletteImportSection
@@ -345,6 +319,42 @@ function CommandPaletteInner({
             }}
           />
         ) : null}
+
+        <ul
+          id="fy-cmd-listbox"
+          role="listbox"
+          aria-label="本地导航候选项"
+          className="fy-cmd-list"
+        >
+          {filtered.length === 0 ? (
+            <li className="fy-cmd-empty" role="presentation">
+              没有找到匹配的本地入口，当前仅支持本地页面与系统工具跳转。
+            </li>
+          ) : (
+            filtered.map((item, index) => {
+              const active = index === safeActiveIndex;
+              return (
+                <li
+                  key={item.id}
+                  id={`fy-cmd-opt-${item.id}`}
+                  role="option"
+                  aria-selected={active}
+                  className={
+                    active ? "fy-cmd-item fy-cmd-item-active" : "fy-cmd-item"
+                  }
+                  onMouseEnter={() => {
+                    followSelection.current = false;
+                    setActiveIndex(index);
+                  }}
+                  onClick={() => executeAction(item)}
+                >
+                  <span className="fy-cmd-item-title">{item.title}</span>
+                  <span className="fy-cmd-item-group">{item.group}</span>
+                </li>
+              );
+            })
+          )}
+        </ul>
       </div>
     </Dialog>
   );
