@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import type { WorkbenchMemoryPort } from "../../../shared/features/workbench-memory";
 import type {
   WorkbenchMethodsPort,
   WorkbenchMethodUseRun,
@@ -12,6 +13,7 @@ export function MethodsDialog({
   originRef,
   scope,
   port,
+  memoryPort,
   draft,
   disabled,
   onApply,
@@ -19,6 +21,7 @@ export function MethodsDialog({
   originRef?: DialogOriginRef;
   scope: string;
   port: WorkbenchMethodsPort;
+  memoryPort?: WorkbenchMemoryPort;
   draft: string;
   disabled: boolean;
   onApply: (run: WorkbenchMethodUseRun) => void;
@@ -73,6 +76,7 @@ export function MethodsDialog({
             formalPreviewRef={formalPreviewRef}
             scope={scope}
             port={port}
+            memoryPort={memoryPort}
             active={!disabled && !discard}
             onDirtyChange={setDirty}
             onUse={(run) => {

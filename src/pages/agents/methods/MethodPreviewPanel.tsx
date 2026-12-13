@@ -51,7 +51,10 @@ export function MethodPreviewPanel({
 
       {revision.requiresRebind && (
         <InlineNotice tone="warning">
-          该版本来自历史回退或外部导入且含原引用要求，重新绑定前仅支持样例试算，不可正式带到工作台。
+          {revision.content.kind === "method" &&
+          revision.content.contextRefs.length > 0
+            ? `已绑定 ${String(revision.content.contextRefs.length)} 条本机资料，但该版本可能仍有未授权能力；重新绑定完成前仅支持样例试算，不可正式带到工作台。`
+            : "该版本来自历史回退或外部导入且含原引用要求，重新绑定前仅支持样例试算，不可正式带到工作台。"}
         </InlineNotice>
       )}
 

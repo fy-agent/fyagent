@@ -2602,6 +2602,7 @@ export function FirstUseGuide({
                 originRef={methodsOriginRef}
                 scope={taskScope}
                 port={ports.workbenchMethods}
+                memoryPort={ports.workbenchMemory}
                 draft={draft}
                 disabled={
                   isPending || draftBusy || submitting || !canWriteDraft

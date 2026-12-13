@@ -10,9 +10,17 @@ import {
 } from "react";
 
 import {
+  parseWorkbenchMemorySnapshot,
+  type Item as WorkbenchMemoryItem,
+  type WorkbenchMemoryPort,
+} from "../../../shared/features/workbench-memory";
+import {
+  WORKBENCH_METHODS_MAX_CONTEXT_BINDINGS,
   containsSuspectedSensitiveContent,
   extractWorkbenchMethodsErrorCode,
   isNonNilLowercaseUuid,
+  parseWorkbenchMethodsSnapshot,
+  sanitizeWorkbenchMethodChange,
   type WorkbenchMethodExportPreview,
   type WorkbenchMethodItem,
   type WorkbenchMethodKind,
@@ -33,9 +41,17 @@ import {
 } from "../../../shared/ui/primitives";
 import {
   describeReuseStats,
+  formatBindContextError,
+  formatMemoryReadError,
   formatMethodsError,
   isUncertainOutcomeError,
 } from "./copy";
+import {
+  buildBindContextBindings,
+  filterEligibleContextItems,
+  isEligibleBindContextItem,
+} from "./bindContext";
+import { BindContextDialog } from "./BindContextDialog";
 import {
   buildChangeFromDraft,
   createEditDraft,
@@ -54,6 +70,7 @@ export interface WorkbenchMethodsProps {
   scope: string;
   active: boolean;
   port: WorkbenchMethodsPort;
+  memoryPort?: WorkbenchMemoryPort;
   onUse: (run: WorkbenchMethodUseRun) => void;
   onDirtyChange?: (dirty: boolean) => void;
 }
@@ -63,10 +80,23 @@ interface NoticeState {
   readonly text: string;
 }
 
+interface BindContextSession {
+  readonly itemId: string;
+  readonly expectedRevision: number;
+  readonly methodTitle: string;
+  readonly loading: boolean;
+  readonly loadError: string;
+  readonly submitError: string;
+  readonly eligibleItems: readonly WorkbenchMemoryItem[];
+  readonly filteredOutCount: number;
+  readonly selectedIds: readonly string[];
+}
+
 type BusyOperation =
   | "load"
   | "save"
   | "rollback"
+  | "bind_context"
   | "preview"
   | "export_preview"
   | "export"
@@ -78,6 +108,7 @@ export function WorkbenchMethods({
   scope,
   active,
   port,
+  memoryPort,
   onUse,
   formalPreviewRef,
   onDirtyChange,
@@ -87,6 +118,7 @@ export function WorkbenchMethods({
   const listLockHintId = useId();
 
   const [trackedSource, setTrackedSource] = useState({ scope, port });
+  const [trackedMemoryPort, setTrackedMemoryPort] = useState(memoryPort);
   const [snapshot, setSnapshot] = useState<WorkbenchMethodsSnapshot | null>(
     null,
   );
@@ -106,6 +138,9 @@ export function WorkbenchMethods({
     useState<WorkbenchMethodPreview | null>(null);
   const [exportPreview, setExportPreview] =
     useState<WorkbenchMethodExportPreview | null>(null);
+  const [bindSession, setBindSession] = useState<BindContextSession | null>(
+    null,
+  );
   const [busy, setBusy] = useState("");
   const [busyOperation, setBusyOperation] = useState<BusyOperation | null>(
     null,
@@ -117,6 +152,7 @@ export function WorkbenchMethods({
   const scopeEpochRef = useRef(0);
   const selectionEpochRef = useRef(0);
   const previewEpochRef = useRef(0);
+  const bindReadEpochRef = useRef(0);
   const inFlightRef = useRef<symbol | null>(null);
   const loadedSourceRef = useRef<{
     scope: string;
@@ -134,15 +170,21 @@ export function WorkbenchMethods({
   const currentDraftRef = useRef<MethodEditorDraft | null>(null);
   const currentBaselineRef = useRef<MethodEditorDraft | null>(null);
   const exportPreviewRef = useRef<WorkbenchMethodExportPreview | null>(null);
+  const bindSessionRef = useRef<BindContextSession | null>(null);
   const consumedRunTokensRef = useRef<Set<string>>(new Set());
   const onDirtyChangeRef = useRef(onDirtyChange);
   const lastReportedDirtyRef = useRef(false);
   const exportOriginRef = useRef<HTMLElement | null>(null) as DialogOriginRef;
+  const [bindContextOriginRef] = useState<DialogOriginRef>(() => ({
+    current: null,
+    revealOnReturn: true,
+  }));
   const listRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   // Reset UI state synchronously when switching project scope or port instance.
   if (trackedSource.scope !== scope || trackedSource.port !== port) {
     setTrackedSource({ scope, port });
+    setTrackedMemoryPort(memoryPort);
     setSnapshot(null);
     setSelectedId(null);
     setSelectedRevisionNumber(null);
@@ -153,17 +195,25 @@ export function WorkbenchMethods({
     setVarError("");
     setActivePreview(null);
     setExportPreview(null);
+    setBindSession(null);
     setBusy("");
     setBusyOperation(null);
     setNotice(null);
     setUnverified(false);
     setLoadFailed(false);
+  } else if (trackedMemoryPort !== memoryPort) {
+    setTrackedMemoryPort(memoryPort);
+    setBindSession(null);
   }
 
-  // Immediately revoke transient preview/export tokens when panel goes inactive.
-  if (!isVisible && (activePreview !== null || exportPreview !== null)) {
+  // Immediately revoke transient preview/export tokens and close bind picker when panel goes inactive.
+  if (
+    !isVisible &&
+    (activePreview !== null || exportPreview !== null || bindSession !== null)
+  ) {
     setActivePreview(null);
     setExportPreview(null);
+    setBindSession(null);
   }
 
   const dirty = isDraftDirty(editorDraft, editorBaseline);
@@ -194,6 +244,7 @@ export function WorkbenchMethods({
     scopeEpochRef.current += 1;
     selectionEpochRef.current += 1;
     previewEpochRef.current += 1;
+    bindReadEpochRef.current += 1;
     inFlightRef.current = null;
     loadedSourceRef.current = null;
     currentSelectionRef.current = {
@@ -204,19 +255,29 @@ export function WorkbenchMethods({
     currentDraftRef.current = null;
     currentBaselineRef.current = null;
     exportPreviewRef.current = null;
+    bindSessionRef.current = null;
     return () => {
       scopeEpochRef.current += 1;
       selectionEpochRef.current += 1;
       previewEpochRef.current += 1;
+      bindReadEpochRef.current += 1;
       inFlightRef.current = null;
       loadedSourceRef.current = null;
+      bindSessionRef.current = null;
     };
   }, [scope, port]);
 
   useEffect(() => {
+    bindReadEpochRef.current += 1;
+    bindSessionRef.current = null;
+  }, [memoryPort]);
+
+  useEffect(() => {
     if (!isVisible) {
       previewEpochRef.current += 1;
+      bindReadEpochRef.current += 1;
       exportPreviewRef.current = null;
+      bindSessionRef.current = null;
     }
   }, [isVisible]);
 
@@ -248,9 +309,13 @@ export function WorkbenchMethods({
       readonly label: string;
       readonly mutating: boolean;
       readonly fallbackError: WorkbenchMethodsError;
+      readonly formatError?: (error: unknown) => string;
       readonly execute: () => Promise<T>;
       readonly onSuccess: (result: T) => void;
-      readonly onError?: (code: WorkbenchMethodsError | null) => void;
+      readonly onError?: (
+        code: WorkbenchMethodsError | null,
+        error: unknown,
+      ) => void;
     }) => {
       if (inFlightRef.current !== null) return;
       const opToken = Symbol();
@@ -268,10 +333,13 @@ export function WorkbenchMethods({
         }
         inFlightRef.current = null;
         exportPreviewRef.current = null;
+        bindReadEpochRef.current += 1;
+        bindSessionRef.current = null;
         setBusy("");
         setBusyOperation(null);
         setActivePreview(null);
         setExportPreview(null);
+        setBindSession(null);
         if (options.mutating) {
           setUnverified(true);
           setNotice({
@@ -316,9 +384,11 @@ export function WorkbenchMethods({
             options.mutating && isUncertainOutcomeError(code)
               ? "warning"
               : "error",
-          text: formatMethodsError(error, options.fallbackError),
+          text: options.formatError
+            ? options.formatError(error)
+            : formatMethodsError(error, options.fallbackError),
         });
-        options.onError?.(code);
+        options.onError?.(code, error);
       } finally {
         window.clearTimeout(timer);
         if (
@@ -364,6 +434,8 @@ export function WorkbenchMethods({
               ?.revision ?? null;
           selectionEpochRef.current += 1;
           exportPreviewRef.current = null;
+          bindReadEpochRef.current += 1;
+          bindSessionRef.current = null;
           currentSelectionRef.current = {
             itemId: nextSelectedItem?.id ?? null,
             revision: nextRevision,
@@ -374,6 +446,7 @@ export function WorkbenchMethods({
           setSnapshot(next);
           setActivePreview(null);
           setExportPreview(null);
+          setBindSession(null);
           setSelectedId(nextSelectedItem?.id ?? null);
           setSelectedRevisionNumber(nextRevision);
           if (options?.isRecheck) {
@@ -460,6 +533,27 @@ export function WorkbenchMethods({
     return exportPreview;
   }, [editorDraft, exportPreview, scope, selectedItem, selectedRevision]);
 
+  const matchedBindSession = useMemo(() => {
+    if (
+      !bindSession ||
+      !memoryPort ||
+      !selectedItem ||
+      !selectedRevision ||
+      editorDraft !== null ||
+      selectedRevision.content.kind !== "method" ||
+      selectedRevision.revision !== selectedItem.currentRevision
+    ) {
+      return null;
+    }
+    if (
+      bindSession.itemId !== selectedItem.id ||
+      bindSession.expectedRevision !== selectedRevision.revision
+    ) {
+      return null;
+    }
+    return bindSession;
+  }, [bindSession, editorDraft, memoryPort, selectedItem, selectedRevision]);
+
   const editorLatestRevision = useMemo(() => {
     if (!editorDraft || editorDraft.mode !== "edit") return null;
     return (
@@ -484,9 +578,15 @@ export function WorkbenchMethods({
     exportPreviewRef.current = exportPreview;
   }, [exportPreview]);
 
+  useEffect(() => {
+    bindSessionRef.current = bindSession;
+  }, [bindSession]);
+
   const hasExportReviewOpen = matchedExportPreview !== null;
+  const hasBindDialogOpen = matchedBindSession !== null;
   const isBusy = Boolean(busy);
   const isSaving = busyOperation === "save";
+  const isBindingContext = busyOperation === "bind_context";
   const actionsBlocked =
     !isVisible ||
     !scopeValid ||
@@ -494,41 +594,49 @@ export function WorkbenchMethods({
     unverified ||
     loadFailed ||
     isBusy;
-  const detailActionsBlocked = actionsBlocked || hasExportReviewOpen;
-  const topbarActionsBlocked = actionsBlocked || dirty || hasExportReviewOpen;
+  const detailActionsBlocked =
+    actionsBlocked || hasExportReviewOpen || hasBindDialogOpen;
+  const topbarActionsBlocked =
+    actionsBlocked || dirty || hasExportReviewOpen || hasBindDialogOpen;
   const listSwitchBlocked =
     !isVisible ||
     !scopeValid ||
     !snapshot ||
     isBusy ||
     hasExportReviewOpen ||
+    hasBindDialogOpen ||
     dirty;
 
   const listLockReason = isBusy
     ? `${busy}，完成后可切换条目。`
     : hasExportReviewOpen
       ? "请先完成或取消导出检查后再切换条目。"
-      : dirty
-        ? "当前有未保存修改，请先保存或取消编辑后再切换条目。"
-        : "";
+      : hasBindDialogOpen
+        ? "请先完成或取消本机资料绑定后再切换条目。"
+        : dirty
+          ? "当前有未保存修改，请先保存或取消编辑后再切换条目。"
+          : "";
 
   const topbarLockReason = isBusy
     ? busy
     : hasExportReviewOpen
       ? "请先完成或取消导出检查"
-      : dirty
-        ? "当前有未保存修改，请先保存或取消编辑"
-        : unverified
-          ? "上次写入结果不明确，请先点击“重新核对本机内容”"
-          : loadFailed
-            ? "请先重新核对本机内容"
-            : "";
+      : hasBindDialogOpen
+        ? "请先完成或取消本机资料绑定"
+        : dirty
+          ? "当前有未保存修改，请先保存或取消编辑"
+          : unverified
+            ? "上次写入结果不明确，请先点击“重新核对本机内容”"
+            : loadFailed
+              ? "请先重新核对本机内容"
+              : "";
 
   const selectItem = (item: WorkbenchMethodItem) => {
     if (
       listSwitchBlocked ||
       inFlightRef.current !== null ||
       exportPreviewRef.current !== null ||
+      bindSessionRef.current !== null ||
       isDraftDirty(currentDraftRef.current, currentBaselineRef.current)
     ) {
       return;
@@ -558,6 +666,7 @@ export function WorkbenchMethods({
       detailActionsBlocked ||
       inFlightRef.current !== null ||
       exportPreviewRef.current !== null ||
+      bindSessionRef.current !== null ||
       currentDraftRef.current !== null ||
       !selectedItem
     ) {
@@ -580,6 +689,7 @@ export function WorkbenchMethods({
       topbarActionsBlocked ||
       inFlightRef.current !== null ||
       exportPreviewRef.current !== null ||
+      bindSessionRef.current !== null ||
       isDraftDirty(currentDraftRef.current, currentBaselineRef.current)
     ) {
       return;
@@ -607,6 +717,7 @@ export function WorkbenchMethods({
       detailActionsBlocked ||
       inFlightRef.current !== null ||
       exportPreviewRef.current !== null ||
+      bindSessionRef.current !== null ||
       isDraftDirty(currentDraftRef.current, currentBaselineRef.current) ||
       !selectedItem
     ) {
@@ -721,6 +832,7 @@ export function WorkbenchMethods({
       detailActionsBlocked ||
       inFlightRef.current !== null ||
       exportPreviewRef.current !== null ||
+      bindSessionRef.current !== null ||
       currentDraftRef.current !== null ||
       !selectedItem
     ) {
@@ -796,6 +908,7 @@ export function WorkbenchMethods({
       detailActionsBlocked ||
       inFlightRef.current !== null ||
       exportPreviewRef.current !== null ||
+      bindSessionRef.current !== null ||
       currentDraftRef.current !== null ||
       !selectedItem ||
       !selectedRevision
@@ -909,6 +1022,7 @@ export function WorkbenchMethods({
       detailActionsBlocked ||
       inFlightRef.current !== null ||
       exportPreviewRef.current !== null ||
+      bindSessionRef.current !== null ||
       currentDraftRef.current !== null ||
       !selectedItem ||
       !selectedRevision
@@ -1021,6 +1135,7 @@ export function WorkbenchMethods({
       topbarActionsBlocked ||
       inFlightRef.current !== null ||
       exportPreviewRef.current !== null ||
+      bindSessionRef.current !== null ||
       isDraftDirty(currentDraftRef.current, currentBaselineRef.current)
     ) {
       return;
@@ -1086,6 +1201,345 @@ export function WorkbenchMethods({
         } else {
           setNotice({ tone: "info", text: "导入已完成。" });
         }
+      },
+    });
+  };
+
+  const loadBindContextMemory = useCallback(
+    (target: {
+      readonly itemId: string;
+      readonly expectedRevision: number;
+      readonly methodTitle: string;
+    }) => {
+      if (!memoryPort || !scopeValid || !isVisible) return;
+      const readEpoch = ++bindReadEpochRef.current;
+      const opScopeEpoch = scopeEpochRef.current;
+      const opSelectionEpoch = selectionEpochRef.current;
+      const readScope = scope;
+      const activeMemoryPort = memoryPort;
+
+      const openingSession: BindContextSession = {
+        itemId: target.itemId,
+        expectedRevision: target.expectedRevision,
+        methodTitle: target.methodTitle,
+        loading: true,
+        loadError: "",
+        submitError: "",
+        eligibleItems: [],
+        filteredOutCount: 0,
+        selectedIds: [],
+      };
+      bindSessionRef.current = openingSession;
+      setBindSession(openingSession);
+
+      const isCurrentRead = () =>
+        bindReadEpochRef.current === readEpoch &&
+        scopeEpochRef.current === opScopeEpoch &&
+        selectionEpochRef.current === opSelectionEpoch &&
+        !currentSelectionRef.current.editing &&
+        currentSelectionRef.current.itemId === target.itemId &&
+        currentSelectionRef.current.revision === target.expectedRevision;
+
+      const timer = window.setTimeout(() => {
+        if (!isCurrentRead()) return;
+        bindReadEpochRef.current += 1;
+        const timedOutSession: BindContextSession = {
+          ...openingSession,
+          loading: false,
+          loadError: "读取本机资料超时，请点击“重新读取资料”重试。",
+        };
+        bindSessionRef.current = timedOutSession;
+        setBindSession(timedOutSession);
+      }, OPERATION_TIMEOUT_MS);
+
+      void activeMemoryPort
+        .read(readScope)
+        .then((raw) => {
+          if (!isCurrentRead()) return;
+          const parsed = parseWorkbenchMemorySnapshot(raw, readScope, {
+            requireRevision: false,
+          });
+          if (!parsed.ok) {
+            const invalidSession: BindContextSession = {
+              ...openingSession,
+              loading: false,
+              loadError: formatMemoryReadError("invalid_result"),
+            };
+            bindSessionRef.current = invalidSession;
+            setBindSession(invalidSession);
+            return;
+          }
+          const { eligibleItems, filteredOutCount } =
+            filterEligibleContextItems(parsed.value, Date.now());
+          const loadedSession: BindContextSession = {
+            ...openingSession,
+            loading: false,
+            loadError: "",
+            submitError: "",
+            eligibleItems,
+            filteredOutCount,
+            selectedIds: [],
+          };
+          bindSessionRef.current = loadedSession;
+          setBindSession(loadedSession);
+        })
+        .catch((error: unknown) => {
+          if (!isCurrentRead()) return;
+          const failedSession: BindContextSession = {
+            ...openingSession,
+            loading: false,
+            loadError: formatMemoryReadError(error),
+          };
+          bindSessionRef.current = failedSession;
+          setBindSession(failedSession);
+        })
+        .finally(() => {
+          window.clearTimeout(timer);
+        });
+    },
+    [isVisible, memoryPort, scope, scopeValid],
+  );
+
+  const handleOpenBindContext = () => {
+    if (
+      !memoryPort ||
+      detailActionsBlocked ||
+      inFlightRef.current !== null ||
+      exportPreviewRef.current !== null ||
+      bindSessionRef.current !== null ||
+      currentDraftRef.current !== null ||
+      isDraftDirty(currentDraftRef.current, currentBaselineRef.current) ||
+      !selectedItem ||
+      !selectedRevision ||
+      selectedRevision.content.kind !== "method" ||
+      selectedRevision.revision !== selectedItem.currentRevision
+    ) {
+      return;
+    }
+    setActivePreview(null);
+    loadBindContextMemory({
+      itemId: selectedItem.id,
+      expectedRevision: selectedItem.currentRevision,
+      methodTitle: selectedRevision.content.title,
+    });
+  };
+
+  const handleReloadBindContext = () => {
+    if (
+      !matchedBindSession ||
+      matchedBindSession.loading ||
+      isBusy ||
+      inFlightRef.current !== null
+    ) {
+      return;
+    }
+    loadBindContextMemory({
+      itemId: matchedBindSession.itemId,
+      expectedRevision: matchedBindSession.expectedRevision,
+      methodTitle: matchedBindSession.methodTitle,
+    });
+  };
+
+  const handleToggleBindContextItem = (id: string, checked: boolean) => {
+    if (
+      !matchedBindSession ||
+      matchedBindSession.loading ||
+      isBusy ||
+      inFlightRef.current !== null
+    ) {
+      return;
+    }
+    setBindSession((prev) => {
+      if (!prev || prev.loading) return prev;
+      if (!prev.eligibleItems.some((item) => item.id === id)) {
+        return prev;
+      }
+      let nextSelected: readonly string[];
+      if (checked) {
+        if (
+          prev.selectedIds.includes(id) ||
+          prev.selectedIds.length >= WORKBENCH_METHODS_MAX_CONTEXT_BINDINGS
+        ) {
+          return prev;
+        }
+        nextSelected = [...prev.selectedIds, id];
+      } else {
+        nextSelected = prev.selectedIds.filter((entry) => entry !== id);
+      }
+      const nextSession: BindContextSession = {
+        ...prev,
+        submitError: "",
+        selectedIds: nextSelected,
+      };
+      bindSessionRef.current = nextSession;
+      return nextSession;
+    });
+  };
+
+  const handleCloseBindDialog = () => {
+    if (isBusy || inFlightRef.current !== null) return;
+    bindReadEpochRef.current += 1;
+    bindSessionRef.current = null;
+    setBindSession(null);
+  };
+
+  const handleConfirmBindContext = () => {
+    if (
+      !isVisible ||
+      !scopeValid ||
+      unverified ||
+      isBusy ||
+      inFlightRef.current !== null ||
+      !matchedBindSession ||
+      matchedBindSession.loading ||
+      Boolean(matchedBindSession.loadError) ||
+      currentDraftRef.current !== null ||
+      !selectedItem ||
+      !selectedRevision ||
+      selectedRevision.content.kind !== "method" ||
+      selectedRevision.revision !== selectedItem.currentRevision
+    ) {
+      return;
+    }
+
+    const nowMs = Date.now();
+    const built = buildBindContextBindings(
+      matchedBindSession.eligibleItems,
+      matchedBindSession.selectedIds,
+      nowMs,
+    );
+    if (!built.ok) {
+      const message =
+        built.reason === "expired"
+          ? "部分所选本机资料已过期，本次未保存。请重新读取资料后再选择。"
+          : built.reason === "empty"
+            ? "请至少选择 1 条本机资料。"
+            : built.reason === "too_many"
+              ? `单次最多绑定 ${String(WORKBENCH_METHODS_MAX_CONTEXT_BINDINGS)} 条本机资料，请取消多余选项后再保存。`
+              : "所选本机资料状态已失效，本次未保存。请重新读取资料后再选择。";
+      setBindSession((prev) => {
+        if (!prev) return prev;
+        const stillValid =
+          built.reason === "expired"
+            ? prev.eligibleItems.filter((item) =>
+                isEligibleBindContextItem(item, nowMs),
+              )
+            : prev.eligibleItems;
+        const validSet = new Set(stillValid.map((item) => item.id));
+        const nextSession: BindContextSession = {
+          ...prev,
+          eligibleItems: stillValid,
+          filteredOutCount:
+            prev.filteredOutCount +
+            (prev.eligibleItems.length - stillValid.length),
+          selectedIds: prev.selectedIds.filter((id) => validSet.has(id)),
+          submitError: message,
+        };
+        bindSessionRef.current = nextSession;
+        return nextSession;
+      });
+      return;
+    }
+
+    const targetId = matchedBindSession.itemId;
+    const expectedRevision = matchedBindSession.expectedRevision;
+    const sanitized = sanitizeWorkbenchMethodChange({
+      op: "bindContext",
+      id: targetId,
+      expectedRevision,
+      bindings: built.bindings,
+    });
+    if (!sanitized.ok) {
+      setBindSession((prev) => {
+        if (!prev) return prev;
+        const nextSession: BindContextSession = {
+          ...prev,
+          submitError: formatBindContextError(sanitized.error, "unsafe_input"),
+        };
+        bindSessionRef.current = nextSession;
+        return nextSession;
+      });
+      return;
+    }
+
+    const change = sanitized.value;
+    const boundCount = built.bindings.length;
+    const opSelectionEpoch = selectionEpochRef.current;
+
+    void runOperation({
+      operation: "bind_context",
+      label: "正在保存本机资料绑定…",
+      mutating: true,
+      fallbackError: "pending_verification",
+      formatError: (error) =>
+        formatBindContextError(error, "pending_verification"),
+      execute: () => port.update(scope, change),
+      onSuccess: (next) => {
+        if (
+          selectionEpochRef.current !== opSelectionEpoch ||
+          currentSelectionRef.current.itemId !== targetId ||
+          currentSelectionRef.current.revision !== expectedRevision ||
+          currentSelectionRef.current.editing
+        ) {
+          return;
+        }
+        const verified = parseWorkbenchMethodsSnapshot(next, scope, change);
+        const updated = verified.ok
+          ? verified.value.items.find((item) => item.id === targetId)
+          : undefined;
+        const latestRev = updated?.revisions[updated.revisions.length - 1];
+        if (!verified.ok || !updated || !latestRev) {
+          bindReadEpochRef.current += 1;
+          bindSessionRef.current = null;
+          setBindSession(null);
+          setUnverified(true);
+          setNotice({
+            tone: "warning",
+            text: formatMethodsError("invalid_result", "invalid_result"),
+          });
+          return;
+        }
+        selectionEpochRef.current += 1;
+        bindReadEpochRef.current += 1;
+        exportPreviewRef.current = null;
+        bindSessionRef.current = null;
+        currentSelectionRef.current = {
+          itemId: updated.id,
+          revision: updated.currentRevision,
+          editing: false,
+        };
+        setSnapshot(verified.value);
+        setSelectedId(updated.id);
+        setSelectedRevisionNumber(updated.currentRevision);
+        setBindSession(null);
+        setVarValues({});
+        setVarError("");
+        setActivePreview(null);
+        setExportPreview(null);
+        setNotice({
+          tone: latestRev.requiresRebind ? "warning" : "info",
+          text: latestRev.requiresRebind
+            ? `已保存为新版本 v${String(latestRev.revision)}（已绑定 ${String(boundCount)} 条本机资料），但可能仍有未授权能力；重新绑定完成前仍仅支持样例试算，不会恢复原有工具权限。`
+            : `已保存为新版本 v${String(latestRev.revision)}（已绑定 ${String(boundCount)} 条本机资料）。运行前仍需在工作台核对上下文，不会恢复原有工具权限。`,
+        });
+      },
+      onError: (code, error) => {
+        if (isUncertainOutcomeError(code)) {
+          bindReadEpochRef.current += 1;
+          bindSessionRef.current = null;
+          setBindSession(null);
+          return;
+        }
+        const message = formatBindContextError(error, "failed");
+        setBindSession((prev) => {
+          if (!prev) return prev;
+          const nextSession: BindContextSession = {
+            ...prev,
+            submitError: message,
+          };
+          bindSessionRef.current = nextSession;
+          return nextSession;
+        });
       },
     });
   };
@@ -1332,6 +1786,12 @@ export function WorkbenchMethods({
                               {selectedRevision.content.shortcutTag}
                             </Badge>
                           )}
+                        {selectedRevision.content.kind === "method" &&
+                          selectedRevision.content.contextRefs.length > 0 && (
+                            <Badge tone="neutral">
+                              {`已绑定 ${String(selectedRevision.content.contextRefs.length)} 条本机资料`}
+                            </Badge>
+                          )}
                         {selectedRevision.requiresRebind && (
                           <Badge tone="warning">需重新绑定</Badge>
                         )}
@@ -1345,6 +1805,24 @@ export function WorkbenchMethods({
                     </div>
 
                     <div className="fy-methods-actions">
+                      {memoryPort &&
+                        selectedRevision.content.kind === "method" &&
+                        selectedRevision.revision ===
+                          selectedItem.currentRevision && (
+                          <Button
+                            className={
+                              selectedRevision.requiresRebind
+                                ? "fy-control-button-primary"
+                                : undefined
+                            }
+                            dialogOriginRef={bindContextOriginRef}
+                            disabled={detailActionsBlocked}
+                            title={topbarLockReason || undefined}
+                            onClick={handleOpenBindContext}
+                          >
+                            绑定本机资料
+                          </Button>
+                        )}
                       <Button
                         disabled={detailActionsBlocked}
                         title={topbarLockReason || undefined}
@@ -1433,6 +1911,25 @@ export function WorkbenchMethods({
         originRef={exportOriginRef}
         onCancel={handleCloseExportDialog}
         onConfirm={handleConfirmExport}
+      />
+
+      <BindContextDialog
+        visible={isVisible}
+        open={hasBindDialogOpen}
+        methodTitle={matchedBindSession?.methodTitle ?? ""}
+        nextRevision={(matchedBindSession?.expectedRevision ?? 0) + 1}
+        loading={matchedBindSession?.loading ?? false}
+        submitting={isBindingContext}
+        loadError={matchedBindSession?.loadError ?? ""}
+        submitError={matchedBindSession?.submitError ?? ""}
+        eligibleItems={matchedBindSession?.eligibleItems ?? []}
+        filteredOutCount={matchedBindSession?.filteredOutCount ?? 0}
+        selectedIds={matchedBindSession?.selectedIds ?? []}
+        originRef={bindContextOriginRef}
+        onToggleItem={handleToggleBindContextItem}
+        onReload={handleReloadBindContext}
+        onCancel={handleCloseBindDialog}
+        onConfirm={handleConfirmBindContext}
       />
     </section>
   );

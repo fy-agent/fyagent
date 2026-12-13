@@ -289,6 +289,107 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     expect(draft).toHaveValue("不要覆盖");
   });
 
+  it("wires workbenchMemory into MethodsDialog with lazy read and keeps workbench draft untouched", async () => {
+    const scope = "c0000000-a001-8000-a000-000000000002";
+    const methodId = "c3333333-3333-4333-8333-33333333333c";
+    const memoryId = "11111111-1111-4111-8111-111111111111";
+    ports.workbenchTask.forProject = () => ports.workbenchTask;
+    ports.workbenchTask.getDraft = vi.fn(async () => ({
+      draft: null,
+      revision: null,
+    }));
+    ports.workbenchMethods.read = vi.fn(async () => ({
+      scope,
+      items: [
+        {
+          id: methodId,
+          currentRevision: 1,
+          revisions: [
+            {
+              revision: 1,
+              parentRevision: null,
+              restoredFrom: null,
+              createdAtMs: 1_760_000_000_000,
+              content: {
+                kind: "method" as const,
+                title: "导入周报流程",
+                inputs: ["日期"],
+                steps: ["汇总 {{日期}} 数据"],
+                checklist: ["核对结论"],
+                contextRefs: [],
+                capabilityLockRefs: [],
+              },
+              requiresRebind: true,
+              verified: false,
+              completedRuns: 0,
+            },
+          ],
+        },
+      ],
+      reuse: {
+        eligibleUsers: 0 as const,
+        reusedUsers: 0 as const,
+        rate: null,
+        pauseTemplateExpansion: true,
+      },
+    }));
+    ports.workbenchMemory.read = vi.fn(async () => ({
+      scope,
+      revision: "a0000000-0000-4000-8000-000000000001",
+      captures: [],
+      items: [
+        {
+          id: memoryId,
+          version: 2,
+          text: "周报统一使用北京时间并列出风险项",
+          origin: "manual" as const,
+          locator: "manual://secret-locator/not-visible",
+          capturedAtMs: 1_760_000_000_000,
+          confidence: "user_confirmed" as const,
+          scope: "project" as const,
+          allowedAgents: ["codex" as const],
+          expiresAtMs: null,
+          ruleKey: "周报规范",
+          paused: false,
+          expired: false,
+        },
+      ],
+      cleanupPending: 0,
+    }));
+
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <ProjectTaskScope scope={scope}>
+              <FirstUseGuide entries={mockCatalogEntries} inWorkbench />
+            </ProjectTaskScope>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const draft = await screen.findByPlaceholderText(/例如，把会议记录/);
+    fireEvent.change(draft, { target: { value: "保留工作台草稿" } });
+    const open = screen.getByRole("button", { name: "工作方法与指令" });
+    await waitFor(() => expect(open).toBeEnabled());
+    await user.click(open);
+
+    await screen.findByRole("heading", { name: "导入周报流程" });
+    // Opening MethodsDialog MUST NOT eagerly read workbenchMemory
+    expect(ports.workbenchMemory.read).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "绑定本机资料" }));
+    await waitFor(() =>
+      expect(ports.workbenchMemory.read).toHaveBeenCalledWith(scope),
+    );
+    expect(
+      await screen.findByText(/周报统一使用北京时间并列出风险项/),
+    ).toBeVisible();
+    expect(draft).toHaveValue("保留工作台草稿");
+  });
+
   beforeEach(() => {
     window.localStorage.clear();
     queryClient = new QueryClient({

@@ -1,3 +1,4 @@
+import { extractWorkbenchMemoryErrorCode } from "../../../shared/features/workbench-memory";
 import {
   extractWorkbenchMethodsErrorCode,
   type WorkbenchMethodReuseStats,
@@ -27,6 +28,42 @@ export function formatMethodsError(
 ): string {
   const code = extractWorkbenchMethodsErrorCode(error) ?? fallback;
   return METHODS_ERROR_MESSAGES[code];
+}
+
+export function formatBindContextError(
+  error: unknown,
+  fallback: WorkbenchMethodsError = "pending_verification",
+): string {
+  const code = extractWorkbenchMethodsErrorCode(error) ?? fallback;
+  switch (code) {
+    case "expired":
+      return "所选本机资料已过期，本次未保存。请重新读取资料后再选择。";
+    case "not_found":
+      return "未找到对应的方法或所选本机资料，本次未保存。请重新核对后再试。";
+    case "stale":
+      return "本机方法或资料状态已更新，本次未保存。请先重新核对本机内容后再操作。";
+    case "unsafe_input":
+    case "invalid":
+      return "所选本机资料参数无效或超出数量限制（1–8 条），本次未保存。";
+    case "unavailable":
+      return "暂时无法完成本机资料绑定，请稍后重试。";
+    default:
+      return METHODS_ERROR_MESSAGES[code];
+  }
+}
+
+export function formatMemoryReadError(error: unknown): string {
+  const code = extractWorkbenchMemoryErrorCode(error);
+  switch (code) {
+    case "unsafe_input":
+      return "当前项目标识无效，无法读取本机资料。";
+    case "unavailable":
+      return "本机资料服务暂不可用，请稍后重新读取。";
+    case "invalid_result":
+      return "读取到的本机资料数据不完整或与当前项目不匹配，已拦截显示，请重新读取。";
+    default:
+      return "暂时无法读取本机资料，请稍后重试。";
+  }
 }
 
 export function isUncertainOutcomeError(code: WorkbenchMethodsError | null) {

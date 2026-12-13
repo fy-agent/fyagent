@@ -157,6 +157,9 @@ function makePort(initial: WorkbenchMethodsSnapshot = makeSnapshot()): {
         current = { ...current, items: nextItems };
         return current;
       }
+      if (change.op !== "rollback") {
+        return current;
+      }
       const existing = current.items.find((item) => item.id === change.id)!;
       const target = existing.revisions.find(
         (rev) => rev.revision === change.targetRevision,

@@ -5,12 +5,17 @@ export const WORKBENCH_METHODS_MAX_TITLE_CHARS = 80 as const;
 export const WORKBENCH_METHODS_MAX_INPUT_KEY_CHARS = 64 as const;
 export const WORKBENCH_METHODS_MAX_SHORTCUT_TAG_CHARS = 64 as const;
 export const WORKBENCH_METHODS_MAX_ITEMS = 64 as const;
+export const WORKBENCH_METHODS_MAX_CONTEXT_BINDINGS = 8 as const;
 export const WORKBENCH_METHOD_PACKAGE_FORMAT = "fyagent-method-v1" as const;
 
 export const WORKBENCH_METHOD_KINDS = ["method", "instruction"] as const;
 export type WorkbenchMethodKind = (typeof WORKBENCH_METHOD_KINDS)[number];
 
-export const WORKBENCH_METHOD_CHANGE_OPS = ["save", "rollback"] as const;
+export const WORKBENCH_METHOD_CHANGE_OPS = [
+  "save",
+  "rollback",
+  "bindContext",
+] as const;
 export type WorkbenchMethodChangeOp =
   (typeof WORKBENCH_METHOD_CHANGE_OPS)[number];
 
@@ -58,6 +63,11 @@ export interface InstructionContent {
 
 export type WorkbenchMethodContent = MethodContent | InstructionContent;
 
+export interface WorkbenchMethodContextBinding {
+  id: string;
+  version: number;
+}
+
 export type WorkbenchMethodChange =
   | {
       op: "save";
@@ -70,6 +80,12 @@ export type WorkbenchMethodChange =
       id: string;
       expectedRevision: number;
       targetRevision: number;
+    }
+  | {
+      op: "bindContext";
+      id: string;
+      expectedRevision: number;
+      bindings: WorkbenchMethodContextBinding[];
     };
 
 export interface WorkbenchMethodRevision {
@@ -661,6 +677,15 @@ const ROLLBACK_CHANGE_KEYS = [
   "targetRevision",
 ] as const;
 
+const BIND_CONTEXT_CHANGE_KEYS = [
+  "op",
+  "id",
+  "expectedRevision",
+  "bindings",
+] as const;
+
+const CONTEXT_BINDING_KEYS = ["id", "version"] as const;
+
 export function sanitizeWorkbenchMethodChange(
   request: unknown,
 ): MethodsParseOutcome<
@@ -696,25 +721,68 @@ export function sanitizeWorkbenchMethodChange(
     };
   }
 
+  if (request.op === "rollback") {
+    if (
+      !hasExactOwnKeys(request, ROLLBACK_CHANGE_KEYS) ||
+      !isNonNilLowercaseUuid(request.id) ||
+      !isPositiveU32(request.expectedRevision) ||
+      request.expectedRevision < 2 ||
+      request.expectedRevision === MAX_U32 ||
+      !isPositiveU32(request.targetRevision) ||
+      request.targetRevision >= request.expectedRevision
+    ) {
+      return { ok: false, error: "unsafe_input" };
+    }
+
+    return {
+      ok: true,
+      value: {
+        op: "rollback",
+        id: request.id,
+        expectedRevision: request.expectedRevision,
+        targetRevision: request.targetRevision,
+      },
+    };
+  }
+
   if (
-    !hasExactOwnKeys(request, ROLLBACK_CHANGE_KEYS) ||
+    !hasExactOwnKeys(request, BIND_CONTEXT_CHANGE_KEYS) ||
     !isNonNilLowercaseUuid(request.id) ||
     !isPositiveU32(request.expectedRevision) ||
-    request.expectedRevision < 2 ||
     request.expectedRevision === MAX_U32 ||
-    !isPositiveU32(request.targetRevision) ||
-    request.targetRevision >= request.expectedRevision
+    !Array.isArray(request.bindings) ||
+    request.bindings.length === 0 ||
+    request.bindings.length > WORKBENCH_METHODS_MAX_CONTEXT_BINDINGS
   ) {
     return { ok: false, error: "unsafe_input" };
+  }
+
+  const seenBindingIds = new Set<string>();
+  const bindings: WorkbenchMethodContextBinding[] = [];
+  for (const rawBinding of request.bindings) {
+    if (
+      !isPlainRecord(rawBinding) ||
+      !hasExactOwnKeys(rawBinding, CONTEXT_BINDING_KEYS) ||
+      !isNonNilLowercaseUuid(rawBinding.id) ||
+      !isPositiveSafeInt(rawBinding.version) ||
+      seenBindingIds.has(rawBinding.id)
+    ) {
+      return { ok: false, error: "unsafe_input" };
+    }
+    seenBindingIds.add(rawBinding.id);
+    bindings.push({
+      id: rawBinding.id,
+      version: rawBinding.version,
+    });
   }
 
   return {
     ok: true,
     value: {
-      op: "rollback",
+      op: "bindContext",
       id: request.id,
       expectedRevision: request.expectedRevision,
-      targetRevision: request.targetRevision,
+      bindings,
     },
   };
 }
@@ -993,8 +1061,36 @@ export function parseWorkbenchMethodsSnapshot(
       ) {
         return { ok: false, error: "invalid_result" };
       }
-    } else if (latest.restoredFrom !== expectedChange.targetRevision) {
-      return { ok: false, error: "invalid_result" };
+    } else if (expectedChange.op === "rollback") {
+      if (latest.restoredFrom !== expectedChange.targetRevision) {
+        return { ok: false, error: "invalid_result" };
+      }
+    } else {
+      const previous = updated.revisions[updated.revisions.length - 2];
+      if (
+        latest.restoredFrom !== null ||
+        latest.content.kind !== "method" ||
+        !previous ||
+        previous.content.kind !== "method"
+      ) {
+        return { ok: false, error: "invalid_result" };
+      }
+      const expectedIds = new Set(
+        expectedChange.bindings.map((binding) => binding.id),
+      );
+      if (
+        expectedIds.size !== expectedChange.bindings.length ||
+        latest.content.contextRefs.length !== expectedIds.size ||
+        !latest.content.contextRefs.every((id) => expectedIds.has(id))
+      ) {
+        return { ok: false, error: "invalid_result" };
+      }
+      const previousLocks = new Set(previous.content.capabilityLockRefs);
+      if (
+        latest.content.capabilityLockRefs.some((ref) => !previousLocks.has(ref))
+      ) {
+        return { ok: false, error: "invalid_result" };
+      }
     }
   }
 

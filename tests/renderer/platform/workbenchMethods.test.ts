@@ -569,6 +569,328 @@ describe("createWorkbenchMethodsPort Tauri contract", () => {
         }),
       ).rejects.toBe("pending_verification");
     });
+
+    it("sends bindContext via update_workbench_methods and accepts matching authoritative contextRefs (order-independent)", async () => {
+      const memA = "11111111-1111-4111-8111-111111111111";
+      const memB = "22222222-2222-4222-8222-222222222222";
+      const bindChange: WorkbenchMethodChange = {
+        op: "bindContext",
+        id: METHOD_ID,
+        expectedRevision: 2,
+        bindings: [
+          { id: memB, version: 3 },
+          { id: memA, version: 1 },
+        ],
+      };
+
+      const boundSnapshot: WorkbenchMethodsSnapshot = {
+        scope: SCOPE_A,
+        items: [
+          {
+            id: METHOD_ID,
+            currentRevision: 3,
+            revisions: [
+              ...methodItem.revisions,
+              {
+                revision: 3,
+                parentRevision: 2,
+                restoredFrom: null,
+                createdAtMs: 1_760_000_025_000,
+                content: {
+                  ...methodContent,
+                  contextRefs: [memA, memB],
+                  capabilityLockRefs: [],
+                },
+                requiresRebind: true,
+                verified: false,
+                completedRuns: 0,
+              },
+            ],
+          },
+        ],
+        reuse: emptySnapshot.reuse,
+      };
+      invoke.mockResolvedValueOnce(boundSnapshot);
+
+      const res = await port.update(SCOPE_A, bindChange);
+      expect(res).toEqual(boundSnapshot);
+      expect(invoke.mock.calls).toEqual([
+        [
+          "update_workbench_methods",
+          {
+            scope: SCOPE_A,
+            request: {
+              op: "bindContext",
+              id: METHOD_ID,
+              expectedRevision: 2,
+              bindings: [
+                { id: memB, version: 3 },
+                { id: memA, version: 1 },
+              ],
+            },
+          },
+        ],
+      ]);
+    });
+
+    it("accepts up to 8 unique bindContext bindings and rejects invalid, duplicate, nil, non-integer, or >8 bindings locally", async () => {
+      const eightIds = Array.from(
+        { length: 8 },
+        (_, i) => `10000000-0000-4000-8000-00000000000${String(i + 1)}`,
+      );
+      const eightBindings = eightIds.map((id, i) => ({ id, version: i + 1 }));
+      const boundEight: WorkbenchMethodsSnapshot = {
+        scope: SCOPE_A,
+        items: [
+          {
+            id: METHOD_ID,
+            currentRevision: 3,
+            revisions: [
+              ...methodItem.revisions,
+              {
+                revision: 3,
+                parentRevision: 2,
+                restoredFrom: null,
+                createdAtMs: 1_760_000_030_000,
+                content: {
+                  ...methodContent,
+                  contextRefs: eightIds,
+                  capabilityLockRefs: [],
+                },
+                requiresRebind: false,
+                verified: false,
+                completedRuns: 0,
+              },
+            ],
+          },
+        ],
+        reuse: emptySnapshot.reuse,
+      };
+      invoke.mockResolvedValueOnce(boundEight);
+      await expect(
+        port.update(SCOPE_A, {
+          op: "bindContext",
+          id: METHOD_ID,
+          expectedRevision: 2,
+          bindings: eightBindings,
+        }),
+      ).resolves.toEqual(boundEight);
+      expect(invoke).toHaveBeenCalledTimes(1);
+      invoke.mockReset();
+
+      const ninthId = "10000000-0000-4000-8000-000000000009";
+      const badRequests: unknown[] = [
+        // empty bindings
+        {
+          op: "bindContext",
+          id: METHOD_ID,
+          expectedRevision: 1,
+          bindings: [],
+        },
+        // 9 bindings (> 8)
+        {
+          op: "bindContext",
+          id: METHOD_ID,
+          expectedRevision: 1,
+          bindings: [...eightBindings, { id: ninthId, version: 1 }],
+        },
+        // duplicate binding id
+        {
+          op: "bindContext",
+          id: METHOD_ID,
+          expectedRevision: 1,
+          bindings: [
+            { id: eightIds[0], version: 1 },
+            { id: eightIds[0], version: 2 },
+          ],
+        },
+        // nil UUID binding id
+        {
+          op: "bindContext",
+          id: METHOD_ID,
+          expectedRevision: 1,
+          bindings: [{ id: NIL_UUID, version: 1 }],
+        },
+        // uppercase UUID binding id
+        {
+          op: "bindContext",
+          id: METHOD_ID,
+          expectedRevision: 1,
+          bindings: [{ id: REF_ID.toUpperCase(), version: 1 }],
+        },
+        // version <= 0, float, NaN, unsafe int, string
+        {
+          op: "bindContext",
+          id: METHOD_ID,
+          expectedRevision: 1,
+          bindings: [{ id: eightIds[0], version: 0 }],
+        },
+        {
+          op: "bindContext",
+          id: METHOD_ID,
+          expectedRevision: 1,
+          bindings: [{ id: eightIds[0], version: -1 }],
+        },
+        {
+          op: "bindContext",
+          id: METHOD_ID,
+          expectedRevision: 1,
+          bindings: [{ id: eightIds[0], version: 1.5 }],
+        },
+        {
+          op: "bindContext",
+          id: METHOD_ID,
+          expectedRevision: 1,
+          bindings: [{ id: eightIds[0], version: Number.MAX_SAFE_INTEGER + 1 }],
+        },
+        {
+          op: "bindContext",
+          id: METHOD_ID,
+          expectedRevision: 1,
+          bindings: [{ id: eightIds[0], version: "1" }],
+        },
+        // expectedRevision = 0 (unsaved) or MAX_U32
+        {
+          op: "bindContext",
+          id: METHOD_ID,
+          expectedRevision: 0,
+          bindings: [{ id: eightIds[0], version: 1 }],
+        },
+        {
+          op: "bindContext",
+          id: METHOD_ID,
+          expectedRevision: 0xffff_ffff,
+          bindings: [{ id: eightIds[0], version: 1 }],
+        },
+        // extra keys on request or binding item
+        {
+          op: "bindContext",
+          id: METHOD_ID,
+          expectedRevision: 1,
+          bindings: [{ id: eightIds[0], version: 1 }],
+          capabilityLockRefs: [REF_ID],
+        },
+        {
+          op: "bindContext",
+          id: METHOD_ID,
+          expectedRevision: 1,
+          bindings: [{ id: eightIds[0], version: 1, extra: true }],
+        },
+      ];
+
+      for (const bad of badRequests) {
+        await expect(
+          port.update(SCOPE_A, bad as WorkbenchMethodChange),
+        ).rejects.toBe("unsafe_input");
+      }
+      expect(invoke).not.toHaveBeenCalled();
+    });
+
+    it("rejects bindContext snapshot when scope, revision, restoredFrom, kind, contextRefs, or capabilityLockRefs mismatch", async () => {
+      const memA = "11111111-1111-4111-8111-111111111111";
+      const memB = "22222222-2222-4222-8222-222222222222";
+      const memC = "33333333-3333-4333-8333-333333333333";
+      const bindChange: WorkbenchMethodChange = {
+        op: "bindContext",
+        id: METHOD_ID,
+        expectedRevision: 2,
+        bindings: [
+          { id: memA, version: 1 },
+          { id: memB, version: 2 },
+        ],
+      };
+
+      const makeResult = (
+        overrides: Partial<WorkbenchMethodItem["revisions"][number]> & {
+          scope?: string;
+          contextRefs?: string[];
+          capabilityLockRefs?: string[];
+        },
+      ): WorkbenchMethodsSnapshot => ({
+        scope: overrides.scope ?? SCOPE_A,
+        items: [
+          {
+            id: METHOD_ID,
+            currentRevision: 3,
+            revisions: [
+              ...methodItem.revisions,
+              {
+                revision: 3,
+                parentRevision: 2,
+                restoredFrom: overrides.restoredFrom ?? null,
+                createdAtMs: 1_760_000_025_000,
+                content: {
+                  ...methodContent,
+                  contextRefs: overrides.contextRefs ?? [memA, memB],
+                  capabilityLockRefs: overrides.capabilityLockRefs ?? [],
+                },
+                requiresRebind: overrides.requiresRebind ?? false,
+                verified: false,
+                completedRuns: 0,
+              },
+            ],
+          },
+        ],
+        reuse: emptySnapshot.reuse,
+      });
+
+      const badResponses: WorkbenchMethodsSnapshot[] = [
+        // wrong scope
+        makeResult({ scope: SCOPE_B }),
+        // missing one selected ref
+        makeResult({ contextRefs: [memA] }),
+        // extra unselected ref
+        makeResult({ contextRefs: [memA, memB, memC] }),
+        // swapped ref
+        makeResult({ contextRefs: [memA, memC] }),
+        // unexpected restoredFrom
+        makeResult({ restoredFrom: 1 }),
+        // revived capabilityLockRefs not in previous revision
+        makeResult({ capabilityLockRefs: [REF_ID] }),
+        // unchanged revision (still v2)
+        populatedSnapshot,
+      ];
+
+      for (const bad of badResponses) {
+        invoke.mockResolvedValueOnce(bad);
+        await expect(port.update(SCOPE_A, bindChange)).rejects.toBe(
+          "invalid_result",
+        );
+      }
+
+      // Instruction item cannot be accepted as bindContext result
+      invoke.mockResolvedValueOnce({
+        scope: SCOPE_A,
+        items: [
+          {
+            id: INST_ID,
+            currentRevision: 2,
+            revisions: [
+              ...instructionItem.revisions,
+              {
+                revision: 2,
+                parentRevision: 1,
+                restoredFrom: null,
+                createdAtMs: 1_760_000_030_000,
+                content: instructionContent,
+                requiresRebind: false,
+                verified: false,
+                completedRuns: 0,
+              },
+            ],
+          },
+        ],
+        reuse: emptySnapshot.reuse,
+      });
+      await expect(
+        port.update(SCOPE_A, {
+          op: "bindContext",
+          id: INST_ID,
+          expectedRevision: 1,
+          bindings: [{ id: memA, version: 1 }],
+        }),
+      ).rejects.toBe("invalid_result");
+    });
   });
 
   describe("preview(scope, request)", () => {
