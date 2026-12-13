@@ -31,6 +31,8 @@ import {
   isChangeSnapshotId,
   isConsistentPendingAssignment,
   isValidPendingAssignment,
+  matrixChangedIndices,
+  type BatchToggleAssignmentResult,
   type ChangeSnapshotsPort,
   type PendingAssignment,
 } from "../change-snapshots";
@@ -43,11 +45,17 @@ import { InlineNotice } from "../../ui/primitives";
 type ReadPage = () => Promise<BulkAssignmentItem[]>;
 const pending = "pending_verification" as const;
 
+// Local submission evidence never crosses the IPC boundary. Keep the original
+// order across a failed acknowledgement and a later remount.
+type Submission = PendingAssignment & {
+  readonly matrixResponse?: BatchToggleAssignmentResult;
+};
+
 // Retain submitted identities when a directory disappears or the renderer is
 // remounted. Native recovery still works after a full process restart.
 const awaitingByPort = new WeakMap<
   ChangeSnapshotsPort,
-  Record<BulkAssignmentKind, Map<string, PendingAssignment>>
+  Record<BulkAssignmentKind, Map<string, Submission>>
 >();
 
 function awaitingFor(port: ChangeSnapshotsPort, kind: BulkAssignmentKind) {
@@ -74,6 +82,7 @@ export type AssignmentAckOutcome =
       readonly ok: true;
       readonly record: PendingAssignment | null;
       readonly present?: AssignmentPresentation;
+      readonly disputed?: true;
     }
   | { readonly ok: false };
 
@@ -342,7 +351,7 @@ export function useAssignmentRecovery<
   const ack = useCallback(
     async (
       operationId: string,
-      expected?: PendingAssignment,
+      expected?: Submission,
       options: {
         trackOnFailure?: boolean;
         allowUnrecorded?: boolean;
@@ -383,6 +392,20 @@ export function useAssignmentRecovery<
             !hasReappearedPendingCells(prior, reply))
         )
           return retry();
+        // A fresh page and inbox can agree with one another but disagree
+        // with the original write. Do not announce or deliver that result.
+        if (
+          prior?.matrixResponse &&
+          (reply.state === "confirmed" || reply.state === "unchanged") &&
+          !matrixChangedIndices(prior.operations, reply, prior.matrixResponse)
+        ) {
+          awaiting.set(operationId, prior);
+          tracked.current.set(operationId, prior);
+          holdLocks(kind, [prior]);
+          setCount(tracked.current.size);
+          setReport("conflict");
+          return { ok: true, record: reply, disputed: true };
+        }
         if (remember) awaiting.delete(operationId);
         if (options.deferDelivery) {
           return {
@@ -418,7 +441,7 @@ export function useAssignmentRecovery<
       only,
       received,
     }: {
-      local?: PendingAssignment;
+      local?: Submission;
       submitted?: PendingAssignment;
       defer?: string;
       only?: string;
@@ -488,13 +511,17 @@ export function useAssignmentRecovery<
           conflicts++;
           return false;
         });
-        const priors = new Map<string, PendingAssignment | undefined>();
+        const priors = new Map<string, Submission | undefined>();
         for (const record of observed) {
           const prior = tracked.current.get(record.operationId);
           priors.set(record.operationId, prior);
           // Retain fuller known cells when a newer conflict record has more
           // missing entries so all original locks stay held until ack succeeds.
-          if (!prior || record.missingCount === prior.missingCount) {
+          if (
+            !prior ||
+            (!prior.matrixResponse &&
+              record.missingCount === prior.missingCount)
+          ) {
             tracked.current.set(record.operationId, record);
           }
         }
@@ -534,6 +561,16 @@ export function useAssignmentRecovery<
             !hasReappearedPendingCells(record, ackResult.record)
           ) {
             setAckFailed(true);
+            continue;
+          }
+          if (ackResult.disputed) {
+            conflicts++;
+            settled.set(operationId, {
+              ...ackResult.record,
+              state: "conflict",
+              changedIndices: [],
+              snapshotId: null,
+            });
             continue;
           }
           let acked = ackResult.record;
@@ -741,16 +778,19 @@ export function useAssignmentRecovery<
 
   const recoverMatrix = async (
     operationId: string,
-    _snapshotId: string | null,
+    snapshotId: string | null | undefined,
     cells: readonly {
       readonly target: BulkAssignmentTargetForKind<TKind>;
       readonly change: { itemId: string; enabled: boolean };
     }[],
     received: boolean,
+    changedIndices?: readonly number[],
   ): Promise<PendingAssignment | "pending_verification" | null> => {
     const result = await scan({
       local: {
         operationId,
+        matrixResponse:
+          snapshotId === undefined ? undefined : { snapshotId, changedIndices },
         snapshotId: null,
         targetId: kind === "MCP" ? "mcp.bulk" : "skill.bulk",
         state: pending,

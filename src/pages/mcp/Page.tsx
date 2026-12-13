@@ -593,7 +593,7 @@ export function McpPage({
               received,
               mismatch,
             );
-        if (result === "pending_verification") {
+        if (result === "pending_verification" || recovery.owns(operationId)) {
           upsertBulkAssignmentPendingLocks(locks);
         } else if (needsRecovery) {
           releaseBulkAssignmentPendingLocks(

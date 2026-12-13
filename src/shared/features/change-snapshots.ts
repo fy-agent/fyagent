@@ -267,6 +267,38 @@ function samePendingCell(
   return a.id === b.id && a.target === b.target && a.enabled === b.enabled;
 }
 
+/** Compare a native acknowledgement with the returned write, using submitted
+ * cell order. Reordering is harmless. Repeating one index for another is not. */
+export function matrixChangedIndices(
+  submitted: readonly BatchToggleOperation[],
+  record: PendingAssignment,
+  response: BatchToggleAssignmentResult | undefined,
+): Set<number> | null {
+  if (
+    response &&
+    (record.targetId === "mcp.bulk" || response.changedIndices) &&
+    record.snapshotId !== response.snapshotId
+  )
+    return null;
+  const changed = new Set<number>();
+  for (const index of record.changedIndices) {
+    const op = record.operations[index];
+    if (!op) return null;
+    const requested = submitted.findIndex((cell) => samePendingCell(cell, op));
+    if (requested < 0 || changed.has(requested)) return null;
+    changed.add(requested);
+  }
+  const returned = response?.changedIndices;
+  if (
+    returned &&
+    (returned.length !== changed.size ||
+      new Set(returned).size !== changed.size ||
+      returned.some((i) => !changed.has(i)))
+  )
+    return null;
+  return changed;
+}
+
 function sameConfirmedChangeSet(
   before: PendingAssignment,
   next: PendingAssignment,

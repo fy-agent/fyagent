@@ -1,5 +1,6 @@
 import {
   isConsistentPendingAssignment,
+  matrixChangedIndices,
   type BatchToggleAssignmentResult,
   type PendingAssignment,
 } from "../change-snapshots";
@@ -91,14 +92,20 @@ export async function settleMatrix<TTargetId extends "mcp.bulk" | "skill.bulk">(
   received: boolean,
   mismatch: boolean,
 ) {
+  const operations = cells.map(({ change, target }) => ({
+    id: change.itemId,
+    target,
+    enabled: change.enabled,
+  }));
   let recovering = !received || mismatch;
   let record: PendingAssignment | null = null;
   if (recovering) {
     const reviewed = await recovery.recoverMatrix(
       operationId,
-      response?.snapshotId ?? null,
+      response?.snapshotId,
       cells,
       received,
+      response?.changedIndices,
     );
     if (reviewed === "pending_verification") return reviewed;
     record = reviewed;
@@ -115,15 +122,16 @@ export async function settleMatrix<TTargetId extends "mcp.bulk" | "skill.bulk">(
       changedIndices: [],
       missingCount: 0,
       snapshotId: null,
-      operations: cells.map(({ change, target }) => ({
-        id: change.itemId,
-        target,
-        enabled: change.enabled,
-      })),
+      operations,
     };
-    const ack = response?.changedIndices
-      ? await recovery.ack(operationId, expected, { trackOnFailure: true })
-      : await recovery.ack(operationId);
+    const ack = await recovery.ack(
+      operationId,
+      { ...expected, matrixResponse: response },
+      {
+        trackOnFailure: Boolean(response?.changedIndices),
+        allowUnrecorded: !response?.changedIndices,
+      },
+    );
     if (!ack.ok) return "pending_verification" as const;
     record = ack.record;
     if (record && !isConsistentPendingAssignment(expected, record))
@@ -137,29 +145,7 @@ export async function settleMatrix<TTargetId extends "mcp.bulk" | "skill.bulk">(
   }
   if (record.state !== "confirmed" && record.state !== "unchanged")
     return "conflict" as const;
-  if (
-    response &&
-    (targetId === "mcp.bulk" || response.changedIndices) &&
-    record.snapshotId !== response.snapshotId
-  )
-    return "conflict" as const;
-  const changed = new Set<number>();
-  for (const index of record.changedIndices) {
-    const op = record.operations[index];
-    const requested = cells.findIndex(
-      ({ target, change }) =>
-        op.target === target &&
-        op.id === change.itemId &&
-        op.enabled === change.enabled,
-    );
-    if (requested < 0) return "conflict" as const;
-    changed.add(requested);
-  }
-  if (
-    response?.changedIndices &&
-    (response.changedIndices.length !== changed.size ||
-      response.changedIndices.some((i) => !changed.has(i)))
-  )
-    return "conflict" as const;
+  const changed = matrixChangedIndices(operations, record, response);
+  if (!changed) return "conflict" as const;
   return { changed, recovering, snapshotId: record.snapshotId };
 }

@@ -9,6 +9,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 
+import { mcpAssignmentItem } from "@/shared/features/assignment-items";
 import { settleMatrix } from "@/shared/features/controls/matrixVerification";
 import { McpPage } from "@/pages/mcp/Page";
 import { SkillsPage } from "@/pages/skills/Page";
@@ -1388,7 +1389,7 @@ it.each(["snapshot", "indices", "remount", "direct", "reordered"] as const)(
     const deliver = vi.fn(async () => {});
     ports.changeSnapshots.confirmAssignmentDelivery = deliver;
     const notify = vi.fn();
-    const readPage = async () => [service];
+    const readPage = async () => [mcpAssignmentItem(service)];
     let api!: AssignmentRecovery<"MCP">;
     function Harness() {
       api = useAssignmentRecovery(
@@ -1462,6 +1463,19 @@ it.each(["snapshot", "indices", "remount", "direct", "reordered"] as const)(
     expect(notify).not.toHaveBeenCalled();
     expect(screen.queryByText(/已核对上次分配/)).toBeNull();
     expect(deliver).not.toHaveBeenCalled();
+    expect(Object.keys(getBulkAssignmentPendingLocksSnapshot())).toHaveLength(
+      2,
+    );
+    const corrected = { ...row, snapshotId, changedIndices: [1] };
+    list.mockResolvedValue([corrected]);
+    ack.mockResolvedValue(corrected);
+    await act(async () => {
+      await api.scan();
+    });
+    expect(getUndoToastsSnapshot()).toHaveLength(1);
+    expect(deliver).toHaveBeenCalledExactlyOnceWith(corrected);
+    expect(getBulkAssignmentPendingLocksSnapshot()).toEqual({});
+
     expect(ports.changeSnapshots.batchToggleMcpApp).not.toHaveBeenCalled();
   },
 );
