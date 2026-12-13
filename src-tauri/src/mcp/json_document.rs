@@ -157,11 +157,15 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
+    #[serial_test::serial]
     fn linked_parent_hidden_source_and_backup_are_rejected() {
         use std::os::unix::fs::symlink;
 
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().canonicalize().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let dir = root.join("home");
+        fs::create_dir(&dir).unwrap();
+        let _home = crate::config::TestHomeGuard::set(&dir);
         let live = dir.join("mcp.json");
         let other = dir.join("external.json");
         let original = br#"{"mcpServers":{"handwritten":{"command":"local"}}}"#;
@@ -170,13 +174,41 @@ mod tests {
         fs::write(&other, external).unwrap();
         let linked_dir = dir.join("linked-dir");
         symlink(&dir, &linked_dir).unwrap();
-        assert!(read_servers(&linked_dir.join("mcp.json")).is_err());
+        let trusted = read_servers(&linked_dir.join("mcp.json")).unwrap();
+        assert_eq!(trusted["handwritten"]["command"], "local");
+
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("mcp.json"), external).unwrap();
+        fs::write(outside.join("mcp.json.backup"), b"prior backup").unwrap();
+        let escape = dir.join("escape");
+        symlink(&outside, &escape).unwrap();
+        let escaped = escape.join("mcp.json");
+        assert!(read_servers(&escaped).is_err());
+        assert!(write_servers(
+            &escaped,
+            &escape.join("mcp.json.backup"),
+            "invalid root",
+            &HashMap::new(),
+        )
+        .is_err());
+        assert_eq!(fs::read(outside.join("mcp.json")).unwrap(), external);
+        assert_eq!(
+            fs::read(outside.join("mcp.json.backup")).unwrap(),
+            b"prior backup"
+        );
+
+        // Even an in-root alias cannot be used as a source or backup file.
         let hidden = dir.join(".mcp.json");
         symlink(&other, &hidden).unwrap();
         assert!(read_servers(&hidden).is_err());
         let backup = dir.join("mcp.json.backup");
+        assert!(write_servers(&hidden, &backup, "invalid root", &HashMap::new()).is_err());
+        assert_eq!(fs::read_link(&hidden).unwrap(), other);
+        assert!(!backup.exists());
         symlink(&other, &backup).unwrap();
         assert!(write_servers(&live, &backup, "invalid root", &HashMap::new()).is_err());
+        assert_eq!(fs::read_link(&backup).unwrap(), other);
         assert_eq!(fs::read(live).unwrap(), original);
         assert_eq!(fs::read(other).unwrap(), external);
     }

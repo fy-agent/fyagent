@@ -640,9 +640,27 @@ fn migration_from_v3_8_schema_v1_to_current_schema_v3() {
     )
     .expect("seed legacy skill");
 
-    // 按应用启动流程：先 create_tables（补齐新增表），再 apply_schema_migrations（按 user_version 迁移）
+    // 定价在迁移时只建表。启动时另行初始化价格，已有的自定义价格不能被默认值覆盖。
     Database::create_tables_on_conn(&conn).expect("create tables");
     Database::apply_schema_migrations_on_conn(&conn).expect("apply migrations");
+    let prices_after_migration: i64 = conn
+        .query_row("SELECT COUNT(*) FROM model_pricing", [], |row| row.get(0))
+        .expect("count prices before startup initialization");
+    assert_eq!(prices_after_migration, 0);
+    conn.execute(
+        "INSERT INTO model_pricing (model_id, display_name, input_cost_per_million, output_cost_per_million)
+         VALUES ('o3-mini', 'Custom o3-mini', '99.99', '4.40')",
+        [],
+    )
+    .expect("seed user price");
+
+    // 保留原 v1 连接，只复用内存测试依赖，走与实际启动相同的定价事务。
+    let db = Database {
+        conn: Mutex::new(conn),
+        ..Database::memory().expect("create isolated stores")
+    };
+    db.initialize_model_pricing().expect("initialize pricing");
+    let conn = db.conn.lock().expect("lock migrated database");
     let skill_triggers: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND name LIKE 'fde_resource_%'",
@@ -748,11 +766,22 @@ fn migration_from_v3_8_schema_v1_to_current_schema_v3() {
         ["claude", "codex", "gemini", "grokbuild", "opencode"]
     );
 
-    // model_pricing 应具备默认数据（迁移时会 seed）
     let pricing_rows: i64 = conn
-        .query_row("SELECT COUNT(*) FROM model_pricing", [], |r| r.get(0))
-        .expect("count model_pricing rows");
+        .query_row(
+            "SELECT COUNT(*) FROM model_pricing WHERE model_id != 'o3-mini'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count seeded prices apart from the user price");
     assert!(pricing_rows > 0, "model_pricing should be seeded");
+    let custom_price: String = conn
+        .query_row(
+            "SELECT input_cost_per_million FROM model_pricing WHERE model_id = 'o3-mini'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read user price");
+    assert_eq!(custom_price, "99.99");
 
     conn.execute_batch(
         "INSERT INTO skills (id,name,directory,installed_at) VALUES ('rebuilt-skill','Skill','skill',0);
