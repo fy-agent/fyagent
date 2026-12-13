@@ -402,7 +402,8 @@ describe("WorkbenchMethods 核心功能", () => {
       text: "预览结果：2026-12-13",
       runToken: RUN_TOKEN,
     });
-    expect(screen.getByText(/已带到工作台草稿/)).toBeVisible();
+    expect(screen.getByText("请在工作台核对草稿并确认。")).toBeVisible();
+    expect(screen.queryByText(/已带到工作台草稿/)).toBeNull();
     // runToken is consumed so button disappears until a fresh preview
     expect(screen.queryByRole("button", { name: "带到工作台" })).toBeNull();
 

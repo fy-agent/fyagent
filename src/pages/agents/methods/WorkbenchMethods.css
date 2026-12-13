@@ -126,6 +126,13 @@
   gap: var(--fy-space-xs);
 }
 
+.fy-methods-lock-hint {
+  padding: var(--fy-space-xs) var(--fy-space-sm);
+  border: 1px solid var(--fy-border-subtle);
+  border-radius: var(--fy-radius-item);
+  background: var(--fy-surface-subtle);
+}
+
 .fy-methods-list-btn {
   display: grid;
   gap: 6px;
@@ -140,9 +147,14 @@
   min-width: 0;
 }
 
-.fy-methods-list-btn:hover {
+.fy-methods-list-btn:hover:not(:disabled) {
   border-color: var(--fy-accent);
   background: var(--fy-surface-hover);
+}
+
+.fy-methods-list-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .fy-methods-list-btn:focus-visible {

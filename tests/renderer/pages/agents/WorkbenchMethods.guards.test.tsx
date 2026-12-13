@@ -1,11 +1,21 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { WorkbenchMethods } from "@/pages/agents/methods";
 import {
   WORKBENCH_METHOD_PACKAGE_FORMAT,
+  type WorkbenchMethodExportPreview,
+  type WorkbenchMethodExportResult,
   type WorkbenchMethodItem,
+  type WorkbenchMethodPreview,
   type WorkbenchMethodsPort,
   type WorkbenchMethodsSnapshot,
 } from "@/shared/features/workbench-methods";
@@ -341,5 +351,372 @@ describe("WorkbenchMethods 安全与并发防护", () => {
     expect(port.update).not.toHaveBeenCalled();
     expect(port.preview).not.toHaveBeenCalled();
     expect(port.import).not.toHaveBeenCalled();
+  });
+
+  it("预览与导出期间禁止切换列表项并核对当前项与版本防止串版", async () => {
+    const itemA: WorkbenchMethodItem = {
+      id: METHOD_A,
+      currentRevision: 2,
+      revisions: [
+        ...makeItem(METHOD_A, "项目甲方法").revisions,
+        {
+          ...makeItem(METHOD_A, "项目甲方法 v2").revisions[0]!,
+          revision: 2,
+          parentRevision: 1,
+        },
+      ],
+    };
+    const itemB = makeItem(METHOD_B, "项目乙方法");
+    const pendingPreview = deferred<WorkbenchMethodPreview>();
+    const pendingExportPreview = deferred<WorkbenchMethodExportPreview>();
+    const pendingExport = deferred<WorkbenchMethodExportResult>();
+
+    const port = basePort();
+    vi.mocked(port.read).mockResolvedValue(
+      makeSnapshot(SCOPE_A, [itemA, itemB]),
+    );
+    vi.mocked(port.preview)
+      .mockImplementationOnce(() => pendingPreview.promise)
+      .mockResolvedValueOnce({
+        scope: SCOPE_A,
+        id: METHOD_A,
+        revision: 1,
+        text: "旧版本串版文本",
+        sample: false,
+        requiresRebind: false,
+        runToken: RUN_TOKEN,
+      });
+    vi.mocked(port.previewExport)
+      .mockImplementationOnce(() => pendingExportPreview.promise)
+      .mockResolvedValueOnce({
+        scope: SCOPE_A,
+        id: METHOD_B,
+        revision: 1,
+        content: "{}",
+        token: EXPORT_TOKEN,
+      });
+    vi.mocked(port.export).mockImplementationOnce(() => pendingExport.promise);
+
+    const user = userEvent.setup();
+    render(
+      <WorkbenchMethods scope={SCOPE_A} active port={port} onUse={vi.fn()} />,
+    );
+
+    await screen.findByRole("heading", { name: "项目甲方法 v2" });
+    await user.type(screen.getByLabelText("变量 日期"), "2026-12-13");
+
+    // 1) Preview in flight: same-tick and rendered clicks on B or v1 must be blocked
+    const previewBtn = screen.getByRole("button", { name: "正式预览" });
+    const itemBBtn = screen.getByRole("button", { name: /项目乙方法/ });
+    const viewV1Btn = screen.getByRole("button", { name: "查看 v1" });
+    fireEvent.click(previewBtn);
+    fireEvent.click(itemBBtn);
+    fireEvent.click(viewV1Btn);
+
+    expect(itemBBtn).toBeDisabled();
+    expect(viewV1Btn).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: /项目甲方法 v2/ }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("heading", { name: "项目甲方法 v2" }),
+    ).toBeVisible();
+
+    await act(async () => {
+      pendingPreview.resolve({
+        scope: SCOPE_A,
+        id: METHOD_A,
+        revision: 2,
+        text: "甲方法 v2 正式预览",
+        sample: false,
+        requiresRebind: false,
+        runToken: RUN_TOKEN,
+      });
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText("甲方法 v2 正式预览")).toBeVisible();
+    expect(itemBBtn).toBeEnabled();
+
+    // 2) Mismatched revision preview response must be rejected
+    await user.click(screen.getByRole("button", { name: "正式预览" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /返回的数据不完整/,
+    );
+    expect(screen.queryByText("旧版本串版文本")).toBeNull();
+    expect(screen.queryByRole("button", { name: "带到工作台" })).toBeNull();
+
+    // 3) Export preview & confirm in flight: switching to B is disabled throughout
+    fireEvent.click(screen.getByRole("button", { name: "导出分享包" }));
+    fireEvent.click(itemBBtn);
+    expect(itemBBtn).toBeDisabled();
+    expect(
+      screen.getByRole("heading", { name: "项目甲方法 v2" }),
+    ).toBeVisible();
+
+    await act(async () => {
+      pendingExportPreview.resolve({
+        scope: SCOPE_A,
+        id: METHOD_A,
+        revision: 2,
+        content: JSON.stringify({
+          format: WORKBENCH_METHOD_PACKAGE_FORMAT,
+          content: {
+            kind: "method",
+            title: "项目甲方法 v2",
+            inputs: ["日期"],
+            steps: ["处理 {{日期}} 任务"],
+            checklist: ["确认输出"],
+            needsContext: false,
+            needsCapabilities: false,
+          },
+        }),
+        token: EXPORT_TOKEN,
+      });
+      await Promise.resolve();
+    });
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "导出前检查分享内容",
+    });
+    expect(itemBBtn).toBeDisabled();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认导出" }));
+    fireEvent.click(itemBBtn);
+    // Simulate OS save dialog stealing window focus during export
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(itemBBtn).toBeDisabled();
+
+    await act(async () => {
+      pendingExport.resolve({
+        scope: SCOPE_A,
+        token: EXPORT_TOKEN,
+        status: "exported",
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(await screen.findByText("已导出分享文件。")).toBeVisible();
+    expect(itemBBtn).toBeEnabled();
+
+    // 4) Mismatched export preview target (wrong item/revision) must not open dialog
+    await user.click(screen.getByRole("button", { name: "导出分享包" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /返回的数据不完整/,
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("保存期间禁止切换列表项并核对保存后版本与目标项", async () => {
+    const itemA = makeItem(METHOD_A, "项目甲方法");
+    const itemB = makeItem(METHOD_B, "项目乙方法");
+    const pendingSave = deferred<WorkbenchMethodsSnapshot>();
+    const port = basePort();
+    vi.mocked(port.read).mockResolvedValue(
+      makeSnapshot(SCOPE_A, [itemA, itemB]),
+    );
+    vi.mocked(port.update).mockImplementationOnce(() => pendingSave.promise);
+
+    const user = userEvent.setup();
+    render(
+      <WorkbenchMethods scope={SCOPE_A} active port={port} onUse={vi.fn()} />,
+    );
+
+    await screen.findByRole("heading", { name: "项目甲方法" });
+    await user.click(screen.getByRole("button", { name: "编辑为新版本" }));
+    const titleInput = screen.getByLabelText("标题");
+    await user.clear(titleInput);
+    await user.type(titleInput, "项目甲保存中标题");
+
+    const itemBBtn = screen.getByRole("button", { name: /项目乙方法/ });
+    const saveBtn = screen.getByRole("button", { name: "保存新版本" });
+    fireEvent.click(saveBtn);
+    fireEvent.click(itemBBtn);
+
+    expect(itemBBtn).toBeDisabled();
+    expect(screen.getByRole("button", { name: /项目甲方法/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "正在保存…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "取消编辑" })).toBeDisabled();
+    expect(screen.getByLabelText("标题")).toHaveValue("项目甲保存中标题");
+
+    // Stale / mismatched version returned by update must NOT discard draft
+    await act(async () => {
+      pendingSave.resolve(makeSnapshot(SCOPE_A, [itemA, itemB]));
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText(/返回的数据不完整/)).toBeVisible();
+    expect(screen.getByLabelText("标题")).toHaveValue("项目甲保存中标题");
+    expect(screen.getByRole("button", { name: "保存新版本" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "取消编辑" })).toBeEnabled();
+    expect(itemBBtn).toBeDisabled();
+  });
+
+  it("未保存编辑期间点击当前项、另一项、新建、导入及保存失败均不销毁草稿，直到明确保存或取消", async () => {
+    const itemA = makeItem(METHOD_A, "项目甲方法");
+    const itemB = makeItem(METHOD_B, "项目乙方法");
+    const importedItem = makeItem(
+      "99999999-9999-4999-8999-999999999999",
+      "导入的方法",
+    );
+    const port = basePort();
+    vi.mocked(port.read).mockResolvedValue(
+      makeSnapshot(SCOPE_A, [itemA, itemB]),
+    );
+    vi.mocked(port.import).mockResolvedValue(
+      makeSnapshot(SCOPE_A, [itemA, itemB, importedItem]),
+    );
+    vi.mocked(port.update)
+      .mockRejectedValueOnce("failed")
+      .mockRejectedValueOnce("pending_verification");
+
+    const onDirtyChange = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <WorkbenchMethods
+        scope={SCOPE_A}
+        active
+        port={port}
+        onUse={vi.fn()}
+        onDirtyChange={onDirtyChange}
+      />,
+    );
+
+    await screen.findByRole("heading", { name: "项目甲方法" });
+    await user.click(screen.getByRole("button", { name: "编辑为新版本" }));
+    const titleInput = screen.getByLabelText("标题");
+    await user.clear(titleInput);
+    await user.type(titleInput, "未保存的重要草稿");
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+
+    const itemABtn = screen.getByRole("button", { name: /项目甲方法/ });
+    const itemBBtn = screen.getByRole("button", { name: /项目乙方法/ });
+    const newMethodBtn = screen.getByRole("button", { name: "新建工作方法" });
+    const newInstructionBtn = screen.getByRole("button", {
+      name: "新建个人指令",
+    });
+    const importBtn = screen.getByRole("button", { name: "导入分享包" });
+
+    // All destructive navigation/create/import buttons must be disabled with clear context
+    expect(itemABtn).toBeDisabled();
+    expect(itemBBtn).toBeDisabled();
+    expect(newMethodBtn).toBeDisabled();
+    expect(newInstructionBtn).toBeDisabled();
+    expect(importBtn).toBeDisabled();
+    expect(screen.getAllByText(/未保存修改/).length).toBeGreaterThan(0);
+
+    // Even programmatic clicks cannot destroy the draft
+    fireEvent.click(itemABtn);
+    fireEvent.click(itemBBtn);
+    fireEvent.click(newMethodBtn);
+    fireEvent.click(newInstructionBtn);
+    fireEvent.click(importBtn);
+    expect(port.import).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("标题")).toHaveValue("未保存的重要草稿");
+
+    // 1) Recoverable save failure preserves draft and keeps switch/new/import locked
+    await user.click(screen.getByRole("button", { name: "保存新版本" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /本次操作未完成/,
+    );
+    expect(screen.getByLabelText("标题")).toHaveValue("未保存的重要草稿");
+    expect(itemABtn).toBeDisabled();
+    expect(itemBBtn).toBeDisabled();
+    expect(newMethodBtn).toBeDisabled();
+    expect(importBtn).toBeDisabled();
+
+    // 2) Uncertain save failure (pending_verification) preserves draft; cancel stays usable
+    await user.click(screen.getByRole("button", { name: "保存新版本" }));
+    expect(await screen.findByText(/结果不明确/)).toBeVisible();
+    expect(screen.getByLabelText("标题")).toHaveValue("未保存的重要草稿");
+    expect(screen.getByRole("button", { name: "保存新版本" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "取消编辑" })).toBeEnabled();
+    expect(itemABtn).toBeDisabled();
+    expect(itemBBtn).toBeDisabled();
+    expect(importBtn).toBeDisabled();
+
+    // Recheck clears unverified while still preserving the unsaved draft and lock
+    await user.click(screen.getByRole("button", { name: "重新核对本机内容" }));
+    expect(await screen.findByText(/已重新核对本机工作方法/)).toBeVisible();
+    expect(screen.getByLabelText("标题")).toHaveValue("未保存的重要草稿");
+    expect(screen.getByRole("button", { name: "保存新版本" })).toBeEnabled();
+    expect(itemBBtn).toBeDisabled();
+    expect(importBtn).toBeDisabled();
+
+    // Explicit cancel releases draft and restores switching + import
+    await user.click(screen.getByRole("button", { name: "取消编辑" }));
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    expect(itemBBtn).toBeEnabled();
+    expect(importBtn).toBeEnabled();
+
+    await user.click(itemBBtn);
+    expect(
+      await screen.findByRole("heading", { name: "项目乙方法" }),
+    ).toBeVisible();
+  });
+
+  it("新建模式编辑未保存内容后同样阻止切换与导入，明确保存后恢复", async () => {
+    const itemA = makeItem(METHOD_A, "项目甲方法");
+    const itemB = makeItem(METHOD_B, "项目乙方法");
+    const port = basePort();
+    vi.mocked(port.read).mockResolvedValue(
+      makeSnapshot(SCOPE_A, [itemA, itemB]),
+    );
+    vi.mocked(port.update).mockImplementationOnce(async (scope, change) => {
+      if (change.op !== "save") return makeSnapshot(scope, [itemA, itemB]);
+      const created: WorkbenchMethodItem = {
+        id: change.id,
+        currentRevision: 1,
+        revisions: [
+          {
+            revision: 1,
+            parentRevision: null,
+            restoredFrom: null,
+            createdAtMs: 1_760_000_050_000,
+            content: change.content,
+            requiresRebind: false,
+            verified: false,
+            completedRuns: 0,
+          },
+        ],
+      };
+      return makeSnapshot(scope, [itemA, itemB, created]);
+    });
+
+    const user = userEvent.setup();
+    render(
+      <WorkbenchMethods scope={SCOPE_A} active port={port} onUse={vi.fn()} />,
+    );
+
+    await screen.findByRole("heading", { name: "项目甲方法" });
+    await user.click(screen.getByRole("button", { name: "新建个人指令" }));
+    await user.type(screen.getByLabelText("标题"), "新指令草稿");
+    await user.type(screen.getByLabelText("指令正文"), "汇总今日重点");
+
+    const itemABtn = screen.getByRole("button", { name: /项目甲方法/ });
+    const itemBBtn = screen.getByRole("button", { name: /项目乙方法/ });
+    const newMethodBtn = screen.getByRole("button", { name: "新建工作方法" });
+    const importBtn = screen.getByRole("button", { name: "导入分享包" });
+
+    expect(itemABtn).toBeDisabled();
+    expect(itemBBtn).toBeDisabled();
+    expect(newMethodBtn).toBeDisabled();
+    expect(importBtn).toBeDisabled();
+
+    fireEvent.click(itemABtn);
+    fireEvent.click(itemBBtn);
+    fireEvent.click(newMethodBtn);
+    fireEvent.click(importBtn);
+    expect(screen.getByLabelText("标题")).toHaveValue("新指令草稿");
+
+    await user.click(screen.getByRole("button", { name: "保存新版本" }));
+    expect(
+      await screen.findByRole("heading", { name: "新指令草稿" }),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: /项目乙方法/ })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "导入分享包" })).toBeEnabled();
   });
 });

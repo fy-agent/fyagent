@@ -7,7 +7,12 @@ import { inspectDraftPlaceholders, type MethodEditorDraft } from "./draft";
 
 export interface MethodEditorFormProps {
   draft: MethodEditorDraft;
+  dirty: boolean;
   disabled: boolean;
+  saving: boolean;
+  cancelDisabled: boolean;
+  unverified: boolean;
+  latestRevision?: number | null;
   validationError: string;
   onChange: (next: MethodEditorDraft) => void;
   onSubmit: () => void;
@@ -16,7 +21,12 @@ export interface MethodEditorFormProps {
 
 export function MethodEditorForm({
   draft,
+  dirty,
   disabled,
+  saving,
+  cancelDisabled,
+  unverified,
+  latestRevision = null,
   validationError,
   onChange,
   onSubmit,
@@ -63,6 +73,10 @@ export function MethodEditorForm({
     draft.mode === "edit" &&
     (draft.preservedContextRefs.length > 0 ||
       draft.preservedCapabilityLockRefs.length > 0);
+  const revisionDrifted =
+    draft.mode === "edit" &&
+    latestRevision !== null &&
+    latestRevision !== draft.expectedRevision;
 
   return (
     <form
@@ -74,7 +88,10 @@ export function MethodEditorForm({
       }}
     >
       <div className="fy-methods-section-head">
-        <h3>{heading}</h3>
+        <div className="fy-methods-chips">
+          <h3>{heading}</h3>
+          {dirty && <Badge tone="warning">有未保存修改</Badge>}
+        </div>
         <Badge tone="neutral">
           {draft.kind === "method" ? "工作方法" : "个人指令"}
         </Badge>
@@ -83,6 +100,24 @@ export function MethodEditorForm({
       <p className="fy-methods-muted">
         仅保存在本机。用 {"{{日期}}"} 表示使用前填入的变量，保存时会追加新版本。
       </p>
+
+      {revisionDrifted && (
+        <InlineNotice tone="warning">
+          {`本机最新版本已变为 v${String(latestRevision)}，当前草稿基于 v${String(draft.expectedRevision)}。已保留未保存内容，请核对后再决定保存或取消编辑。`}
+        </InlineNotice>
+      )}
+
+      {dirty && unverified ? (
+        <p className="fy-methods-muted">
+          当前未保存修改已保留。请先点击上方“重新核对本机内容”后再保存，或点击“取消编辑”放弃修改。
+        </p>
+      ) : (
+        dirty && (
+          <p className="fy-methods-muted">
+            当前有未保存修改；请先保存或点击“取消编辑”，再切换条目、新建或导入。
+          </p>
+        )
+      )}
 
       <div className="fy-methods-field">
         <label htmlFor={titleId}>标题</label>
@@ -262,10 +297,27 @@ export function MethodEditorForm({
           type="submit"
           className="fy-control-button-primary"
           disabled={disabled}
+          title={
+            saving
+              ? "正在保存新版本"
+              : unverified
+                ? "上次写入结果不明确，请先点击“重新核对本机内容”"
+                : undefined
+          }
         >
-          保存新版本
+          {saving ? "正在保存…" : "保存新版本"}
         </Button>
-        <Button disabled={disabled} onClick={onCancel}>
+        <Button
+          disabled={cancelDisabled}
+          title={
+            cancelDisabled
+              ? "当前正在处理操作，完成后可取消编辑"
+              : dirty
+                ? "放弃未保存修改并退出编辑"
+                : "退出编辑"
+          }
+          onClick={onCancel}
+        >
           取消编辑
         </Button>
       </div>

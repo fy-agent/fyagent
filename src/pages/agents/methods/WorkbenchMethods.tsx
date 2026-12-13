@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -61,6 +62,15 @@ interface NoticeState {
   readonly text: string;
 }
 
+type BusyOperation =
+  | "load"
+  | "save"
+  | "rollback"
+  | "preview"
+  | "export_preview"
+  | "export"
+  | "import";
+
 const OPERATION_TIMEOUT_MS = 60_000;
 
 export function WorkbenchMethods({
@@ -72,6 +82,7 @@ export function WorkbenchMethods({
 }: WorkbenchMethodsProps) {
   const isVisible = usePersistentVisibility() && active;
   const scopeValid = isNonNilLowercaseUuid(scope);
+  const listLockHintId = useId();
 
   const [trackedSource, setTrackedSource] = useState({ scope, port });
   const [snapshot, setSnapshot] = useState<WorkbenchMethodsSnapshot | null>(
@@ -94,16 +105,33 @@ export function WorkbenchMethods({
   const [exportPreview, setExportPreview] =
     useState<WorkbenchMethodExportPreview | null>(null);
   const [busy, setBusy] = useState("");
+  const [busyOperation, setBusyOperation] = useState<BusyOperation | null>(
+    null,
+  );
   const [notice, setNotice] = useState<NoticeState | null>(null);
   const [unverified, setUnverified] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
 
   const scopeEpochRef = useRef(0);
+  const selectionEpochRef = useRef(0);
+  const previewEpochRef = useRef(0);
   const inFlightRef = useRef<symbol | null>(null);
   const loadedSourceRef = useRef<{
     scope: string;
     port: WorkbenchMethodsPort;
   } | null>(null);
+  const currentSelectionRef = useRef<{
+    itemId: string | null;
+    revision: number | null;
+    editing: boolean;
+  }>({
+    itemId: null,
+    revision: null,
+    editing: false,
+  });
+  const currentDraftRef = useRef<MethodEditorDraft | null>(null);
+  const currentBaselineRef = useRef<MethodEditorDraft | null>(null);
+  const exportPreviewRef = useRef<WorkbenchMethodExportPreview | null>(null);
   const consumedRunTokensRef = useRef<Set<string>>(new Set());
   const onDirtyChangeRef = useRef(onDirtyChange);
   const lastReportedDirtyRef = useRef(false);
@@ -124,6 +152,7 @@ export function WorkbenchMethods({
     setActivePreview(null);
     setExportPreview(null);
     setBusy("");
+    setBusyOperation(null);
     setNotice(null);
     setUnverified(false);
     setLoadFailed(false);
@@ -161,19 +190,40 @@ export function WorkbenchMethods({
   // Invalidate any in-flight operations when scope, port, or mount changes.
   useEffect(() => {
     scopeEpochRef.current += 1;
+    selectionEpochRef.current += 1;
+    previewEpochRef.current += 1;
     inFlightRef.current = null;
     loadedSourceRef.current = null;
+    currentSelectionRef.current = {
+      itemId: null,
+      revision: null,
+      editing: false,
+    };
+    currentDraftRef.current = null;
+    currentBaselineRef.current = null;
+    exportPreviewRef.current = null;
     return () => {
       scopeEpochRef.current += 1;
+      selectionEpochRef.current += 1;
+      previewEpochRef.current += 1;
       inFlightRef.current = null;
       loadedSourceRef.current = null;
     };
   }, [scope, port]);
 
+  useEffect(() => {
+    if (!isVisible) {
+      previewEpochRef.current += 1;
+      exportPreviewRef.current = null;
+    }
+  }, [isVisible]);
+
   // Revoke active preview runToken and export preview token on window blur / tab hide.
   useEffect(() => {
     if (!isVisible) return;
     const revokeTokens = () => {
+      previewEpochRef.current += 1;
+      exportPreviewRef.current = null;
       setActivePreview(null);
       setExportPreview(null);
     };
@@ -192,6 +242,7 @@ export function WorkbenchMethods({
 
   const runOperation = useCallback(
     async <T,>(options: {
+      readonly operation: BusyOperation;
       readonly label: string;
       readonly mutating: boolean;
       readonly fallbackError: WorkbenchMethodsError;
@@ -204,6 +255,7 @@ export function WorkbenchMethods({
       const epoch = scopeEpochRef.current;
       inFlightRef.current = opToken;
       setBusy(options.label);
+      setBusyOperation(options.operation);
 
       const timer = window.setTimeout(() => {
         if (
@@ -213,7 +265,9 @@ export function WorkbenchMethods({
           return;
         }
         inFlightRef.current = null;
+        exportPreviewRef.current = null;
         setBusy("");
+        setBusyOperation(null);
         setActivePreview(null);
         setExportPreview(null);
         if (options.mutating) {
@@ -248,6 +302,7 @@ export function WorkbenchMethods({
         }
         const code = extractWorkbenchMethodsErrorCode(error);
         if (options.mutating) {
+          exportPreviewRef.current = null;
           setActivePreview(null);
           setExportPreview(null);
           if (isUncertainOutcomeError(code)) {
@@ -270,6 +325,7 @@ export function WorkbenchMethods({
         ) {
           inFlightRef.current = null;
           setBusy("");
+          setBusyOperation(null);
         }
       }
     },
@@ -280,6 +336,7 @@ export function WorkbenchMethods({
     (options?: { readonly isRecheck?: boolean }) => {
       if (!scopeValid) return;
       void runOperation({
+        operation: "load",
         label: "正在读取本机工作方法…",
         mutating: false,
         fallbackError: "storage",
@@ -293,18 +350,30 @@ export function WorkbenchMethods({
             });
             return;
           }
+          const prevSelectedId = currentSelectionRef.current.itemId;
+          const nextSelectedItem =
+            (prevSelectedId
+              ? next.items.find((item) => item.id === prevSelectedId)
+              : undefined) ??
+            next.items[0] ??
+            null;
+          const nextRevision =
+            nextSelectedItem?.revisions[nextSelectedItem.revisions.length - 1]
+              ?.revision ?? null;
+          selectionEpochRef.current += 1;
+          exportPreviewRef.current = null;
+          currentSelectionRef.current = {
+            itemId: nextSelectedItem?.id ?? null,
+            revision: nextRevision,
+            editing: currentDraftRef.current !== null,
+          };
           setLoadFailed(false);
           setUnverified(false);
           setSnapshot(next);
           setActivePreview(null);
           setExportPreview(null);
-          setSelectedId((prev) => {
-            if (prev && next.items.some((item) => item.id === prev)) {
-              return prev;
-            }
-            return next.items[0]?.id ?? null;
-          });
-          setSelectedRevisionNumber(null);
+          setSelectedId(nextSelectedItem?.id ?? null);
+          setSelectedRevisionNumber(nextRevision);
           if (options?.isRecheck) {
             setNotice({
               tone: "info",
@@ -351,7 +420,71 @@ export function WorkbenchMethods({
     return selectedItem.revisions[selectedItem.revisions.length - 1] ?? null;
   }, [selectedItem, selectedRevisionNumber]);
 
+  const matchedActivePreview = useMemo(() => {
+    if (
+      !activePreview ||
+      !selectedItem ||
+      !selectedRevision ||
+      editorDraft !== null
+    ) {
+      return null;
+    }
+    if (
+      activePreview.scope !== scope ||
+      activePreview.id !== selectedItem.id ||
+      activePreview.revision !== selectedRevision.revision
+    ) {
+      return null;
+    }
+    return activePreview;
+  }, [activePreview, editorDraft, scope, selectedItem, selectedRevision]);
+
+  const matchedExportPreview = useMemo(() => {
+    if (
+      !exportPreview ||
+      !selectedItem ||
+      !selectedRevision ||
+      editorDraft !== null
+    ) {
+      return null;
+    }
+    if (
+      exportPreview.scope !== scope ||
+      exportPreview.id !== selectedItem.id ||
+      exportPreview.revision !== selectedRevision.revision
+    ) {
+      return null;
+    }
+    return exportPreview;
+  }, [editorDraft, exportPreview, scope, selectedItem, selectedRevision]);
+
+  const editorLatestRevision = useMemo(() => {
+    if (!editorDraft || editorDraft.mode !== "edit") return null;
+    return (
+      items.find((item) => item.id === editorDraft.id)?.currentRevision ?? null
+    );
+  }, [editorDraft, items]);
+
+  useEffect(() => {
+    currentSelectionRef.current = {
+      itemId: selectedItem?.id ?? null,
+      revision: selectedRevision?.revision ?? null,
+      editing: editorDraft !== null,
+    };
+  }, [selectedItem, selectedRevision, editorDraft]);
+
+  useEffect(() => {
+    currentDraftRef.current = editorDraft;
+    currentBaselineRef.current = editorBaseline;
+  }, [editorDraft, editorBaseline]);
+
+  useEffect(() => {
+    exportPreviewRef.current = exportPreview;
+  }, [exportPreview]);
+
+  const hasExportReviewOpen = matchedExportPreview !== null;
   const isBusy = Boolean(busy);
+  const isSaving = busyOperation === "save";
   const actionsBlocked =
     !isVisible ||
     !scopeValid ||
@@ -359,8 +492,54 @@ export function WorkbenchMethods({
     unverified ||
     loadFailed ||
     isBusy;
+  const detailActionsBlocked = actionsBlocked || hasExportReviewOpen;
+  const topbarActionsBlocked = actionsBlocked || dirty || hasExportReviewOpen;
+  const listSwitchBlocked =
+    !isVisible ||
+    !scopeValid ||
+    !snapshot ||
+    isBusy ||
+    hasExportReviewOpen ||
+    dirty;
+
+  const listLockReason = isBusy
+    ? `${busy}，完成后可切换条目。`
+    : hasExportReviewOpen
+      ? "请先完成或取消导出检查后再切换条目。"
+      : dirty
+        ? "当前有未保存修改，请先保存或取消编辑后再切换条目。"
+        : "";
+
+  const topbarLockReason = isBusy
+    ? busy
+    : hasExportReviewOpen
+      ? "请先完成或取消导出检查"
+      : dirty
+        ? "当前有未保存修改，请先保存或取消编辑"
+        : unverified
+          ? "上次写入结果不明确，请先点击“重新核对本机内容”"
+          : loadFailed
+            ? "请先重新核对本机内容"
+            : "";
 
   const selectItem = (item: WorkbenchMethodItem) => {
+    if (
+      listSwitchBlocked ||
+      inFlightRef.current !== null ||
+      exportPreviewRef.current !== null ||
+      isDraftDirty(currentDraftRef.current, currentBaselineRef.current)
+    ) {
+      return;
+    }
+    selectionEpochRef.current += 1;
+    currentDraftRef.current = null;
+    currentBaselineRef.current = null;
+    exportPreviewRef.current = null;
+    currentSelectionRef.current = {
+      itemId: item.id,
+      revision: item.currentRevision,
+      editing: false,
+    };
     setSelectedId(item.id);
     setSelectedRevisionNumber(item.currentRevision);
     setEditorDraft(null);
@@ -372,9 +551,47 @@ export function WorkbenchMethods({
     setExportPreview(null);
   };
 
+  const handleSelectRevision = (rev: number) => {
+    if (
+      detailActionsBlocked ||
+      inFlightRef.current !== null ||
+      exportPreviewRef.current !== null ||
+      currentDraftRef.current !== null ||
+      !selectedItem
+    ) {
+      return;
+    }
+    selectionEpochRef.current += 1;
+    currentSelectionRef.current = {
+      itemId: selectedItem.id,
+      revision: rev,
+      editing: false,
+    };
+    setSelectedRevisionNumber(rev);
+    setVarValues({});
+    setVarError("");
+    setActivePreview(null);
+  };
+
   const handleStartCreate = (kind: WorkbenchMethodKind) => {
-    if (actionsBlocked) return;
+    if (
+      topbarActionsBlocked ||
+      inFlightRef.current !== null ||
+      exportPreviewRef.current !== null ||
+      isDraftDirty(currentDraftRef.current, currentBaselineRef.current)
+    ) {
+      return;
+    }
     const draft = createNewDraft(kind, crypto.randomUUID());
+    selectionEpochRef.current += 1;
+    currentDraftRef.current = draft;
+    currentBaselineRef.current = draft;
+    exportPreviewRef.current = null;
+    currentSelectionRef.current = {
+      itemId: currentSelectionRef.current.itemId,
+      revision: currentSelectionRef.current.revision,
+      editing: true,
+    };
     setEditorDraft(draft);
     setEditorBaseline(draft);
     setEditorError("");
@@ -384,8 +601,25 @@ export function WorkbenchMethods({
   };
 
   const handleStartEdit = () => {
-    if (actionsBlocked || !selectedItem) return;
+    if (
+      detailActionsBlocked ||
+      inFlightRef.current !== null ||
+      exportPreviewRef.current !== null ||
+      isDraftDirty(currentDraftRef.current, currentBaselineRef.current) ||
+      !selectedItem
+    ) {
+      return;
+    }
     const draft = createEditDraft(selectedItem);
+    selectionEpochRef.current += 1;
+    currentDraftRef.current = draft;
+    currentBaselineRef.current = draft;
+    exportPreviewRef.current = null;
+    currentSelectionRef.current = {
+      itemId: selectedItem.id,
+      revision: selectedItem.currentRevision,
+      editing: true,
+    };
     setEditorDraft(draft);
     setEditorBaseline(draft);
     setEditorError("");
@@ -394,14 +628,30 @@ export function WorkbenchMethods({
     setNotice(null);
   };
 
+  const handleDraftChange = (next: MethodEditorDraft) => {
+    if (actionsBlocked || inFlightRef.current !== null) return;
+    currentDraftRef.current = next;
+    setEditorDraft(next);
+    setEditorError("");
+  };
+
   const handleCancelEdit = () => {
+    if (isBusy || inFlightRef.current !== null) return;
+    selectionEpochRef.current += 1;
+    currentDraftRef.current = null;
+    currentBaselineRef.current = null;
+    currentSelectionRef.current = {
+      itemId: selectedItem?.id ?? null,
+      revision: selectedRevision?.revision ?? null,
+      editing: false,
+    };
     setEditorDraft(null);
     setEditorBaseline(null);
     setEditorError("");
   };
 
   const handleSaveDraft = () => {
-    if (actionsBlocked || !editorDraft) return;
+    if (actionsBlocked || inFlightRef.current !== null || !editorDraft) return;
     const built = buildChangeFromDraft(editorDraft);
     if (!built.ok) {
       setEditorError(built.message);
@@ -409,13 +659,28 @@ export function WorkbenchMethods({
     }
     setEditorError("");
     const change = built.change;
+    const expectedNextRevision = change.expectedRevision + 1;
+    const opSelectionEpoch = selectionEpochRef.current;
     void runOperation({
+      operation: "save",
       label: "正在保存新版本…",
       mutating: true,
       fallbackError: "pending_verification",
       execute: () => port.update(scope, change),
       onSuccess: (next) => {
-        if (next.scope !== scope) {
+        if (
+          selectionEpochRef.current !== opSelectionEpoch ||
+          currentDraftRef.current?.id !== change.id ||
+          currentDraftRef.current?.expectedRevision !== change.expectedRevision
+        ) {
+          return;
+        }
+        const savedItem = next.items.find((item) => item.id === change.id);
+        if (
+          next.scope !== scope ||
+          !savedItem ||
+          savedItem.currentRevision !== expectedNextRevision
+        ) {
           setUnverified(true);
           setNotice({
             tone: "warning",
@@ -423,10 +688,18 @@ export function WorkbenchMethods({
           });
           return;
         }
+        selectionEpochRef.current += 1;
+        currentDraftRef.current = null;
+        currentBaselineRef.current = null;
+        exportPreviewRef.current = null;
+        currentSelectionRef.current = {
+          itemId: savedItem.id,
+          revision: savedItem.currentRevision,
+          editing: false,
+        };
         setSnapshot(next);
-        setSelectedId(change.id);
-        const savedItem = next.items.find((item) => item.id === change.id);
-        setSelectedRevisionNumber(savedItem?.currentRevision ?? null);
+        setSelectedId(savedItem.id);
+        setSelectedRevisionNumber(savedItem.currentRevision);
         setEditorDraft(null);
         setEditorBaseline(null);
         setEditorError("");
@@ -435,27 +708,52 @@ export function WorkbenchMethods({
         setActivePreview(null);
         setNotice({
           tone: "info",
-          text: `已保存为 v${String(savedItem?.currentRevision ?? change.expectedRevision + 1)}。`,
+          text: `已保存为 v${String(savedItem.currentRevision)}。`,
         });
       },
     });
   };
 
   const handleRollback = (targetRevision: number) => {
-    if (actionsBlocked || !selectedItem) return;
+    if (
+      detailActionsBlocked ||
+      inFlightRef.current !== null ||
+      exportPreviewRef.current !== null ||
+      currentDraftRef.current !== null ||
+      !selectedItem
+    ) {
+      return;
+    }
+    const targetId = selectedItem.id;
+    const expectedRevision = selectedItem.currentRevision;
+    const expectedNextRevision = expectedRevision + 1;
+    const opSelectionEpoch = selectionEpochRef.current;
     const change = {
       op: "rollback" as const,
-      id: selectedItem.id,
-      expectedRevision: selectedItem.currentRevision,
+      id: targetId,
+      expectedRevision,
       targetRevision,
     };
     void runOperation({
+      operation: "rollback",
       label: "正在回退为新版本…",
       mutating: true,
       fallbackError: "pending_verification",
       execute: () => port.update(scope, change),
       onSuccess: (next) => {
-        if (next.scope !== scope) {
+        if (
+          selectionEpochRef.current !== opSelectionEpoch ||
+          currentSelectionRef.current.itemId !== targetId ||
+          currentSelectionRef.current.editing
+        ) {
+          return;
+        }
+        const updated = next.items.find((item) => item.id === targetId);
+        if (
+          next.scope !== scope ||
+          !updated ||
+          updated.currentRevision !== expectedNextRevision
+        ) {
           setUnverified(true);
           setNotice({
             tone: "warning",
@@ -463,11 +761,19 @@ export function WorkbenchMethods({
           });
           return;
         }
+        const latestRev = updated.revisions[updated.revisions.length - 1];
+        selectionEpochRef.current += 1;
+        currentDraftRef.current = null;
+        currentBaselineRef.current = null;
+        exportPreviewRef.current = null;
+        currentSelectionRef.current = {
+          itemId: updated.id,
+          revision: updated.currentRevision,
+          editing: false,
+        };
         setSnapshot(next);
-        setSelectedId(selectedItem.id);
-        const updated = next.items.find((item) => item.id === selectedItem.id);
-        const latestRev = updated?.revisions[updated.revisions.length - 1];
-        setSelectedRevisionNumber(updated?.currentRevision ?? null);
+        setSelectedId(updated.id);
+        setSelectedRevisionNumber(updated.currentRevision);
         setEditorDraft(null);
         setEditorBaseline(null);
         setVarValues({});
@@ -477,14 +783,23 @@ export function WorkbenchMethods({
           tone: latestRev?.requiresRebind ? "warning" : "info",
           text: latestRev?.requiresRebind
             ? `已回退 v${String(targetRevision)} 为新版本 v${String(latestRev.revision)}。原绑定不会自动恢复，重新绑定前仅支持样例试算。`
-            : `已将 v${String(targetRevision)} 回退为新版本 v${String(updated?.currentRevision ?? selectedItem.currentRevision + 1)}。`,
+            : `已将 v${String(targetRevision)} 回退为新版本 v${String(updated.currentRevision)}。`,
         });
       },
     });
   };
 
   const handlePreview = (sample: boolean) => {
-    if (actionsBlocked || !selectedItem || !selectedRevision) return;
+    if (
+      detailActionsBlocked ||
+      inFlightRef.current !== null ||
+      exportPreviewRef.current !== null ||
+      currentDraftRef.current !== null ||
+      !selectedItem ||
+      !selectedRevision
+    ) {
+      return;
+    }
     if (!sample && selectedRevision.requiresRebind) {
       setVarError("该版本需重新绑定后才可正式使用，当前仅支持样例预览。");
       return;
@@ -515,8 +830,11 @@ export function WorkbenchMethods({
     setActivePreview(null);
     const targetId = selectedItem.id;
     const targetRevision = selectedRevision.revision;
+    const opSelectionEpoch = selectionEpochRef.current;
+    const opPreviewEpoch = previewEpochRef.current;
 
     void runOperation({
+      operation: "preview",
       label: sample ? "正在生成样例预览…" : "正在生成正式预览…",
       mutating: false,
       fallbackError: "unavailable",
@@ -529,11 +847,21 @@ export function WorkbenchMethods({
         }),
       onSuccess: (preview) => {
         if (
+          selectionEpochRef.current !== opSelectionEpoch ||
+          previewEpochRef.current !== opPreviewEpoch ||
+          currentSelectionRef.current.itemId !== targetId ||
+          currentSelectionRef.current.revision !== targetRevision ||
+          currentSelectionRef.current.editing
+        ) {
+          return;
+        }
+        if (
           preview.scope !== scope ||
           preview.id !== targetId ||
           preview.revision !== targetRevision ||
           preview.sample !== sample
         ) {
+          setActivePreview(null);
           setNotice({
             tone: "error",
             text: formatMethodsError("invalid_result", "invalid_result"),
@@ -548,38 +876,50 @@ export function WorkbenchMethods({
 
   const handleUsePreview = () => {
     if (
-      actionsBlocked ||
-      !activePreview ||
-      activePreview.sample ||
-      activePreview.requiresRebind ||
-      activePreview.runToken === null ||
-      activePreview.scope !== scope
+      detailActionsBlocked ||
+      inFlightRef.current !== null ||
+      !matchedActivePreview ||
+      matchedActivePreview.sample ||
+      matchedActivePreview.requiresRebind ||
+      matchedActivePreview.runToken === null
     ) {
       return;
     }
-    const token = activePreview.runToken;
+    const token = matchedActivePreview.runToken;
     if (consumedRunTokensRef.current.has(token)) {
       return;
     }
     consumedRunTokensRef.current.add(token);
     const run: WorkbenchMethodUseRun = {
-      text: activePreview.text,
+      text: matchedActivePreview.text,
       runToken: token,
     };
     setActivePreview(null);
     onUse(run);
     setNotice({
       tone: "info",
-      text: "已带到工作台草稿，请在工作台确认后再运行。",
+      text: "请在工作台核对草稿并确认。",
     });
   };
 
   const handleRequestExportPreview = () => {
-    if (actionsBlocked || !selectedItem || !selectedRevision) return;
+    if (
+      detailActionsBlocked ||
+      inFlightRef.current !== null ||
+      exportPreviewRef.current !== null ||
+      currentDraftRef.current !== null ||
+      !selectedItem ||
+      !selectedRevision
+    ) {
+      return;
+    }
     const targetId = selectedItem.id;
     const targetRevision = selectedRevision.revision;
+    const opSelectionEpoch = selectionEpochRef.current;
+    const opPreviewEpoch = previewEpochRef.current;
     setActivePreview(null);
     void runOperation({
+      operation: "export_preview",
       label: "正在准备导出预览…",
       mutating: false,
       fallbackError: "failed",
@@ -590,40 +930,73 @@ export function WorkbenchMethods({
         }),
       onSuccess: (preview) => {
         if (
+          selectionEpochRef.current !== opSelectionEpoch ||
+          previewEpochRef.current !== opPreviewEpoch ||
+          currentSelectionRef.current.itemId !== targetId ||
+          currentSelectionRef.current.revision !== targetRevision ||
+          currentSelectionRef.current.editing
+        ) {
+          return;
+        }
+        if (
           preview.scope !== scope ||
           preview.id !== targetId ||
           preview.revision !== targetRevision
         ) {
+          exportPreviewRef.current = null;
+          setExportPreview(null);
           setNotice({
             tone: "error",
             text: formatMethodsError("invalid_result", "invalid_result"),
           });
           return;
         }
+        exportPreviewRef.current = preview;
         setExportPreview(preview);
         setNotice(null);
       },
     });
   };
 
+  const handleCloseExportDialog = () => {
+    if (isBusy || inFlightRef.current !== null) return;
+    exportPreviewRef.current = null;
+    setExportPreview(null);
+  };
+
   const handleConfirmExport = () => {
     if (
       !isVisible ||
-      !exportPreview ||
-      exportPreview.scope !== scope ||
+      !matchedExportPreview ||
       unverified ||
-      isBusy
+      isBusy ||
+      inFlightRef.current !== null
     ) {
       return;
     }
-    const { token } = exportPreview;
+    const {
+      token,
+      id: targetId,
+      revision: targetRevision,
+    } = matchedExportPreview;
+    const opSelectionEpoch = selectionEpochRef.current;
     void runOperation({
+      operation: "export",
       label: "正在导出分享文件…",
       mutating: true,
       fallbackError: "pending_verification",
       execute: () => port.export(scope, { token }),
       onSuccess: (result) => {
+        exportPreviewRef.current = null;
         setExportPreview(null);
+        if (
+          selectionEpochRef.current !== opSelectionEpoch ||
+          currentSelectionRef.current.itemId !== targetId ||
+          currentSelectionRef.current.revision !== targetRevision ||
+          currentSelectionRef.current.editing
+        ) {
+          return;
+        }
         if (result.scope !== scope || result.token !== token) {
           setUnverified(true);
           setNotice({
@@ -642,11 +1015,20 @@ export function WorkbenchMethods({
   };
 
   const handleImport = () => {
-    if (actionsBlocked) return;
+    if (
+      topbarActionsBlocked ||
+      inFlightRef.current !== null ||
+      exportPreviewRef.current !== null ||
+      isDraftDirty(currentDraftRef.current, currentBaselineRef.current)
+    ) {
+      return;
+    }
     const previousIds = new Set(items.map((item) => item.id));
     setActivePreview(null);
+    exportPreviewRef.current = null;
     setExportPreview(null);
     void runOperation({
+      operation: "import",
       label: "正在导入离线分享包…",
       mutating: true,
       fallbackError: "pending_verification",
@@ -665,6 +1047,16 @@ export function WorkbenchMethods({
           return;
         }
         setSnapshot(next);
+        if (isDraftDirty(currentDraftRef.current, currentBaselineRef.current)) {
+          setNotice({
+            tone: "info",
+            text: "已导入分享包，当前未保存的编辑草稿已保留。",
+          });
+          return;
+        }
+        selectionEpochRef.current += 1;
+        currentDraftRef.current = null;
+        currentBaselineRef.current = null;
         setEditorDraft(null);
         setEditorBaseline(null);
         setEditorError("");
@@ -675,6 +1067,11 @@ export function WorkbenchMethods({
           next.items[next.items.length - 1] ??
           null;
         if (imported) {
+          currentSelectionRef.current = {
+            itemId: imported.id,
+            revision: imported.currentRevision,
+            editing: false,
+          };
           setSelectedId(imported.id);
           setSelectedRevisionNumber(imported.currentRevision);
           const rev = imported.revisions[imported.revisions.length - 1];
@@ -691,6 +1088,14 @@ export function WorkbenchMethods({
     });
   };
 
+  const handleVarValueChange = (key: string, value: string) => {
+    if (detailActionsBlocked || inFlightRef.current !== null) return;
+    previewEpochRef.current += 1;
+    setVarValues((prev) => ({ ...prev, [key]: value }));
+    setVarError("");
+    setActivePreview(null);
+  };
+
   const handleSectionBlur = (event: FocusEvent<HTMLElement>) => {
     const next = event.relatedTarget;
     if (
@@ -701,6 +1106,7 @@ export function WorkbenchMethods({
         next.closest('[role="dialog"], [data-workbench-methods-dialog="true"]')
       )
     ) {
+      previewEpochRef.current += 1;
       setActivePreview(null);
     }
   };
@@ -709,7 +1115,7 @@ export function WorkbenchMethods({
     event: KeyboardEvent<HTMLButtonElement>,
     index: number,
   ) => {
-    if (items.length <= 1) return;
+    if (listSwitchBlocked || items.length <= 1) return;
     let nextIndex: number | null = null;
     if (event.key === "ArrowDown") {
       nextIndex = (index + 1) % items.length;
@@ -746,18 +1152,24 @@ export function WorkbenchMethods({
         <div className="fy-methods-actions">
           <Button
             className="fy-control-button-primary"
-            disabled={actionsBlocked}
+            disabled={topbarActionsBlocked}
+            title={topbarLockReason || undefined}
             onClick={() => handleStartCreate("method")}
           >
             新建工作方法
           </Button>
           <Button
-            disabled={actionsBlocked}
+            disabled={topbarActionsBlocked}
+            title={topbarLockReason || undefined}
             onClick={() => handleStartCreate("instruction")}
           >
             新建个人指令
           </Button>
-          <Button disabled={actionsBlocked} onClick={handleImport}>
+          <Button
+            disabled={topbarActionsBlocked}
+            title={topbarLockReason || undefined}
+            onClick={handleImport}
+          >
             导入分享包
           </Button>
           {(loadFailed || unverified) && (
@@ -818,6 +1230,14 @@ export function WorkbenchMethods({
       ) : (
         <div className="fy-methods-layout">
           <aside className="fy-methods-sidebar" aria-label="方法与指令列表">
+            {items.length > 0 && listLockReason && (
+              <p
+                id={listLockHintId}
+                className="fy-methods-muted fy-methods-lock-hint"
+              >
+                {listLockReason}
+              </p>
+            )}
             {items.length === 0 ? (
               <EmptyState
                 title="还没有保存的工作方法或指令"
@@ -836,6 +1256,11 @@ export function WorkbenchMethods({
                         }}
                         type="button"
                         className="fy-methods-list-btn"
+                        disabled={listSwitchBlocked}
+                        title={listLockReason || undefined}
+                        aria-describedby={
+                          listLockReason ? listLockHintId : undefined
+                        }
                         aria-current={isSelected ? "true" : undefined}
                         onKeyDown={(event) => handleListKeyDown(event, index)}
                         onClick={() => selectItem(item)}
@@ -873,12 +1298,14 @@ export function WorkbenchMethods({
             {editorDraft ? (
               <MethodEditorForm
                 draft={editorDraft}
+                dirty={dirty}
                 disabled={actionsBlocked}
+                saving={isSaving}
+                cancelDisabled={isBusy}
+                unverified={unverified}
+                latestRevision={editorLatestRevision}
                 validationError={editorError}
-                onChange={(next) => {
-                  setEditorDraft(next);
-                  setEditorError("");
-                }}
+                onChange={handleDraftChange}
                 onSubmit={handleSaveDraft}
                 onCancel={handleCancelEdit}
               />
@@ -917,14 +1344,16 @@ export function WorkbenchMethods({
 
                     <div className="fy-methods-actions">
                       <Button
-                        disabled={actionsBlocked}
+                        disabled={detailActionsBlocked}
+                        title={topbarLockReason || undefined}
                         onClick={handleStartEdit}
                       >
                         编辑为新版本
                       </Button>
                       <Button
                         dialogOriginRef={exportOriginRef}
-                        disabled={actionsBlocked}
+                        disabled={detailActionsBlocked}
+                        title={topbarLockReason || undefined}
                         onClick={handleRequestExportPreview}
                       >
                         导出分享包
@@ -966,15 +1395,11 @@ export function WorkbenchMethods({
                 <MethodPreviewPanel
                   revision={selectedRevision}
                   values={varValues}
-                  disabled={actionsBlocked}
+                  disabled={detailActionsBlocked}
                   formalDisabled={unverified}
                   validationError={varError}
-                  activePreview={activePreview}
-                  onValueChange={(key, value) => {
-                    setVarValues((prev) => ({ ...prev, [key]: value }));
-                    setVarError("");
-                    setActivePreview(null);
-                  }}
+                  activePreview={matchedActivePreview}
+                  onValueChange={handleVarValueChange}
                   onPreview={handlePreview}
                   onUsePreview={handleUsePreview}
                 />
@@ -982,14 +1407,9 @@ export function WorkbenchMethods({
                 <MethodHistoryList
                   item={selectedItem}
                   selectedRevisionNumber={selectedRevision.revision}
-                  disabled={actionsBlocked}
+                  disabled={detailActionsBlocked}
                   rollbackDisabled={Boolean(editorDraft)}
-                  onSelectRevision={(rev) => {
-                    setSelectedRevisionNumber(rev);
-                    setVarValues({});
-                    setVarError("");
-                    setActivePreview(null);
-                  }}
+                  onSelectRevision={handleSelectRevision}
                   onRollback={handleRollback}
                 />
               </>
@@ -1005,10 +1425,10 @@ export function WorkbenchMethods({
 
       <ExportReviewDialog
         visible={isVisible}
-        exportPreview={exportPreview}
+        exportPreview={matchedExportPreview}
         busy={isBusy}
         originRef={exportOriginRef}
-        onCancel={() => setExportPreview(null)}
+        onCancel={handleCloseExportDialog}
         onConfirm={handleConfirmExport}
       />
     </section>
