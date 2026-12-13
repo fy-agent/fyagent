@@ -1634,6 +1634,7 @@ describe("MCP management", () => {
             args: ["mcp-server-time"],
           },
         }),
+        expect.objectContaining({ original: existing }),
       ),
     );
     expect(create).not.toHaveBeenCalled();

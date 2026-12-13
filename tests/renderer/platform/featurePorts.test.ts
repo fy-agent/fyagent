@@ -1810,7 +1810,8 @@ describe("Renderer feature ports", () => {
     await ports.skills.pickZip();
     await ports.skills.installFromZip("C:/skill.zip", "workbuddy");
     await ports.mcp.getAll();
-    await ports.mcp.upsert(server);
+    const expected = { original: server, retainOnly: [] };
+    await ports.mcp.upsert(server, expected);
     await ports.mcp.delete("server-a");
     await ports.mcp.toggleApp("server-a", "workbuddy", false);
     await ports.mcp.importFromApps();
@@ -1864,7 +1865,10 @@ describe("Renderer feature ports", () => {
         { filePath: "C:/skill.zip", currentApp: "workbuddy" },
       ],
       ["get_mcp_servers"],
-      ...expectedConfigCalls("mcp.upsert", "upsert_mcp_server", { server }),
+      ...expectedConfigCalls("mcp.upsert", "upsert_mcp_server", {
+        server,
+        expected,
+      }),
       ...expectedConfigCalls("mcp.delete", "delete_mcp_server", {
         id: "server-a",
       }),

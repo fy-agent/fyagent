@@ -373,7 +373,10 @@ export interface McpPort {
   probeRuntimes(): Promise<{ node: boolean; npx: boolean }>;
   create(server: McpServer): Promise<void>;
   getAll(): Promise<McpServersMap>;
-  upsert(server: McpServer): Promise<void>;
+  upsert(
+    server: McpServer,
+    expected: { original: McpServer; retainOnly: McpTargetId[] },
+  ): Promise<void>;
   delete(id: string): Promise<boolean>;
   toggleApp(
     serverId: string,

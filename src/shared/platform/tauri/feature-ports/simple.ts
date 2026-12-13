@@ -276,9 +276,9 @@ export function createSimpleFeaturePorts(): Pick<
       },
       getAll: async () =>
         parseMcpSourceMetadata(await invoke<McpServersMap>("get_mcp_servers")),
-      upsert: async (server) => {
-        await writeConfig("mcp.upsert", { server }, (write) =>
-          invoke<unknown>("upsert_mcp_server", { server, write }),
+      upsert: async (server, expected) => {
+        await writeConfig("mcp.upsert", { server, expected }, (write) =>
+          invoke<unknown>("upsert_mcp_server", { server, expected, write }),
         );
       },
       delete: (id) =>

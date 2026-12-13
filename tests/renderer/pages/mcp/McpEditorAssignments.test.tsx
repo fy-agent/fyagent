@@ -172,6 +172,36 @@ it("编辑保留旧关联与附加字段，新增目标核验失败不提交", a
   await user.click(dialog.getByRole("button", { name: "取消本次分配更改" }));
   await user.click(dialog.getByRole("button", { name: "保存" }));
   await waitFor(() => expect(ports.mcp.upsert).toHaveBeenCalledOnce());
+  expect(vi.mocked(ports.mcp.upsert).mock.calls[0][1]).toEqual({
+    original,
+    retainOnly: expect.arrayContaining(["opencode", "workbuddy"]),
+  });
   expect(store.old).toMatchObject({ ...original, name: "Changed" });
   expect(read).toHaveBeenCalledOnce();
 });
+
+it.each(["delete", "replace"])(
+  "does not restore a stale draft when another writer can %s the server during readiness",
+  async (mutation) => {
+    const original = {
+      id: "old",
+      name: "Old",
+      apps: createMcpAssignments([]),
+      server: { type: "stdio" as const, command: "node" },
+    };
+    const { open, user, ports, store } = fixture(original);
+    const dialog = await open();
+    await user.click(dialog.getByRole("switch", { name: "Codex MCP 分配" }));
+    const read = vi.mocked(ports.agentInstallReadiness.get);
+    const initial = read.getMockImplementation()!;
+    read.mockImplementationOnce(async (id) => {
+      if (mutation === "delete") delete store.old;
+      else store.old = { ...original, name: "Newer" };
+      return initial(id);
+    });
+    await user.click(dialog.getByRole("button", { name: "保存" }));
+    expect(ports.mcp.upsert).not.toHaveBeenCalled();
+    expect(store.old?.name).toBe(mutation === "delete" ? undefined : "Newer");
+    expect(dialog.getByRole("alert")).toBeVisible();
+  },
+);

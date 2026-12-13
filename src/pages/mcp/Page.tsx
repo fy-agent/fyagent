@@ -237,6 +237,12 @@ export function McpPage({
       writeLock.current = false;
     }
   };
+  const editorBaseline = (original: McpServer) => ({
+    original,
+    retainOnly: MCP_TARGET_IDS.filter(
+      (id) => original.apps[id] && targetInstallStates[id] !== true,
+    ),
+  });
   // Recheck only changed cells, after duplicate/identity checks and immediately
   // before each write. An existing association is not a new activation.
   const editorWriter = (persist: (server: McpServer) => Promise<void>) => {
@@ -843,7 +849,7 @@ export function McpPage({
                     if (initial) {
                       if (!sameSavedServer(initial, current))
                         throw new Error("配置已改变，请重新确认");
-                      await ports.mcp.upsert(server);
+                      await ports.mcp.upsert(server, editorBaseline(initial));
                     } else {
                       if (current)
                         throw new Error("已有同名服务，请核对后再添加");
@@ -1178,8 +1184,18 @@ export function McpPage({
             onSave={async (server) => {
               const wasAssigned =
                 editing !== "new" && Boolean(editing.apps.workbuddy);
-              const { save, unavailableTargets } = editorWriter((value) =>
-                ports.mcp.upsert(value),
+              const { save, unavailableTargets } = editorWriter(
+                async (value) => {
+                  if (
+                    editing === "new" ||
+                    !sameSavedServer(
+                      editing,
+                      (await ports.mcp.getAll())[editing.id],
+                    )
+                  )
+                    throw new Error("配置已改变，请重新确认");
+                  await ports.mcp.upsert(value, editorBaseline(editing));
+                },
               );
               let failure =
                 "MCP 操作未确认完成，请核对管理列表和目标配置后再继续。";

@@ -22,6 +22,43 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct McpEditorBaseline {
+    original: McpServer,
+    retain_only: Vec<McpTargetId>,
+}
+
+impl McpEditorBaseline {
+    fn check(&self, previous: Option<&McpServer>, next: &McpServer) -> Result<(), AppError> {
+        if self.original.id != next.id
+            || json!(previous) != json!(self.original)
+            || self.retain_only.iter().any(|target| {
+                !self.original.apps.is_enabled_for_target(target)
+                    || !next.apps.is_enabled_for_target(target)
+            })
+        {
+            return Err(AppError::Conflict("服务已改变，请重新核对。".into()));
+        }
+        Ok(())
+    }
+}
+
+fn editor_installed(state: &AppState, target: McpTargetId) -> bool {
+    use crate::services::external_agents::AgentCatalogId as Agent;
+    let agent = match target {
+        McpTargetId::Claude => Agent::ClaudeCode,
+        McpTargetId::Codex => Agent::Codex,
+        McpTargetId::GrokBuild => Agent::GrokBuild,
+        McpTargetId::OpenCode => Agent::OpenCode,
+        McpTargetId::WorkBuddy => Agent::WorkBuddy,
+        McpTargetId::QoderWork => Agent::QoderWork,
+        McpTargetId::TraeWork => Agent::TraeWork,
+        McpTargetId::Gemini | McpTargetId::Hermes => return false,
+    };
+    crate::agent_install::configuration_target_installed(agent, state)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "targetId", deny_unknown_fields)]
 pub(crate) enum UserConfigWrite {
     #[serde(rename = "mcp.upsert")]
@@ -29,6 +66,8 @@ pub(crate) enum UserConfigWrite {
         server: McpServer,
         #[serde(default, rename = "createOnly")]
         create_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<Box<McpEditorBaseline>>,
     },
     #[serde(rename = "mcp.delete")]
     McpDelete { id: String },
@@ -144,6 +183,7 @@ struct Change {
 
 struct Plan {
     record: Change,
+    checked_files: BTreeMap<PathBuf, Option<String>>,
     after: Image,
     summary: &'static str,
     apps: Vec<String>,
@@ -311,12 +351,20 @@ impl UserConfigWrite {
     ) -> Result<WriteRequest, AppError> {
         let mut files = Vec::new();
         for path in &plan.record.paths {
-            if let Some(draft) = draft {
-                files.push(draft.preimage_hash(path).ok_or_else(invalid)?);
-                continue;
+            let actual = if let Some(draft) = draft {
+                draft.preimage_hash(path).ok_or_else(invalid)?
+            } else {
+                let bytes = Zeroizing::new(config::read_user_file(path)?);
+                digest(bytes.as_deref())
+            };
+            if plan
+                .checked_files
+                .get(path)
+                .is_some_and(|old| old != &actual)
+            {
+                return Err(AppError::Conflict("目标配置已改变，请重新核对。".into()));
             }
-            let bytes = Zeroizing::new(config::read_user_file(path)?);
-            files.push(digest(bytes.as_deref()));
+            files.push(actual);
         }
         let expected_revision = proof(("revision", &plan.record, files))?;
         let request_digest = proof((
@@ -339,6 +387,7 @@ impl UserConfigWrite {
         let db = &state.db;
         let mut targets = Vec::new();
         let mut paths = Vec::new();
+        let mut checked_files = BTreeMap::new();
         let mut apps = Vec::new();
         let (before, after, summary) = match self {
             Self::McpUpsert { .. } | Self::McpDelete { .. } => {
@@ -351,15 +400,27 @@ impl UserConfigWrite {
                     _ => unreachable!(),
                 };
                 let row = db.mcp_image(id)?;
-                let creating = if let Self::McpUpsert {
-                    create_only: true,
-                    server,
-                } = self
-                {
-                    db.check_new_mcp_server(server)?;
-                    true
-                } else {
-                    false
+                let (creating, baseline) = match self {
+                    Self::McpUpsert {
+                        server,
+                        create_only: true,
+                        expected: None,
+                    } => {
+                        db.check_new_mcp_server(server)?;
+                        (true, None)
+                    }
+                    Self::McpUpsert {
+                        create_only: true, ..
+                    } => return Err(invalid()),
+                    Self::McpUpsert {
+                        server,
+                        expected: Some(expected),
+                        ..
+                    } => {
+                        expected.check(row.0.as_ref(), server)?;
+                        (false, Some(expected.as_ref()))
+                    }
+                    _ => (false, None),
                 };
                 let summary = match (&row.0, &next) {
                     (_, None) => "删除 MCP 服务",
@@ -370,10 +431,20 @@ impl UserConfigWrite {
                     let enabled = |server: &McpServer| server.apps.is_enabled_for_target(&target);
                     let previous = row.0.as_ref().is_some_and(enabled);
                     let desired = next.as_ref().is_some_and(enabled);
-                    if desired && !mcp::target_ready_for_assignment(target)? {
+                    if !previous && !desired {
+                        continue;
+                    }
+                    if baseline.is_some_and(|b| b.retain_only.contains(&target)) {
+                        continue;
+                    }
+                    let editor = creating || baseline.is_some();
+                    if (desired || (previous && editor))
+                        && (!mcp::target_ready_for_assignment(target)?
+                            || (editor && !editor_installed(state, target)))
+                    {
                         // Keeping a historical library association is not
                         // permission to recreate an absent client directory.
-                        if previous {
+                        if previous && desired {
                             continue;
                         }
                         return Err(AppError::Conflict(
@@ -384,14 +455,24 @@ impl UserConfigWrite {
                         targets.push(target);
                         apps.push(target.as_str().to_owned());
                         let path = mcp::live_config_path(target)?;
-                        if creating {
-                            let original = Zeroizing::new(config::read_user_file(&path)?);
-                            if mcp::live_config_contains_id(target, &path, original.as_deref(), id)?
-                            {
+                        if editor {
+                            let before = Zeroizing::new(config::read_user_file(&path)?);
+                            let present =
+                                mcp::live_config_contains_id(target, &path, before.as_deref(), id)?;
+                            let owned = if previous && present {
+                                McpService::live_definition_matches(
+                                    target,
+                                    row.0.as_ref().ok_or_else(invalid)?,
+                                )?
+                            } else {
+                                !previous && !present
+                            };
+                            if !owned || *before != config::read_user_file(&path)? {
                                 return Err(AppError::Conflict(
-                                    "目标已有同名服务，请先核对".into(),
+                                    "目标服务已改变或存在同名服务，请先核对。".into(),
                                 ));
                             }
+                            checked_files.insert(path.clone(), digest(before.as_deref()));
                         }
                         paths.push(path);
                     }
@@ -509,6 +590,7 @@ impl UserConfigWrite {
         };
         Ok(Plan {
             record,
+            checked_files,
             after,
             summary,
             apps,
@@ -529,6 +611,13 @@ impl UserConfigWrite {
         let mut plan = self.plan(state)?;
         let change = &plan.record;
         let verify = |draft: Option<&SnapshotDraft>| -> Result<(), AppError> {
+            if let Some(draft) = draft {
+                for (path, expected) in &plan.checked_files {
+                    if draft.preimage_hash(path).as_ref() != Some(expected) {
+                        return Err(AppError::Conflict("目标配置已改变，请重新核对。".into()));
+                    }
+                }
+            }
             if let Some(write) = write {
                 let current = self.preview(
                     &plan,
@@ -579,10 +668,17 @@ impl UserConfigWrite {
         let change = &plan.record;
         let document = json!(change);
         let commit = || {
-            if let Self::McpUpsert { server, .. } = self {
+            if let Self::McpUpsert {
+                server,
+                expected,
+                create_only,
+            } = self
+            {
                 for target in &change.targets {
-                    if server.apps.is_enabled_for_target(target)
-                        && !mcp::target_ready_for_assignment(*target)?
+                    let editor = *create_only || expected.is_some();
+                    if (editor && !editor_installed(state, *target))
+                        || ((editor || server.apps.is_enabled_for_target(target))
+                            && !mcp::target_ready_for_assignment(*target)?)
                     {
                         return Err(AppError::Conflict(
                             "目标软件的安装状态已变化，请刷新后再试。".into(),
