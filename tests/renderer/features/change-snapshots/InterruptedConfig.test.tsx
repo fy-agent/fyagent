@@ -240,3 +240,85 @@ it("中断项出现矛盾的撤销标记时不允许写入，其他记录照常�
   expect(screen.getByText(/可撤销 1 条/)).toBeVisible();
   expect(invoke).toHaveBeenCalledTimes(1);
 });
+
+it.each(["unavailable", "stale"])(
+  "键盘核对失败后将焦点落在重读结果，再按 Tab 可重新核对 (%s)",
+  async (issue) => {
+    const user = history();
+    const action = await screen.findByRole("button", check);
+    if (issue === "stale") invoke.mockResolvedValueOnce(preview);
+    invoke
+      .mockRejectedValueOnce("PRIVATE-RAW")
+      .mockResolvedValueOnce([interrupted]);
+    action.focus();
+    await user.keyboard("{Enter}");
+    if (issue === "stale") {
+      const confirm = await screen.findByRole("button", keep);
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "取消" })).toHaveFocus(),
+      );
+      await user.tab();
+      expect(confirm).toHaveFocus();
+      await user.keyboard("{Enter}");
+    }
+    const message = await screen.findByText(
+      issue === "stale" ? /无法确认处理结果/ : /暂时无法核对当前配置/,
+    );
+    await waitFor(() =>
+      expect(document.activeElement?.textContent).toBe(message.textContent),
+    );
+    await user.tab();
+    expect(await screen.findByRole("button", check)).toHaveFocus();
+    expect(invoke).toHaveBeenCalledTimes(issue === "stale" ? 4 : 3);
+  },
+);
+
+it("重读迟到时不会从用户已选择的筛选框抢走焦点", async () => {
+  const user = history();
+  const action = await screen.findByRole("button", check);
+  let finish!: () => void;
+  invoke.mockRejectedValueOnce("PRIVATE-RAW").mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = () => resolve([interrupted]);
+      }),
+  );
+  await user.click(action);
+  await waitFor(() => expect(invoke).toHaveBeenCalledTimes(3));
+  const filter = await screen.findByRole("checkbox", { name: "仅看可撤销" });
+  filter.focus();
+  await act(async () => finish());
+  await screen.findByText(/暂时无法核对当前配置/);
+  expect(filter).toHaveFocus();
+});
+
+it("同一条记录再次核对后取消，返焦本次入口而非上一次的提示", async () => {
+  const user = history();
+  const action = await screen.findByRole("button", check);
+  vi.spyOn(action, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(32, 130, 120, 36),
+  );
+  invoke
+    .mockRejectedValueOnce("PRIVATE-RAW")
+    .mockResolvedValueOnce([interrupted])
+    .mockResolvedValueOnce(preview);
+  await user.click(action);
+  const message = await screen.findByText(/暂时无法核对当前配置/);
+  await waitFor(() =>
+    expect(document.activeElement?.textContent).toBe(message.textContent),
+  );
+  await user.tab();
+  await act(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
+  expect(action).toHaveFocus();
+  await user.keyboard("{Enter}");
+  await screen.findByRole("button", keep);
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(action).toHaveFocus());
+  expect(screen.queryByText(/暂时无法核对当前配置/)).toBeNull();
+  expect(invoke).toHaveBeenCalledTimes(4);
+});

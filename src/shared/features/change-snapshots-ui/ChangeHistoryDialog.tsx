@@ -28,6 +28,7 @@ import {
 } from "./formatters";
 import {
   InterruptedConfigAction,
+  useReviewResult,
   type ReviewOutcome,
 } from "./InterruptedConfigAction";
 import { LegacyCleanup } from "./LegacyCleanup";
@@ -177,7 +178,9 @@ export function ChangeHistoryDialog({
   const [feedback, setFeedback] = useState<{
     tone: "info" | "warning" | "error";
     text: string;
+    reviewSource?: HTMLElement | null;
   } | null>(null);
+  const resultRef = useReviewResult(feedback?.reviewSource);
   const [conflict, setConflict] = useState<PendingConflict | null>(null);
   const [forcePending, setForcePending] = useState(false);
   const [conflictError, setConflictError] = useState<string | null>(null);
@@ -306,6 +309,7 @@ export function ChangeHistoryDialog({
   const refreshAfterReview = async (
     snapshotId: string,
     outcome: ReviewOutcome,
+    reviewSource: HTMLElement | null,
   ) => {
     const fresh = await snapshotsQuery.refetch();
     const kept =
@@ -315,6 +319,7 @@ export function ChangeHistoryDialog({
         (row) => row.snapshotId === snapshotId && row.interrupted,
       );
     setFeedback({
+      reviewSource,
       tone: kept ? "info" : "warning",
       text: kept
         ? "已保留当前配置，只解除了这条记录的限制。"
@@ -400,9 +405,18 @@ export function ChangeHistoryDialog({
             </Button>
           </div>
 
-          {feedback ? (
-            <InlineNotice tone={feedback.tone}>{feedback.text}</InlineNotice>
-          ) : null}
+          <div
+            ref={resultRef}
+            tabIndex={-1}
+            hidden={!feedback}
+            onFocus={(event) =>
+              event.currentTarget.scrollIntoView?.({ block: "nearest" })
+            }
+          >
+            {feedback ? (
+              <InlineNotice tone={feedback.tone}>{feedback.text}</InlineNotice>
+            ) : null}
+          </div>
 
           {snapshotsQuery.isLoading ? (
             <div
@@ -484,8 +498,14 @@ export function ChangeHistoryDialog({
                               undoingId !== null ||
                               forcePending
                             }
-                            onResult={(outcome) =>
-                              void refreshAfterReview(item.snapshotId, outcome)
+                            resultRef={resultRef}
+                            onStart={() => setFeedback(null)}
+                            onResult={(outcome, source) =>
+                              void refreshAfterReview(
+                                item.snapshotId,
+                                outcome,
+                                source,
+                              )
                             }
                           />
                         ) : !canUndo(item) ? (

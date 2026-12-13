@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
@@ -11,14 +11,62 @@ import { formatSnapshotAppLabel } from "./formatters";
 
 export type ReviewOutcome = "kept" | "unconfirmed" | "unavailable";
 
+export function useReviewResult(source: HTMLElement | null | undefined) {
+  const resultRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const result = resultRef.current;
+    if (!result || source === undefined || document.activeElement === result)
+      return;
+    // Let the nested dialog release its focus trap first. A delayed read
+    // must not take focus back from a control the user already selected.
+    const dialog = result.closest('[role="dialog"]');
+    let frame = 0;
+    const reveal = () => {
+      if (
+        !result.isConnected ||
+        result.closest('[aria-hidden="true"], [inert]')
+      )
+        return;
+      const active = document.activeElement;
+      if (active === document.body || active === source || active === dialog)
+        result.focus({ preventScroll: true });
+    };
+    const released = () => {
+      if (dialog?.getAttribute("aria-hidden") === "true") return;
+      observer.disconnect();
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(reveal);
+      });
+    };
+    const observer = new MutationObserver(released);
+    const done = () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      result.removeEventListener("focus", done);
+    };
+    // A successful Dialog return needs no fallback, even if the next Tab
+    // lands back on the trigger before the following frame.
+    result.addEventListener("focus", done);
+    if (dialog) observer.observe(dialog, { attributeFilter: ["aria-hidden"] });
+    released();
+    return done;
+  }, [source]);
+
+  return resultRef;
+}
+
 export function InterruptedConfigAction({
   item,
   disabled,
+  resultRef,
+  onStart,
   onResult,
 }: {
   item: ChangeSnapshotSummary;
   disabled: boolean;
-  onResult: (outcome: ReviewOutcome) => void;
+  resultRef: RefObject<HTMLElement>;
+  onStart: () => void;
+  onResult: (outcome: ReviewOutcome, source: HTMLElement | null) => void;
 }) {
   const {
     ports: { changeSnapshots },
@@ -42,6 +90,7 @@ export function InterruptedConfigAction({
   const check = async () => {
     if (review || disabled) return;
     const current = ++session.current;
+    onStart();
     setReview("loading");
     try {
       const result = await changeSnapshots.previewInterruptedConfig(
@@ -51,7 +100,7 @@ export function InterruptedConfigAction({
     } catch {
       if (current !== session.current) return;
       setReview(null);
-      onResult("unavailable");
+      onResult("unavailable", origin.current);
     }
   };
 
@@ -79,7 +128,7 @@ export function InterruptedConfigAction({
     submitting.current = false;
     setSaving(false);
     setReview(null);
-    onResult(outcome);
+    onResult(outcome, origin.current);
   };
 
   return (
@@ -87,6 +136,7 @@ export function InterruptedConfigAction({
       <Button
         disabled={disabled}
         dialogOriginRef={origin}
+        dialogReturnRef={resultRef}
         onClick={() => void check()}
       >
         核对中断操作
