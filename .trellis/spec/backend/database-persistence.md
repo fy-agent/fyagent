@@ -128,9 +128,23 @@ bindings together with their full route. Private binary backups stay lossless.
   before backup or table creation; a brand-new database needs no fabricated old
   snapshot. The native host permits one explicit initialization retry after a
   recoverable backup obstacle is removed; a second failure exits without reset.
-- JSON migration is one transaction across Providers, MCP, Prompts, Skills,
-  and common configuration. Dry-run uses an in-memory database with current
-  schema compatibility checks and performs no application-file write.
+- The first open of an older database holds the same SQLite transaction
+  across version read, safety snapshot, table repairs and schema migration.
+  A digest-checked copy under `upgrade-snapshots/` survives ordinary retention,
+  including an immediate vacuum rebuild. Recheck the version and integrity
+  before commit. A failed migration leaves the predecessor schema and data
+  intact. A pre-upgrade image is recovery material. Never use it to authorize
+  a new operation, overwrite a live database or lower its schema version.
+- When only the legacy JSON exists, decode it without editing the source.
+  Pin the optional sibling skill file or its absence when the JSON omitted
+  the skill store. Preserve explicit opt-outs, per-client assignments, prompts,
+  snippets and queue membership. Reject conflicting definitions for the same
+  tool before combining the activation flags. Import all domains in a single
+  transaction on a private candidate. Recheck all inputs, the destination
+  and SQLite sidecars at publication. Publish the verified database only if
+  absent and archive the original without replacing a previous archive.
+  A failure before publication must be retryable from the same input.
+  Dry-run uses an in-memory database and performs no application-file write.
 
 ### DAO and change notification
 
