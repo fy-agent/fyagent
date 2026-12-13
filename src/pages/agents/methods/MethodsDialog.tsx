@@ -36,7 +36,7 @@ export function MethodsDialog({
   const origin = originRef ?? internalOriginRef;
   const [open, setOpen] = useState(false);
   const [dirty, setDirty] = useState(false);
-  const [discardOrigin] = useState<DialogOriginRef>(() => ({
+  const [discardOrigin, setDiscardOrigin] = useState<DialogOriginRef>(() => ({
     current: null,
     revealOnReturn: true,
   }));
@@ -74,11 +74,14 @@ export function MethodsDialog({
           if (!next) {
             if (dirty) {
               const focused = document.activeElement;
-              discardOrigin.current =
-                focused instanceof HTMLElement &&
-                focused.closest('[role="dialog"]')
-                  ? focused
-                  : null;
+              setDiscardOrigin({
+                revealOnReturn: true,
+                current:
+                  focused instanceof HTMLElement &&
+                  focused.closest('[role="dialog"]')
+                    ? focused
+                    : null,
+              });
               setDiscard(true);
             } else close();
           }
