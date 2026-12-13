@@ -2745,6 +2745,14 @@ fn definition_matches_after_first_secretref(
         .is_ok_and(|digest| digest == stored.target_definition_digest)
 }
 
+// Reconciliation does not run a writer. Its missing receipt cannot turn
+// a successful or interrupted attempt into a confirmed failed write.
+fn recorded_writer_failure(job: &ChangeJobSnapshot) -> bool {
+    job.steps.iter().any(|step| {
+        step.kind == ChangeStepKind::ManagedWrite && step.status == ChangeStepStatus::Failed
+    })
+}
+
 fn classify_job(
     stored: &StoredChangePlan,
     job: &mut ChangeJobSnapshot,
@@ -2872,7 +2880,7 @@ fn classify_job(
             ChangeStepStatus::Succeeded,
             "target_matched",
         );
-    } else if baseline_db && baseline_device && baseline_live && definition_target
+    } else if recorded_writer_failure(job) && baseline_db && baseline_device && baseline_live && definition_target
         // Routing alone cannot establish that the reviewed file was restored.
         // Losing the process-local version also loses that proof.
         && readback.baseline_digest == stored.public.baseline_digest
@@ -2974,6 +2982,7 @@ fn classify_subscription_job(
         .as_ref()
         .map(|value| *value)
         .unwrap_or((false, false));
+    let restored = baseline && !writer_succeeded && recorded_writer_failure(job);
     for resource in resources_for_operation(ChangeOperation::WorkbuddySubscriptionSave) {
         set_resource(
             job,
@@ -2987,7 +2996,7 @@ fn classify_subscription_job(
             },
             if target {
                 "target_matched"
-            } else if baseline {
+            } else if restored {
                 "baseline_restored"
             } else {
                 "state_unconfirmed"
@@ -3001,7 +3010,7 @@ fn classify_subscription_job(
     };
     job.result_code = if target && writer_succeeded {
         ChangeResultCode::Applied
-    } else if baseline && !writer_succeeded {
+    } else if restored {
         ChangeResultCode::WriterFailedBaselineRestored
     } else if observed.is_err() {
         ChangeResultCode::ReadbackUnavailable
@@ -3010,7 +3019,7 @@ fn classify_subscription_job(
     };
     job.recovery_state = if target && writer_succeeded {
         RecoveryState::NotNeeded
-    } else if baseline && !writer_succeeded {
+    } else if restored {
         RecoveryState::Succeeded
     } else {
         RecoveryState::RecoveryRequired
@@ -3023,7 +3032,7 @@ fn classify_subscription_job(
     job.diagnostic_code = Some(
         if target && writer_succeeded {
             "target_readback_matched"
-        } else if baseline && !writer_succeeded {
+        } else if restored {
             "baseline_restored"
         } else {
             "recovery_required"
@@ -3040,13 +3049,13 @@ fn classify_subscription_job(
         },
         if target && writer_succeeded {
             "target_matched"
-        } else if baseline {
+        } else if restored {
             "baseline_restored"
         } else {
             "state_unconfirmed"
         },
     );
-    if baseline && !writer_succeeded {
+    if restored {
         set_step(
             job,
             ChangeStepKind::ManagedWrite,
@@ -3149,7 +3158,10 @@ fn classify_workbuddy_job(
             ChangeStepStatus::Succeeded,
             "target_matched",
         );
-    } else if writer_result.is_err() && config_at_baseline && (backup_at_baseline || backup_ok) {
+    } else if recorded_writer_failure(job)
+        && config_at_baseline
+        && (backup_at_baseline || backup_ok)
+    {
         job.status = ChangeJobStatus::Failed;
         job.result_code = ChangeResultCode::WriterFailedBaselineRestored;
         job.restart_requirement = RestartRequirement::NotRequired;
