@@ -1,4 +1,5 @@
 import type { useTaskContext } from "./useTaskContext";
+import { TaskToolPicker } from "./TaskToolPicker";
 import { Checkbox, InlineNotice, Spinner } from "../../../shared/ui/primitives";
 import { Button } from "../../../shared/ui/Button";
 
@@ -17,6 +18,11 @@ export function TaskContextInspector({
       <InlineNotice tone="warning">
         暂时无法核对本次内容，发送已暂停。
         <Button onClick={() => setEdit({ ...edit })}>重新检查</Button>
+        {edit.toolIds.length > 0 && (
+          <Button onClick={() => setEdit({ ...edit, toolIds: [] })}>
+            清除工具选择并重新检查
+          </Button>
+        )}
       </InlineNotice>
     );
   return (
@@ -29,7 +35,9 @@ export function TaskContextInspector({
       </p>
       {preview.tooLarge && (
         <InlineNotice tone="warning">
-          本次内容过长，请取消部分记忆或返回缩短草稿。
+          {preview.toolTokens > 0
+            ? "本次内容过长，请取消部分记忆、工具说明或返回缩短草稿。"
+            : "本次内容过长，请取消部分记忆或返回缩短草稿。"}
         </InlineNotice>
       )}
       {preview.sensitive && (
@@ -124,6 +132,12 @@ export function TaskContextInspector({
       )}
       {preview.memories.length > 0 && (
         <p>本次选择只影响这次发送。外部软件仍可能自行读取本机规则文件。</p>
+      )}
+      {preview.availableTools && preview.availableTools.length > 0 && (
+        <TaskToolPicker
+          tools={preview.availableTools}
+          onChange={(ids) => setEdit({ ...edit, toolIds: [...new Set(ids)] })}
+        />
       )}
     </section>
   );
