@@ -320,6 +320,13 @@ fn undo_reviewed_at(
     let mut writes = vec![];
     let mut conflicts = vec![];
     let mut unrestorable = false;
+    let guarded_config = document.get("kind").and_then(Value::as_str) == Some("configWrite");
+    if guarded_config {
+        if let Some(conflict) = super::config_write::newer_owner(&db, &cipher, id, &document)? {
+            conflicts.push(conflict);
+            unrestorable = true;
+        }
+    }
     let reviewed = if force {
         REPORTED
             .lock()
@@ -396,7 +403,7 @@ fn undo_reviewed_at(
             conflicts.push(config::display_user_path(&path));
             unrestorable = true;
         }
-        if (guarded_assignment || guarded_headers || codex_config)
+        if (guarded_assignment || guarded_headers || codex_config || guarded_config)
             && newer_file_owner(&db, &row.get::<_, String>(0)?, id)?
         {
             // A later operation still owns this file, even when it reproduced

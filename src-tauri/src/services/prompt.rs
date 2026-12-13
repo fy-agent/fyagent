@@ -232,6 +232,11 @@ impl PromptService {
     }
 
     fn save_external_backup(state: &AppState, app: &AppType, bytes: &[u8]) -> Result<(), AppError> {
+        if super::change_snapshot::contains_rotating_authorization(bytes) {
+            return Err(AppError::Conflict(
+                "外部提示词可能含登录信息，已保留原文件。请移除敏感内容后再保存。".into(),
+            ));
+        }
         let content = std::str::from_utf8(bytes).map_err(|error| {
             AppError::Message(format!(
                 "当前提示词文件不是有效 UTF-8，已保留原文件：{error}"

@@ -142,6 +142,10 @@ impl Baseline {
 }
 
 impl Checkpoint {
+    pub(super) fn recorded(&self) -> bool {
+        self.operation.is_some()
+    }
+
     fn head(&self, snapshot: &str, staged: bool) -> Head {
         Head {
             snapshot: snapshot.to_owned(),
@@ -181,10 +185,11 @@ impl Checkpoint {
         match published {
             Some(can_undo) => {
                 if let Some(id) = &self.operation {
-                    operation_journal::publish_config(
+                    operation_journal::finish_config(
                         db,
                         cipher,
                         id,
+                        super::receipts::ItemState::Confirmed,
                         can_undo.then_some(snapshot),
                     )?;
                 }

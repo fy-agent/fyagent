@@ -184,7 +184,7 @@ static STATIC_CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Never create an undo capsule for an authorization record. Check decoded
 /// JSON keys as well as raw bytes so escaped spellings do not bypass this.
-pub(super) fn rotating(bytes: &[u8]) -> bool {
+pub(crate) fn rotating(bytes: &[u8]) -> bool {
     if ROTATING.is_match(bytes) {
         return true;
     }

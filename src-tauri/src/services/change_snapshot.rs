@@ -27,6 +27,7 @@ mod private_image;
 pub(crate) use legacy_cleanup::{
     confirm_legacy_cleanup, preview_legacy_cleanup, LegacyCleanupPreview, LegacyCleanupReceipt,
 };
+pub(crate) use private_image::rotating as contains_rotating_authorization;
 pub(crate) mod receipts;
 mod recovery;
 mod registry;
@@ -662,6 +663,11 @@ impl Drop for SnapshotDraft {
             let _ = as_user(|| {
                 let db = storage::writer(&self._lease)?;
                 if let Some(checkpoint) = &self.config {
+                    // Recorded writes only discard their checkpoint after
+                    // explicit verification of the complete preimage.
+                    if checkpoint.recorded() {
+                        return Ok(());
+                    }
                     checkpoint.finish(&db, &self.cipher, &self.info.snapshot_id, None)?;
                 }
                 db.execute(

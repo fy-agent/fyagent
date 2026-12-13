@@ -314,13 +314,18 @@ pub(super) fn check_config(
     Ok(())
 }
 
-pub(super) fn publish_config(
+pub(super) fn finish_config(
     db: &rusqlite::Connection,
     cipher: &Cipher,
     id: &str,
+    state: super::receipts::ItemState,
     snapshot: Option<&str>,
 ) -> Result<(), AppError> {
-    use super::receipts::ItemState::{Confirmed, PendingVerification};
+    use super::receipts::ItemState::{Confirmed, Conflict, Failed, PendingVerification};
+    if !matches!(state, Confirmed | Conflict | Failed) || (state != Confirmed && snapshot.is_some())
+    {
+        return Err(super::error("snapshot_receipt_invalid"));
+    }
     let (binding, encoded, mut receipt) = config_row(db, cipher, id)?;
     if receipt.state != PendingVerification
         || receipt.pending_verification_count != 1
@@ -329,12 +334,14 @@ pub(super) fn publish_config(
     {
         return Err(super::error("snapshot_receipt_invalid"));
     }
-    receipt.state = Confirmed;
-    receipt.confirmed_net_changed_count = 1;
+    receipt.state = state;
+    receipt.failed_count = usize::from(state == Failed);
+    receipt.conflict_count = usize::from(state == Conflict);
+    receipt.confirmed_net_changed_count = usize::from(state == Confirmed);
     receipt.pending_verification_count = 0;
     receipt.snapshot_id = snapshot.map(str::to_owned);
-    receipt.items[0].state = Confirmed;
-    receipt.items[0].committed = true;
+    receipt.items[0].state = state;
+    receipt.items[0].committed = state == Confirmed;
     receipt.items[0]
         .snapshot_id
         .clone_from(&receipt.snapshot_id);

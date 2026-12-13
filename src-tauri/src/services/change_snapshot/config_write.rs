@@ -317,6 +317,69 @@ thread_local! {
     static STOP_AFTER_CONFIG_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+const COMPENSATED: &str = "snapshot_config_compensated";
+
+// Keep both the checkpoint and the original pending receipt on any unknown
+// read, changed database generation, or incomplete compensation. Only an
+// exact readback authorizes the atomic unwritten result and stage cleanup.
+fn verified_rollback(
+    state: &AppState,
+    write: &WriteRequest,
+    change: &Change,
+    draft: &mut SnapshotDraft,
+    err: AppError,
+) -> AppError {
+    let conflict = matches!(&err, AppError::Conflict(_));
+    let status = if conflict {
+        ItemState::Conflict
+    } else {
+        ItemState::Failed
+    };
+    let result = super::as_user(|| {
+        if !draft.pending
+            || state.db.get_setting(Database::ROUTE_INCARNATION)? != change.incarnation
+            || business_database_identity(&state.db)? != change.database
+            || json!(change.before.read(&state.db)?) != json!(change.before)
+        {
+            return Err(invalid());
+        }
+        for path in &change.paths {
+            let bytes = Zeroizing::new(config::read_user_file(path)?);
+            if Some(digest(bytes.as_deref())) != draft.preimage_hash(path) {
+                return Err(invalid());
+            }
+        }
+        let db = super::storage::writer(&draft._lease)?;
+        let snapshot = &draft.info.snapshot_id;
+        draft
+            .config
+            .as_ref()
+            .ok_or_else(invalid)?
+            .finish(&db, &draft.cipher, snapshot, None)?;
+        super::operation_journal::finish_config(
+            &db,
+            &draft.cipher,
+            &write.operation_id,
+            status,
+            None,
+        )?;
+        if db.execute("DELETE FROM history WHERE id=? AND published=2", [snapshot])? != 1 {
+            return Err(invalid());
+        }
+        db.execute_batch("COMMIT")?;
+        Ok(())
+    });
+    draft.preserve_staged();
+    if result.is_err() {
+        return error("snapshot_compensation_incomplete");
+    }
+    if conflict {
+        err
+    } else {
+        error(COMPENSATED)
+    }
+}
+
 const PARTIAL_DELETE: &str = "已停用部分应用，其他应用清理失败。请检查剩余配置后重试删除。";
 
 pub(crate) fn check_mcp_write(db: &Database, id: &str) -> Result<(), AppError> {
@@ -822,15 +885,15 @@ impl UserConfigWrite {
             if legacy_delete {
                 rollback_projected(&mut draft, &change.paths)?;
             }
+            if let Some(write) = write {
+                return Err(verified_rollback(state, write, change, &mut draft, err));
+            }
             if change.paths.iter().any(|p| {
                 config::read_user_file(p).map_or(true, |bytes| {
                     Some(digest(bytes.as_deref())) != draft.preimage_hash(p)
                 })
             }) {
                 draft.preserve_staged();
-                if write.is_some() {
-                    return Err(error("snapshot_compensation_incomplete"));
-                }
             }
             return Err(err);
         }
@@ -851,10 +914,13 @@ impl UserConfigWrite {
             draft.preserve_staged();
             return Err(error("snapshot_compensation_incomplete"));
         }
-        if partial && result.is_ok() {
-            return Err(AppError::Message(PARTIAL_DELETE.into()));
+        match (result, write) {
+            (Err(err), Some(write)) => {
+                Err(verified_rollback(state, write, change, &mut draft, err))
+            }
+            (Ok(_), _) if partial => Err(AppError::Message(PARTIAL_DELETE.into())),
+            (result, _) => result,
         }
-        result
     }
 
     pub(crate) fn execute(
@@ -874,6 +940,7 @@ impl UserConfigWrite {
                 }
                 Ok(None) => ItemState::Unchanged,
                 Err(AppError::Conflict(_)) => ItemState::Conflict,
+                Err(AppError::Config(code)) if code == COMPENSATED => ItemState::Failed,
                 Err(AppError::InvalidInput(_) | AppError::McpValidation(_)) => ItemState::Failed,
                 Err(_) => ItemState::PendingVerification,
             };
@@ -917,6 +984,58 @@ pub(crate) struct ConfigWriteDomain<'a>(pub &'a AppState);
 fn decode(record: &Value) -> Result<Change, AppError> {
     serde_json::from_value(record.clone()).map_err(|_| invalid())
 }
+// File equality cannot identify the owner of a later edit. Prompt drafts
+// may be database-only, and separate drafts in one app are independent.
+pub(super) fn newer_owner(
+    db: &rusqlite::Connection,
+    cipher: &super::private_image::Cipher,
+    id: &str,
+    document: &Value,
+) -> Result<Option<String>, AppError> {
+    let original = decode(document)?;
+    let mut query = db.prepare(
+        "SELECT id, domain, action FROM history
+         WHERE seq > (SELECT seq FROM history WHERE id = ?)
+           AND published IN (1,2) AND undone IS NULL
+           AND action IN ('mcp.upsert','mcp.delete','prompt.upsert','prompt.enable','prompt.delete')",
+    )?;
+    let mut rows = query.query([id])?;
+    while let Some(row) = rows.next()? {
+        let action: String = row.get(2)?;
+        if action.starts_with("mcp.") != matches!(&original.before, Image::Mcp { .. }) {
+            continue;
+        }
+        let encoded: String = row.get(1)?;
+        let overlap = if super::private_image::available(&encoded) {
+            let next = decode(&cipher.open_domain(&row.get::<_, String>(0)?, &encoded)?)?;
+            if original.database != next.database || original.incarnation != next.incarnation {
+                continue;
+            }
+            match (&original.before, &next.before) {
+                (Image::Mcp { id, .. }, Image::Mcp { id: other, .. }) => id == other,
+                (
+                    Image::Prompts { app, rows, .. },
+                    Image::Prompts {
+                        app: other,
+                        rows: later,
+                        ..
+                    },
+                ) => app == other && rows.keys().any(|key| later.contains_key(key)),
+                _ => return Err(invalid()),
+            }
+        } else {
+            // An excluded authorization image cannot prove independent rows.
+            true
+        };
+        if overlap {
+            return Ok(Some(config::display_user_path(&PathBuf::from(
+                &original.database,
+            ))));
+        }
+    }
+    Ok(None)
+}
+
 impl SnapshotDomain for ConfigWriteDomain<'_> {
     fn lock_for_undo(&self, record: &Value) -> Result<Box<dyn Any>, AppError> {
         lock(self.0, matches!(decode(record)?.before, Image::Mcp { .. }))
