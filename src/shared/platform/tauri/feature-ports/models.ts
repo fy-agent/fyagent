@@ -1221,13 +1221,13 @@ function assertCodexDraftProbeRequest(
 ): CodexDraftProbeRequest {
   if (
     !isRecord(request) ||
-    !hasExactKeys(request, [
-      "baseUrl",
-      "apiKey",
-      "modelId",
-      "protocol",
-      "requestHeaderDraft",
-    ]) ||
+    !hasRequiredAndOptionalKeys(
+      request,
+      ["baseUrl", "apiKey", "modelId", "protocol", "requestHeaderDraft"],
+      ["useSession"],
+    ) ||
+    (request.useSession !== undefined &&
+      (request.useSession !== true || request.apiKey !== "")) ||
     typeof request.baseUrl !== "string" ||
     request.baseUrl.trim().length === 0 ||
     typeof request.apiKey !== "string" ||
@@ -1243,6 +1243,7 @@ function assertCodexDraftProbeRequest(
     modelId: request.modelId.trim(),
     protocol: request.protocol,
     requestHeaderDraft: assertHeaderDraft(request.requestHeaderDraft),
+    ...(request.useSession ? { useSession: true as const } : {}),
   };
 }
 
@@ -1430,6 +1431,7 @@ export function createModelFeaturePorts(): Pick<
             modelId: checked.modelId,
             protocol: checked.protocol,
             requestHeaderDraft: checked.requestHeaderDraft,
+            ...(checked.useSession ? { useSession: true } : {}),
           }),
         );
       },
@@ -1495,10 +1497,18 @@ export function createModelFeaturePorts(): Pick<
             !hasRequiredAndOptionalKeys(
               options,
               [],
-              ["requestHeaders", "requestHeaderDraft"],
+              ["requestHeaders", "requestHeaderDraft", "useSession"],
             )
           ) {
             throw new Error("Fetch models options are invalid");
+          }
+          if (
+            options.useSession !== undefined &&
+            (options.useSession !== true ||
+              apiKey !== "" ||
+              options.requestHeaders !== undefined)
+          ) {
+            throw new Error("Invalid temporary credential");
           }
           if (
             options.requestHeaders !== undefined &&
@@ -1515,6 +1525,7 @@ export function createModelFeaturePorts(): Pick<
                 baseUrl,
                 apiKey,
                 requestHeaderDraft: checkedDraft,
+                ...(options.useSession ? { useSession: true } : {}),
               }),
             );
           }
@@ -1535,6 +1546,7 @@ export function createModelFeaturePorts(): Pick<
           await invoke<unknown>("fetch_models_for_config", {
             baseUrl,
             apiKey,
+            ...(options?.useSession ? { useSession: true } : {}),
           }),
         );
       },

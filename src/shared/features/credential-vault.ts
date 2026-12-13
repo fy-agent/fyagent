@@ -70,6 +70,7 @@ export type CredentialVaultAction =
       passphrase: string;
       riskAcknowledged: true;
     }
+  | { kind: "sessionOnly"; baseUrl: string; apiKey: string }
   | { kind: "unlock"; passphrase: string }
   | { kind: "lock" | "clearSession" | "prepareReset" }
   | { kind: "setIdle"; seconds: number }
@@ -400,6 +401,19 @@ export function assertCredentialVaultAction(
         passphrase: value.passphrase,
         riskAcknowledged: true,
       };
+    }
+    case "sessionOnly": {
+      if (
+        !hasExactOwnKeys(value, ["kind", "baseUrl", "apiKey"]) ||
+        typeof value.apiKey !== "string" ||
+        !value.apiKey.trim() ||
+        typeof value.baseUrl !== "string" ||
+        !value.baseUrl.trim() ||
+        /[\r\n\0]/u.test(value.apiKey + value.baseUrl)
+      ) {
+        throw new CredentialVaultPortError("invalid_input");
+      }
+      return { kind: value.kind, baseUrl: value.baseUrl, apiKey: value.apiKey };
     }
     case "unlock": {
       if (

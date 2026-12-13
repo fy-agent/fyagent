@@ -145,19 +145,34 @@ export function createChangePlansPort(): ChangePlansPort {
           ),
         }),
       ),
-    createCodexProviderUpsertPlan: async (request, requestHeaderDraft) => {
+    createCodexProviderUpsertPlan: async (
+      request,
+      requestHeaderDraft,
+      storage,
+    ) => {
+      if (
+        storage !== undefined &&
+        (!storage ||
+          !["localVault", "wrapped"].includes(storage.kind) ||
+          storage.plaintextConfirmed !== true ||
+          !Number.isSafeInteger(storage.revision) ||
+          storage.revision < 0 ||
+          Object.keys(storage).sort().join(",") !==
+            "kind,plaintextConfirmed,revision")
+      ) {
+        throw new Error("Invalid credential storage confirmation");
+      }
       const checkedRequest = assertUpsertRequest(request);
       const checkedDraft =
         requestHeaderDraft !== undefined
           ? assertHeaderDraft(requestHeaderDraft)
           : undefined;
       return parseChangePlan(
-        await invoke<unknown>(
-          "create_codex_provider_upsert_plan",
-          checkedDraft !== undefined
-            ? { request: checkedRequest, requestHeaderDraft: checkedDraft }
-            : { request: checkedRequest },
-        ),
+        await invoke<unknown>("create_codex_provider_upsert_plan", {
+          request: checkedRequest,
+          ...(checkedDraft ? { requestHeaderDraft: checkedDraft } : {}),
+          ...(storage ? { credentialStorage: storage } : {}),
+        }),
       );
     },
     createWorkBuddySubscriptionPlan: async (request) =>

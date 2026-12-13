@@ -93,6 +93,67 @@ const VALID_PROBE_RESULT = {
 describe("#502 provider headers Tauri and Browser port wiring", () => {
   beforeEach(() => invoke.mockReset());
 
+  it("never includes an inline key alongside a temporary trial", async () => {
+    const { providers } = createModelFeaturePorts();
+    const baseUrl = "https://gateway.example.test/v1";
+    const probe = {
+      baseUrl,
+      apiKey: "",
+      modelId: "gpt-5",
+      protocol: "responses" as const,
+      requestHeaderDraft: VALID_DRAFT,
+      useSession: true as const,
+    };
+    invoke
+      .mockResolvedValueOnce([{ id: "gpt-5" }])
+      .mockResolvedValueOnce(VALID_PROBE_RESULT);
+    await providers.fetchModels(baseUrl, "", { useSession: true });
+    await providers.probeCodexDraft(probe);
+    expect(invoke.mock.calls).toEqual([
+      ["fetch_models_for_config", { baseUrl, apiKey: "", useSession: true }],
+      ["probe_codex_draft", probe],
+    ]);
+    await expect(
+      providers.fetchModels(baseUrl, "inline", { useSession: true }),
+    ).rejects.toThrow();
+    await expect(
+      providers.probeCodexDraft({ ...probe, apiKey: "inline" }),
+    ).rejects.toThrow();
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("submits a separate placement only with an explicit plaintext disclosure", async () => {
+    const port = createChangePlansPort();
+    const request = {
+      name: "Gateway",
+      baseUrl: "https://gateway.example.test/v1",
+      apiKey: "synthetic",
+      modelId: "gpt-5",
+    };
+    const credentialStorage = {
+      kind: "localVault" as const,
+      revision: 5,
+      plaintextConfirmed: true as const,
+    };
+    invoke.mockResolvedValue(changePlanUpsertWire);
+    await port.createCodexProviderUpsertPlan(
+      request,
+      undefined,
+      credentialStorage,
+    );
+    expect(invoke).toHaveBeenCalledWith("create_codex_provider_upsert_plan", {
+      request,
+      credentialStorage,
+    });
+    await expect(
+      port.createCodexProviderUpsertPlan(request, undefined, {
+        ...credentialStorage,
+        plaintextConfirmed: false,
+      } as never),
+    ).rejects.toThrow();
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
   it("wires get_provider_header_summary and retry_provider_headers with exact camelCase args and passthrough errors", async () => {
     const { providers } = createModelFeaturePorts();
     invoke

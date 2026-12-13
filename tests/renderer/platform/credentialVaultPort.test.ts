@@ -45,6 +45,28 @@ describe("CredentialVault native and browser ports", () => {
     invoke.mockReset();
   });
 
+  it("holds a temporary key only in the native process for the chosen endpoint", async () => {
+    const { createTauriFeaturePorts } = await import(
+      "@/shared/platform/tauri/features"
+    );
+    const vault = createTauriFeaturePorts().credentialVault;
+    const request = {
+      kind: "sessionOnly" as const,
+      baseUrl: "https://gateway.example.test/v1",
+      apiKey: "key-fixture",
+    };
+    invoke.mockResolvedValueOnce({ ...validStatus(), hasSession: true });
+    await expect(vault.perform(request)).resolves.toMatchObject({
+      hasSession: true,
+    });
+    expect(invoke).toHaveBeenCalledWith("manage_credential_vault", { request });
+    await expect(vault.perform({ ...request, apiKey: " " })).rejects.toThrow();
+    await expect(
+      vault.perform({ ...request, refreshToken: "illegal" } as never),
+    ).rejects.toThrow();
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
   it("invokes get_credential_vault_status and parses strict status", async () => {
     const expected = validStatus();
     invoke.mockResolvedValueOnce(expected);

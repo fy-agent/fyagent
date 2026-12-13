@@ -199,6 +199,12 @@ export type CancelChangeJobOutcome = {
   readonly jobId: string;
 };
 
+export interface CredentialStorageIntent {
+  readonly kind: "localVault" | "wrapped";
+  readonly revision: number;
+  readonly plaintextConfirmed: true;
+}
+
 export interface ChangePlansPort {
   createWorkBuddySubscriptionPlan(
     request: WorkBuddySubscriptionPlanRequest,
@@ -207,6 +213,7 @@ export interface ChangePlansPort {
   createCodexProviderUpsertPlan(
     request: ProviderQuickSetupRequest,
     requestHeaderDraft?: HeaderDraft,
+    credentialStorage?: CredentialStorageIntent,
   ): Promise<ChangePlan>;
   createWorkBuddySavePlan(
     request: WorkBuddySaveModelsRequest,

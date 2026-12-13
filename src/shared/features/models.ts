@@ -491,11 +491,13 @@ export interface ApiKeyRotationPreviewRequest {
 }
 
 export interface FetchModelsOptions {
+  readonly useSession?: true;
   readonly requestHeaders?: Readonly<Record<string, string>>;
   readonly requestHeaderDraft?: HeaderDraft;
 }
 
 export interface CodexDraftProbeRequest {
+  readonly useSession?: true;
   readonly baseUrl: string;
   readonly apiKey: string;
   readonly modelId: string;
