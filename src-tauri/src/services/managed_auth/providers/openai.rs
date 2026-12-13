@@ -657,6 +657,46 @@ pub(crate) fn extract_identity(
 ) -> Result<OpenAiIdentity, OpenAiOAuthError> {
     let id_claims = grant.id_token.as_deref().and_then(parse_jwt_claims);
     let access_claims = parse_jwt_claims(&grant.access_token);
+    identity_from_claims(id_claims, access_claims)
+}
+
+/// An opaque response has no new identity evidence. When the issuer supplies
+/// claims they must agree with the reviewed account, even across two JWTs.
+pub(crate) fn refresh_matches_identity(
+    provider: crate::services::managed_auth::ManagedAuthProvider,
+    subject: &str,
+    tenant: &str,
+    access: &str,
+    id: Option<&str>,
+) -> bool {
+    use crate::services::managed_auth::ManagedAuthProvider;
+    let decode = |token: &str| {
+        if token.split('.').count() != 3 {
+            return Ok(None);
+        }
+        parse_jwt_claims(token).map(Some).ok_or(())
+    };
+    let (Ok(access), Ok(id)) = (decode(access), id.map_or(Ok(None), decode)) else {
+        return false;
+    };
+    if access.is_none() && id.is_none() {
+        return true;
+    }
+    match provider {
+        ManagedAuthProvider::Xai => {
+            unique_claim(id.iter().chain(access.iter()).map(|c| c.sub.as_deref()))
+                .is_ok_and(|claim| claim.as_deref() == Some(subject))
+        }
+        ManagedAuthProvider::Openai => identity_from_claims(id, access)
+            .is_ok_and(|identity| identity.subject == subject && identity.tenant == tenant),
+        ManagedAuthProvider::GithubCopilot => false,
+    }
+}
+
+fn identity_from_claims(
+    id_claims: Option<IdTokenClaims>,
+    access_claims: Option<IdTokenClaims>,
+) -> Result<OpenAiIdentity, OpenAiOAuthError> {
     let claims = || id_claims.iter().chain(access_claims.iter());
     let subject = unique_claim(claims().flat_map(|c| {
         [

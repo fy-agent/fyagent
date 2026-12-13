@@ -199,7 +199,10 @@ pub(crate) fn advance<B: SecretBackend>(
                 && a.state == s
                 && a.installation == current_in(store)?.installation => {}
         (None, None) => {}
-        (None, Some(a)) if state == State::Deleted && a.fingerprint == binding(subject) => {}
+        (None, Some(a))
+            if state == State::Deleted
+                && a.fingerprint == binding(subject)
+                && a.replacement.is_none() => {}
         (None, Some(_)) if allow_fresh_login && state == State::Active => {}
         _ => return Err(Error::Stale),
     }
@@ -225,6 +228,25 @@ pub(crate) fn begin_replacement<B: SecretBackend>(
     before: &CredentialRecord,
     next: &CredentialRecord,
 ) -> Result<State, Error> {
+    stage_successor(store, before, next, false)
+}
+
+/// An ordinary exchange rotates in place. The root points to the previous
+/// complete bank or the next one, never two separately deletable slots.
+pub(crate) fn begin_rotation<B: SecretBackend>(
+    store: &SecretService<B>,
+    before: &CredentialRecord,
+    next: &CredentialRecord,
+) -> Result<(), Error> {
+    stage_successor(store, before, next, true).map(|_| ())
+}
+
+fn stage_successor<B: SecretBackend>(
+    store: &SecretService<B>,
+    before: &CredentialRecord,
+    next: &CredentialRecord,
+    in_place: bool,
+) -> Result<State, Error> {
     let key = slot(&before.credential_id);
     let old = load::<_, Anchor>(store, &key)?.ok_or(Error::Conflict)?;
     if old.fingerprint != binding(before)
@@ -235,7 +257,8 @@ pub(crate) fn begin_replacement<B: SecretBackend>(
             State::Deleted | State::Transferring(_) | State::Replacing(_)
         )
         || before.credential_id != next.credential_id
-        || before.secret_handle.secret_ref() == next.secret_handle.secret_ref()
+        || (before.secret_handle.secret_ref() == next.secret_handle.secret_ref()) != in_place
+        || before.secret_handle.version() == next.secret_handle.version()
         || before.generation.checked_add(1) != Some(next.generation)
     {
         return Err(Error::Stale);
@@ -290,13 +313,14 @@ pub(crate) fn reconcile_replacement<B: SecretBackend>(
         } else {
             return Err(Error::Stale);
         };
-    if retired.secret_ref() == row.secret_handle.secret_ref() {
-        return Err(Error::Conflict);
-    }
-    if let Err(error) = store.delete_grant(retired) {
-        if error.code() != SecretErrorCode::Missing {
-            return Err(error.into());
+    if retired.secret_ref() != row.secret_handle.secret_ref() {
+        if let Err(error) = store.delete_grant(retired) {
+            if error.code() != SecretErrorCode::Missing {
+                return Err(error.into());
+            }
         }
+    } else if retired.version() == row.secret_handle.version() {
+        return Err(Error::Conflict);
     }
     let next = Anchor {
         installation: invalidate(store)?.installation,
@@ -317,8 +341,33 @@ pub(crate) fn claim_rotation<B: SecretBackend>(
     token: &str,
     version: &SecretVersion,
 ) -> Result<(), Error> {
+    claim_once(
+        store,
+        token,
+        Sha256::digest(version.as_str().as_bytes()).into(),
+    )
+}
+
+/// An external client may have already rotated before handoff. Retrying a
+/// non-published handoff must present the identical outgoing authorization.
+/// A new login, owner, credential or generation cannot inherit this claim.
+pub(crate) fn claim_native_rotation<B: SecretBackend>(
+    store: &SecretService<B>,
+    token: &str,
+    current: &CredentialRecord,
+) -> Result<(), Error> {
+    let mut hash = Sha256::new();
+    hash.update(b"fyagent/native-rotation/v1\0");
+    hash.update(binding(current));
+    claim_once(store, token, hash.finalize().into())
+}
+
+fn claim_once<B: SecretBackend>(
+    store: &SecretService<B>,
+    token: &str,
+    version: [u8; 32],
+) -> Result<(), Error> {
     let key = rotation_slot(token);
-    let version: [u8; 32] = Sha256::digest(version.as_str().as_bytes()).into();
     match load::<_, [u8; 32]>(store, &key)? {
         None => publish(store, &key, &version, false),
         Some(previous) if previous == version => Ok(()),

@@ -77,6 +77,26 @@ pub(super) fn preview_id(
 }
 
 impl<B: SecretBackend> ManagedAuthService<B> {
+    fn verify_removal_slot(&self, c: &CredentialRecord) -> Result<(), ManagedAuthCoreError> {
+        // A restored database is not authority to erase an arbitrary sec_*
+        // reference. Even an old unanchored row needs a matching grant.
+        match self.readback_bundle(&c.secret_handle) {
+            Ok(bundle) if bundle_matches_credential(&bundle, c) => Ok(()),
+            Err(ManagedAuthCoreError::SecretMissing) => {
+                let probe = self
+                    .secrets
+                    .probe(&c.secret_handle, SecretPurpose::ManagedOAuthCredential)?;
+                if probe.presence() == SecretPresence::Missing {
+                    Ok(())
+                } else {
+                    Err(ManagedAuthCoreError::Conflict)
+                }
+            }
+            Err(error) => Err(error),
+            Ok(_) => Err(ManagedAuthCoreError::Conflict),
+        }
+    }
+
     fn remove_reviewed(
         &self,
         rows: &[&CredentialRecord],
@@ -94,6 +114,10 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             {
                 return Err(ManagedAuthCoreError::Stale);
             }
+            // Complete an interrupted replacement before publishing a
+            // tombstone. Do not discard the other slot's retirement proof.
+            self.finish_login_replacement(c, None)?;
+            self.verify_removal_slot(c)?;
         }
         for c in rows {
             if fence::require(&self.secrets, c, GrantState::Deleted).is_err() {
@@ -127,6 +151,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         receipt.connections = Step::Completed;
         receipt.local = Step::Unknown;
         for c in rows {
+            self.verify_removal_slot(c)?;
             match self.secrets.delete_grant(&c.secret_handle) {
                 Ok(_) => {}
                 Err(e) if e.code() == SecretErrorCode::Missing => {}

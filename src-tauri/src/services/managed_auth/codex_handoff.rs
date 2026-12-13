@@ -356,11 +356,6 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             generation: bundle.generation(),
             version: SecretVersion::generate().as_str().into(),
         });
-        if let (Some(bundle), Some(next)) = (&rotation, &next) {
-            let token = bundle.refresh_token().ok_or(STALE)?;
-            let version = SecretVersion::parse(&next.version).map_err(|_| STALE)?;
-            fence::claim_rotation(&self.secrets, token, &version).map_err(|_| STALE)?;
-        }
         let intent = Intent {
             operation: uuid::Uuid::new_v4(),
             home: target::identity(&home)?,
@@ -397,6 +392,16 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             .map_err(|e| e.reason_code())?;
         if let (Some(bundle), Some(next), Some(old)) = (rotation, intent.rotated.as_ref(), outgoing)
         {
+            let token = bundle.refresh_token().ok_or(STALE)?;
+            let previous = self
+                .readback_bundle(&old.secret_handle)
+                .map_err(|_| Reason::SecretUnavailable)?;
+            if !bundle_matches_credential(&previous, old) {
+                return Err(STALE);
+            }
+            if previous.refresh_token() != Some(token) {
+                fence::claim_native_rotation(&self.secrets, token, old).map_err(|_| STALE)?;
+            }
             let handle = SecretHandle::new(
                 old.secret_handle.secret_ref().clone(),
                 SecretVersion::parse(&next.version).map_err(|_| STALE)?,

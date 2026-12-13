@@ -208,9 +208,18 @@ impl ManagedAuthRepository {
         purpose: CredentialPurpose,
         consumer: Option<ManagedAuthConsumer>,
     ) -> Result<Option<String>, ManagedAuthCoreError> {
-        self.db
-            .managed_auth_get_default(provider, purpose, consumer)
-            .map_err(ManagedAuthCoreError::from)
+        let id = self
+            .db
+            .managed_auth_get_default(provider, purpose, consumer)?;
+        if let Some(id) = &id {
+            let row = self
+                .get_credential(id)?
+                .ok_or(ManagedAuthCoreError::Conflict)?;
+            if (row.provider, row.purpose, row.consumer) != (provider, purpose, consumer) {
+                return Err(ManagedAuthCoreError::Conflict);
+            }
+        }
+        Ok(id)
     }
 
     pub(crate) fn remove_credential(

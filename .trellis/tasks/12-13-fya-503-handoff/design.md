@@ -9,3 +9,9 @@
 A business backup holds no proof that a rotating grant remains current. The native credential store owns a separate, non-importable namespace. It binds the installation, subject, handle, owner, generation, state and monotonically increasing epoch. The renderer cannot construct an authority key. Missing authority requires fresh authorization. An interrupted exchange remains fenced after process death. A Codex handoff may resume only its original operation after checking both live files and the prior credential lineage.
 
 Removal binds every affected grant and connection shown during review. Persist every tombstone before deleting local credentials. If the system vault cannot persist a tombstone, retain the row for retry after unlock, including previously unavailable or incomplete accounts. A stale SQLite row alone cannot prove that a secret never existed. Report local cleanup separately from native logout and upstream revocation.
+
+## 授权归属与中断恢复
+
+默认记录须与请求的服务、用途和使用软件逐一对应。刷新响应携带身份信息时，工作区和成员须与已核对的账号一致。不同或无法核实的身份暂停使用，不能将新令牌记到旧账号。旧文件迁移再次遇到已有记录只允许核对原始授权，密钥丢失时不得用旧文件重建。
+
+本机授权记录先保存下一版本，再写凭据和业务库。重新启动依据实际提交的代次和密钥回读收尾，不能再次发送可能已用过的刷新请求。原生软件交回凭据时，令牌未变只更新相关信息。新令牌只允许同一份授权在未提交时重试。删除时先结束未完成的替换，再核对每个凭据的实际归属。
