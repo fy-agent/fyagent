@@ -139,19 +139,68 @@ pub(super) fn lookup(id: &str) -> Result<Option<OperationReceipt>, AppError> {
         if matches!(encoded.as_str(), "observed" | "pending") {
             return Err(super::error("snapshot_receipt_legacy"));
         }
-        let mut value = Cipher::load(&db)?.open_domain(&scope(id, &binding), &encoded)?;
-        let proof = value
-            .as_object_mut()
-            .and_then(|fields| fields.remove("assignmentProof"))
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|_| super::error("snapshot_receipt_invalid"))?;
-        let mut receipt: OperationReceipt =
-            serde_json::from_value(value).map_err(|_| super::error("snapshot_receipt_invalid"))?;
-        receipt.assignment = proof;
-        if receipt.operation_id != id {
-            return Err(super::error("snapshot_receipt_invalid"));
-        }
-        Ok(Some(receipt))
+        decode(&Cipher::load(&db)?, id, &binding, &encoded).map(Some)
     })
+}
+
+fn decode(
+    cipher: &Cipher,
+    id: &str,
+    binding: &[u8],
+    encoded: &str,
+) -> Result<OperationReceipt, AppError> {
+    let mut value = cipher.open_domain(&scope(id, binding), encoded)?;
+    let proof = value
+        .as_object_mut()
+        .and_then(|fields| fields.remove("assignmentProof"))
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| super::error("snapshot_receipt_invalid"))?;
+    let mut receipt: OperationReceipt =
+        serde_json::from_value(value).map_err(|_| super::error("snapshot_receipt_invalid"))?;
+    receipt.assignment = proof;
+    if receipt.operation_id != id {
+        return Err(super::error("snapshot_receipt_invalid"));
+    }
+    Ok(receipt)
+}
+
+/// Persist only the proof and change mask in the history transaction. A crash
+/// before the final result is written still requires fresh live verification.
+pub(super) fn publish_assignment(
+    db: &rusqlite::Connection,
+    cipher: &Cipher,
+    id: &str,
+    changes: &[bool],
+    snapshot: &str,
+) -> Result<(), AppError> {
+    let key = Sha256::digest(id.as_bytes());
+    let (binding, encoded): (Vec<u8>, String) = db.query_row(
+        "SELECT binding,state FROM write_operations WHERE operation=?",
+        [key.as_slice()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut pending = decode(cipher, id, &binding, &encoded)?;
+    let invalid = || super::error("snapshot_receipt_invalid");
+    if pending.pending_verification_count != changes.len()
+        || changes.len() != pending.items.len()
+        || !changes.contains(&true)
+        || pending.snapshot_id.is_some()
+    {
+        return Err(invalid());
+    }
+    let proof = pending.assignment.as_mut().ok_or_else(invalid)?;
+    proof.mark_published(snapshot)?;
+    for (item, changed) in pending.items.iter_mut().zip(changes) {
+        item.committed = *changed;
+    }
+    let sealed = seal(cipher, &binding, &pending)?;
+    if db.execute(
+        "UPDATE write_operations SET state=? WHERE operation=? AND binding=? AND state=?",
+        params![sealed, key.as_slice(), binding, encoded],
+    )? != 1
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }

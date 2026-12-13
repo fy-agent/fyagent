@@ -196,7 +196,7 @@ pub(crate) fn apply_operations(
     if !before.changes.contains(&true) {
         return Ok(None);
     }
-    let snapshot = apply_locked(state, operations, &before.files)?;
+    let snapshot = apply_locked(state, operations, &before.files, None)?;
     let after = observe(state, operations, false)?;
     if after.drift.contains(&true) || after.changes.contains(&true) {
         return Err(database_conflict());
@@ -290,6 +290,7 @@ pub(crate) fn apply_locked(
     state: &AppState,
     operations: &[BatchToggleOperation],
     expected: &BTreeMap<PathBuf, Option<String>>,
+    publication: Option<(&str, &[bool])>,
 ) -> Result<Option<String>, AppError> {
     let operations = operations
         .iter()
@@ -439,13 +440,14 @@ pub(crate) fn apply_locked(
         draft.rollback_expected(&changed)?;
         return Err(error);
     }
-    match draft.publish_expected(
+    match draft.publish_assignment(
         json!({
             "kind": "mcpAssignment",
             "database_path": db_identity,
             "assignments": assignments,
         }),
         &expected,
+        publication,
     ) {
         Ok(summary) => Ok(summary
             .filter(|item| item.can_undo)

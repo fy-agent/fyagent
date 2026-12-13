@@ -862,7 +862,7 @@ fn review_499_adoption_accepts_only_the_verified_source_migration() {
     let _guard = skill_state_write_guard();
     let before = observe(&f.db, &ops, false).unwrap();
     assert_eq!(before.drift, [false]);
-    assert!(apply_locked(&f.db, &ops, &before).unwrap().is_some());
+    assert!(apply_locked(&f.db, &ops, &before, None).unwrap().is_some());
     let after = observe_after(&f.db, &ops, false, &before).unwrap();
     drop(_guard);
     drop(_tx);

@@ -104,7 +104,7 @@ pub(super) fn save(
     let document = serde_json::to_value(&change).map_err(|_| conflict())?;
     draft.stage_recovery(&document)?;
     db.swap_assignment_preferences(&change.before, &change.after)?;
-    match draft.publish(document) {
+    match draft.publish_assignment(document, &[], Some((nonce, &view.changes))) {
         Ok(summary) => Ok(summary.filter(|s| s.can_undo).map(|s| s.snapshot_id)),
         Err(error) => {
             if let Err(e) = db.swap_assignment_preferences(&change.after, &change.before) {

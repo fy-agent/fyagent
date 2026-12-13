@@ -32,6 +32,14 @@ fn database(state: &AppState, id: &str) -> Result<String, AppError> {
 }
 
 impl Proof {
+    pub(crate) fn mark_published(&mut self, id: &str) -> Result<(), AppError> {
+        if self.snapshot.is_some() {
+            return Err(invalid());
+        }
+        self.snapshot = Some(id.to_owned());
+        Ok(())
+    }
+
     pub(super) fn new(request: &Request, state: &AppState) -> Result<Self, AppError> {
         let id = &request.operation_id;
         Ok(Self {

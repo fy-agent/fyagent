@@ -207,6 +207,7 @@ impl Request {
         if !before.changes.contains(&true) {
             return Ok(OperationResult::uniform(count, Unchanged));
         }
+        let operation = Some((self.operation_id.as_str(), before.changes.as_slice()));
         let applied = if self.preconfigure_only {
             super::preferences::save(
                 &state.db,
@@ -216,9 +217,9 @@ impl Request {
                 &self.operation_id,
             )
         } else if self.skill() {
-            skills::apply_locked(&state.db, &self.operations, &before)
+            skills::apply_locked(&state.db, &self.operations, &before, operation)
         } else {
-            mcp::apply_locked(state, &self.operations, &before.files)
+            mcp::apply_locked(state, &self.operations, &before.files, operation)
         };
         let snapshot = match applied {
             Ok(id) => id,

@@ -601,7 +601,7 @@ pub(crate) fn apply_operations(
     let _restore = crate::services::database_restore::restore_mutex()
         .try_lock()
         .map_err(|_| AppError::Conflict("正在恢复数据".into()))?;
-    project_locked(db, operations, None)
+    project_locked(db, operations, None, None)
 }
 
 type Observation = crate::services::batch_toggle::Observation;
@@ -762,14 +762,16 @@ pub(crate) fn apply_locked(
     db: &Arc<Database>,
     operations: &[BatchToggleOperation],
     observed: &Observation,
+    publication: Option<(&str, &[bool])>,
 ) -> std::result::Result<Option<String>, AppError> {
-    project_locked(db, operations, Some(observed)).map_err(err)
+    project_locked(db, operations, Some(observed), publication).map_err(err)
 }
 
 fn project_locked(
     db: &Arc<Database>,
     operations: &[BatchToggleOperation],
     observed: Option<&Observation>,
+    publication: Option<(&str, &[bool])>,
 ) -> Result<Option<String>> {
     let (selection, steps) = Selection::prepare(db, operations)?;
     let current = observe(db, operations, false)?;
@@ -965,7 +967,7 @@ fn project_locked(
             "database_path":db_identity,
         }});
         Ok(draft
-            .publish(domain)?
+            .publish_assignment(domain, &[], publication)?
             .filter(|item| item.can_undo)
             .map(|item| item.snapshot_id))
     })();

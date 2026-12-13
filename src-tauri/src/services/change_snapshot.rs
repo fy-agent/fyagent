@@ -363,6 +363,15 @@ impl SnapshotDraft {
         domain: Value,
         expected: &[(PathBuf, Option<String>)],
     ) -> Result<Option<ChangeSnapshotSummary>, AppError> {
+        self.publish_assignment(domain, expected, None)
+    }
+
+    pub(crate) fn publish_assignment(
+        &mut self,
+        domain: Value,
+        expected: &[(PathBuf, Option<String>)],
+        operation: Option<(&str, &[bool])>,
+    ) -> Result<Option<ChangeSnapshotSummary>, AppError> {
         as_user(|| {
             let known: BTreeMap<_, _> = expected.iter().cloned().collect();
             if known.len() != expected.len()
@@ -435,6 +444,18 @@ impl SnapshotDraft {
                 )?;
                 if updated != 1 {
                     return Err(error("snapshot_stage_missing"));
+                }
+                if let Some((operation_id, changes)) = operation {
+                    if !self.info.can_undo {
+                        return Err(error("snapshot_receipt_unavailable"));
+                    }
+                    operation_journal::publish_assignment(
+                        &db,
+                        &self.cipher,
+                        operation_id,
+                        changes,
+                        &self.info.snapshot_id,
+                    )?;
                 }
                 recovery::trim_history(&db)?;
                 db.execute_batch("COMMIT")?;
