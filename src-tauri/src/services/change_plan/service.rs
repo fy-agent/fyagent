@@ -4755,6 +4755,8 @@ mod tests {
         );
     }
 
+    mod header_undo;
+
     #[test]
     #[serial]
     fn headers_502_change_plan_admits_only_approved_rows_and_rejects_changed_values() {
