@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
@@ -53,9 +53,12 @@ import {
   type TargetReconciliationResult,
 } from "./writeReconcile";
 import {
+  BATCH_TARGET_AGENT_ID,
   OFFICIAL_ONLY_DIRECTORY_TARGETS,
+  evaluateTargetInstallReadiness,
   officialOnlyReasonCopy,
   officialOnlySoftwareDestination,
+  type TargetInstallReadinessView,
 } from "./SourceSetupDialog";
 
 const TARGET_LABEL_MAP: Readonly<Record<BatchSetupTargetId, string>> =
@@ -117,6 +120,15 @@ function validatePreviewMatchesTargets(
   return true;
 }
 
+function presetMappingSignature(preset: DesktopPresetTemplate | null): string {
+  if (!preset) return "none";
+  return BATCH_CONFIGURABLE_TARGETS.map((item) => {
+    const mapping = preset.targets[item.id];
+    if (!mapping) return `${item.id}:-`;
+    return `${item.id}:${mapping.baseUrl}|${mapping.modelId}|${mapping.protocol}|${(mapping.extraModelIds ?? []).join("+")}`;
+  }).join(";");
+}
+
 export function PresetBatchDrawer({
   open,
   originRef,
@@ -125,6 +137,9 @@ export function PresetBatchDrawer({
   initialOpenTemplateEditor = false,
   sourceEntryHint,
   blockedTargets,
+  initialUnresolvedOutcomes,
+  onUnresolvedOutcomesChange,
+  onApplyingChange,
   onBlockTargets,
   onRecoverTargets,
 }: {
@@ -135,6 +150,11 @@ export function PresetBatchDrawer({
   initialOpenTemplateEditor?: boolean;
   sourceEntryHint?: "api-key" | "gateway";
   blockedTargets?: BlockedWriteMap;
+  initialUnresolvedOutcomes?: readonly BatchTargetOutcome[];
+  onUnresolvedOutcomesChange?: (
+    outcomes: readonly BatchTargetOutcome[],
+  ) => void;
+  onApplyingChange?: (applying: boolean) => void;
   onBlockTargets?: (records: readonly BlockedWriteRecord[]) => void;
   onRecoverTargets?: (targets: readonly BlockedModelTargetId[]) => void;
 }) {
@@ -146,29 +166,69 @@ export function PresetBatchDrawer({
     queryKey: featureKeys.customGatewayTemplates,
     queryFn: () => ports.providers.listCustomGatewayTemplates(),
     enabled: open,
+    retry: false,
   });
 
-  const [selectedPresetId, setSelectedPresetId] = useState<string>(
-    DESKTOP_PRESET_TEMPLATES[0].id,
+  const readinessQueries = useQueries({
+    queries: BATCH_CONFIGURABLE_TARGETS.map((item) => {
+      const agentId = BATCH_TARGET_AGENT_ID[item.id];
+      return {
+        queryKey: featureKeys.agentInstallReadiness(agentId),
+        queryFn: () => ports.agentInstallReadiness.get(agentId),
+        enabled: open,
+        retry: false,
+      };
+    }),
+  });
+
+  const readinessByTarget = useMemo(() => {
+    const entries = BATCH_CONFIGURABLE_TARGETS.map((item, index) => {
+      const query = readinessQueries[index];
+      const agentId = BATCH_TARGET_AGENT_ID[item.id];
+      return [
+        item.id,
+        evaluateTargetInstallReadiness(agentId, {
+          isPending: query?.isPending ?? true,
+          isError: query?.isError ?? false,
+          data: query?.data,
+        }),
+      ] as const;
+    });
+    return Object.fromEntries(entries) as Record<
+      BatchSetupTargetId,
+      TargetInstallReadinessView
+    >;
+  }, [readinessQueries]);
+
+  const [selectedPresetId, setSelectedPresetId] = useState<string | null>(
+    DESKTOP_PRESET_TEMPLATES[0]?.id ?? null,
   );
+  const [templateSelectionNotice, setTemplateSelectionNotice] = useState<
+    string | null
+  >(null);
   const [apiKey, setApiKey] = useState("");
   const [apiKeyRevision, setApiKeyRevision] = useState(0);
+  // Never pre-check targets on open; users must explicitly choose confirmed installed targets.
   const [checkedTargets, setCheckedTargets] = useState<BatchSetupTargetId[]>(
-    () =>
-      BATCH_CONFIGURABLE_TARGETS.filter((t) => t.defaultChecked).map(
-        (t) => t.id,
-      ),
+    [],
   );
   const [previewState, setPreviewState] = useState<BoundBatchPreview | null>(
     null,
   );
-  const [outcomes, setOutcomes] = useState<BatchTargetOutcome[] | null>(null);
+  const [outcomes, setOutcomes] = useState<BatchTargetOutcome[] | null>(() => {
+    const preserved = initialUnresolvedOutcomes?.filter(
+      (item) => describeBatchTargetOutcome(item).blocksRetry,
+    );
+    return preserved && preserved.length > 0 ? preserved : null;
+  });
+  const outcomesRef = useRef<BatchTargetOutcome[] | null>(outcomes);
   const [localBlockedTargets, setLocalBlockedTargets] =
     useState<BlockedWriteMap>({});
   const [recheckResults, setRecheckResults] = useState<
     TargetReconciliationResult[] | null
   >(null);
   const [busy, setBusy] = useState(false);
+  const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [commandError, setCommandError] =
     useState<BatchCommandErrorView | null>(null);
@@ -182,6 +242,10 @@ export function PresetBatchDrawer({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    outcomesRef.current = outcomes;
+  }, [outcomes]);
 
   const effectiveBlockedTargets = useMemo<BlockedWriteMap>(
     () => ({
@@ -226,34 +290,96 @@ export function PresetBatchDrawer({
     [customPresets],
   );
 
-  const selectedPreset: DesktopPresetTemplate = useMemo(
+  const isSelectedBuiltIn =
+    selectedPresetId !== null &&
+    DESKTOP_PRESET_TEMPLATES.some((p) => p.id === selectedPresetId);
+
+  const selectedPreset: DesktopPresetTemplate | null = useMemo(
     () =>
-      allPresets.find((p) => p.id === selectedPresetId) ??
-      DESKTOP_PRESET_TEMPLATES[0],
+      selectedPresetId !== null
+        ? (allPresets.find((p) => p.id === selectedPresetId) ?? null)
+        : null,
     [allPresets, selectedPresetId],
   );
 
+  const selectedPresetMissingOrErrored =
+    selectedPresetId !== null &&
+    !isSelectedBuiltIn &&
+    !customTemplatesQuery.isPending &&
+    (customTemplatesQuery.isError || selectedPreset === null);
+
+  const selectedPresetAvailable =
+    selectedPreset !== null &&
+    (isSelectedBuiltIn ||
+      (!customTemplatesQuery.isError &&
+        !customTemplatesQuery.isPending &&
+        !customTemplatesQuery.isFetching));
+
+  const [prevTemplateLost, setPrevTemplateLost] = useState(false);
+  if (prevTemplateLost !== selectedPresetMissingOrErrored) {
+    setPrevTemplateLost(selectedPresetMissingOrErrored);
+    if (selectedPresetMissingOrErrored) {
+      setApiKey("");
+      setApiKeyRevision((value) => value + 1);
+      setPreviewState(null);
+      setError(null);
+      setCommandError(null);
+    }
+  }
+
+  useEffect(() => {
+    if (selectedPresetMissingOrErrored) {
+      previewRequestGenRef.current += 1;
+    }
+  }, [selectedPresetMissingOrErrored]);
+
   const supportedTargetIds = useMemo(
     () =>
-      BATCH_CONFIGURABLE_TARGETS.filter(
-        (item) => selectedPreset.targets[item.id] !== undefined,
-      ),
+      selectedPreset
+        ? BATCH_CONFIGURABLE_TARGETS.filter(
+            (item) => selectedPreset.targets[item.id] !== undefined,
+          )
+        : [],
     [selectedPreset],
   );
 
+  const anySupportedTargetChecking = supportedTargetIds.some(
+    (item) => readinessByTarget[item.id].status === "checking",
+  );
+  const eligibleSupportedTargetCount = supportedTargetIds.filter(
+    (item) =>
+      readinessByTarget[item.id].eligible && !effectiveBlockedTargets[item.id],
+  ).length;
+
   const effectiveTargets = useMemo(
     () =>
-      checkedTargets.filter(
-        (id) =>
-          selectedPreset.targets[id] !== undefined &&
-          !effectiveBlockedTargets[id],
-      ),
-    [checkedTargets, selectedPreset, effectiveBlockedTargets],
+      selectedPreset && selectedPresetAvailable
+        ? checkedTargets.filter(
+            (id) =>
+              selectedPreset.targets[id] !== undefined &&
+              !effectiveBlockedTargets[id] &&
+              readinessByTarget[id].eligible,
+          )
+        : [],
+    [
+      checkedTargets,
+      selectedPreset,
+      selectedPresetAvailable,
+      effectiveBlockedTargets,
+      readinessByTarget,
+    ],
   );
 
-  const draftSignature = `${selectedPreset.id}::${apiKeyRevision}::${effectiveTargets.join(",")}`;
+  const readinessSignature = supportedTargetIds
+    .map(
+      (item) => `${item.id}:${readinessByTarget[item.id].eligible ? "1" : "0"}`,
+    )
+    .join(",");
+  const draftSignature = `${selectedPreset?.id ?? "none"}::${selectedPresetAvailable ? "1" : "0"}::${presetMappingSignature(selectedPreset)}::${apiKeyRevision}::${readinessSignature}::${effectiveTargets.join(",")}`;
   const activePreview =
-    previewState && previewState.draftSignature === draftSignature
+    selectedPresetAvailable &&
+    previewState &&
+    previewState.draftSignature === draftSignature
       ? previewState
       : null;
 
@@ -264,14 +390,16 @@ export function PresetBatchDrawer({
       ...record,
       undoEpochAtBlock: record.undoEpochAtBlock ?? epoch,
     }));
-    setLocalBlockedTargets((prev) => {
-      const next: BlockedWriteMap = { ...prev };
-      for (const item of enriched) {
-        next[item.target] = item;
-      }
-      return next;
-    });
     onBlockTargets?.(enriched);
+    if (mountedRef.current) {
+      setLocalBlockedTargets((prev) => {
+        const next: BlockedWriteMap = { ...prev };
+        for (const item of enriched) {
+          next[item.target] = item;
+        }
+        return next;
+      });
+    }
   };
 
   const releaseBlockedTargets = (targets: readonly BlockedModelTargetId[]) => {
@@ -284,9 +412,17 @@ export function PresetBatchDrawer({
       return next;
     });
     onRecoverTargets?.(targets);
-    setOutcomes((prev) =>
-      prev ? prev.filter((item) => !targets.includes(item.target)) : prev,
-    );
+    const prevOutcomes = outcomesRef.current;
+    const nextOutcomes = prevOutcomes
+      ? prevOutcomes.filter((item) => !targets.includes(item.target))
+      : null;
+    const nextUnresolved = nextOutcomes
+      ? nextOutcomes.filter(
+          (item) => describeBatchTargetOutcome(item).blocksRetry,
+        )
+      : [];
+    setOutcomes(nextOutcomes && nextOutcomes.length > 0 ? nextOutcomes : null);
+    onUnresolvedOutcomesChange?.(nextUnresolved);
   };
 
   const invalidateDraftPreview = () => {
@@ -304,13 +440,29 @@ export function PresetBatchDrawer({
     });
   };
 
-  const handleSelectPreset = (id: string) => {
+  const handleSelectPreset = (
+    id: string,
+    options?: { readonly forceReset?: boolean },
+  ) => {
+    if (writeLockRef.current || busy || applying) return;
+    if (id === selectedPresetId && !options?.forceReset) return;
     setSelectedPresetId(id);
+    setApiKey("");
+    setApiKeyRevision((value) => value + 1);
+    setTemplateSelectionNotice(null);
     invalidateDraftPreview();
   };
 
   const toggleTarget = (id: BatchSetupTargetId, next: boolean) => {
-    if (effectiveBlockedTargets[id]) return;
+    if (
+      writeLockRef.current ||
+      busy ||
+      applying ||
+      effectiveBlockedTargets[id] ||
+      !readinessByTarget[id].eligible
+    ) {
+      return;
+    }
     invalidateDraftPreview();
     setCheckedTargets((prev) =>
       next
@@ -322,7 +474,7 @@ export function PresetBatchDrawer({
   };
 
   const handleSaveTemplate = async () => {
-    if (!templateForm) return;
+    if (!templateForm || writeLockRef.current || busy || applying) return;
     setTemplateSaving(true);
     setTemplateError(null);
     try {
@@ -340,11 +492,20 @@ export function PresetBatchDrawer({
           ? { apiKeyUrl: templateForm.apiKeyUrl.trim() }
           : {}),
       });
+      queryClient.setQueryData<CustomGatewayTemplate[]>(
+        featureKeys.customGatewayTemplates,
+        (prev) => {
+          const list = prev ?? [];
+          return list.some((item) => item.id === saved.id)
+            ? list.map((item) => (item.id === saved.id ? saved : item))
+            : [...list, saved];
+        },
+      );
       await queryClient.invalidateQueries({
         queryKey: featureKeys.customGatewayTemplates,
       });
       setTemplateForm(null);
-      handleSelectPreset(saved.id);
+      handleSelectPreset(saved.id, { forceReset: true });
     } catch {
       setTemplateError("保存自定义模板失败，请检查填写内容后重试。");
     } finally {
@@ -353,6 +514,7 @@ export function PresetBatchDrawer({
   };
 
   const handleDeleteTemplate = async (template: CustomGatewayTemplate) => {
+    if (writeLockRef.current || busy || applying) return;
     setTemplateSaving(true);
     setTemplateError(null);
     try {
@@ -361,7 +523,13 @@ export function PresetBatchDrawer({
         queryKey: featureKeys.customGatewayTemplates,
       });
       if (selectedPresetId === template.id) {
-        handleSelectPreset(DESKTOP_PRESET_TEMPLATES[0].id);
+        setSelectedPresetId(null);
+        setApiKey("");
+        setApiKeyRevision((value) => value + 1);
+        setTemplateSelectionNotice(
+          "已删除原选中的自定义模板，已清空此前输入的 API Key 与预览；请重新选择服务商或模板。",
+        );
+        invalidateDraftPreview();
       }
     } catch {
       setTemplateError("删除自定义模板失败，请稍后重试。");
@@ -373,7 +541,11 @@ export function PresetBatchDrawer({
   const handlePreview = async (
     overrideTargets?: readonly BatchSetupTargetId[],
   ) => {
-    if (writeLockRef.current || busy) return;
+    if (writeLockRef.current || busy || applying) return;
+    if (!selectedPreset || !selectedPresetAvailable) {
+      setError("当前服务商或自定义模板不可用，请重新选择后再预览。");
+      return;
+    }
     const effectiveKey =
       apiKey.trim() || selectedPreset.optionalDefaultApiKey || "";
     if (!effectiveKey) {
@@ -383,13 +555,14 @@ export function PresetBatchDrawer({
     const reqTargets = (overrideTargets ?? effectiveTargets).filter(
       (id) =>
         selectedPreset.targets[id] !== undefined &&
-        !effectiveBlockedTargets[id],
+        !effectiveBlockedTargets[id] &&
+        readinessByTarget[id].eligible,
     );
     if (reqTargets.length === 0) {
       setError(
         hasBlockedTargets
-          ? "当前已选应用存在待核对阻断，请先完成重新检查，或选择其他未受阻的应用。"
-          : "请至少勾选 1 个要配置的应用",
+          ? "当前已选应用存在待核对阻断，请先完成重新检查，或选择其他已安装且未受阻的应用。"
+          : "请至少勾选 1 个已确认安装且可配置的应用",
       );
       return;
     }
@@ -405,7 +578,7 @@ export function PresetBatchDrawer({
       });
     }
     const reqGen = ++previewRequestGenRef.current;
-    const reqSignature = `${selectedPreset.id}::${apiKeyRevision}::${reqTargets.join(",")}`;
+    const reqSignature = `${selectedPreset.id}::1::${presetMappingSignature(selectedPreset)}::${apiKeyRevision}::${readinessSignature}::${reqTargets.join(",")}`;
     setBusy(true);
     setError(null);
     setCommandError(null);
@@ -516,7 +689,14 @@ export function PresetBatchDrawer({
   };
 
   const handleApply = async () => {
-    if (writeLockRef.current || busy) return;
+    if (writeLockRef.current || busy || applying) return;
+    if (!selectedPreset || !selectedPresetAvailable) {
+      setPreviewState(null);
+      setError(
+        "当前服务商或自定义模板不可用，已禁止写入，请重新选择后再预览。",
+      );
+      return;
+    }
     const effectiveKey =
       apiKey.trim() || selectedPreset.optionalDefaultApiKey || "";
     if (!effectiveKey) {
@@ -537,6 +717,17 @@ export function PresetBatchDrawer({
     ) {
       setPreviewState(null);
       setError("当前预览包含待核对阻断的应用，请先完成重新检查后重新预览。");
+      return;
+    }
+    if (
+      activePreview.targets.some(
+        (id) =>
+          selectedPreset.targets[id] === undefined ||
+          !readinessByTarget[id].eligible,
+      )
+    ) {
+      setPreviewState(null);
+      setError("当前预览包含未确认安装或不支持该模板的应用，请重新预览。");
       return;
     }
     if (
@@ -561,6 +752,8 @@ export function PresetBatchDrawer({
 
     writeLockRef.current = true;
     setBusy(true);
+    setApplying(true);
+    onApplyingChange?.(true);
     setError(null);
     setCommandError(null);
 
@@ -576,12 +769,11 @@ export function PresetBatchDrawer({
         },
         freshWrite,
       );
-      if (!mountedRef.current) return;
 
+      // Reconcile and propagate unresolved blocks to parent BEFORE checking mountedRef
+      // so delayed unknown/rollback_failed outcomes are never dropped if unmounted.
       const reconciled = reconcileBatchOutcomes(submittedTargets, res.outcomes);
-      const merged = mergeBatchOutcomes(outcomes, reconciled);
-      setOutcomes(merged);
-
+      const merged = mergeBatchOutcomes(outcomesRef.current, reconciled);
       const reconciledViews = reconciled.map((item) => ({
         outcome: item,
         view: describeBatchTargetOutcome(item),
@@ -609,6 +801,11 @@ export function PresetBatchDrawer({
         recordBlockedTargets(newlyBlocked);
       }
 
+      const unresolvedAfterMerge = merged.filter(
+        (item) => describeBatchTargetOutcome(item).blocksRetry,
+      );
+      onUnresolvedOutcomesChange?.(unresolvedAfterMerge);
+
       if (reconciledViews.some((entry) => entry.view.confirmed)) {
         markFirstUseGuideCompleted(queryClient, ports);
       }
@@ -622,15 +819,16 @@ export function PresetBatchDrawer({
         res.outcomes.length === submittedTargets.length &&
         reconciledViews.every((entry) => entry.view.confirmed);
 
-      if (exactResponseComplete && !hasAnyUnresolvedAfterMerge) {
-        setApiKey("");
+      if (mountedRef.current) {
+        setOutcomes(merged);
+        if (exactResponseComplete && !hasAnyUnresolvedAfterMerge) {
+          setApiKey("");
+        }
       }
       await invalidateModelQueries();
     } catch (err) {
-      if (!mountedRef.current) return;
       const code = classifyBatchSetupCommandError(err);
       const view = describeBatchCommandError(code);
-      setCommandError(view);
       if (view.blocksWrites) {
         recordBlockedTargets(
           submittedTargets.map((target) => ({
@@ -646,9 +844,15 @@ export function PresetBatchDrawer({
           })),
         );
       }
+      if (!mountedRef.current) return;
+      setCommandError(view);
     } finally {
       writeLockRef.current = false;
-      if (mountedRef.current) setBusy(false);
+      onApplyingChange?.(false);
+      if (mountedRef.current) {
+        setApplying(false);
+        setBusy(false);
+      }
     }
   };
 
@@ -665,7 +869,12 @@ export function PresetBatchDrawer({
     outcomeEntries
       ?.filter(
         (entry) =>
-          entry.view.canRetry && !effectiveBlockedTargets[entry.outcome.target],
+          entry.view.canRetry &&
+          !effectiveBlockedTargets[entry.outcome.target] &&
+          selectedPreset !== null &&
+          selectedPresetAvailable &&
+          selectedPreset.targets[entry.outcome.target] !== undefined &&
+          readinessByTarget[entry.outcome.target].eligible,
       )
       .map((entry) => entry.outcome.target) ?? [];
 
@@ -674,7 +883,9 @@ export function PresetBatchDrawer({
   );
 
   const handleClose = () => {
+    if (writeLockRef.current || applying) return;
     setApiKey("");
+    setApiKeyRevision((value) => value + 1);
     invalidateDraftPreview();
     setTemplateForm(null);
     setTemplateError(null);
@@ -682,7 +893,7 @@ export function PresetBatchDrawer({
   };
 
   const handleOpenOfficialOnlySoftware = (destination: string) => {
-    if (busy) return;
+    if (writeLockRef.current || busy || applying) return;
     handleClose();
     navigate(destination);
   };
@@ -699,9 +910,12 @@ export function PresetBatchDrawer({
       open={open}
       size="comfortable"
       originRef={originRef}
+      dismissible={!applying}
       onOpenChange={(next) => {
         if (!next) {
+          if (writeLockRef.current || applying) return;
           setApiKey("");
+          setApiKeyRevision((value) => value + 1);
           invalidateDraftPreview();
           setTemplateForm(null);
           setTemplateError(null);
@@ -712,11 +926,13 @@ export function PresetBatchDrawer({
       description={dialogDescription}
       actions={
         <>
-          <Button onClick={handleClose}>关闭</Button>
+          <Button disabled={applying} onClick={handleClose}>
+            关闭
+          </Button>
           {activePreview ? (
             <>
               <Button
-                disabled={busy}
+                disabled={busy || applying}
                 onClick={() => {
                   previewRequestGenRef.current += 1;
                   setPreviewState(null);
@@ -727,16 +943,21 @@ export function PresetBatchDrawer({
               </Button>
               <Button
                 className="fy-control-button-primary"
-                disabled={busy || activePreview.hasUnready}
+                disabled={
+                  busy ||
+                  applying ||
+                  activePreview.hasUnready ||
+                  !selectedPresetAvailable
+                }
                 onClick={() => void handleApply()}
               >
-                {busy ? "正在写入…" : "确认一键写入"}
+                {applying ? "正在写入…" : "确认一键写入"}
               </Button>
             </>
           ) : hasBlockedTargets && retryableFailedTargets.length === 0 ? (
             <Button
               className="fy-control-button-primary"
-              disabled={busy}
+              disabled={busy || applying}
               onClick={() => void handleRecheck()}
             >
               重新检查
@@ -744,13 +965,16 @@ export function PresetBatchDrawer({
           ) : outcomes && retryableFailedTargets.length > 0 ? (
             <>
               {hasBlockedTargets ? (
-                <Button disabled={busy} onClick={() => void handleRecheck()}>
+                <Button
+                  disabled={busy || applying}
+                  onClick={() => void handleRecheck()}
+                >
                   重新检查
                 </Button>
               ) : null}
               <Button
                 className="fy-control-button-primary"
-                disabled={busy}
+                disabled={busy || applying || !selectedPresetAvailable}
                 onClick={() => void handlePreview(retryableFailedTargets)}
               >
                 {hasPreviewStaleOutcome
@@ -762,7 +986,11 @@ export function PresetBatchDrawer({
             <Button
               className="fy-control-button-primary"
               disabled={
-                busy || templateForm !== null || effectiveTargets.length === 0
+                busy ||
+                applying ||
+                templateForm !== null ||
+                !selectedPresetAvailable ||
+                effectiveTargets.length === 0
               }
               onClick={() => void handlePreview()}
             >
@@ -781,13 +1009,15 @@ export function PresetBatchDrawer({
           <div className="fy-preset-batch-step-header">
             <strong>1. 选择服务商或我的模板</strong>
             <div className="fy-preset-batch-header-tools">
-              {selectedPreset.apiKeyUrl ? (
+              {selectedPreset &&
+              selectedPresetAvailable &&
+              selectedPreset.apiKeyUrl ? (
                 <ExternalLinkButton url={selectedPreset.apiKeyUrl}>
                   前往获取 {selectedPreset.name} API Key
                 </ExternalLinkButton>
               ) : null}
               <Button
-                disabled={templateSaving}
+                disabled={templateSaving || busy || applying}
                 onClick={() => {
                   setTemplateError(null);
                   setTemplateForm((current) =>
@@ -927,13 +1157,15 @@ export function PresetBatchDrawer({
             aria-label="选择模型服务商"
           >
             {DESKTOP_PRESET_TEMPLATES.map((preset) => {
-              const active = preset.id === selectedPreset.id;
+              const active =
+                selectedPresetAvailable && preset.id === selectedPreset?.id;
               return (
                 <button
                   key={preset.id}
                   type="button"
                   role="radio"
                   aria-checked={active}
+                  disabled={busy || applying || templateSaving}
                   className="fy-preset-batch-card"
                   data-selected={active ? "true" : undefined}
                   onClick={() => handleSelectPreset(preset.id)}
@@ -945,7 +1177,37 @@ export function PresetBatchDrawer({
             })}
           </div>
 
-          {customTemplates.length > 0 ? (
+          {customTemplatesQuery.isError ? (
+            <InlineNotice tone="error">
+              <div>
+                <span>
+                  自定义模板列表暂时不可用；如当前使用自定义模板，已清空旧草稿并禁止提交。
+                </span>{" "}
+                <Button
+                  disabled={busy || applying || customTemplatesQuery.isFetching}
+                  onClick={() => void customTemplatesQuery.refetch()}
+                >
+                  重新加载模板
+                </Button>
+              </div>
+            </InlineNotice>
+          ) : null}
+
+          {!selectedPresetAvailable ? (
+            <InlineNotice tone="warning">
+              {selectedPresetId === null
+                ? (templateSelectionNotice ??
+                  "当前未选择服务商或模板，请先选择服务商或自定义模板后再输入密钥。")
+                : customTemplatesQuery.isPending ||
+                    customTemplatesQuery.isFetching
+                  ? "正在刷新自定义模板列表，确认模板有效前已禁止预览与写入。"
+                  : customTemplatesQuery.isError
+                    ? "自定义模板列表暂时不可用，已清空此前输入的 API Key 与预览，禁止提交。"
+                    : "此前选中的自定义模板已不存在或被删除，已清空此前输入的 API Key 与预览；请重新选择服务商或模板。"}
+            </InlineNotice>
+          ) : null}
+
+          {customTemplates.length > 0 && !customTemplatesQuery.isError ? (
             <div className="fy-custom-template-section">
               <strong className="fy-custom-template-heading">
                 我的自定义模板 ({customTemplates.length})
@@ -956,7 +1218,8 @@ export function PresetBatchDrawer({
                 aria-label="我的自定义网关模板"
               >
                 {customTemplates.map((tpl) => {
-                  const active = tpl.id === selectedPreset.id;
+                  const active =
+                    selectedPresetAvailable && tpl.id === selectedPreset?.id;
                   return (
                     <div
                       key={tpl.id}
@@ -967,6 +1230,7 @@ export function PresetBatchDrawer({
                         type="button"
                         role="radio"
                         aria-checked={active}
+                        disabled={busy || applying || templateSaving}
                         className="fy-custom-template-select"
                         onClick={() => handleSelectPreset(tpl.id)}
                       >
@@ -977,7 +1241,7 @@ export function PresetBatchDrawer({
                       </button>
                       <div className="fy-custom-template-card-tools">
                         <Button
-                          disabled={templateSaving}
+                          disabled={templateSaving || busy || applying}
                           aria-label={`编辑模板 ${tpl.name}`}
                           onClick={() => {
                             setTemplateError(null);
@@ -987,7 +1251,7 @@ export function PresetBatchDrawer({
                           编辑
                         </Button>
                         <Button
-                          disabled={templateSaving}
+                          disabled={templateSaving || busy || applying}
                           aria-label={`删除模板 ${tpl.name}`}
                           onClick={() => void handleDeleteTemplate(tpl)}
                         >
@@ -1005,26 +1269,30 @@ export function PresetBatchDrawer({
         <section aria-label="填写 API Key 与目标软件">
           <label className="fy-models-field">
             <strong>
-              {selectedPreset.optionalDefaultApiKey
+              {selectedPreset?.optionalDefaultApiKey
                 ? "2. API Key（本地模型可留空）"
                 : "2. 粘贴 API Key"}
             </strong>
             <Input
               type="password"
-              value={apiKey}
+              disabled={busy || applying || !selectedPresetAvailable}
+              value={selectedPresetAvailable ? apiKey : ""}
               onChange={(e) => {
                 setApiKeyRevision((value) => value + 1);
                 setApiKey(e.target.value);
                 invalidateDraftPreview();
               }}
               placeholder={
-                selectedPreset.optionalDefaultApiKey
-                  ? `留空将使用本地占位符 ${selectedPreset.optionalDefaultApiKey}`
-                  : `粘贴 ${selectedPreset.name} 的 API Key`
+                selectedPreset && selectedPresetAvailable
+                  ? selectedPreset.optionalDefaultApiKey
+                    ? `留空将使用本地占位符 ${selectedPreset.optionalDefaultApiKey}`
+                    : `粘贴 ${selectedPreset.name} 的 API Key`
+                  : "请先选择有效的服务商或自定义模板"
               }
               autoComplete="off"
             />
-            {selectedPreset.optionalDefaultApiKey ? (
+            {selectedPreset?.optionalDefaultApiKey &&
+            selectedPresetAvailable ? (
               <small className="fy-models-muted">
                 本机 Ollama 默认无需真实 API Key，留空将使用本地占位符{" "}
                 <code>{selectedPreset.optionalDefaultApiKey}</code>
@@ -1034,37 +1302,65 @@ export function PresetBatchDrawer({
           </label>
 
           <div className="fy-preset-batch-targets">
-            <strong>3. 勾选要同步写入的 AI 软件</strong>
-            <div className="fy-preset-batch-target-list">
-              {supportedTargetIds.map((item) => {
-                const mapping = selectedPreset.targets[item.id]!;
-                const blocked = Boolean(effectiveBlockedTargets[item.id]);
-                return (
-                  <label key={item.id} className="fy-preset-batch-target-row">
-                    <Checkbox
-                      checked={!blocked && effectiveTargets.includes(item.id)}
-                      disabled={blocked || busy}
-                      onCheckedChange={(next) => toggleTarget(item.id, next)}
-                      label={item.label}
-                    />
-                    <span className="fy-preset-batch-target-name">
-                      {item.label}
-                    </span>
-                    {blocked ? (
-                      <Badge tone="warning">
-                        {effectiveBlockedTargets[item.id]?.outcome ===
-                        "rollback_failed"
-                          ? "恢复失败，已暂停写入"
-                          : "结果待确认，已暂停写入"}
-                      </Badge>
-                    ) : null}
-                    <code className="fy-preset-batch-target-meta">
-                      {mapping.modelId} · {mapping.protocol}
-                    </code>
-                  </label>
-                );
-              })}
-            </div>
+            <strong>3. 逐项勾选已确认安装的兼容 AI 软件</strong>
+            {selectedPreset && selectedPresetAvailable ? (
+              <>
+                {!anySupportedTargetChecking &&
+                eligibleSupportedTargetCount === 0 ? (
+                  <InlineNotice tone="info">
+                    当前模板下暂无已确认安装且可配置的应用，已禁止勾选与写入（绝不会为未安装或状态未知的软件自动预配）。
+                  </InlineNotice>
+                ) : null}
+                <div className="fy-preset-batch-target-list">
+                  {supportedTargetIds.map((item) => {
+                    const mapping = selectedPreset.targets[item.id]!;
+                    const blocked = Boolean(effectiveBlockedTargets[item.id]);
+                    const readiness = readinessByTarget[item.id];
+                    const selectable = !blocked && readiness.eligible;
+                    return (
+                      <label
+                        key={item.id}
+                        className="fy-preset-batch-target-row"
+                      >
+                        <Checkbox
+                          checked={
+                            selectable && effectiveTargets.includes(item.id)
+                          }
+                          disabled={!selectable || busy || applying}
+                          onCheckedChange={(next) =>
+                            toggleTarget(item.id, next)
+                          }
+                          label={item.label}
+                        />
+                        <span className="fy-preset-batch-target-name">
+                          {item.label}
+                        </span>
+                        {blocked ? (
+                          <Badge tone="warning">
+                            {effectiveBlockedTargets[item.id]?.outcome ===
+                            "rollback_failed"
+                              ? "恢复失败，已暂停写入"
+                              : "结果待确认，已暂停写入"}
+                          </Badge>
+                        ) : (
+                          <Badge tone={readiness.badgeTone}>
+                            {readiness.badgeLabel}
+                          </Badge>
+                        )}
+                        <code className="fy-preset-batch-target-meta">
+                          {mapping.modelId} · {mapping.protocol}
+                        </code>
+                        {!blocked && readiness.hint ? (
+                          <span className="fy-preset-batch-paths">
+                            {readiness.hint}
+                          </span>
+                        ) : null}
+                      </label>
+                    );
+                  })}
+                </div>
+              </>
+            ) : null}
             {OFFICIAL_ONLY_DIRECTORY_TARGETS.length > 0 ? (
               <section
                 className="fy-preset-batch-filtered"
@@ -1087,7 +1383,7 @@ export function PresetBatchDrawer({
                         <span>{officialOnlyReasonCopy(entry)}</span>
                       </div>
                       <Button
-                        disabled={busy}
+                        disabled={busy || applying}
                         aria-label={`前往软件页：${entry.displayName}`}
                         onClick={() =>
                           handleOpenOfficialOnlySoftware(
@@ -1108,7 +1404,11 @@ export function PresetBatchDrawer({
         {busy ? (
           <div className="fy-models-loading">
             <Spinner label="正在处理批量配置" />
-            <span>正在处理所选应用的配置…</span>
+            <span>
+              {applying
+                ? "正在写入所选应用并核验结果，完成前请勿关闭窗口。"
+                : "正在处理所选应用的配置…"}
+            </span>
           </div>
         ) : null}
 

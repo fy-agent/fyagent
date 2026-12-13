@@ -16,7 +16,11 @@ import {
   appendAgentReturnToPath,
 } from "../../shared/features/agent-navigation";
 import { useCompactFeatureLayout } from "../../shared/features/responsive";
-import { isOfficialOnlyModelTarget } from "../../shared/features/types";
+import {
+  isOfficialOnlyModelTarget,
+  type BatchSetupTargetId,
+  type BatchTargetOutcome,
+} from "../../shared/features/types";
 import { Button } from "../../shared/ui/Button";
 import {
   CatalogList,
@@ -49,6 +53,7 @@ import type {
   BlockedWriteRecord,
 } from "./writeReceipts";
 import {
+  SingleSourceCreateDialog,
   SourceSetupDialog,
   consumeSourceSetupHandoff,
   enqueueSourceSetupHandoff,
@@ -178,6 +183,16 @@ export function ModelsPage() {
   const { visible, searchParams, setSearchParams } =
     usePersistentSearchParams();
   const [blockedWrites, setBlockedWrites] = useState<BlockedWriteMap>({});
+  const [unresolvedBatchOutcomes, setUnresolvedBatchOutcomes] = useState<
+    BatchTargetOutcome[]
+  >([]);
+  const batchApplyingRef = useRef(false);
+  const [singleSourceCreate, setSingleSourceCreate] = useState<{
+    key: number;
+    target: BatchSetupTargetId;
+    kind: "personal_api_key" | "custom_gateway";
+  } | null>(null);
+  const singleSourceApplyingRef = useRef(false);
   const [sourceSetupOpen, setSourceSetupOpen] = useState(false);
   const sourceSetupOriginRef = useRef<HTMLElement | null>(null);
   const sourceSetupWideTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -281,6 +296,9 @@ export function ModelsPage() {
         }
         return next;
       });
+      setUnresolvedBatchOutcomes((current) =>
+        current.filter((item) => !recovered.includes(item.target)),
+      );
     },
     [],
   );
@@ -357,6 +375,10 @@ export function ModelsPage() {
         entryHint?: "api-key" | "gateway";
       },
     ) => {
+      if (batchApplyingRef.current) {
+        setBatchDrawerOpen(true);
+        return;
+      }
       batchButtonOriginRef.current = origin;
       setBatchDrawerSeed((prev) => ({
         key: prev.key + 1,
@@ -666,6 +688,15 @@ export function ModelsPage() {
             entryHint: "gateway",
           });
         }}
+        onOpenSingleSourceCreate={({ target: nextTarget, kind }) => {
+          setSourceSetupOpen(false);
+          if (singleSourceApplyingRef.current) return;
+          setSingleSourceCreate((prev) => ({
+            key: (prev?.key ?? 0) + 1,
+            target: nextTarget,
+            kind,
+          }));
+        }}
         onOpenModelTarget={(nextTarget) => {
           setSourceSetupOpen(false);
           selectTarget(nextTarget);
@@ -675,17 +706,47 @@ export function ModelsPage() {
           navigate(destination);
         }}
       />
+      {singleSourceCreate ? (
+        <SingleSourceCreateDialog
+          key={singleSourceCreate.key}
+          open
+          sessionKey={singleSourceCreate.key}
+          target={singleSourceCreate.target}
+          kind={singleSourceCreate.kind}
+          originRef={sourceSetupOriginRef}
+          blockedTargets={blockedWrites}
+          onBlockTargets={blockTargets}
+          onApplyingChange={(nextApplying) => {
+            singleSourceApplyingRef.current = nextApplying;
+          }}
+          onOpenChange={(next) => {
+            if (!next && singleSourceApplyingRef.current) return;
+            if (!next) setSingleSourceCreate(null);
+          }}
+        />
+      ) : null}
       {batchDrawerOpen ? (
         <Suspense fallback={null}>
           <PresetBatchDrawer
             key={batchDrawerSeed.key}
             open={batchDrawerOpen}
             originRef={batchButtonOriginRef}
-            onOpenChange={setBatchDrawerOpen}
+            onOpenChange={(next) => {
+              if (!next && batchApplyingRef.current) return;
+              setBatchDrawerOpen(next);
+            }}
             initialTemplateDraft={batchDrawerSeed.draft}
             initialOpenTemplateEditor={batchDrawerSeed.openTemplateEditor}
             sourceEntryHint={batchDrawerSeed.entryHint}
             blockedTargets={blockedWrites}
+            initialUnresolvedOutcomes={unresolvedBatchOutcomes}
+            onUnresolvedOutcomesChange={(nextOutcomes) => {
+              if (!pageMountedRef.current) return;
+              setUnresolvedBatchOutcomes([...nextOutcomes]);
+            }}
+            onApplyingChange={(nextApplying) => {
+              batchApplyingRef.current = nextApplying;
+            }}
             onBlockTargets={blockTargets}
             onRecoverTargets={recoverTargets}
           />
@@ -701,6 +762,7 @@ export function ModelsPage() {
             onBlockTargets={blockTargets}
             onRecoverTargets={recoverTargets}
             onSaveAsTemplate={(draft) => {
+              if (batchApplyingRef.current) return;
               setBatchDrawerSeed((prev) => ({ key: prev.key + 1, draft }));
               setBatchDrawerOpen(true);
             }}

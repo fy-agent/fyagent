@@ -1,14 +1,22 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import {
+  QueryClient,
+  QueryClientProvider,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import { PresetBatchDrawer } from "@/pages/models/PresetBatchDrawer";
+import type { AgentInstallReadiness } from "@/shared/features/agent-install-readiness";
+import type { AgentCatalogId } from "@/shared/features/directory";
 import { BatchSetupCommandError } from "@/shared/features/models";
 import { FeatureProvider } from "@/shared/features/provider";
+import { featureKeys } from "@/shared/features/queries";
 import type {
   BatchProviderApplyRequest,
+  BatchProviderApplyResult,
   BatchProviderPreviewRequest,
 } from "@/shared/features/types";
 import type {
@@ -17,10 +25,70 @@ import type {
 } from "@/shared/features/write-receipts";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 
+function makeReadiness(
+  agentId: AgentCatalogId,
+  overrides: Partial<AgentInstallReadiness> = {},
+): AgentInstallReadiness {
+  const isCli =
+    agentId === "claude-code" || agentId === "omp" || agentId === "grokbuild";
+  const installState = overrides.installState ?? "installed";
+  return {
+    configurationEligibility:
+      overrides.configurationEligibility ??
+      (installState === "installed"
+        ? {
+            state: "eligible",
+            evidence: isCli ? "cli_runnable" : "installation_detected",
+          }
+        : { state: "not_detected", evidence: "none" }),
+    contractVersion: 5,
+    agentId,
+    reviewedAt: "2026-08-20",
+    installState,
+    inventoryState: installState === "installed" ? "single" : "not_observed",
+    requiresTargetSelection: false,
+    updateState: "up_to_date",
+    releaseId: null,
+    localVersion: installState === "installed" ? "1.0.0" : null,
+    remoteVersion: null,
+    authOwnership: agentId === "codex" ? "fyagent_managed" : "agent_owned",
+    authState: "unknown",
+    sourceKind:
+      agentId === "codex"
+        ? "codex_desktop"
+        : isCli
+          ? "cli_tooling"
+          : "managed_desktop",
+    allowedActions: [],
+    reasonCodes: [],
+    ...overrides,
+  };
+}
+
+function stubAllInstalledReadiness(
+  ports: ReturnType<typeof createBrowserFeaturePorts>,
+) {
+  ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+    makeReadiness(agentId, { installState: "installed" }),
+  );
+}
+
+async function selectTargets(
+  user: ReturnType<typeof userEvent.setup>,
+  labels: readonly string[],
+) {
+  for (const label of labels) {
+    const checkbox = screen.getByRole("checkbox", { name: label });
+    await waitFor(() => expect(checkbox).toBeEnabled());
+    await user.click(checkbox);
+  }
+}
+
 describe("PresetBatchDrawer", () => {
   it("previews, trims pasted API key, applies across selected targets, and allows retrying isolated failures", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
 
     let previewSeq = 0;
     ports.providers.previewBatchSetup = vi.fn(
@@ -94,6 +162,13 @@ describe("PresetBatchDrawer", () => {
       screen.getByPlaceholderText(/粘贴 智谱 GLM/),
       "  sk-zhipu-key-123  ",
     );
+    await selectTargets(user, [
+      "WorkBuddy",
+      "Codex",
+      "Claude Code",
+      "OpenCode",
+      "Oh My Pi (omp)",
+    ]);
 
     await user.click(screen.getByRole("button", { name: "预览改动范围" }));
     expect(await screen.findByText(/即将改动的配置文件/)).toBeVisible();
@@ -152,6 +227,7 @@ describe("PresetBatchDrawer", () => {
   it("distinguishes per-target receipt outcomes, blocks blind retry on rollback_failed/unknown, and requires re-preview with new previewId & operationId on command-level lock_unavailable", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
 
     let previewSeq = 0;
     ports.providers.previewBatchSetup = vi.fn(
@@ -254,6 +330,13 @@ describe("PresetBatchDrawer", () => {
       screen.getByPlaceholderText(/粘贴 .* API Key/),
       "sk-batch-secret-42",
     );
+    await selectTargets(user, [
+      "WorkBuddy",
+      "Codex",
+      "Claude Code",
+      "OpenCode",
+      "Oh My Pi (omp)",
+    ]);
     await user.click(screen.getByRole("button", { name: "预览改动范围" }));
     await screen.findByText("即将改动的配置文件");
 
@@ -301,6 +384,7 @@ describe("PresetBatchDrawer", () => {
   it("blocks further submits on command-level worker_failed and unlocks only targets whose authoritative reread succeeds", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
 
     ports.providers.previewBatchSetup = vi.fn(
       async (req: BatchProviderPreviewRequest) => ({
@@ -382,6 +466,13 @@ describe("PresetBatchDrawer", () => {
       screen.getByPlaceholderText(/粘贴 .* API Key/),
       "sk-worker-fail-key",
     );
+    await selectTargets(user, [
+      "WorkBuddy",
+      "Codex",
+      "Claude Code",
+      "OpenCode",
+      "Oh My Pi (omp)",
+    ]);
     await user.click(screen.getByRole("button", { name: "预览改动范围" }));
     await screen.findByText("即将改动的配置文件");
 
@@ -413,6 +504,7 @@ describe("PresetBatchDrawer", () => {
   it("creates, selects, applies, and deletes a custom gateway template without storing API keys", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
 
     let savedTemplates: Awaited<
       ReturnType<typeof ports.providers.listCustomGatewayTemplates>
@@ -504,6 +596,7 @@ describe("PresetBatchDrawer", () => {
       screen.getByPlaceholderText("粘贴 公司中转站 的 API Key"),
       "sk-internal-live-1",
     );
+    await selectTargets(user, ["Claude Code", "Codex"]);
     await user.click(screen.getByRole("button", { name: "预览改动范围" }));
     expect(await screen.findByText("即将改动的配置文件")).toBeVisible();
     expect(
@@ -562,5 +655,410 @@ describe("PresetBatchDrawer", () => {
     expect(ports.providers.previewBatchSetup).not.toHaveBeenCalled();
     expect(ports.providers.applyBatchSetup).not.toHaveBeenCalled();
     expect(ports.providers.saveCustomGatewayTemplate).not.toHaveBeenCalled();
+  });
+
+  it("requires ports.agentInstallReadiness.get confirmation, never pre-checks targets, and blocks uninstalled/unknown/unready targets", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) => {
+      if (agentId === "claude-code") {
+        return makeReadiness("claude-code", { installState: "installed" });
+      }
+      if (agentId === "codex") {
+        return makeReadiness("codex", { installState: "not_installed" });
+      }
+      if (agentId === "workbuddy") {
+        return makeReadiness("workbuddy", {
+          installState: "installed_not_runnable",
+        });
+      }
+      if (agentId === "opencode") {
+        return makeReadiness("opencode", {
+          installState: "unknown",
+          configurationEligibility: { state: "unknown", evidence: "none" },
+        });
+      }
+      if (agentId === "grokbuild") {
+        return makeReadiness("grokbuild", {
+          installState: "installed",
+          configurationEligibility: { state: "unavailable", evidence: "none" },
+        });
+      }
+      throw new Error("readiness probe failed");
+    });
+    ports.providers.previewBatchSetup = vi.fn(
+      async (req: BatchProviderPreviewRequest) => ({
+        previewId: "readiness-preview-1",
+        items: req.targets.map((t) => ({
+          target: t.target,
+          paths: [`~/.config/${t.target}/config`],
+          baseUrl: t.baseUrl,
+          modelId: t.modelId,
+          ready: true,
+        })),
+      }),
+    );
+    ports.providers.applyBatchSetup = vi.fn(
+      async (req: BatchProviderApplyRequest) => ({
+        outcomes: req.targets.map((t) => ({
+          target: t.target,
+          status: "applied" as const,
+          message: "ok",
+          paths: [`~/.config/${t.target}/config`],
+          receipt: {
+            targetId: t.target,
+            stage: "Readback" as const,
+            reason: "confirmed",
+            outcome: "confirmed" as const,
+            beforeRevision: "unversioned",
+          },
+        })),
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <PresetBatchDrawer open onOpenChange={vi.fn()} />
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const claudeBox = screen.getByRole("checkbox", { name: "Claude Code" });
+    await waitFor(() => expect(claudeBox).toBeEnabled());
+
+    // Never pre-checks even confirmed installed apps until user explicitly selects
+    expect(claudeBox).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Codex" })).toBeDisabled();
+    expect(screen.getByRole("checkbox", { name: "WorkBuddy" })).toBeDisabled();
+    expect(screen.getByRole("checkbox", { name: "OpenCode" })).toBeDisabled();
+    expect(
+      screen.getByRole("checkbox", { name: "Oh My Pi (omp)" }),
+    ).toBeDisabled();
+    expect(screen.getByRole("checkbox", { name: "Grok Build" })).toBeDisabled();
+    expect(screen.getByText("未安装")).toBeVisible();
+    expect(screen.getByText("未就绪")).toBeVisible();
+    expect(screen.getAllByText("状态未知").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("暂不可配置")).toBeVisible();
+
+    await user.type(
+      screen.getByPlaceholderText(/粘贴 .* API Key/),
+      "sk-readiness-explicit-1",
+    );
+    expect(screen.getByRole("button", { name: "预览改动范围" })).toBeDisabled();
+
+    await user.click(claudeBox);
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    await screen.findByText("即将改动的配置文件");
+    await user.click(screen.getByRole("button", { name: "确认一键写入" }));
+
+    await waitFor(() =>
+      expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(1),
+    );
+    expect(
+      vi
+        .mocked(ports.providers.applyBatchSetup)
+        .mock.calls[0][0].targets.map((item) => item.target),
+    ).toEqual(["claude"]);
+  });
+
+  it("clears sensitive API key and invalidates preview on explicit preset switch, template deletion, and refresh loss without falling back to DeepSeek", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      makeReadiness(agentId, { installState: "installed" }),
+    );
+    let templates: Awaited<
+      ReturnType<typeof ports.providers.listCustomGatewayTemplates>
+    > = [
+      {
+        id: "custom-gw-team",
+        name: "团队网关",
+        summary: "内部共享",
+        baseUrl: "https://team-gw.example/v1",
+        anthropicBaseUrl: "https://team-gw.example/anthropic",
+        defaultModelId: "team-model-1",
+        codexProtocol: "responses",
+        updatedAt: 1763553600000,
+      },
+    ];
+    let failTemplates = false;
+    ports.providers.listCustomGatewayTemplates = vi.fn(async () => {
+      if (failTemplates) throw new Error("template store unavailable");
+      return templates;
+    });
+    ports.providers.deleteCustomGatewayTemplate = vi.fn(async (id) => {
+      templates = templates.filter((item) => item.id !== id);
+      return true;
+    });
+    ports.providers.previewBatchSetup = vi.fn(
+      async (req: BatchProviderPreviewRequest) => ({
+        previewId: "switch-guard-preview",
+        items: req.targets.map((t) => ({
+          target: t.target,
+          paths: [`~/.config/${t.target}/config`],
+          baseUrl: t.baseUrl,
+          modelId: t.modelId,
+          ready: true,
+        })),
+      }),
+    );
+
+    let activeQueryClient!: QueryClient;
+    function CaptureQueryClient() {
+      activeQueryClient = useQueryClient();
+      return null;
+    }
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <CaptureQueryClient />
+            <PresetBatchDrawer open onOpenChange={vi.fn()} />
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const claudeBox = screen.getByRole("checkbox", { name: "Claude Code" });
+    await waitFor(() => expect(claudeBox).toBeEnabled());
+    await user.click(claudeBox);
+
+    // 1. Explicit switch clears API key and invalidates existing preview
+    const keyInput = screen.getByPlaceholderText(/粘贴 .* API Key/);
+    await user.type(keyInput, "sk-deepseek-old-secret");
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    await screen.findByText("即将改动的配置文件");
+
+    await user.click(screen.getByRole("radio", { name: /智谱 GLM/ }));
+    expect(screen.getByPlaceholderText(/粘贴 智谱 GLM/)).toHaveValue("");
+    expect(screen.queryByText("即将改动的配置文件")).toBeNull();
+    expect(screen.queryByRole("button", { name: "确认一键写入" })).toBeNull();
+
+    // 2. Refresh losing selected custom template clears draft & forbids submit without falling back to DeepSeek
+    await user.click(await screen.findByRole("radio", { name: /团队网关/ }));
+    await user.type(
+      screen.getByPlaceholderText(/粘贴 团队网关/),
+      "sk-team-secret-must-clear",
+    );
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    await screen.findByText("即将改动的配置文件");
+
+    templates = [];
+    await act(async () => {
+      await activeQueryClient.invalidateQueries({
+        queryKey: featureKeys.customGatewayTemplates,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText("即将改动的配置文件")).toBeNull();
+    });
+    expect(screen.getByRole("radio", { name: /DeepSeek/ })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    expect(screen.queryByRole("button", { name: "确认一键写入" })).toBeNull();
+    expect(screen.getByRole("button", { name: "预览改动范围" })).toBeDisabled();
+    expect(document.body.textContent).not.toContain(
+      "sk-team-secret-must-clear",
+    );
+
+    // 3. List error while custom template selected forbids submit and never falls back to DeepSeek
+    templates = [
+      {
+        id: "custom-gw-team-2",
+        name: "备用网关",
+        summary: "内部备用",
+        baseUrl: "https://team-gw-2.example/v1",
+        anthropicBaseUrl: undefined,
+        defaultModelId: "team-model-2",
+        codexProtocol: "responses" as const,
+        apiKeyUrl: undefined,
+        updatedAt: 1763553600001,
+      },
+    ];
+    await act(async () => {
+      await activeQueryClient.invalidateQueries({
+        queryKey: featureKeys.customGatewayTemplates,
+      });
+    });
+    await user.click(await screen.findByRole("radio", { name: /备用网关/ }));
+    await user.type(
+      screen.getByPlaceholderText(/粘贴 备用网关/),
+      "sk-backup-secret-must-clear",
+    );
+    failTemplates = true;
+    await act(async () => {
+      await activeQueryClient.invalidateQueries({
+        queryKey: featureKeys.customGatewayTemplates,
+      });
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "预览改动范围" }),
+      ).toBeDisabled();
+    });
+    expect(screen.getByRole("radio", { name: /DeepSeek/ })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    expect(document.body.textContent).not.toContain(
+      "sk-backup-secret-must-clear",
+    );
+
+    // 4. Deleting selected custom template clears draft and never falls back to DeepSeek
+    failTemplates = false;
+    await act(async () => {
+      await activeQueryClient.invalidateQueries({
+        queryKey: featureKeys.customGatewayTemplates,
+      });
+    });
+    await user.click(await screen.findByRole("radio", { name: /备用网关/ }));
+    await user.type(
+      screen.getByPlaceholderText(/粘贴 备用网关/),
+      "sk-delete-secret-must-clear",
+    );
+    await user.click(screen.getByRole("button", { name: "删除模板 备用网关" }));
+    await waitFor(() =>
+      expect(ports.providers.deleteCustomGatewayTemplate).toHaveBeenCalledWith(
+        "custom-gw-team-2",
+      ),
+    );
+    expect(screen.getByRole("radio", { name: /DeepSeek/ })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    expect(screen.getByRole("button", { name: "预览改动范围" })).toBeDisabled();
+    expect(document.body.textContent).not.toContain(
+      "sk-delete-secret-must-clear",
+    );
+  });
+
+  it("blocks Escape, close, and duplicate actions during delayed applyBatchSetup and still reports unknown/rollback_failed to parent even if unmounted", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      makeReadiness(agentId, { installState: "installed" }),
+    );
+    ports.providers.previewBatchSetup = vi.fn(
+      async (req: BatchProviderPreviewRequest) => ({
+        previewId: "delayed-apply-preview-1",
+        items: req.targets.map((t) => ({
+          target: t.target,
+          paths: [`~/.config/${t.target}/config`],
+          baseUrl: t.baseUrl,
+          modelId: t.modelId,
+          ready: true,
+        })),
+      }),
+    );
+
+    let resolveApply!: (value: BatchProviderApplyResult) => void;
+    ports.providers.applyBatchSetup = vi.fn(
+      () =>
+        new Promise<BatchProviderApplyResult>((resolve) => {
+          resolveApply = resolve;
+        }),
+    );
+
+    const onOpenChange = vi.fn();
+    const onBlockTargets = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const view = render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <PresetBatchDrawer
+              open
+              onOpenChange={onOpenChange}
+              onBlockTargets={onBlockTargets}
+            />
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const claudeBox = screen.getByRole("checkbox", { name: "Claude Code" });
+    const codexBox = screen.getByRole("checkbox", { name: "Codex" });
+    await waitFor(() => expect(claudeBox).toBeEnabled());
+    await user.click(claudeBox);
+    await user.click(codexBox);
+    await user.type(
+      screen.getByPlaceholderText(/粘贴 .* API Key/),
+      "sk-delayed-apply-1",
+    );
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    await screen.findByText("即将改动的配置文件");
+
+    await user.click(screen.getByRole("button", { name: "确认一键写入" }));
+    await waitFor(() =>
+      expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(1),
+    );
+
+    // While applying, Escape, footer close, and header close must NOT dismiss drawer or trigger duplicate writes
+    await user.keyboard("{Escape}");
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
+    expect(screen.getByRole("button", { name: "关闭" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "关闭窗口" })).toBeDisabled();
+    expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(1);
+
+    // Even if forcibly unmounted while applyBatchSetup is still in-flight, delayed unknown/rollback_failed MUST reach parent onBlockTargets
+    view.unmount();
+    await act(async () => {
+      resolveApply({
+        outcomes: [
+          {
+            target: "claude",
+            status: "failed",
+            message: "unknown",
+            paths: ["~/.claude/settings.json"],
+            receipt: {
+              targetId: "claude",
+              stage: "Readback",
+              reason: "readback_failed",
+              outcome: "unknown",
+              beforeRevision: "unversioned",
+            },
+          },
+          {
+            target: "codex",
+            status: "failed",
+            message: "rollback_failed",
+            paths: ["~/.codex/config.toml"],
+            receipt: {
+              targetId: "codex",
+              stage: "Rollback",
+              reason: "rollback_failed",
+              outcome: "rollback_failed",
+              beforeRevision: "rev-1",
+            },
+          },
+        ],
+      });
+    });
+
+    await waitFor(() => expect(onBlockTargets).toHaveBeenCalledTimes(1));
+    expect(onBlockTargets).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({ target: "claude", outcome: "unknown" }),
+        expect.objectContaining({
+          target: "codex",
+          outcome: "rollback_failed",
+        }),
+      ]),
+    );
   });
 });

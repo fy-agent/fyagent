@@ -559,4 +559,389 @@ describe("#512 source setup entry and capability filtering", () => {
     expect(ports.providers.saveCustomGatewayTemplate).not.toHaveBeenCalled();
     expect(ports.providers.previewBatchSetup).not.toHaveBeenCalled();
   });
+
+  it("isolates same-software manual API key create from existing unsaved edits and forbids credentialed calls before explicit new input", async () => {
+    const user = userEvent.setup();
+    const ports = createSourceTestPorts();
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) => ({
+      configurationEligibility: {
+        state: "eligible" as const,
+        evidence:
+          agentId === "claude-code" ||
+          agentId === "omp" ||
+          agentId === "grokbuild"
+            ? ("cli_runnable" as const)
+            : ("installation_detected" as const),
+      },
+      contractVersion: 5 as const,
+      agentId,
+      reviewedAt: "2026-08-20",
+      installState: "installed" as const,
+      inventoryState: "single" as const,
+      requiresTargetSelection: false,
+      updateState: "up_to_date" as const,
+      releaseId: null,
+      localVersion: "1.0.0",
+      remoteVersion: null,
+      authOwnership:
+        agentId === "codex"
+          ? ("fyagent_managed" as const)
+          : ("agent_owned" as const),
+      authState: "unknown" as const,
+      sourceKind:
+        agentId === "codex"
+          ? ("codex_desktop" as const)
+          : agentId === "claude-code" ||
+              agentId === "omp" ||
+              agentId === "grokbuild"
+            ? ("cli_tooling" as const)
+            : ("managed_desktop" as const),
+      allowedActions: [],
+      reasonCodes: [],
+    }));
+    ports.providers.fetchModels = vi.fn<
+      FeaturePorts["providers"]["fetchModels"]
+    >(async () => []);
+    ports.providers.checkModel = vi.fn<FeaturePorts["providers"]["checkModel"]>(
+      async (req) => ({
+        requestId: req.requestId,
+        terminal: "completed" as const,
+        requestCount: 1,
+        retryCount: 0,
+        inputMode: "compatibility" as const,
+        success: true,
+        status: "operational" as const,
+        message: "ok",
+        responseTimeMs: 42,
+        httpStatus: 200,
+        modelUsed: req.modelId,
+        errorCategory: null,
+      }),
+    );
+    ports.providers.previewBatchSetup = vi.fn<
+      FeaturePorts["providers"]["previewBatchSetup"]
+    >(async (req) => ({
+      previewId: "isolated-create-preview-1",
+      items: req.targets.map((item) => ({
+        target: item.target,
+        paths: ["~/.claude/settings.json"],
+        baseUrl: item.baseUrl,
+        modelId: item.modelId,
+        ready: true,
+      })),
+    }));
+    ports.providers.applyBatchSetup = vi.fn<
+      FeaturePorts["providers"]["applyBatchSetup"]
+    >(async (req) => ({
+      outcomes: req.targets.map((item) => ({
+        target: item.target,
+        status: "applied" as const,
+        message: "ok",
+        paths: ["~/.claude/settings.json"],
+        receipt: {
+          targetId: item.target,
+          stage: "Readback" as const,
+          reason: "confirmed",
+          outcome: "confirmed" as const,
+          beforeRevision: "unversioned",
+        },
+      })),
+    }));
+
+    const oldSecret = "sk-old-unsaved-claude-draft-111";
+    const newSecret = "sk-brand-new-isolated-claude-222";
+
+    renderAppRoute(["/connections/sources/models?target=claude"], ports);
+    await screen.findByTestId("models-page");
+
+    const panelBaseUrl = await screen.findByLabelText("服务地址");
+    const panelApiKey = screen.getByLabelText("API Key");
+    const panelModelId = screen.getByLabelText("模型 ID");
+    await user.type(panelBaseUrl, "https://old-draft.example");
+    await user.type(panelApiKey, oldSecret);
+    await user.type(panelModelId, "old-draft-model");
+
+    // Open 新增来源 -> same software (Claude Code) single API key create
+    await user.click(screen.getByRole("button", { name: "新增来源" }));
+    const wizard = await screen.findByRole("dialog", { name: "新增来源" });
+    await user.click(
+      within(wizard).getByRole("radio", { name: /填自己的 API Key/ }),
+    );
+    await user.click(
+      within(wizard).getByRole("radio", { name: /为单款软件单独填写 API Key/ }),
+    );
+    expect(
+      within(wizard).getByRole("radio", { name: "Claude Code" }),
+    ).toHaveAttribute("aria-checked", "true");
+    await user.click(
+      within(wizard).getByRole("button", { name: /Claude Code/ }),
+    );
+
+    const createDialog = await screen.findByRole("dialog", {
+      name: "新建来源 · Claude Code",
+    });
+    expect(within(createDialog).getByLabelText("配置名称")).toHaveValue("");
+    expect(within(createDialog).getByLabelText("服务地址")).toHaveValue("");
+    expect(within(createDialog).getByLabelText("API Key")).toHaveValue("");
+    expect(within(createDialog).getByLabelText("模型 ID")).toHaveValue("");
+    expect(createDialog.textContent).not.toContain(oldSecret);
+    expect(createDialog.textContent).not.toContain("old-draft-model");
+    expect(createDialog.textContent).not.toContain("old-draft.example");
+
+    // Without entering new values, credentialed actions are disabled and never fire
+    expect(
+      within(createDialog).getByRole("button", { name: "测试连通" }),
+    ).toBeDisabled();
+    expect(
+      within(createDialog).getByRole("button", { name: "预览改动范围" }),
+    ).toBeDisabled();
+    expect(ports.providers.checkModel).not.toHaveBeenCalled();
+    expect(ports.providers.fetchModels).not.toHaveBeenCalled();
+    expect(ports.providers.checkReachability).not.toHaveBeenCalled();
+    expect(ports.providers.previewBatchSetup).not.toHaveBeenCalled();
+    expect(ports.providers.applyBatchSetup).not.toHaveBeenCalled();
+
+    // Closing the independent create dialog preserves the underlying panel's unsaved draft
+    await user.click(
+      within(createDialog).getByRole("button", { name: "取消" }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "新建来源 · Claude Code" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(panelBaseUrl).toHaveValue("https://old-draft.example");
+    expect(panelApiKey).toHaveValue(oldSecret);
+    expect(panelModelId).toHaveValue("old-draft-model");
+
+    // Reopen and explicitly enter NEW values -> probe + preview + apply use ONLY the new values
+    await user.click(screen.getByRole("button", { name: "新增来源" }));
+    const wizard2 = await screen.findByRole("dialog", { name: "新增来源" });
+    await user.click(
+      within(wizard2).getByRole("radio", { name: /填自己的 API Key/ }),
+    );
+    await user.click(
+      within(wizard2).getByRole("radio", {
+        name: /为单款软件单独填写 API Key/,
+      }),
+    );
+    await user.click(
+      within(wizard2).getByRole("button", { name: /Claude Code/ }),
+    );
+    const createDialog2 = await screen.findByRole("dialog", {
+      name: "新建来源 · Claude Code",
+    });
+
+    await user.type(
+      within(createDialog2).getByLabelText("配置名称"),
+      "New Claude Source",
+    );
+    await user.type(
+      within(createDialog2).getByLabelText("服务地址"),
+      "https://new-source.example",
+    );
+    await user.type(within(createDialog2).getByLabelText("API Key"), newSecret);
+    await user.type(
+      within(createDialog2).getByLabelText("模型 ID"),
+      "claude-sonnet-new",
+    );
+
+    await user.click(
+      within(createDialog2).getByRole("button", { name: "测试连通" }),
+    );
+    await waitFor(() => {
+      expect(ports.providers.checkModel).toHaveBeenCalledWith(
+        expect.objectContaining({
+          app: "claude",
+          baseUrl: "https://new-source.example",
+          apiKey: newSecret,
+          modelId: "claude-sonnet-new",
+          protocol: "anthropic",
+        }),
+      );
+    });
+    expect(createDialog2.textContent).not.toContain(newSecret);
+    expect(createDialog2.textContent).not.toContain(oldSecret);
+
+    await user.click(
+      within(createDialog2).getByRole("button", { name: "预览改动范围" }),
+    );
+    await within(createDialog2).findByText("即将改动的配置文件");
+    await user.click(
+      within(createDialog2).getByRole("button", { name: "确认写入" }),
+    );
+    await waitFor(() => {
+      expect(ports.providers.applyBatchSetup).toHaveBeenCalledWith(
+        expect.objectContaining({
+          apiKey: newSecret,
+          targets: [
+            expect.objectContaining({
+              target: "claude",
+              providerName: "New Claude Source",
+              baseUrl: "https://new-source.example",
+              modelId: "claude-sonnet-new",
+            }),
+          ],
+        }),
+        expect.objectContaining({
+          previewId: "isolated-create-preview-1",
+          targetId: "batch",
+        }),
+      );
+    });
+    // Underlying panel's unsaved draft is STILL preserved!
+    await user.click(
+      within(createDialog2).getByRole("button", { name: "关闭" }),
+    );
+    expect(panelBaseUrl).toHaveValue("https://old-draft.example");
+    expect(panelApiKey).toHaveValue(oldSecret);
+    expect(panelModelId).toHaveValue("old-draft-model");
+  });
+
+  it("forbids retaining saved Codex credentials in isolated gateway create and honestly disables omp direct probe", async () => {
+    const user = userEvent.setup();
+    const ports = createSourceTestPorts();
+    ports.providers.getSummary = vi.fn<FeaturePorts["providers"]["getSummary"]>(
+      async (app) => {
+        const providers: Awaited<
+          ReturnType<FeaturePorts["providers"]["getSummary"]>
+        >["providers"] =
+          app === "codex"
+            ? {
+                "fyagent-v2-quick-setup-codex": {
+                  id: "fyagent-v2-quick-setup-codex",
+                  name: "Saved Codex",
+                  modelId: "gpt-saved-old",
+                  connection: {
+                    baseUrl: "https://saved-codex.example/v1",
+                    modelId: "gpt-saved-old",
+                    protocol: "responses",
+                  },
+                },
+              }
+            : {};
+        return {
+          providers,
+          currentId: app === "codex" ? "fyagent-v2-quick-setup-codex" : "",
+          writeTargets: [
+            {
+              path: "~/.codex/config.toml",
+              backupPath: "~/.codex/config.toml.backup",
+              exists: true,
+            },
+          ],
+        };
+      },
+    );
+    ports.providers.probeCodexDraft = vi.fn();
+    ports.changePlans.createCodexProviderUpsertPlan = vi.fn();
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) => ({
+      configurationEligibility: {
+        state: "eligible" as const,
+        evidence:
+          agentId === "omp"
+            ? ("cli_runnable" as const)
+            : ("installation_detected" as const),
+      },
+      contractVersion: 5 as const,
+      agentId,
+      reviewedAt: "2026-08-20",
+      installState: "installed" as const,
+      inventoryState: "single" as const,
+      requiresTargetSelection: false,
+      updateState: "up_to_date" as const,
+      releaseId: null,
+      localVersion: "1.0.0",
+      remoteVersion: null,
+      authOwnership:
+        agentId === "codex"
+          ? ("fyagent_managed" as const)
+          : ("agent_owned" as const),
+      authState: "unknown" as const,
+      sourceKind:
+        agentId === "codex"
+          ? ("codex_desktop" as const)
+          : agentId === "omp"
+            ? ("cli_tooling" as const)
+            : ("managed_desktop" as const),
+      allowedActions: [],
+      reasonCodes: [],
+    }));
+
+    renderAppRoute(["/connections/sources/models?target=codex"], ports);
+    await screen.findByTestId("models-page");
+
+    await user.click(screen.getByRole("button", { name: "新增来源" }));
+    const wizard = await screen.findByRole("dialog", { name: "新增来源" });
+    await user.click(
+      within(wizard).getByRole("radio", { name: /接公司或第三方网关/ }),
+    );
+    await user.click(
+      within(wizard).getByRole("radio", { name: /在单款软件中手动接入网关/ }),
+    );
+    await user.click(within(wizard).getByRole("button", { name: /Codex/ }));
+
+    const codexCreate = await screen.findByRole("dialog", {
+      name: "新建来源 · Codex",
+    });
+    expect(codexCreate.textContent).not.toContain("留空保留已保存的 API Key");
+    // Even if user enters the same URL as saved Codex connection without a new API key, actions stay disabled
+    await user.type(
+      within(codexCreate).getByLabelText("配置名称"),
+      "New Gateway",
+    );
+    await user.type(
+      within(codexCreate).getByLabelText("服务地址"),
+      "https://saved-codex.example/v1",
+    );
+    await user.type(within(codexCreate).getByLabelText("模型 ID"), "gpt-new");
+    expect(
+      within(codexCreate).getByRole("button", { name: "测试连通" }),
+    ).toBeDisabled();
+    expect(
+      within(codexCreate).getByRole("button", { name: "预览改动范围" }),
+    ).toBeDisabled();
+    expect(ports.providers.checkModel).not.toHaveBeenCalled();
+    expect(ports.providers.probeCodexDraft).not.toHaveBeenCalled();
+    expect(
+      ports.changePlans.createCodexProviderUpsertPlan,
+    ).not.toHaveBeenCalled();
+    await user.click(within(codexCreate).getByRole("button", { name: "取消" }));
+
+    // omp direct probe is honestly disabled in isolated create dialog
+    await user.click(screen.getByRole("button", { name: "新增来源" }));
+    const wizard2 = await screen.findByRole("dialog", { name: "新增来源" });
+    await user.click(
+      within(wizard2).getByRole("radio", { name: /接公司或第三方网关/ }),
+    );
+    await user.click(
+      within(wizard2).getByRole("radio", { name: /在单款软件中手动接入网关/ }),
+    );
+    await user.click(
+      within(wizard2).getByRole("radio", { name: "Oh My Pi (omp)" }),
+    );
+    await user.click(
+      within(wizard2).getByRole("button", { name: /Oh My Pi \(omp\)/ }),
+    );
+    const ompCreate = await screen.findByRole("dialog", {
+      name: "新建来源 · Oh My Pi (omp)",
+    });
+    await user.type(within(ompCreate).getByLabelText("配置名称"), "OMP GW");
+    await user.type(
+      within(ompCreate).getByLabelText("服务地址"),
+      "https://omp-gw.example/v1",
+    );
+    await user.type(
+      within(ompCreate).getByLabelText("API Key"),
+      "sk-omp-explicit-1",
+    );
+    await user.type(within(ompCreate).getByLabelText("模型 ID"), "omp-model");
+    expect(
+      within(ompCreate).getByRole("button", { name: "测试连通" }),
+    ).toBeDisabled();
+    expect(ompCreate.textContent).toContain("暂不支持在独立新建表单内直接测通");
+    expect(
+      within(ompCreate).getByRole("button", { name: "预览改动范围" }),
+    ).toBeEnabled();
+  });
 });

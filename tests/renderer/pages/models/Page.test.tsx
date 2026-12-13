@@ -3100,4 +3100,218 @@ describe("production API presets", () => {
       screen.queryByRole("dialog", { name: "新增来源" }),
     ).not.toBeInTheDocument();
   });
+
+  it("blocks closing PresetBatchDrawer during delayed applyBatchSetup and preserves unknown/rollback_failed reconciliation across close and reopen until explicit readback", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) => ({
+      configurationEligibility: {
+        state: "eligible" as const,
+        evidence:
+          agentId === "claude-code" ||
+          agentId === "omp" ||
+          agentId === "grokbuild"
+            ? ("cli_runnable" as const)
+            : ("installation_detected" as const),
+      },
+      contractVersion: 5 as const,
+      agentId,
+      reviewedAt: "2026-08-20",
+      installState: "installed" as const,
+      inventoryState: "single" as const,
+      requiresTargetSelection: false,
+      updateState: "up_to_date" as const,
+      releaseId: null,
+      localVersion: "1.0.0",
+      remoteVersion: null,
+      authOwnership:
+        agentId === "codex"
+          ? ("fyagent_managed" as const)
+          : ("agent_owned" as const),
+      authState: "unknown" as const,
+      sourceKind:
+        agentId === "codex"
+          ? ("codex_desktop" as const)
+          : agentId === "claude-code" ||
+              agentId === "omp" ||
+              agentId === "grokbuild"
+            ? ("cli_tooling" as const)
+            : ("managed_desktop" as const),
+      allowedActions: [],
+      reasonCodes: [],
+    }));
+    let codexReadable = false;
+    ports.providers.getSummary = vi.fn(async (app) => {
+      if (app === "codex" && !codexReadable) {
+        throw new Error("codex config unreadable");
+      }
+      return {
+        providers: {},
+        currentId: "",
+        writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
+        live: {
+          target: app,
+          state: "missing" as const,
+          exists: false as const,
+          connection: null,
+        },
+      };
+    });
+    ports.providers.previewBatchSetup = vi.fn<
+      FeaturePorts["providers"]["previewBatchSetup"]
+    >(async (req) => ({
+      previewId: "page-delayed-preview-1",
+      items: req.targets.map((item) => ({
+        target: item.target,
+        paths: [`~/.config/${item.target}/config`],
+        baseUrl: item.baseUrl,
+        modelId: item.modelId,
+        ready: true,
+      })),
+    }));
+    let resolveApply!: (
+      value: Awaited<ReturnType<FeaturePorts["providers"]["applyBatchSetup"]>>,
+    ) => void;
+    ports.providers.applyBatchSetup = vi.fn<
+      FeaturePorts["providers"]["applyBatchSetup"]
+    >(
+      () =>
+        new Promise((resolve) => {
+          resolveApply = resolve;
+        }),
+    );
+
+    renderPage(ports, "claude");
+    await user.click(
+      await screen.findByRole("button", { name: "一键配置主流大模型" }),
+    );
+    const batchDialog = await screen.findByRole("dialog", {
+      name: "一键配置主流大模型",
+    });
+    const claudeBox = within(batchDialog).getByRole("checkbox", {
+      name: "Claude Code",
+    });
+    const codexBox = within(batchDialog).getByRole("checkbox", {
+      name: "Codex",
+    });
+    await waitFor(() => expect(claudeBox).toBeEnabled());
+    await user.click(claudeBox);
+    await user.click(codexBox);
+    await user.type(
+      within(batchDialog).getByPlaceholderText(/粘贴 .* API Key/),
+      "sk-page-delayed-apply-1",
+    );
+    await user.click(
+      within(batchDialog).getByRole("button", { name: "预览改动范围" }),
+    );
+    await within(batchDialog).findByText("即将改动的配置文件");
+    await user.click(
+      within(batchDialog).getByRole("button", { name: "确认一键写入" }),
+    );
+    await waitFor(() =>
+      expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(1),
+    );
+
+    // Escape & close are blocked while applyBatchSetup is pending
+    await user.keyboard("{Escape}");
+    expect(
+      screen.getByRole("dialog", { name: "一键配置主流大模型" }),
+    ).toBeVisible();
+    expect(
+      within(batchDialog).getByRole("button", { name: "关闭" }),
+    ).toBeDisabled();
+
+    await act(async () => {
+      resolveApply({
+        outcomes: [
+          {
+            target: "claude",
+            status: "failed",
+            message: "unknown",
+            paths: ["~/.claude/settings.json"],
+            receipt: {
+              targetId: "claude",
+              stage: "Readback",
+              reason: "readback_failed",
+              outcome: "unknown",
+              beforeRevision: "unversioned",
+            },
+          },
+          {
+            target: "codex",
+            status: "failed",
+            message: "rollback_failed",
+            paths: ["~/.codex/config.toml"],
+            receipt: {
+              targetId: "codex",
+              stage: "Rollback",
+              reason: "rollback_failed",
+              outcome: "rollback_failed",
+              beforeRevision: "unversioned",
+            },
+          },
+        ],
+      });
+    });
+
+    expect(await within(batchDialog).findByText("结果待确认")).toBeVisible();
+    expect(within(batchDialog).getByText("恢复失败")).toBeVisible();
+
+    // Now closing is allowed; underlying panel stays blocked and reopening still prompts reconciliation
+    await user.click(within(batchDialog).getByRole("button", { name: "关闭" }));
+    expect(
+      await screen.findByRole("button", { name: "暂时无法确认当前设置" }),
+    ).toBeDisabled();
+
+    await user.click(
+      screen.getByRole("button", { name: "一键配置主流大模型" }),
+    );
+    const reopened = await screen.findByRole("dialog", {
+      name: "一键配置主流大模型",
+    });
+    expect(
+      await within(reopened).findByText(
+        "以下应用状态待确认或恢复未完成，已暂停写入：",
+      ),
+    ).toBeVisible();
+    expect(within(reopened).getByText("结果待确认，已暂停写入")).toBeVisible();
+    expect(within(reopened).getByText("恢复失败，已暂停写入")).toBeVisible();
+    expect(
+      within(reopened).getByRole("checkbox", { name: "Claude Code" }),
+    ).toBeDisabled();
+    expect(
+      within(reopened).getByRole("checkbox", { name: "Codex" }),
+    ).toBeDisabled();
+
+    // Explicit readback unlocks Claude Code while Codex remains blocked until readable
+    await user.click(
+      within(reopened).getByRole("button", { name: "重新检查" }),
+    );
+    await waitFor(() =>
+      expect(
+        within(reopened).getByRole("checkbox", { name: "Claude Code" }),
+      ).toBeEnabled(),
+    );
+    expect(
+      within(reopened).getByRole("checkbox", { name: "Codex" }),
+    ).toBeDisabled();
+
+    codexReadable = true;
+    await user.click(
+      within(reopened).getByRole("button", { name: "重新检查" }),
+    );
+    // rollback_failed requires explicit user confirmation after reread before unlocking
+    const confirmCodexBtn = await within(reopened).findByRole("button", {
+      name: "已核对 Codex，解除限制",
+    });
+    expect(
+      within(reopened).getByRole("checkbox", { name: "Codex" }),
+    ).toBeDisabled();
+    await user.click(confirmCodexBtn);
+    await waitFor(() =>
+      expect(
+        within(reopened).getByRole("checkbox", { name: "Codex" }),
+      ).toBeEnabled(),
+    );
+  });
 });

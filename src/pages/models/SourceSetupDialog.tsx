@@ -1,20 +1,67 @@
 /* eslint-disable react-refresh/only-export-components */
-import { useRef, useState, type KeyboardEvent } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 
+import {
+  BATCH_CONFIGURABLE_TARGETS,
+  BATCH_SETUP_TARGET_IDS,
+  type BatchSetupTargetId,
+  type BatchSetupTargetSpec,
+} from "../../domain/configuration/presets/desktopPresetTemplates";
+import {
+  API_PROTOCOL_LABELS,
+  isToolOnlyApi,
+  providerApiCredentialError,
+  type ApiProtocol,
+} from "../../domain/configuration/providerApi";
 import { softwareDestinationFromReturn } from "../../shared/config/navigation";
+import type { AgentInstallReadiness } from "../../shared/features/agent-install-readiness";
+import { getUndoEpochSnapshot } from "../../shared/features/change-snapshots-ui/invalidateAfterUndo";
 import {
   PRODUCT_DIRECTORY,
+  type AgentCatalogId,
   type ProductDirectoryEntry,
 } from "../../shared/features/directory";
 import type {
   ManagedAuthConsumer,
   ManagedAuthProvider,
 } from "../../shared/features/managed-auth";
+import { classifyBatchSetupCommandError } from "../../shared/features/models";
+import { useFeatures } from "../../shared/features/provider";
+import {
+  featureKeys,
+  markFirstUseGuideCompleted,
+} from "../../shared/features/queries";
+import type {
+  BatchProviderPreviewItem,
+  BatchTargetOutcome,
+} from "../../shared/features/types";
+import { isValidWriteMetadataValue } from "../../shared/features/write-receipts";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
-import { Badge, InlineNotice } from "../../shared/ui/primitives";
-import type { ModelTarget } from "./quickSetup";
+import {
+  Badge,
+  InlineNotice,
+  Input,
+  SecretInput,
+  Spinner,
+} from "../../shared/ui/primitives";
+import {
+  CLAUDE_EXPLICIT_V1_WARNING,
+  claudeBaseUrlHasExplicitV1Path,
+  isHttpUrl,
+  type ModelTarget,
+} from "./quickSetup";
+import {
+  buildBatchSetupWriteRequest,
+  describeBatchCommandError,
+  describeBatchTargetOutcome,
+  reconcileBatchOutcomes,
+  type BatchCommandErrorView,
+  type BlockedWriteMap,
+  type BlockedWriteRecord,
+} from "./writeReceipts";
 import "./SourceSetupDialog.css";
 
 export type SourceSetupKind =
@@ -107,6 +154,116 @@ export const MANAGED_LOGIN_DIRECTORY_TARGETS: readonly ProductDirectoryEntry[] =
 
 export const IN_APP_LOGIN_DIRECTORY_TARGETS: readonly ProductDirectoryEntry[] =
   ORDERED_DIRECTORY_ENTRIES.filter((entry) => entry.auth !== "managed");
+
+export const BATCH_TARGET_AGENT_ID: Readonly<
+  Record<BatchSetupTargetId, AgentCatalogId>
+> = Object.fromEntries(
+  PRODUCT_DIRECTORY.filter((entry) =>
+    BATCH_SETUP_TARGET_IDS.includes(entry.modelTarget as BatchSetupTargetId),
+  ).map((entry) => [entry.modelTarget, entry.agentId]),
+) as Record<BatchSetupTargetId, AgentCatalogId>;
+
+export type TargetReadinessStatus =
+  | "checking"
+  | "eligible"
+  | "not_installed"
+  | "not_runnable"
+  | "not_configurable"
+  | "unavailable"
+  | "unknown";
+
+export interface TargetInstallReadinessView {
+  readonly status: TargetReadinessStatus;
+  readonly eligible: boolean;
+  readonly badgeLabel: string;
+  readonly badgeTone: "neutral" | "accent" | "warning";
+  readonly hint: string | null;
+}
+
+export function evaluateTargetInstallReadiness(
+  expectedAgentId: AgentCatalogId,
+  state: {
+    readonly isPending: boolean;
+    readonly isError: boolean;
+    readonly data?: AgentInstallReadiness;
+  },
+): TargetInstallReadinessView {
+  if (state.isPending && state.data === undefined) {
+    return {
+      status: "checking",
+      eligible: false,
+      badgeLabel: "检测中",
+      badgeTone: "neutral",
+      hint: "正在检测本机安装状态，确认安装前不可勾选或写入。",
+    };
+  }
+  if (state.isError || !state.data || state.data.agentId !== expectedAgentId) {
+    return {
+      status: "unknown",
+      eligible: false,
+      badgeLabel: "状态未知",
+      badgeTone: "warning",
+      hint: "无法确认本机安装状态，为避免为未安装软件预配配置，暂不可勾选或写入。",
+    };
+  }
+  switch (state.data.installState) {
+    case "not_installed":
+      return {
+        status: "not_installed",
+        eligible: false,
+        badgeLabel: "未安装",
+        badgeTone: "neutral",
+        hint: "未检测到本机安装，不可写入（不会自动预配配置）。",
+      };
+    case "installed_not_runnable":
+      return {
+        status: "not_runnable",
+        eligible: false,
+        badgeLabel: "未就绪",
+        badgeTone: "warning",
+        hint: "已检测到安装但当前未就绪，暂不可写入。",
+      };
+    case "unavailable":
+      return {
+        status: "unavailable",
+        eligible: false,
+        badgeLabel: "检测不可用",
+        badgeTone: "warning",
+        hint: "本机安装检测暂不可用，确认安装前不可写入。",
+      };
+    case "unknown":
+      return {
+        status: "unknown",
+        eligible: false,
+        badgeLabel: "状态未知",
+        badgeTone: "warning",
+        hint: "无法确认本机安装状态，为避免为未安装软件预配配置，暂不可勾选或写入。",
+      };
+    case "installed":
+      if (state.data.configurationEligibility?.state === "eligible") {
+        return {
+          status: "eligible",
+          eligible: true,
+          badgeLabel: "已安装可配置",
+          badgeTone: "accent",
+          hint: null,
+        };
+      }
+      return {
+        status: "not_configurable",
+        eligible: false,
+        badgeLabel: "暂不可配置",
+        badgeTone: "warning",
+        hint: "已检测到安装，但暂未满足可配置条件，不可写入。",
+      };
+  }
+}
+
+export function isBatchSetupTargetId(
+  target: ModelTarget,
+): target is BatchSetupTargetId {
+  return BATCH_SETUP_TARGET_IDS.includes(target as BatchSetupTargetId);
+}
 
 export function officialOnlyReasonCopy(entry: ProductDirectoryEntry): string {
   if (entry.modelTarget === "trae") {
@@ -265,6 +422,10 @@ export interface SourceSetupDialogProps {
   }) => void;
   onOpenApiKeyBatch: () => void;
   onOpenCustomGatewayTemplate: () => void;
+  onOpenSingleSourceCreate?: (options: {
+    target: BatchSetupTargetId;
+    kind: "personal_api_key" | "custom_gateway";
+  }) => void;
   onOpenModelTarget: (target: ModelTarget) => void;
   onOpenSoftwarePage: (destination: string) => void;
 }
@@ -278,6 +439,7 @@ export function SourceSetupDialog({
   onOpenOfficialLogin,
   onOpenApiKeyBatch,
   onOpenCustomGatewayTemplate,
+  onOpenSingleSourceCreate,
   onOpenModelTarget,
   onOpenSoftwarePage,
 }: SourceSetupDialogProps) {
@@ -346,11 +508,15 @@ export function SourceSetupDialog({
       case "personal_api_key":
         return apiKeyMode === "batch"
           ? "打开主流服务商配置"
-          : `前往 ${selectedTargetEntry?.displayName ?? "软件"} 填写 API Key`;
+          : onOpenSingleSourceCreate
+            ? `新建 ${selectedTargetEntry?.displayName ?? "软件"} 空白 API Key 来源`
+            : `前往 ${selectedTargetEntry?.displayName ?? "软件"} 填写 API Key`;
       case "custom_gateway":
         return gatewayMode === "template"
           ? "打开自定义网关表单"
-          : `前往 ${selectedTargetEntry?.displayName ?? "软件"} 配置网关`;
+          : onOpenSingleSourceCreate
+            ? `新建 ${selectedTargetEntry?.displayName ?? "软件"} 独立网关来源`
+            : `前往 ${selectedTargetEntry?.displayName ?? "软件"} 配置网关`;
     }
   })();
 
@@ -365,6 +531,14 @@ export function SourceSetupDialog({
     if (selectedKind === "personal_api_key") {
       if (apiKeyMode === "batch") {
         onOpenApiKeyBatch();
+      } else if (
+        onOpenSingleSourceCreate &&
+        isBatchSetupTargetId(selectedTarget)
+      ) {
+        onOpenSingleSourceCreate({
+          target: selectedTarget,
+          kind: "personal_api_key",
+        });
       } else {
         onOpenModelTarget(selectedTarget);
       }
@@ -372,6 +546,14 @@ export function SourceSetupDialog({
     }
     if (gatewayMode === "template") {
       onOpenCustomGatewayTemplate();
+    } else if (
+      onOpenSingleSourceCreate &&
+      isBatchSetupTargetId(selectedTarget)
+    ) {
+      onOpenSingleSourceCreate({
+        target: selectedTarget,
+        kind: "custom_gateway",
+      });
     } else {
       onOpenModelTarget(selectedTarget);
     }
@@ -611,7 +793,7 @@ export function SourceSetupDialog({
                 >
                   <strong>为单款软件单独填写 API Key</strong>
                   <span>
-                    打开指定兼容软件的模型配置表单，逐项填写地址、密钥与模型并单独测通。
+                    打开与当前页面未保存草稿完全隔离的独立空白表单，仅凭本次显式填写的参数测通、预览与写入。
                   </span>
                 </button>
               </div>
@@ -778,8 +960,7 @@ export function SourceSetupDialog({
                 >
                   <strong>在单款软件中手动接入网关</strong>
                   <span>
-                    前往指定软件的配置表单；Codex 支持自定义 HTTP 请求头，Oh My
-                    Pi (omp) 支持配置文件管理。
+                    打开与当前页面未保存草稿完全隔离的独立空白网关表单，不继承旧密钥或旧请求头，仅按本次显式输入预览与写入。
                   </span>
                 </button>
               </div>
@@ -888,6 +1069,762 @@ export function SourceSetupDialog({
               </ul>
             </section>
           </div>
+        ) : null}
+      </div>
+    </Dialog>
+  );
+}
+
+const SINGLE_TARGET_LABEL_MAP: Readonly<Record<BatchSetupTargetId, string>> =
+  Object.fromEntries(
+    BATCH_CONFIGURABLE_TARGETS.map((item) => [item.id, item.label]),
+  ) as Record<BatchSetupTargetId, string>;
+
+function protocolsForBatchTarget(
+  target: BatchSetupTargetId,
+): readonly ApiProtocol[] {
+  if (target === "claude") return ["anthropic"];
+  if (target === "codex" || target === "grokbuild") {
+    return ["responses", "chat"];
+  }
+  return ["chat"];
+}
+
+function defaultProtocolForBatchTarget(
+  target: BatchSetupTargetId,
+): ApiProtocol {
+  return protocolsForBatchTarget(target)[0] ?? "chat";
+}
+
+function buildIsolatedProviderId(
+  target: BatchSetupTargetId,
+  name: string,
+  sessionKey: number,
+): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  return `new-${target}-${slug || "source"}-${sessionKey}`;
+}
+
+function createProbeRequestId(): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return crypto.randomUUID();
+  }
+  return `single-source-probe-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+}
+
+function secretLeakValidationError(
+  name: string,
+  baseUrl: string,
+  modelId: string,
+  apiKey: string,
+): string | null {
+  if (!apiKey) return null;
+  if (name.includes(apiKey)) return "配置名称不能包含 API Key。";
+  if (modelId.includes(apiKey)) return "模型 ID 不能包含 API Key。";
+  if (isHttpUrl(baseUrl)) {
+    const parsed = new URL(baseUrl);
+    const pathCollision = parsed.pathname.split("/").some((segment) => {
+      if (segment.includes(apiKey)) return true;
+      try {
+        return decodeURIComponent(segment).includes(apiKey);
+      } catch {
+        return false;
+      }
+    });
+    if (
+      parsed.hostname.includes(apiKey.toLocaleLowerCase("en-US")) ||
+      pathCollision
+    ) {
+      return "服务地址不能包含 API Key。";
+    }
+  }
+  return null;
+}
+
+interface BoundSinglePreview {
+  readonly previewId: string;
+  readonly draftSignature: string;
+  readonly spec: BatchSetupTargetSpec;
+  readonly item: BatchProviderPreviewItem;
+  readonly hasUnready: boolean;
+}
+
+export interface SingleSourceCreateDialogProps {
+  open: boolean;
+  sessionKey: number;
+  target: BatchSetupTargetId;
+  kind: "personal_api_key" | "custom_gateway";
+  originRef: DialogOriginRef | undefined;
+  blockedTargets?: BlockedWriteMap;
+  onBlockTargets?: (records: readonly BlockedWriteRecord[]) => void;
+  onApplyingChange?: (applying: boolean) => void;
+  onOpenChange: (open: boolean) => void;
+}
+
+/**
+ * Isolated blank single-software creation flow triggered from 「新增来源」.
+ * Never reads or mutates the underlying editing panel's unsaved draft, saved
+ * credentials, vault sessions, or existing custom headers.
+ */
+export function SingleSourceCreateDialog({
+  open,
+  sessionKey,
+  target,
+  kind,
+  originRef,
+  blockedTargets,
+  onBlockTargets,
+  onApplyingChange,
+  onOpenChange,
+}: SingleSourceCreateDialogProps) {
+  const { ports } = useFeatures();
+  const queryClient = useQueryClient();
+  const agentId = BATCH_TARGET_AGENT_ID[target];
+  const targetLabel = SINGLE_TARGET_LABEL_MAP[target];
+  const protocols = protocolsForBatchTarget(target);
+
+  const readinessQuery = useQuery({
+    queryKey: featureKeys.agentInstallReadiness(agentId),
+    queryFn: () => ports.agentInstallReadiness.get(agentId),
+    enabled: open,
+    retry: false,
+  });
+  const readiness = evaluateTargetInstallReadiness(agentId, {
+    isPending: readinessQuery.isPending,
+    isError: readinessQuery.isError,
+    data: readinessQuery.data,
+  });
+
+  const [name, setName] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [apiKeyRevision, setApiKeyRevision] = useState(0);
+  const [modelId, setModelId] = useState("");
+  const [protocol, setProtocol] = useState<ApiProtocol>(() =>
+    defaultProtocolForBatchTarget(target),
+  );
+  const [probeBusy, setProbeBusy] = useState(false);
+  const [probeFeedback, setProbeFeedback] = useState<{
+    tone: "info" | "error";
+    text: string;
+  } | null>(null);
+  const [previewState, setPreviewState] = useState<BoundSinglePreview | null>(
+    null,
+  );
+  const [outcome, setOutcome] = useState<BatchTargetOutcome | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [commandError, setCommandError] =
+    useState<BatchCommandErrorView | null>(null);
+
+  const writeLockRef = useRef(false);
+  const previewGenRef = useRef(0);
+  const probeGenRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const blockedRecord = blockedTargets?.[target];
+  const blocked = Boolean(blockedRecord);
+  const trimmedName = name.trim();
+  const trimmedBaseUrl = baseUrl.trim();
+  const trimmedApiKey = apiKey.trim();
+  const trimmedModelId = modelId.trim();
+  const restrictedPlan = isToolOnlyApi(trimmedBaseUrl, trimmedApiKey);
+  const credentialError =
+    trimmedApiKey.length > 0
+      ? providerApiCredentialError(trimmedBaseUrl, trimmedApiKey, protocol)
+      : null;
+  const leakError = secretLeakValidationError(
+    trimmedName,
+    trimmedBaseUrl,
+    trimmedModelId,
+    trimmedApiKey,
+  );
+
+  const draftSignature = `${target}::${trimmedName}::${trimmedBaseUrl}::${trimmedModelId}::${protocol}::${apiKeyRevision}::${readiness.eligible ? "1" : "0"}`;
+  const activePreview =
+    previewState && previewState.draftSignature === draftSignature
+      ? previewState
+      : null;
+
+  const invalidatePreviewAndProbe = () => {
+    previewGenRef.current += 1;
+    probeGenRef.current += 1;
+    setPreviewState(null);
+    setProbeFeedback(null);
+    setError(null);
+    setCommandError(null);
+  };
+
+  const canProbe =
+    target !== "omp" &&
+    !restrictedPlan &&
+    !busy &&
+    !probeBusy &&
+    isHttpUrl(trimmedBaseUrl) &&
+    trimmedApiKey.length > 0 &&
+    trimmedModelId.length > 0 &&
+    !credentialError &&
+    !leakError;
+
+  const canPreview =
+    !busy &&
+    !probeBusy &&
+    !blocked &&
+    readiness.eligible &&
+    trimmedName.length > 0 &&
+    isHttpUrl(trimmedBaseUrl) &&
+    trimmedApiKey.length > 0 &&
+    trimmedModelId.length > 0 &&
+    !credentialError &&
+    !leakError;
+
+  const handleProbe = async () => {
+    if (!canProbe) return;
+    const reqGen = ++probeGenRef.current;
+    setProbeBusy(true);
+    setProbeFeedback(null);
+    setError(null);
+    const request = {
+      requestId: createProbeRequestId(),
+      app: target,
+      baseUrl: trimmedBaseUrl,
+      apiKey: trimmedApiKey,
+      modelId: trimmedModelId,
+      protocol,
+    } as const;
+    try {
+      const result =
+        target === "workbuddy"
+          ? await ports.workbuddy.checkModel({
+              ...request,
+              app: "workbuddy",
+              protocol: "chat",
+            })
+          : target === "opencode"
+            ? await ports.opencodeModels.checkModel({
+                ...request,
+                app: "opencode",
+                protocol: "chat",
+              })
+            : await ports.providers.checkModel({
+                ...request,
+                app: target,
+              });
+      if (!mountedRef.current || probeGenRef.current !== reqGen) return;
+      if (result.success) {
+        setProbeFeedback({
+          tone: "info",
+          text:
+            result.responseTimeMs !== null
+              ? `连通测试成功（模型 ${trimmedModelId}，耗时 ${result.responseTimeMs} ms）；尚未写入本地配置。`
+              : `连通测试成功（模型 ${trimmedModelId}）；尚未写入本地配置。`,
+        });
+      } else {
+        setProbeFeedback({
+          tone: "error",
+          text: "连通测试未通过，请核对本次填写的地址、API Key、协议与模型 ID 后重试。",
+        });
+      }
+    } catch {
+      if (!mountedRef.current || probeGenRef.current !== reqGen) return;
+      setProbeFeedback({
+        tone: "error",
+        text: "无法完成连通测试，请检查地址与凭据后重试。",
+      });
+    } finally {
+      if (mountedRef.current && probeGenRef.current === reqGen) {
+        setProbeBusy(false);
+      }
+    }
+  };
+
+  const invalidateModelQueries = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: featureKeys.modelHealthOverview,
+      }),
+      queryClient.invalidateQueries({ queryKey: featureKeys.workbuddyStatus }),
+      queryClient.invalidateQueries({
+        queryKey: featureKeys.workbuddyModelIds,
+      }),
+      queryClient.invalidateQueries({
+        queryKey: featureKeys.openCodeModelSnapshot,
+      }),
+      queryClient.invalidateQueries({ queryKey: featureKeys.ompConfig }),
+      queryClient.invalidateQueries({
+        queryKey: featureKeys.providerSummary("codex"),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: featureKeys.providerSummary("claude"),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: featureKeys.providerSummary("grokbuild"),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: featureKeys.codexReloadStatus,
+      }),
+    ]);
+  };
+
+  const handlePreview = async () => {
+    if (writeLockRef.current || !canPreview) return;
+    const reqGen = ++previewGenRef.current;
+    const spec: BatchSetupTargetSpec = {
+      target,
+      providerId: buildIsolatedProviderId(target, trimmedName, sessionKey),
+      providerName: trimmedName,
+      baseUrl: trimmedBaseUrl,
+      modelId: trimmedModelId,
+      extraModelIds: [],
+      protocol,
+    };
+    setBusy(true);
+    setError(null);
+    setCommandError(null);
+    try {
+      const result = await ports.providers.previewBatchSetup({
+        targets: [spec],
+      });
+      if (!mountedRef.current || previewGenRef.current !== reqGen) return;
+      if (!isValidWriteMetadataValue(result.previewId)) {
+        setPreviewState(null);
+        setError("预览标识缺失或无效，无法继续写入，请重新预览。");
+        return;
+      }
+      const item =
+        result.items.length === 1 && result.items[0]?.target === target
+          ? result.items[0]
+          : null;
+      if (!item) {
+        setPreviewState(null);
+        setError("预览结果与目标应用不一致，已拒绝继续写入，请重新预览。");
+        return;
+      }
+      setPreviewState({
+        previewId: result.previewId,
+        draftSignature,
+        spec,
+        item,
+        hasUnready: !item.ready,
+      });
+    } catch {
+      if (!mountedRef.current || previewGenRef.current !== reqGen) return;
+      setPreviewState(null);
+      setError("无法生成写入预览，请检查配置目录权限后重试。");
+    } finally {
+      if (mountedRef.current && previewGenRef.current === reqGen) {
+        setBusy(false);
+      }
+    }
+  };
+
+  const handleApply = async () => {
+    if (
+      writeLockRef.current ||
+      busy ||
+      blocked ||
+      !readiness.eligible ||
+      !activePreview ||
+      activePreview.hasUnready ||
+      !trimmedApiKey
+    ) {
+      return;
+    }
+    const submittedPreview = activePreview;
+    previewGenRef.current += 1;
+    setPreviewState(null);
+    writeLockRef.current = true;
+    setBusy(true);
+    setApplying(true);
+    onApplyingChange?.(true);
+    setError(null);
+    setCommandError(null);
+
+    try {
+      const freshWrite = buildBatchSetupWriteRequest(
+        submittedPreview.previewId,
+      );
+      const res = await ports.providers.applyBatchSetup(
+        {
+          apiKey: trimmedApiKey,
+          targets: [submittedPreview.spec],
+        },
+        freshWrite,
+      );
+      const reconciled = reconcileBatchOutcomes([target], res.outcomes);
+      const targetOutcome = reconciled[0] ?? null;
+      const view = targetOutcome
+        ? describeBatchTargetOutcome(targetOutcome)
+        : null;
+      if (targetOutcome && view?.blocksRetry) {
+        onBlockTargets?.([
+          {
+            target,
+            outcome:
+              view.effectiveOutcome === "rollback_failed"
+                ? "rollback_failed"
+                : "unknown",
+            ...(targetOutcome.receipt?.stage
+              ? { stage: targetOutcome.receipt.stage }
+              : {}),
+            ...(targetOutcome.receipt?.reason
+              ? { reason: targetOutcome.receipt.reason }
+              : {}),
+            ...(targetOutcome.receipt?.beforeRevision
+              ? { beforeRevision: targetOutcome.receipt.beforeRevision }
+              : {}),
+            paths: targetOutcome.paths,
+            undoEpochAtBlock: getUndoEpochSnapshot(),
+          },
+        ]);
+      }
+      if (view?.confirmed) {
+        markFirstUseGuideCompleted(queryClient, ports);
+      }
+      void invalidateModelQueries();
+      if (!mountedRef.current) return;
+      setOutcome(targetOutcome);
+      if (view?.confirmed) {
+        setApiKey("");
+        setApiKeyRevision((value) => value + 1);
+      }
+    } catch (err) {
+      const code = classifyBatchSetupCommandError(err);
+      const view = describeBatchCommandError(code);
+      if (view.blocksWrites) {
+        onBlockTargets?.([
+          {
+            target,
+            outcome: "unknown",
+            stage: "Readback",
+            reason:
+              code === "reconciliation_required"
+                ? "reconciliation_required"
+                : code === "worker_failed"
+                  ? "worker_failed"
+                  : "readback_failed",
+            undoEpochAtBlock: getUndoEpochSnapshot(),
+          },
+        ]);
+      }
+      if (!mountedRef.current) return;
+      setCommandError(view);
+    } finally {
+      writeLockRef.current = false;
+      onApplyingChange?.(false);
+      if (mountedRef.current) {
+        setApplying(false);
+        setBusy(false);
+      }
+    }
+  };
+
+  const handleDismiss = () => {
+    if (writeLockRef.current || applying) return;
+    setApiKey("");
+    setApiKeyRevision((value) => value + 1);
+    invalidatePreviewAndProbe();
+    onOpenChange(false);
+  };
+
+  const outcomeView = outcome ? describeBatchTargetOutcome(outcome) : null;
+
+  return (
+    <Dialog
+      open={open}
+      size="comfortable"
+      originRef={originRef}
+      dismissible={!applying}
+      onOpenChange={(next) => {
+        if (!next) {
+          handleDismiss();
+        }
+      }}
+      title={`新建来源 · ${targetLabel}`}
+      description={
+        kind === "custom_gateway"
+          ? "独立空白网关表单：与页面既有未保存草稿及已保存凭据完全隔离，仅使用本次显式填写的参数进行测通、预览与写入。"
+          : "独立空白表单：与页面既有未保存草稿及已保存凭据完全隔离，仅使用本次显式填写的参数进行测通、预览与写入。"
+      }
+      actions={
+        <>
+          <Button disabled={applying} onClick={handleDismiss}>
+            {outcome ? "关闭" : "取消"}
+          </Button>
+          {activePreview ? (
+            <>
+              <Button
+                disabled={busy}
+                onClick={() => {
+                  previewGenRef.current += 1;
+                  setPreviewState(null);
+                  setCommandError(null);
+                }}
+              >
+                返回修改
+              </Button>
+              <Button
+                className="fy-control-button-primary"
+                disabled={
+                  busy ||
+                  activePreview.hasUnready ||
+                  blocked ||
+                  !readiness.eligible
+                }
+                onClick={() => void handleApply()}
+              >
+                {applying ? "正在写入…" : "确认写入"}
+              </Button>
+            </>
+          ) : (
+            <Button
+              className="fy-control-button-primary"
+              disabled={!canPreview}
+              onClick={() => void handlePreview()}
+            >
+              {busy ? "正在检查…" : "预览改动范围"}
+            </Button>
+          )}
+        </>
+      }
+    >
+      <div className="fy-preset-batch-body">
+        <div className="fy-preset-batch-target-row">
+          <span className="fy-preset-batch-target-name">{targetLabel}</span>
+          <Badge tone={readiness.badgeTone}>{readiness.badgeLabel}</Badge>
+          {blocked ? (
+            <Badge tone="warning">
+              {blockedRecord?.outcome === "rollback_failed"
+                ? "恢复失败，已暂停写入"
+                : "结果待确认，已暂停写入"}
+            </Badge>
+          ) : null}
+        </div>
+
+        {!readiness.eligible && readiness.hint ? (
+          <InlineNotice tone="warning">{readiness.hint}</InlineNotice>
+        ) : null}
+        {blocked ? (
+          <InlineNotice tone="error">
+            该应用当前存在待核对写入限制，已暂停新建写入；请先完成重新检查后再试。
+          </InlineNotice>
+        ) : null}
+
+        <div className="fy-custom-template-fields">
+          <div className="fy-control-field">
+            <label htmlFor="single-source-name">配置名称</label>
+            <Input
+              id="single-source-name"
+              disabled={busy || applying}
+              value={name}
+              onChange={(event) => {
+                setName(event.target.value);
+                invalidatePreviewAndProbe();
+              }}
+              placeholder={`例如 新建 ${targetLabel} 来源`}
+              autoComplete="off"
+            />
+          </div>
+
+          <div className="fy-control-field">
+            <label htmlFor="single-source-protocol">API 协议</label>
+            <select
+              id="single-source-protocol"
+              className="fy-control-select"
+              value={protocol}
+              disabled={busy || applying || protocols.length <= 1}
+              onChange={(event) => {
+                const next = event.target.value as ApiProtocol;
+                if (protocols.includes(next)) {
+                  setProtocol(next);
+                  invalidatePreviewAndProbe();
+                }
+              }}
+            >
+              {protocols.map((item) => (
+                <option key={item} value={item}>
+                  {API_PROTOCOL_LABELS[item]}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="fy-control-field">
+            <label htmlFor="single-source-base-url">服务地址</label>
+            <Input
+              id="single-source-base-url"
+              type="url"
+              disabled={busy || applying}
+              value={baseUrl}
+              onChange={(event) => {
+                setBaseUrl(event.target.value);
+                invalidatePreviewAndProbe();
+              }}
+              placeholder={
+                target === "claude"
+                  ? "https://gateway.example"
+                  : "https://gateway.example/v1"
+              }
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </div>
+
+          <div className="fy-control-field">
+            <label htmlFor="single-source-api-key">API Key</label>
+            <SecretInput
+              id="single-source-api-key"
+              disabled={busy || applying}
+              value={apiKey}
+              onChange={(event) => {
+                setApiKey(event.target.value);
+                setApiKeyRevision((value) => value + 1);
+                invalidatePreviewAndProbe();
+              }}
+              placeholder="请输入本次新建来源专用的 API Key"
+              autoComplete="off"
+              spellCheck={false}
+              revealLabel="显示 API Key"
+              hideLabel="隐藏 API Key"
+            />
+          </div>
+
+          <div className="fy-control-field">
+            <label htmlFor="single-source-model-id">模型 ID</label>
+            <Input
+              id="single-source-model-id"
+              disabled={busy || applying}
+              value={modelId}
+              onChange={(event) => {
+                setModelId(event.target.value);
+                invalidatePreviewAndProbe();
+              }}
+              placeholder="例如 gpt-5.4 或 claude-sonnet-4-6"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </div>
+        </div>
+
+        {target === "claude" && claudeBaseUrlHasExplicitV1Path(baseUrl) ? (
+          <InlineNotice tone="warning">
+            {CLAUDE_EXPLICIT_V1_WARNING}
+          </InlineNotice>
+        ) : null}
+        {credentialError ? (
+          <InlineNotice tone="error">{credentialError}</InlineNotice>
+        ) : null}
+        {leakError ? (
+          <InlineNotice tone="error">{leakError}</InlineNotice>
+        ) : null}
+        {restrictedPlan ? (
+          <InlineNotice tone="info">
+            此套餐请在允许的目标编程工具中验证；独立新建表单不发送模型测试请求。
+          </InlineNotice>
+        ) : null}
+        {target === "codex" && kind === "custom_gateway" ? (
+          <InlineNotice tone="info">
+            独立新建表单不会继承既有 Codex
+            自定义请求头或已保存密钥，仅按本次显式填写的参数测通、预览与写入。
+          </InlineNotice>
+        ) : null}
+
+        <div className="fy-models-actions">
+          <Button disabled={!canProbe} onClick={() => void handleProbe()}>
+            {probeBusy ? "测通中…" : "测试连通"}
+          </Button>
+          {target === "omp" ? (
+            <span className="fy-source-setup-hint">
+              Oh My Pi (omp)
+              暂不支持在独立新建表单内直接测通，请先预览改动范围并写入后在对应面板验证。
+            </span>
+          ) : null}
+        </div>
+
+        {probeFeedback ? (
+          <InlineNotice tone={probeFeedback.tone}>
+            {probeFeedback.text}
+          </InlineNotice>
+        ) : null}
+
+        {applying ? (
+          <div className="fy-models-loading">
+            <Spinner label="正在写入新建来源" />
+            <span>
+              正在写入 {targetLabel} 配置并核验结果，完成前请勿关闭窗口。
+            </span>
+          </div>
+        ) : null}
+
+        {error ? <InlineNotice tone="error">{error}</InlineNotice> : null}
+        {commandError ? (
+          <InlineNotice tone={commandError.tone}>
+            {commandError.message}
+          </InlineNotice>
+        ) : null}
+
+        {activePreview ? (
+          <section
+            className="fy-preset-batch-preview"
+            aria-label="即将改动的配置文件预览"
+          >
+            <strong>即将改动的配置文件</strong>
+            <ul>
+              <li>
+                <div>
+                  <strong>{targetLabel}</strong> · 模型{" "}
+                  <code>{activePreview.item.modelId}</code> · 地址{" "}
+                  <code>{activePreview.item.baseUrl}</code>
+                </div>
+                {activePreview.item.paths.length > 0 ? (
+                  <div className="fy-preset-batch-paths">
+                    文件：{activePreview.item.paths.join(" , ")}
+                  </div>
+                ) : null}
+                {activePreview.item.warning ? (
+                  <InlineNotice tone="warning">
+                    {activePreview.item.warning}
+                  </InlineNotice>
+                ) : null}
+              </li>
+            </ul>
+          </section>
+        ) : null}
+
+        {outcome && outcomeView ? (
+          <section className="fy-preset-batch-outcomes" aria-label="写入结果">
+            <strong>执行结果</strong>
+            <ul>
+              <li className="fy-preset-batch-outcome-row">
+                <Badge tone={outcomeView.badgeTone}>
+                  {outcomeView.badgeLabel}
+                </Badge>
+                <strong>{targetLabel}</strong>
+                <span>
+                  {outcomeView.summary}
+                  {outcomeView.blocksRetry && outcome.paths.length > 0
+                    ? `（受影响文件：${outcome.paths.join(" , ")}）`
+                    : ""}
+                </span>
+              </li>
+            </ul>
+          </section>
         ) : null}
       </div>
     </Dialog>
