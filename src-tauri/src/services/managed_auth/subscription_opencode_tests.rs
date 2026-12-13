@@ -1254,3 +1254,41 @@ fn subscription_opencode_native_editor_round_trip_preserves_unrelated_changes() 
 
 #[path = "subscription_gate_tests.rs"]
 mod gate_tests;
+
+#[test]
+#[serial]
+fn gate507_exit_restores_only_the_offline_opencode_slot() {
+    use crate::services::experimental_subscriptions as gate;
+    let (_home, _guard, state, auth) = fixture();
+    let selected = seed(&auth, "selected");
+    let (path, original, auth_path, original_auth) = write_native();
+    assert!(gate::disconnect(&state, "gemini").is_err());
+    assert!(!gate::disconnect(&state, "opencode").unwrap().disconnected);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _entered = rt.enter();
+    ephemeral(&rt, &state);
+    let mut request = bind_request(&selected.identity_id, "model");
+    let id = gate::grant_for_test(&state.db, &selected.identity_id, "opencode");
+    request.consent_id = Some(id.clone());
+    ProviderService::bind_opencode_managed_proxy(&state, &auth, request).unwrap();
+    let other = gate::grant_for_test(&state.db, &selected.identity_id, "codex");
+    rt.block_on(state.proxy_service.stop()).unwrap();
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let added = json!({"npm":"@ai-sdk/openai","models":{"later":{"name":"Later"}}});
+    config["provider"]["later"] = added.clone();
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let result = gate::disconnect(&state, "opencode").unwrap();
+    assert!(result.disconnected && result.restored);
+    assert!(!rt.block_on(state.proxy_service.is_running()));
+    assert!(gate::require(&state.db, &selected.identity_id, "opencode", Some(&id)).is_err());
+    assert!(gate::require(&state.db, &selected.identity_id, "codex", Some(&other)).is_ok());
+    let mut expected = original_config();
+    expected["provider"]["later"] = added;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
+        expected
+    );
+    assert_eq!(std::fs::read(&auth_path).unwrap(), original_auth);
+    assert!(state.db.get_live_backup_sync("opencode").unwrap().is_none());
+}

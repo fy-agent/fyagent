@@ -2106,6 +2106,7 @@ pub fn run() {
             commands::get_experimental_subscriptions,
             commands::set_experimental_subscriptions_visible,
             commands::accept_experimental_subscription,
+            commands::disconnect_experimental_subscription,
             commands::list_change_snapshots,
             commands::preview_legacy_snapshot_cleanup,
             commands::confirm_legacy_snapshot_cleanup,

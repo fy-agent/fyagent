@@ -205,6 +205,7 @@ pub(crate) const COMMAND_REGISTRY: &[CommandRegistryEntry] = &[
     read_only("get_experimental_subscriptions"),
     write("set_experimental_subscriptions_visible", WriteDomain::SubscriptionAndAuth, UndoTier::AuditOnly),
     write("accept_experimental_subscription", WriteDomain::SubscriptionAndAuth, UndoTier::AuditOnly),
+    write("disconnect_experimental_subscription", WriteDomain::SubscriptionAndAuth, UndoTier::Guarded),
     read_only("list_change_snapshots"),
     read_only("preview_legacy_snapshot_cleanup"),
     write("confirm_legacy_snapshot_cleanup", WriteDomain::CredentialAuditAndUsage, UndoTier::AuditOnly),

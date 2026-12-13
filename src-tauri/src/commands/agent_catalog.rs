@@ -1843,6 +1843,7 @@ mod tests {
             "get_experimental_subscriptions",
             "set_experimental_subscriptions_visible",
             "accept_experimental_subscription",
+            "disconnect_experimental_subscription",
             "list_change_snapshots",
             "undo_change_snapshot",
             "preview_assignment_write",
@@ -1858,7 +1859,7 @@ mod tests {
         ] {
             assert!(registered.contains(command));
         }
-        assert_eq!(registered.len(), 465, "review intentional handler changes");
+        assert_eq!(registered.len(), 466, "review intentional handler changes");
         assert_eq!(
             allowed, registered,
             "every registered application command must be granted exactly once while an app ACL manifest exists"

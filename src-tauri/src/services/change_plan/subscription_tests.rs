@@ -501,3 +501,41 @@ fn gate507_workbuddy_offline_exit_cannot_leave_the_managed_model_behind() {
         "managed model still points to the stopped listener"
     );
 }
+
+#[test]
+#[serial]
+fn gate507_workbuddy_exit_stops_on_same_field_drift_even_with_visibility_disabled() {
+    use crate::services::experimental_subscriptions as gate;
+    let fixture = subscription_plan_fixture();
+    let state = &fixture.state;
+    let path = fixture.home.path().join(".workbuddy/models.json");
+    let request = fixture.request();
+    let model = request.model_id.clone();
+    let plan = ChangePlanService::plan_workbuddy_subscription(state, request).unwrap();
+    let _ = apply(state, &plan, plan.created_at);
+    tauri::async_runtime::block_on(state.proxy_service.stop()).unwrap();
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let row = config["models"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["id"] == model)
+        .unwrap();
+    row["url"] = serde_json::json!("https://changed.example.test");
+    let changed = serde_json::to_vec(&config).unwrap();
+    std::fs::write(&path, &changed).unwrap();
+    gate::set_visible(&state.db, false).unwrap();
+    for _ in 0..2 {
+        let result = gate::disconnect(state, "workbuddy").unwrap();
+        assert!(result.disconnected && !result.restored);
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
+        assert!(!subscription::load_record(&state.db)
+            .unwrap()
+            .unwrap()
+            .is_servable());
+        assert!(!tauri::async_runtime::block_on(
+            state.proxy_service.is_running()
+        ));
+    }
+}

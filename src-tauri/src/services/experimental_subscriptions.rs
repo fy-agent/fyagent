@@ -131,7 +131,7 @@ fn snapshot(db: &Database) -> Result<Snapshot> {
     })
 }
 
-fn set_visible(db: &Database, visible: bool) -> Result<Snapshot> {
+pub(crate) fn set_visible(db: &Database, visible: bool) -> Result<Snapshot> {
     if visible {
         db.ensure_route_incarnation().map_err(|_| BLOCKED)?;
     }
@@ -317,6 +317,113 @@ pub(crate) fn workbuddy_allowed(db: &Database, account: &str, provider: &str) ->
     .is_ok()
 }
 
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct Disconnect {
+    pub(crate) disconnected: bool,
+    pub(crate) restored: bool,
+}
+
+impl Disconnect {
+    const ABSENT: Self = Self {
+        disconnected: false,
+        restored: false,
+    };
+    const STOPPED: Self = Self {
+        disconnected: true,
+        restored: false,
+    };
+    const RESTORED: Self = Self {
+        disconnected: true,
+        restored: true,
+    };
+}
+
+fn selected_subscription(
+    db: &Database,
+    app: &crate::app_config::AppType,
+) -> Result<Option<String>> {
+    let Some(id) = crate::settings::get_current_provider(app)
+        .or(db.get_current_provider(app.as_str()).map_err(|_| BLOCKED)?)
+    else {
+        return Ok(None);
+    };
+    let provider = db
+        .get_provider_by_id(&id, app.as_str())
+        .map_err(|_| BLOCKED)?;
+    Ok(provider
+        .filter(|p| p.uses_subscription_proxy())
+        .map(|p| p.id))
+}
+
+/// Close admission before waiting on any in-flight activation. Re-read the
+/// target under the same lock order used by bind. Never stop the shared server.
+pub(crate) fn disconnect(state: &crate::store::AppState, target: &str) -> Result<Disconnect> {
+    use super::workbuddy::{error::WorkBuddySubscriptionErrorCode, subscription};
+    use crate::app_config::AppType;
+    let app = match target {
+        "claude" => Some(AppType::Claude),
+        "codex" => Some(AppType::Codex),
+        "grokbuild" => Some(AppType::GrokBuild),
+        "opencode" => Some(AppType::OpenCode),
+        "workbuddy" => None,
+        _ => return Err(BLOCKED),
+    };
+    if ledger(&state.db)?
+        .1
+        .records
+        .iter()
+        .any(|row| row.target == target && row.revoked_at.is_none())
+    {
+        revoke_target(&state.db, target)?;
+    }
+    let Some(app) = app else {
+        return match tauri::async_runtime::block_on(
+            subscription::deactivate_workbuddy_subscription(state),
+        ) {
+            Ok(None) => Ok(Disconnect::ABSENT),
+            Ok(Some(_)) => Ok(Disconnect::RESTORED),
+            Err(error) if error.code() == WorkBuddySubscriptionErrorCode::RecoveryRequired => {
+                Ok(Disconnect::STOPPED)
+            }
+            Err(_) => Err(BLOCKED),
+        };
+    };
+    let _transaction = super::change_snapshot::transaction_lock().map_err(|_| BLOCKED)?;
+    let _guard = super::provider::ProviderService::lock_provider_mutation(state, &app);
+    let _activation =
+        futures::executor::block_on(state.proxy_service.lock_managed_activation(&app));
+    if selected_subscription(&state.db, &app)?.is_none() {
+        return Ok(Disconnect::ABSENT);
+    }
+    // Consent could have changed while a different activation was committing.
+    revoke_target(&state.db, target)?;
+    if futures::executor::block_on(
+        state
+            .proxy_service
+            .restore_live_config_for_app_with_fallback_inner(&app),
+    )
+    .is_err()
+        || state.db.complete_app_restore(target).is_err()
+    {
+        return Ok(Disconnect::STOPPED);
+    }
+    Ok(Disconnect::RESTORED)
+}
+
+#[tauri::command]
+pub(crate) async fn disconnect_experimental_subscription(
+    app_handle: AppHandle,
+    target: String,
+) -> Result<Disconnect> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle
+            .try_state::<crate::store::AppState>()
+            .ok_or(BLOCKED)?;
+        disconnect(&state, &target)
+    })
+    .await
+    .map_err(|_| BLOCKED)?
+}
 async fn with_db<T: Send + 'static>(
     app: AppHandle,
     run: impl FnOnce(&Database) -> Result<T> + Send + 'static,
