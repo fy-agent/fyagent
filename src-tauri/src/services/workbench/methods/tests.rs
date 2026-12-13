@@ -345,7 +345,7 @@ fn local_paths_account_locators_and_transcripts_in_allowed_fields_block_both_dir
         r"%USERPROFILE%\Documents\report",
         "file:///tmp/report",
         r"\\share\private",
-        "访谈记录 /home/fixture/notes",
+        "访谈记录 /Users/fixture/notes",
     ] {
         let mut b = Book::default();
         let mut body = method();

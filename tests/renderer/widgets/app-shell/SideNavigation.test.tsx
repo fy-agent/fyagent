@@ -108,7 +108,7 @@ describe("SideNavigation (#509 3-primary shell)", () => {
     );
   });
 
-  it("supports vertical ArrowDown/ArrowUp/Home/End keyboard wrap across controls", async () => {
+  it("supports vertical ArrowDown, ArrowUp, Home and End keyboard wrap across controls", async () => {
     const user = userEvent.setup();
     renderNavigation("/workbench");
 

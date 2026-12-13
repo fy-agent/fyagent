@@ -132,7 +132,7 @@ fn handoff_no_raw_turns_credentials_or_paths_on_either_pass() {
         r"\\server\share\file",
         r"\Users\demo\secret.txt",
         "历史记录\n### User\n原文\n### Assistant\n答复",
-        "file:///home/demo",
+        "file:///Users/demo",
         "~/private",
         "API_KEY=sample",
         "Authorization=sample",

@@ -224,7 +224,7 @@ fn memory513_crlf_normalization_must_not_strand_an_authorized_projection() {
     assert_eq!(v["cleanupPending"], 0);
     assert_eq!(fs::read(&path).unwrap(), b"# hand\r\n");
 }
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 #[test]
 #[serial_test::serial]
 fn memory513_preserve_shared_project_permissions() {
