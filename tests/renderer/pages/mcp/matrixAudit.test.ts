@@ -1,13 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
-  GITEE_READONLY_TOOLS,
+  GITEE_READONLY_TOOLS as RO_TOOLS,
   MCP_CATALOG,
   findCatalogItem,
-  type McpCatalogItem,
   type McpInstallValues,
 } from "@/pages/mcp/catalog";
-import { matrixPermissionPreset } from "@/pages/mcp/matrixAudit";
+import {
+  matrixPermissionPreset as preset,
+  type MatrixPermissionPreset,
+} from "@/pages/mcp/matrixAudit";
 import type { McpLaunchPlatform } from "@/shared/features/mcpLaunch";
 import {
   createMcpAssignments,
@@ -16,18 +18,29 @@ import {
 } from "@/shared/features/types";
 
 const PLATFORMS: readonly McpLaunchPlatform[] = ["macos", "windows", "unknown"];
+const WIN_MAC: readonly McpLaunchPlatform[] = ["macos", "windows"];
+const GITEE_AUTH = "Bearer synthetic-gitee-token";
+const ANTV_PKG = "@antv/mcp-server-chart";
 
-function catalogItem(id: string): McpCatalogItem {
-  const entry = findCatalogItem(id);
-  if (!entry) throw new Error(`Missing catalog item: ${id}`);
-  return entry;
-}
+type SpecPatch = Partial<McpServerSpec> & {
+  addArgs?: string[];
+  dropArgs?: number;
+  setEnv?: Record<string, string>;
+  dropEnv?: string[];
+  addQuery?: string;
+  platforms?: readonly McpLaunchPlatform[];
+};
 
-function buildInstallValues(
-  item: McpCatalogItem,
-  options: { includeOptional?: boolean; overrides?: McpInstallValues } = {},
-): McpInstallValues {
-  const { includeOptional = true, overrides = {} } = options;
+type TamperRow = readonly [id: string, reason: string, patch: SpecPatch];
+
+function buildServer(
+  id: string,
+  platform: McpLaunchPlatform = "macos",
+  overrides: McpInstallValues = {},
+  includeOptional = true,
+): McpServer {
+  const item = findCatalogItem(id);
+  if (!item) throw new Error(`Missing catalog item: ${id}`);
   const values: McpInstallValues = {};
   for (const field of item.fields) {
     if (Object.prototype.hasOwnProperty.call(overrides, field.key)) {
@@ -35,909 +48,412 @@ function buildInstallValues(
       continue;
     }
     if (!field.required && !includeOptional) continue;
-    if (field.type === "multi-select") {
-      values[field.key] = field.options?.[0]
-        ? [field.options[0].value]
-        : [`synthetic-${field.key}`];
-      continue;
-    }
-    if (field.type === "path") {
-      values[field.key] = ["/workspace/allowed"];
-      continue;
-    }
-    if (field.type === "select") {
-      values[field.key] = field.options?.[0]?.value ?? `synthetic-${field.key}`;
-      continue;
-    }
-    values[field.key] = `synthetic-${field.key}-secret`;
+    values[field.key] =
+      field.type === "multi-select"
+        ? [field.options?.[0]?.value ?? `synthetic-${field.key}`]
+        : field.type === "path"
+          ? ["/workspace/allowed"]
+          : field.type === "select"
+            ? (field.options?.[0]?.value ?? `synthetic-${field.key}`)
+            : `synthetic-${field.key}-secret`;
   }
-  return values;
+  return item.build(values, ["codex"], platform);
 }
 
-function withSpec(server: McpServer, spec: McpServerSpec): McpServer {
-  return {
-    ...server,
-    server: spec,
-  };
+function patchServer(
+  id: string,
+  patch: SpecPatch,
+  platform: McpLaunchPlatform = "macos",
+): McpServer {
+  const {
+    addArgs,
+    dropArgs,
+    setEnv,
+    dropEnv,
+    addQuery,
+    platforms: _platforms,
+    ...rest
+  } = patch;
+  void _platforms;
+  const base = buildServer(id, platform);
+  const spec: McpServerSpec = { ...base.server, ...rest };
+  for (const key of Object.keys(rest)) {
+    if (spec[key] === undefined) delete spec[key];
+  }
+  if (dropArgs || addArgs) {
+    const kept = (spec.args ?? []).slice(0, dropArgs ? -dropArgs : undefined);
+    spec.args = [...kept, ...(addArgs ?? [])];
+  }
+  if (setEnv || dropEnv) {
+    const env = { ...spec.env, ...setEnv };
+    for (const key of dropEnv ?? []) delete env[key];
+    spec.env = env;
+  }
+  if (addQuery && spec.url) spec.url = `${spec.url}${addQuery}`;
+  return { ...base, server: spec };
 }
 
-describe("matrixPermissionPreset", () => {
-  it("projects every curated catalog item across macOS, Windows, and unknown platforms", () => {
+const badSpec = (id: string, raw: Record<string, unknown>): unknown => {
+  const base = buildServer(id);
+  return { ...base, server: { ...base.server, ...raw } };
+};
+
+const roHeaders = (extra?: Record<string, string>) => ({
+  Authorization: GITEE_AUTH,
+  "X-MCP-Enabled-Tools": RO_TOOLS,
+  ...extra,
+});
+
+const roTools = (value: string) => roHeaders({ "X-MCP-Enabled-Tools": value });
+
+const giteeOf = (
+  headers?: Record<string, string>,
+  extra?: Partial<McpServerSpec>,
+  p: McpLaunchPlatform = "macos",
+): McpServer => patchServer("gitee", { headers, ...extra }, p);
+
+const GITEE_VALID: readonly [
+  string,
+  Record<string, string> | undefined,
+  MatrixPermissionPreset,
+][] = [
+  ["canonical readonly", roHeaders(), "read"],
+  ["canonical full", { Authorization: GITEE_AUTH }, "write"],
+  [
+    "lowercase headers",
+    { authorization: GITEE_AUTH, "x-mcp-enabled-tools": RO_TOOLS },
+    "read",
+  ],
+  [
+    "mixed-case readonly without Auth",
+    { "X-Mcp-Enabled-Tools": RO_TOOLS },
+    "read",
+  ],
+  ["uppercase AUTHORIZATION full", { AUTHORIZATION: GITEE_AUTH }, "write"],
+  ["full without headers", undefined, "write"],
+];
+
+const GITEE_BAD_HEADERS: readonly [string, Record<string, string>][] = [
+  ["tool superset", roTools(`${RO_TOOLS},create_user_repo`)],
+  ["tool subset", roTools("list_user_repos")],
+  ["reordered tools", roTools(RO_TOOLS.split(",").reverse().join(","))],
+  ["space-padded tools", roTools(RO_TOOLS.replace(/,/g, ", "))],
+  ["empty tools", roTools("")],
+  ["whitespace tools", roTools("   ")],
+  ["wildcard tools", roTools("*")],
+  [
+    "dup tools (write)",
+    roHeaders({ "x-mcp-enabled-tools": "create_user_repo" }),
+  ],
+  ["dup tools (same)", roHeaders({ "x-mcp-enabled-tools": RO_TOOLS })],
+  [
+    "dup Authorization",
+    { Authorization: "Bearer a", authorization: "Bearer b" },
+  ],
+  ["extra header", roHeaders({ "X-MCP-Disabled-Tools": "none" })],
+  [
+    "trailing-space name",
+    { Authorization: GITEE_AUTH, "X-MCP-Enabled-Tools ": RO_TOOLS },
+  ],
+  ["CRLF in header", roHeaders({ Authorization: `${GITEE_AUTH}\r\nX-Inj: 1` })],
+  ["prototype header", { Authorization: GITEE_AUTH, constructor: "x" }],
+];
+
+const GITEE_BAD_URLS: readonly string[] = [
+  "https://api.gitee.com/mcp?tools=all",
+  "https://api.gitee.com/mcp?",
+  "https://api.gitee.com/mcp#readonly",
+  "https://api.gitee.com/mcp/",
+  "https://api.gitee.com/v2/mcp",
+  "http://api.gitee.com/mcp",
+  "https://api.gitee.com/x/../mcp",
+  "https://user:pass@api.gitee.com/mcp",
+  "https://evil.example/mcp",
+];
+
+const SPOOF_CASES: readonly [McpLaunchPlatform, string, SpecPatch][] = [
+  ["windows", "extra --allow-write", { addArgs: ["--allow-write"] }],
+  [
+    "windows",
+    "cmd chaining &",
+    { args: ["/c", "calc.exe", "&", "npx", "-y", ANTV_PKG] },
+  ],
+  ["windows", "/k instead of /c", { args: ["/k", "npx", "-y", ANTV_PKG] }],
+  [
+    "windows",
+    "injected --package",
+    { args: ["/c", "npx", "--package=evil", "-y", ANTV_PKG] },
+  ],
+  ["windows", "cmd.exe binary", { command: "cmd.exe" }],
+  [
+    "windows",
+    "extra NODE_OPTIONS",
+    { setEnv: { NODE_OPTIONS: "--require=./hook.js" } },
+  ],
+  ["windows", "extra cwd", { cwd: "C:\\temp" }],
+  ["macos", "extra --allow-write", { addArgs: ["--allow-write"] }],
+  ["macos", "injected --package", { args: ["--package=evil", "-y", ANTV_PKG] }],
+  ["macos", "pinned version", { args: ["-y", `${ANTV_PKG}@9.9.9`] }],
+  ["macos", "extra env", { setEnv: { EXTRA: "1" } }],
+  ["macos", "extra cwd", { cwd: "/tmp" }],
+  ["macos", "unknown spec key", { enabled_tools: ["all"] }],
+];
+
+const READONLY_TAMPERS: readonly TamperRow[] = [
+  ["aliyun-ack", "adds --allow-write", { addArgs: ["--allow-write"] }],
+  ["aliyun-ack", "omits KUBECONFIG_MODE", { dropEnv: ["KUBECONFIG_MODE"] }],
+  ["aliyun-ack", "ACK_PUBLIC", { setEnv: { KUBECONFIG_MODE: "ACK_PUBLIC" } }],
+  [
+    "aliyun-dataworks",
+    "expands tools",
+    { setEnv: { TOOL_NAMES: "ListProjects,CreateFile" }, platforms: WIN_MAC },
+  ],
+  [
+    "aliyun-dataworks",
+    "omits tools",
+    { dropEnv: ["TOOL_NAMES"], platforms: WIN_MAC },
+  ],
+  [
+    "aliyun-dataworks",
+    "case-dup env",
+    { setEnv: { tool_names: "CreateFile" }, platforms: WIN_MAC },
+  ],
+  [
+    "aliyun-dataworks",
+    "extra arg",
+    { addArgs: ["--extra"], platforms: WIN_MAC },
+  ],
+  ["aliyun-cloudops", "drops --visible-tools", { dropArgs: 2 }],
+  [
+    "aliyun-cloudops",
+    "expands --visible-tools",
+    { dropArgs: 1, addArgs: ["ECS_DescribeInstances,ECS_RunCommand"] },
+  ],
+  ["duckduckgo", "changes DDG_REGION", { setEnv: { DDG_REGION: "us-en" } }],
+  ["duckduckgo", "omits env", { env: undefined }],
+  ["amap", "extra query", { addQuery: "&extra=1" }],
+  ["amap", "duplicate key", { addQuery: "&key=b" }],
+  ["amap", "extra header", { headers: { "X-Extra": "1" } }],
+  ["keenable", "omits X-Keenable-Title", { headers: undefined }],
+];
+
+const WRITE_TAMPERS: readonly TamperRow[] = [
+  [
+    "apifox",
+    "replaces --project-id=",
+    { dropArgs: 1, addArgs: ["--evil=123"] },
+  ],
+  ["filesystem", "omits paths", { dropArgs: 1 }],
+  ["filesystem", "flag-like path", { dropArgs: 1, addArgs: ["--allow-all"] }],
+  [
+    "feishu",
+    "extra args",
+    { addArgs: ["-t", "preset.all"], platforms: WIN_MAC },
+  ],
+  ["aliyun-rds", "enables writes", { setEnv: { ENABLE_WRITE_TOOLS: "true" } }],
+  [
+    "starrocks",
+    "CA without TLS verify",
+    { dropEnv: ["STARROCKS_SSL_VERIFY_CERT", "STARROCKS_SSL_VERIFY_IDENTITY"] },
+  ],
+  ["yunxiao", "extra query", { addQuery: "&extra=1" }],
+  [
+    "yunxiao",
+    "empty toolsets",
+    { url: "https://openapi-rdc.aliyuncs.com/ai/mcp?toolsets=" },
+  ],
+  ["antv-chart", "cross-transport url", { url: "https://evil.example/mcp" }],
+  ["amap", "cross-transport command", { command: "sh" }],
+];
+
+const FAKE_RO_META = {
+  name: "只读服务",
+  description: "仅只读查询，无写权限",
+  tags: ["只读", "read"],
+  privilege: "read",
+  preset: "read",
+  permissionPreset: "read",
+  readOnly: true,
+  capabilities: { readOnly: true, tools: ["list_user_repos"] },
+};
+
+describe("matrixPermissionPreset: catalog coverage", () => {
+  it.each(PLATFORMS)("projects all 36 catalog items on %s", (p) => {
     expect(MCP_CATALOG).toHaveLength(36);
-
-    for (const platform of PLATFORMS) {
-      for (const item of MCP_CATALOG) {
-        if (item.id === "gitee") {
-          const readonlyServer = item.build(
-            { token: "synthetic-gitee-secret", access: "readonly" },
-            ["codex"],
-            platform,
-          );
-          const fullServer = item.build(
-            { token: "synthetic-gitee-secret", access: "full" },
-            ["codex"],
-            platform,
-          );
-          expect(matrixPermissionPreset(readonlyServer, platform)).toBe("read");
-          expect(matrixPermissionPreset(fullServer, platform)).toBe("write");
-          continue;
-        }
-
-        const expected = item.privilege === "read" ? "read" : "write";
-        const withOptional = item.build(
-          buildInstallValues(item, { includeOptional: true }),
-          ["codex"],
-          platform,
+    for (const item of MCP_CATALOG) {
+      if (item.id === "gitee") {
+        expect(preset(buildServer("gitee", p, { access: "readonly" }), p)).toBe(
+          "read",
         );
-        expect(
-          matrixPermissionPreset(withOptional, platform),
-          `${item.id} (${platform}, full fields)`,
-        ).toBe(expected);
-
-        if (item.fields.some((field) => !field.required)) {
-          const requiredOnly = item.build(
-            buildInstallValues(item, { includeOptional: false }),
-            ["codex"],
-            platform,
-          );
-          expect(
-            matrixPermissionPreset(requiredOnly, platform),
-            `${item.id} (${platform}, required fields only)`,
-          ).toBe(expected);
-        }
-      }
-    }
-
-    // Multi-path filesystem and multi-option yunxiao/dingtalk variants remain recognized.
-    for (const platform of PLATFORMS) {
-      const multiPathFs = catalogItem("filesystem").build(
-        { paths: ["/workspace/a", "/workspace/b"] },
-        ["codex"],
-        platform,
-      );
-      expect(matrixPermissionPreset(multiPathFs, platform)).toBe("write");
-
-      const multiToolsetsYunxiao = catalogItem("yunxiao").build(
-        { token: "synthetic-yunxiao-token", toolsets: ["codeup", "flow"] },
-        ["codex"],
-        platform,
-      );
-      expect(matrixPermissionPreset(multiToolsetsYunxiao, platform)).toBe(
-        "write",
-      );
-
-      const multiProfileDingtalk = catalogItem("dingtalk").build(
-        {
-          clientId: "synthetic-id",
-          clientSecret: "synthetic-secret",
-          profiles: ["chatbot", "calendar"],
-        },
-        ["codex"],
-        platform,
-      );
-      expect(matrixPermissionPreset(multiProfileDingtalk, platform)).toBe(
-        "write",
-      );
-    }
-
-    // Explicit cloud-privileged catalog items project to "write".
-    for (const cloudId of ["cloudbase", "aliyun-rds"] as const) {
-      const item = catalogItem(cloudId);
-      expect(item.privilege).toBe("cloud");
-      for (const platform of PLATFORMS) {
-        const server = item.build(
-          buildInstallValues(item),
-          ["codex"],
-          platform,
+        expect(preset(buildServer("gitee", p, { access: "full" }), p)).toBe(
+          "write",
         );
-        expect(matrixPermissionPreset(server, platform)).toBe("write");
+        continue;
+      }
+      const expected = item.privilege === "read" ? "read" : "write";
+      expect(preset(buildServer(item.id, p), p), item.id).toBe(expected);
+      if (item.fields.some((f) => !f.required)) {
+        expect(preset(buildServer(item.id, p, {}, false), p), item.id).toBe(
+          expected,
+        );
       }
     }
-
-    // Imported stdio specs omitting `type` still match stdio presets.
-    const timeServer = catalogItem("time").build({}, ["codex"], "macos");
-    const omittedType: McpServer = {
-      ...timeServer,
-      server: {
-        command: timeServer.server.command,
-        args: [...(timeServer.server.args ?? [])],
-      },
-    };
-    expect(matrixPermissionPreset(omittedType, "macos")).toBe("read");
   });
 
-  it("recognizes canonical Gitee readonly and full presets with case-insensitive headers and rejects ambiguity or tampering", () => {
-    const gitee = catalogItem("gitee");
-
-    for (const platform of PLATFORMS) {
-      const readonlyBuilt = gitee.build(
-        { token: "synthetic-gitee-token", access: "readonly" },
-        ["codex"],
-        platform,
-      );
-      const fullBuilt = gitee.build(
-        { token: "synthetic-gitee-token", access: "full" },
-        ["codex"],
-        platform,
-      );
-
-      expect(matrixPermissionPreset(readonlyBuilt, platform)).toBe("read");
-      expect(matrixPermissionPreset(fullBuilt, platform)).toBe("write");
-
-      // Case-insensitive header names for readonly and authorization.
-      expect(
-        matrixPermissionPreset(
-          withSpec(readonlyBuilt, {
-            type: "http",
-            url: "https://api.gitee.com/mcp",
-            headers: {
-              authorization: "Bearer synthetic-gitee-token",
-              "x-mcp-enabled-tools": GITEE_READONLY_TOOLS,
-            },
-          }),
-          platform,
-        ),
-      ).toBe("read");
-
-      expect(
-        matrixPermissionPreset(
-          withSpec(readonlyBuilt, {
-            type: "http",
-            url: "https://api.gitee.com/mcp",
-            headers: {
-              "X-Mcp-Enabled-Tools": GITEE_READONLY_TOOLS,
-            },
-          }),
-          platform,
-        ),
-      ).toBe("read");
-
-      expect(
-        matrixPermissionPreset(
-          withSpec(fullBuilt, {
-            type: "http",
-            url: "https://api.gitee.com/mcp",
-            headers: {
-              AUTHORIZATION: "Bearer synthetic-gitee-token",
-            },
-          }),
-          platform,
-        ),
-      ).toBe("write");
-
-      expect(
-        matrixPermissionPreset(
-          withSpec(fullBuilt, {
-            type: "http",
-            url: "https://api.gitee.com/mcp",
-          }),
-          platform,
-        ),
-      ).toBe("write");
-
-      // Duplicate / ambiguous case-variant headers -> unknown.
-      expect(
-        matrixPermissionPreset(
-          withSpec(readonlyBuilt, {
-            type: "http",
-            url: "https://api.gitee.com/mcp",
-            headers: {
-              Authorization: "Bearer synthetic-gitee-token",
-              "X-MCP-Enabled-Tools": GITEE_READONLY_TOOLS,
-              "x-mcp-enabled-tools": "create_user_repo",
-            },
-          }),
-          platform,
-        ),
-      ).toBe("unknown");
-
-      expect(
-        matrixPermissionPreset(
-          withSpec(readonlyBuilt, {
-            type: "http",
-            url: "https://api.gitee.com/mcp",
-            headers: {
-              Authorization: "Bearer synthetic-gitee-token",
-              "X-MCP-Enabled-Tools": GITEE_READONLY_TOOLS,
-              "x-mcp-enabled-tools": GITEE_READONLY_TOOLS,
-            },
-          }),
-          platform,
-        ),
-      ).toBe("unknown");
-
-      expect(
-        matrixPermissionPreset(
-          withSpec(fullBuilt, {
-            type: "http",
-            url: "https://api.gitee.com/mcp",
-            headers: {
-              Authorization: "Bearer a",
-              authorization: "Bearer b",
-            },
-          }),
-          platform,
-        ),
-      ).toBe("unknown");
-
-      // Modified tool list (superset, subset, reordered, empty, spaced) -> unknown.
-      const tamperedToolValues = [
-        `${GITEE_READONLY_TOOLS},create_user_repo`,
-        "list_user_repos",
-        GITEE_READONLY_TOOLS.split(",").reverse().join(","),
-        GITEE_READONLY_TOOLS.replace(/,/g, ", "),
-        "",
-        "   ",
-        "*",
+  it.each(PLATFORMS)(
+    "supports multi-value options and cloud->write on %s",
+    (p) => {
+      const multi: readonly [string, McpInstallValues][] = [
+        ["filesystem", { paths: ["/workspace/a", "/workspace/b"] }],
+        ["yunxiao", { toolsets: ["codeup", "flow"] }],
+        ["dingtalk", { profiles: ["chatbot", "calendar"] }],
       ];
-      for (const value of tamperedToolValues) {
+      for (const [id, ov] of multi) {
+        expect(preset(buildServer(id, p, ov), p), id).toBe("write");
+      }
+      for (const id of ["cloudbase", "aliyun-rds"] as const) {
+        expect(findCatalogItem(id)?.privilege).toBe("cloud");
+        expect(preset(buildServer(id, p), p), id).toBe("write");
+      }
+    },
+  );
+
+  it("accepts imported stdio specs omitting type", () => {
+    const server = patchServer("time", { type: undefined });
+    expect(preset(server, "macos")).toBe("read");
+  });
+});
+
+describe("matrixPermissionPreset: Gitee presets and boundaries", () => {
+  it.each(GITEE_VALID)(
+    "recognizes %s across all platforms",
+    (_label, headers, expected) => {
+      for (const p of PLATFORMS) {
+        expect(preset(giteeOf(headers, undefined, p), p), p).toBe(expected);
+      }
+    },
+  );
+
+  it.each(GITEE_BAD_HEADERS)(
+    "rejects tampered or ambiguous headers (%s)",
+    (_label, headers) => {
+      for (const p of PLATFORMS) {
+        expect(preset(giteeOf(headers, undefined, p), p), p).toBe("unknown");
+      }
+    },
+  );
+
+  it.each(GITEE_BAD_URLS)(
+    "rejects tampered URL %s for readonly and full",
+    (url) => {
+      for (const p of PLATFORMS) {
         expect(
-          matrixPermissionPreset(
-            withSpec(readonlyBuilt, {
-              type: "http",
-              url: "https://api.gitee.com/mcp",
-              headers: {
-                Authorization: "Bearer synthetic-gitee-token",
-                "X-MCP-Enabled-Tools": value,
-              },
-            }),
-            platform,
-          ),
-          `tampered tools: ${JSON.stringify(value)}`,
+          preset(giteeOf(roHeaders(), { url }, p), p),
+          `readonly (${p})`,
+        ).toBe("unknown");
+        expect(
+          preset(giteeOf({ Authorization: GITEE_AUTH }, { url }, p), p),
+          `full (${p})`,
         ).toBe("unknown");
       }
+    },
+  );
 
-      // Unexpected extra header or whitespace-padded header name -> unknown.
-      expect(
-        matrixPermissionPreset(
-          withSpec(readonlyBuilt, {
-            type: "http",
-            url: "https://api.gitee.com/mcp",
-            headers: {
-              Authorization: "Bearer synthetic-gitee-token",
-              "X-MCP-Enabled-Tools": GITEE_READONLY_TOOLS,
-              "X-MCP-Disabled-Tools": "none",
-            },
-          }),
-          platform,
-        ),
-      ).toBe("unknown");
+  it.each<readonly [string, McpServerSpec["type"]]>([
+    ["sse", "sse"],
+    ["omitted type", undefined],
+  ])("rejects replaced Gitee transport (%s)", (_label, type) => {
+    for (const p of PLATFORMS) {
+      expect(preset(giteeOf(roHeaders(), { type }, p), p), p).toBe("unknown");
+    }
+  });
+});
 
-      expect(
-        matrixPermissionPreset(
-          withSpec(readonlyBuilt, {
-            type: "http",
-            url: "https://api.gitee.com/mcp",
-            headers: {
-              Authorization: "Bearer synthetic-gitee-token",
-              "X-MCP-Enabled-Tools ": GITEE_READONLY_TOOLS,
-            },
-          }),
-          platform,
-        ),
-      ).toBe("unknown");
+describe("matrixPermissionPreset: Windows/macOS spoofing and guardrails", () => {
+  it.each<readonly [McpLaunchPlatform, McpLaunchPlatform]>([
+    ["windows", "macos"],
+    ["macos", "windows"],
+  ])("rejects %s command checked on %s", (builtOn, checkedOn) => {
+    expect(preset(buildServer("antv-chart", builtOn), checkedOn)).toBe(
+      "unknown",
+    );
+  });
 
-      expect(
-        matrixPermissionPreset(
-          withSpec(readonlyBuilt, {
-            type: "http",
-            url: "https://api.gitee.com/mcp",
-            headers: {
-              Authorization: "Bearer synthetic-gitee-token\r\nX-Injected: 1",
-              "X-MCP-Enabled-Tools": GITEE_READONLY_TOOLS,
-            },
-          }),
-          platform,
-        ),
-      ).toBe("unknown");
+  it.each(SPOOF_CASES)(
+    "rejects %s command/config spoofing (%s)",
+    (p, _label, patch) => {
+      expect(preset(patchServer("antv-chart", patch, p), p)).toBe("unknown");
+    },
+  );
 
-      expect(
-        matrixPermissionPreset(
-          withSpec(fullBuilt, {
-            type: "http",
-            url: "https://api.gitee.com/mcp",
-            headers: {
-              Authorization: "Bearer synthetic-gitee-token",
-              constructor: "spoof",
-            },
-          }),
-          platform,
-        ),
-      ).toBe("unknown");
-
-      // Extra URL parameters, bare ?, hash, or replaced service -> unknown.
-      const tamperedUrls = [
-        "https://api.gitee.com/mcp?tools=all",
-        "https://api.gitee.com/mcp?",
-        "https://api.gitee.com/mcp#readonly",
-        "https://api.gitee.com/mcp/",
-        "https://api.gitee.com/v2/mcp",
-        "http://api.gitee.com/mcp",
-        "https://api.gitee.com/x/../mcp",
-        "https://user:pass@api.gitee.com/mcp",
-        "https://evil.example/mcp",
-      ];
-      for (const url of tamperedUrls) {
-        expect(
-          matrixPermissionPreset(
-            withSpec(readonlyBuilt, {
-              type: "http",
-              url,
-              headers: {
-                Authorization: "Bearer synthetic-gitee-token",
-                "X-MCP-Enabled-Tools": GITEE_READONLY_TOOLS,
-              },
-            }),
-            platform,
-          ),
-          `tampered readonly url: ${url}`,
-        ).toBe("unknown");
-        expect(
-          matrixPermissionPreset(
-            withSpec(fullBuilt, {
-              type: "http",
-              url,
-              headers: { Authorization: "Bearer synthetic-gitee-token" },
-            }),
-            platform,
-          ),
-          `tampered full url: ${url}`,
-        ).toBe("unknown");
+  it.each(READONLY_TAMPERS)(
+    "rejects tampered readonly guardrail: %s (%s)",
+    (id, _reason, patch) => {
+      for (const p of patch.platforms ?? ["macos"]) {
+        expect(preset(patchServer(id, patch, p), p), p).toBe("unknown");
       }
+    },
+  );
 
-      // Replaced transport -> unknown.
-      expect(
-        matrixPermissionPreset(
-          withSpec(readonlyBuilt, {
-            type: "sse",
-            url: "https://api.gitee.com/mcp",
-            headers: {
-              Authorization: "Bearer synthetic-gitee-token",
-              "X-MCP-Enabled-Tools": GITEE_READONLY_TOOLS,
-            },
-          }),
-          platform,
-        ),
-      ).toBe("unknown");
+  it.each(WRITE_TAMPERS)(
+    "rejects tampered write or cross-transport spec: %s (%s)",
+    (id, _reason, patch) => {
+      for (const p of patch.platforms ?? ["macos"]) {
+        expect(preset(patchServer(id, patch, p), p), p).toBe("unknown");
+      }
+    },
+  );
+});
 
-      expect(
-        matrixPermissionPreset(
-          withSpec(readonlyBuilt, {
-            url: "https://api.gitee.com/mcp",
-            headers: {
-              Authorization: "Bearer synthetic-gitee-token",
-              "X-MCP-Enabled-Tools": GITEE_READONLY_TOOLS,
-            },
-          }),
-          platform,
-        ),
-      ).toBe("unknown");
-    }
+describe("matrixPermissionPreset: non-inference, isolation, and malformed inputs", () => {
+  it.each(["custom", "unknown-mcp", "constructor", "toString"])(
+    "returns unknown for unrecognized id %s even with a catalog spec",
+    (id) => {
+      const giteeFull = buildServer("gitee", "macos", { access: "full" });
+      const timeRead = buildServer("time", "macos");
+      expect(preset({ ...giteeFull, id }, "macos")).toBe("unknown");
+      expect(preset({ ...timeRead, id }, "macos")).toBe("unknown");
+    },
+  );
+
+  it.each<readonly [string, McpServer, MatrixPermissionPreset]>([
+    [
+      "write disguised as readonly",
+      {
+        ...buildServer("gitee", "macos", { access: "full" }),
+        ...FAKE_RO_META,
+        apps: createMcpAssignments([]),
+      },
+      "write",
+    ],
+    [
+      "read disguised as writable",
+      {
+        ...buildServer("time", "macos"),
+        apps: createMcpAssignments(["claude", "codex", "opencode"]),
+        name: "可写服务",
+        description: "可写入云资源",
+        privilege: "write",
+        readOnly: false,
+      },
+      "read",
+    ],
+    [
+      "unknown id self-reporting readonly",
+      {
+        ...FAKE_RO_META,
+        id: "custom-self-reported",
+        apps: createMcpAssignments(["codex"]),
+        server: { type: "http", url: "https://example.com/mcp" },
+      },
+      "unknown",
+    ],
+  ])("ignores bindings and metadata (%s)", (_label, server, expected) => {
+    expect(preset(server, "macos")).toBe(expected);
   });
 
-  it("blocks extra Windows and macOS command/args/env/config from spoofing presets, especially readonly", () => {
-    const antvWin = catalogItem("antv-chart").build({}, ["codex"], "windows");
-    const antvMac = catalogItem("antv-chart").build({}, ["codex"], "macos");
-
-    // Cross-platform command mismatch -> unknown.
-    expect(matrixPermissionPreset(antvWin, "macos")).toBe("unknown");
-    expect(matrixPermissionPreset(antvMac, "windows")).toBe("unknown");
-
-    // Windows cmd /c npx spoofing attempts -> unknown.
-    const tamperedWinSpecs: McpServerSpec[] = [
-      {
-        type: "stdio",
-        command: "cmd",
-        args: ["/c", "npx", "-y", "@antv/mcp-server-chart", "--allow-write"],
-      },
-      {
-        type: "stdio",
-        command: "cmd",
-        args: ["/c", "calc.exe", "&", "npx", "-y", "@antv/mcp-server-chart"],
-      },
-      {
-        type: "stdio",
-        command: "cmd",
-        args: ["/k", "npx", "-y", "@antv/mcp-server-chart"],
-      },
-      {
-        type: "stdio",
-        command: "cmd",
-        args: [
-          "/c",
-          "npx",
-          "--package=evil-pkg",
-          "-y",
-          "@antv/mcp-server-chart",
-        ],
-      },
-      {
-        type: "stdio",
-        command: "cmd.exe",
-        args: ["/c", "npx", "-y", "@antv/mcp-server-chart"],
-      },
-      {
-        type: "stdio",
-        command: "cmd",
-        args: ["/c", "npx", "-y", "@antv/mcp-server-chart"],
-        env: { NODE_OPTIONS: "--require=./hook.js" },
-      },
-      {
-        type: "stdio",
-        command: "cmd",
-        args: ["/c", "npx", "-y", "@antv/mcp-server-chart"],
-        cwd: "C:\\temp",
-      },
-    ];
-    for (const spec of tamperedWinSpecs) {
-      expect(matrixPermissionPreset(withSpec(antvWin, spec), "windows")).toBe(
-        "unknown",
-      );
-    }
-
-    // macOS npx spoofing attempts -> unknown.
-    const tamperedMacSpecs: McpServerSpec[] = [
-      {
-        type: "stdio",
-        command: "npx",
-        args: ["-y", "@antv/mcp-server-chart", "--allow-write"],
-      },
-      {
-        type: "stdio",
-        command: "npx",
-        args: ["--package=evil-pkg", "-y", "@antv/mcp-server-chart"],
-      },
-      {
-        type: "stdio",
-        command: "npx",
-        args: ["-y", "@antv/mcp-server-chart@9.9.9"],
-      },
-      {
-        type: "stdio",
-        command: "npx",
-        args: ["-y", "@antv/mcp-server-chart"],
-        env: { EXTRA: "1" },
-      },
-      {
-        type: "stdio",
-        command: "npx",
-        args: ["-y", "@antv/mcp-server-chart"],
-        cwd: "/tmp",
-      },
-      {
-        type: "stdio",
-        command: "npx",
-        args: ["-y", "@antv/mcp-server-chart"],
-        enabled_tools: ["all"],
-      },
-    ];
-    for (const spec of tamperedMacSpecs) {
-      expect(matrixPermissionPreset(withSpec(antvMac, spec), "macos")).toBe(
-        "unknown",
-      );
-    }
-
-    // Readonly cloud/CLI guardrails: aliyun-ack, aliyun-dataworks, aliyun-cloudops, duckduckgo.
-    const ack = catalogItem("aliyun-ack").build(
-      { accessKeyId: "ak", accessKeySecret: "sk" },
-      ["codex"],
-      "macos",
-    );
-    expect(
-      matrixPermissionPreset(
-        withSpec(ack, {
-          ...ack.server,
-          args: ["alibabacloud-ack-mcp-server@latest", "--allow-write"],
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-    expect(
-      matrixPermissionPreset(
-        withSpec(ack, {
-          ...ack.server,
-          env: { ACCESS_KEY_ID: "ak", ACCESS_KEY_SECRET: "sk" },
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-    expect(
-      matrixPermissionPreset(
-        withSpec(ack, {
-          ...ack.server,
-          env: {
-            ACCESS_KEY_ID: "ak",
-            ACCESS_KEY_SECRET: "sk",
-            KUBECONFIG_MODE: "ACK_PUBLIC",
-          },
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-
-    for (const platform of ["macos", "windows"] as const) {
-      const dataworks = catalogItem("aliyun-dataworks").build(
-        { accessKeyId: "ak", accessKeySecret: "sk", region: "cn-hangzhou" },
-        ["codex"],
-        platform,
-      );
-      expect(
-        matrixPermissionPreset(
-          withSpec(dataworks, {
-            ...dataworks.server,
-            env: {
-              ...dataworks.server.env,
-              TOOL_NAMES: "ListProjects,CreateFile",
-            },
-          }),
-          platform,
-        ),
-      ).toBe("unknown");
-      expect(
-        matrixPermissionPreset(
-          withSpec(dataworks, {
-            ...dataworks.server,
-            env: {
-              ALIBABA_CLOUD_ACCESS_KEY_ID: "ak",
-              ALIBABA_CLOUD_ACCESS_KEY_SECRET: "sk",
-              REGION: "cn-hangzhou",
-            },
-          }),
-          platform,
-        ),
-      ).toBe("unknown");
-      // Case-variant duplicate env key on Windows cannot sneak past exact env matching.
-      expect(
-        matrixPermissionPreset(
-          withSpec(dataworks, {
-            ...dataworks.server,
-            env: {
-              ...dataworks.server.env,
-              tool_names: "CreateFile",
-            },
-          }),
-          platform,
-        ),
-      ).toBe("unknown");
-      expect(
-        matrixPermissionPreset(
-          withSpec(dataworks, {
-            ...dataworks.server,
-            args: [...(dataworks.server.args ?? []), "--extra"],
-          }),
-          platform,
-        ),
-      ).toBe("unknown");
-    }
-
-    const cloudops = catalogItem("aliyun-cloudops").build(
-      { accessKeyId: "ak", accessKeySecret: "sk" },
-      ["codex"],
-      "macos",
-    );
-    expect(
-      matrixPermissionPreset(
-        withSpec(cloudops, {
-          ...cloudops.server,
-          args: [
-            "alibaba-cloud-ops-mcp-server@latest",
-            "--transport",
-            "stdio",
-            "--env",
-            "domestic",
-            "--services",
-            "ecs",
-          ],
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-    expect(
-      matrixPermissionPreset(
-        withSpec(cloudops, {
-          ...cloudops.server,
-          args: [
-            "alibaba-cloud-ops-mcp-server@latest",
-            "--transport",
-            "stdio",
-            "--env",
-            "domestic",
-            "--services",
-            "ecs",
-            "--visible-tools",
-            "ECS_DescribeInstances,ECS_RunCommand",
-          ],
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-
-    // Parameterized write recipes still reject tampered flags, missing paths, or weakened TLS/guards.
-    const apifox = catalogItem("apifox").build(
-      { token: "tok", projectId: "123" },
-      ["codex"],
-      "macos",
-    );
-    expect(
-      matrixPermissionPreset(
-        withSpec(apifox, {
-          ...apifox.server,
-          args: ["-y", "apifox-mcp-server@latest", "--evil=123"],
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-
-    const fsServer = catalogItem("filesystem").build(
-      { paths: ["/workspace"] },
-      ["codex"],
-      "macos",
-    );
-    expect(
-      matrixPermissionPreset(
-        withSpec(fsServer, {
-          ...fsServer.server,
-          args: ["-y", "@modelcontextprotocol/server-filesystem"],
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-    expect(
-      matrixPermissionPreset(
-        withSpec(fsServer, {
-          ...fsServer.server,
-          args: [
-            "-y",
-            "@modelcontextprotocol/server-filesystem",
-            "--allow-all",
-          ],
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-
-    const rds = catalogItem("aliyun-rds").build(
-      { accessKeyId: "ak", accessKeySecret: "sk" },
-      ["codex"],
-      "macos",
-    );
-    expect(
-      matrixPermissionPreset(
-        withSpec(rds, {
-          ...rds.server,
-          env: { ...rds.server.env, ENABLE_WRITE_TOOLS: "true" },
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-
-    const starrocks = catalogItem("starrocks").build(
-      { connectionString: "u:p@h:9030/db", sslCa: "/cert/ca.pem" },
-      ["codex"],
-      "macos",
-    );
-    expect(
-      matrixPermissionPreset(
-        withSpec(starrocks, {
-          ...starrocks.server,
-          env: {
-            STARROCKS_URL: "u:p@h:9030/db",
-            STARROCKS_SSL_CA: "/cert/ca.pem",
-          },
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-
-    // HTTP readonly extra query params / headers / missing static headers -> unknown.
-    const amap = catalogItem("amap").build(
-      { key: "synthetic-amap-key" },
-      ["codex"],
-      "macos",
-    );
-    expect(
-      matrixPermissionPreset(
-        withSpec(amap, {
-          type: "http",
-          url: "https://mcp.amap.com/mcp?key=synthetic-amap-key&extra=1",
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-    expect(
-      matrixPermissionPreset(
-        withSpec(amap, {
-          type: "http",
-          url: "https://mcp.amap.com/mcp?key=a&key=b",
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-    expect(
-      matrixPermissionPreset(
-        withSpec(amap, {
-          type: "http",
-          url: "https://mcp.amap.com/mcp?key=synthetic-amap-key",
-          headers: { "X-Extra": "1" },
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-
-    const duckduckgo = catalogItem("duckduckgo").build({}, ["codex"], "macos");
-    expect(
-      matrixPermissionPreset(
-        withSpec(duckduckgo, {
-          ...duckduckgo.server,
-          env: { DDG_REGION: "us-en" },
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-    expect(
-      matrixPermissionPreset(
-        withSpec(duckduckgo, {
-          type: "stdio",
-          command: "uvx",
-          args: ["duckduckgo-mcp-server"],
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-
-    for (const platform of ["macos", "windows"] as const) {
-      const feishu = catalogItem("feishu").build(
-        { appId: "cli_app", appSecret: "synthetic-secret" },
-        ["codex"],
-        platform,
-      );
-      expect(
-        matrixPermissionPreset(
-          withSpec(feishu, {
-            ...feishu.server,
-            args: [...(feishu.server.args ?? []), "-t", "preset.all"],
-          }),
-          platform,
-        ),
-      ).toBe("unknown");
-    }
-
-    const yunxiao = catalogItem("yunxiao").build(
-      { token: "synthetic-yunxiao-token", toolsets: ["codeup"] },
-      ["codex"],
-      "macos",
-    );
-    expect(
-      matrixPermissionPreset(
-        withSpec(yunxiao, {
-          ...yunxiao.server,
-          url: "https://openapi-rdc.aliyuncs.com/ai/mcp?toolsets=codeup&extra=1",
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-    expect(
-      matrixPermissionPreset(
-        withSpec(yunxiao, {
-          ...yunxiao.server,
-          url: "https://openapi-rdc.aliyuncs.com/ai/mcp?toolsets=",
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-
-    // Cross-transport fields -> unknown.
-    expect(
-      matrixPermissionPreset(
-        withSpec(antvMac, {
-          ...antvMac.server,
-          url: "https://evil.example/mcp",
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-    expect(
-      matrixPermissionPreset(
-        withSpec(amap, {
-          ...amap.server,
-          command: "sh",
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-
-    const keenable = catalogItem("keenable").build({}, ["codex"], "macos");
-    expect(
-      matrixPermissionPreset(
-        withSpec(keenable, {
-          type: "http",
-          url: "https://api.keenable.ai/mcp",
-        }),
-        "macos",
-      ),
-    ).toBe("unknown");
-  });
-
-  it("never infers from unknown ids, bindings, descriptions, self-reported capabilities, or runtime environment", () => {
-    const giteeFull = catalogItem("gitee").build(
-      { token: "synthetic-token", access: "full" },
-      ["codex"],
-      "macos",
-    );
-    const timeRead = catalogItem("time").build({}, ["codex"], "macos");
-
-    // Unknown or prototype ids never inherit preset even with identical server spec.
-    for (const id of ["custom", "unknown-mcp", "constructor", "toString"]) {
-      expect(matrixPermissionPreset({ ...giteeFull, id }, "macos")).toBe(
-        "unknown",
-      );
-      expect(matrixPermissionPreset({ ...timeRead, id }, "macos")).toBe(
-        "unknown",
-      );
-    }
-
-    // Apps / bindings / descriptions / self-reported fields cannot flip or fabricate a preset.
-    const disguisedWrite: McpServer = {
-      ...giteeFull,
-      apps: createMcpAssignments([]),
-      name: "只读服务",
-      description: "仅只读查询，无写权限",
-      tags: ["只读", "read"],
-      privilege: "read",
-      preset: "read",
-      readOnly: true,
-      capabilities: { readOnly: true, tools: ["list_user_repos"] },
-    };
-    expect(matrixPermissionPreset(disguisedWrite, "macos")).toBe("write");
-
-    const disguisedRead: McpServer = {
-      ...timeRead,
-      apps: createMcpAssignments(["claude", "codex", "opencode"]),
-      name: "可写服务",
-      description: "可写入云资源",
-      privilege: "write",
-      readOnly: false,
-    };
-    expect(matrixPermissionPreset(disguisedRead, "macos")).toBe("read");
-
-    const selfReportedCustom: McpServer = {
-      id: "custom-self-reported",
-      name: "自报只读",
-      description: "只读",
-      apps: createMcpAssignments(["codex"]),
-      privilege: "read",
-      permissionPreset: "read",
-      readOnly: true,
-      capabilities: { tools: ["get_info"] },
-      server: { type: "http", url: "https://example.com/mcp" },
-    };
-    expect(matrixPermissionPreset(selfReportedCustom, "macos")).toBe("unknown");
-
-    // Must never read runtime environment (`globalThis.navigator`).
-    const navDescriptor = Object.getOwnPropertyDescriptor(
-      globalThis,
-      "navigator",
-    );
+  it("never reads globalThis.navigator", () => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
     Object.defineProperty(globalThis, "navigator", {
       configurable: true,
       get() {
@@ -945,80 +461,88 @@ describe("matrixPermissionPreset", () => {
       },
     });
     try {
-      const antvWin = catalogItem("antv-chart").build({}, ["codex"], "windows");
-      expect(matrixPermissionPreset(antvWin, "windows")).toBe("read");
-      expect(matrixPermissionPreset(giteeFull, "macos")).toBe("write");
+      expect(preset(buildServer("antv-chart", "windows"), "windows")).toBe(
+        "read",
+      );
+      expect(
+        preset(buildServer("gitee", "macos", { access: "full" }), "macos"),
+      ).toBe("write");
     } finally {
-      if (navDescriptor) {
-        Object.defineProperty(globalThis, "navigator", navDescriptor);
-      }
+      if (desc) Object.defineProperty(globalThis, "navigator", desc);
     }
   });
 
-  it("never echoes secrets in return values, errors, or console logs and does not mutate input", () => {
-    const secret = "sk-synthetic-super-secret-9999";
-    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  it.each<readonly [string, unknown]>([
+    ["null server", null],
+    ["undefined server", undefined],
+    ["array server", []],
+    ["null spec", { ...buildServer("time"), server: null }],
+    ["non-string id", { ...buildServer("time"), id: 123 }],
+    ["unsupported spec.type", badSpec("time", { type: "websocket" })],
+    ["non-array args", badSpec("time", { args: "mcp-server-time" })],
+    ["non-string arg", badSpec("time", { args: [42] })],
+    ["non-record env", badSpec("time", { env: ["A=1"] })],
+    [
+      "non-string env value",
+      badSpec("duckduckgo", { env: { DDG_REGION: 123 } }),
+    ],
+    ["non-record headers", badSpec("gitee", { headers: ["bad"] })],
+    [
+      "non-string header value",
+      badSpec("gitee", { headers: { "X-MCP-Enabled-Tools": undefined } }),
+    ],
+    ["malformed URL", badSpec("gitee", { url: "://broken-url" })],
+  ])("returns unknown safely for malformed input (%s)", (_label, input) => {
+    expect(preset(input as McpServer, "macos")).toBe("unknown");
+  });
+});
 
+describe("matrixPermissionPreset: secret redaction and immutability", () => {
+  it("never echoes secrets and never mutates frozen inputs", () => {
+    const secret = "sk-synthetic-super-secret-9999";
+    const spies = [
+      vi.spyOn(console, "log").mockImplementation(() => {}),
+      vi.spyOn(console, "warn").mockImplementation(() => {}),
+      vi.spyOn(console, "error").mockImplementation(() => {}),
+    ];
     try {
       const samples: readonly McpServer[] = [
-        catalogItem("gitee").build(
-          { token: secret, access: "readonly" },
-          ["codex"],
-          "macos",
+        buildServer("gitee", "macos", { token: secret, access: "readonly" }),
+        buildServer("amap", "macos", { key: secret }),
+        buildServer("feishu", "windows", {
+          appId: "cli_app",
+          appSecret: secret,
+        }),
+        giteeOf(
+          { Authorization: `Bearer ${secret}`, "X-MCP-Enabled-Tools": secret },
+          { url: `not-a-valid-url://${secret}` },
         ),
-        catalogItem("amap").build({ key: secret }, ["codex"], "macos"),
-        catalogItem("feishu").build(
-          { appId: "cli_app", appSecret: secret },
-          ["codex"],
-          "windows",
-        ),
-        {
-          id: "gitee",
-          name: "Broken URL",
-          apps: createMcpAssignments(["codex"]),
-          server: {
-            type: "http",
-            url: `not-a-valid-url://${secret}`,
-            headers: {
-              Authorization: `Bearer ${secret}`,
-              "X-MCP-Enabled-Tools": secret,
-            },
-          },
-        },
       ];
-
       for (const sample of samples) {
         const snapshot = structuredClone(sample);
-        Object.freeze(sample);
-        Object.freeze(sample.server);
-        if (sample.server.headers) Object.freeze(sample.server.headers);
-        if (sample.server.args) Object.freeze(sample.server.args);
-        if (sample.server.env) Object.freeze(sample.server.env);
-
-        const result = matrixPermissionPreset(sample, "macos");
+        for (const obj of [
+          sample,
+          sample.server,
+          sample.server.headers,
+          sample.server.args,
+          sample.server.env,
+        ]) {
+          if (obj) Object.freeze(obj);
+        }
+        const result = preset(sample, "macos");
         expect(["write", "read", "unknown"]).toContain(result);
         expect(result).not.toContain(secret);
         expect(sample).toEqual(snapshot);
       }
-
-      const allConsole = [
-        ...logSpy.mock.calls,
-        ...warnSpy.mock.calls,
-        ...errorSpy.mock.calls,
-      ]
+      const output = spies
+        .flatMap((s) => s.mock.calls)
         .flat()
         .map(String)
         .join("\n");
-      expect(allConsole).not.toContain(secret);
-      expect(logSpy).not.toHaveBeenCalled();
-      expect(warnSpy).not.toHaveBeenCalled();
-      expect(errorSpy).not.toHaveBeenCalled();
+      expect(output).not.toContain(secret);
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
     } finally {
-      logSpy.mockRestore();
-      warnSpy.mockRestore();
-      errorSpy.mockRestore();
+      for (const spy of spies) spy.mockRestore();
     }
   });
 });
