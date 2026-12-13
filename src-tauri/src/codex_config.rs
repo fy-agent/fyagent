@@ -30,8 +30,7 @@ pub(crate) use model_provider_line::{
     uncomment_top_level_model_provider,
 };
 pub(crate) use source_switch::{
-    patch_source as patch_codex_source_config, project_source as project_codex_source_config,
-    validate_source as validate_codex_source_config,
+    patch_source as patch_codex_source_config, validate_source as validate_codex_source_config,
 };
 
 pub(crate) use auth::codex_auth_has_credential_login_material;

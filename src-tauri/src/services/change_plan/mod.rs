@@ -19,6 +19,7 @@ pub use domain::{
     ChangeResultCode, ChangeStepKind, ChangeStepStatus, RecoveryState, RestartRequirement,
     SecretCapabilityResult, UsageEvidence,
 };
+pub use domain::{ChangeReceipt, ChangeReceiptPage, ChangeReceiptQuery};
 pub(crate) use service::write_workbuddy_save_locked;
 pub use service::ChangePlanService;
 

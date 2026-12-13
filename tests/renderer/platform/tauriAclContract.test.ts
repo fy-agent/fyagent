@@ -94,7 +94,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(286);
+    expect(renderer.commands.size).toBe(287);
     for (const retiredCommand of [
       "get_global_proxy_config",
       "update_global_proxy_config",
@@ -246,6 +246,7 @@ describe("Native ACL contract", () => {
       "create_codex_provider_upsert_plan",
       "create_workbuddy_save_plan",
       "apply_change_plan",
+      "read_change_plan_receipts",
       "get_change_job",
       "list_recoverable_change_jobs",
       "get_agent_install_readiness",

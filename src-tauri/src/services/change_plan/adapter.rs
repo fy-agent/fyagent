@@ -1,5 +1,6 @@
 use crate::app_config::AppType;
 use crate::provider::Provider;
+use crate::services::provider::CodexSwitchIntent;
 use crate::services::workbuddy::types::{SaveWorkBuddyModelsRequest, WorkBuddyConfigFormat};
 use crate::store::AppState;
 
@@ -101,14 +102,20 @@ type WorkBuddySaveWriter<'a> =
 pub(super) struct CodexProviderSwitchAdapter<'a> {
     state: &'a AppState,
     target_provider_id: &'a str,
+    intent: CodexSwitchIntent,
     writer: Option<CodexSwitchWriter<'a>>,
 }
 
 impl<'a> CodexProviderSwitchAdapter<'a> {
-    pub(super) fn for_plan(state: &'a AppState, target_provider_id: &'a str) -> Self {
+    pub(super) fn for_plan(
+        state: &'a AppState,
+        target_provider_id: &'a str,
+        intent: CodexSwitchIntent,
+    ) -> Self {
         Self {
             state,
             target_provider_id,
+            intent,
             writer: None,
         }
     }
@@ -116,6 +123,7 @@ impl<'a> CodexProviderSwitchAdapter<'a> {
     pub(super) fn for_execution<F>(
         state: &'a AppState,
         target_provider_id: &'a str,
+        intent: CodexSwitchIntent,
         writer: F,
     ) -> Self
     where
@@ -124,6 +132,7 @@ impl<'a> CodexProviderSwitchAdapter<'a> {
         Self {
             state,
             target_provider_id,
+            intent,
             writer: Some(Box::new(writer)),
         }
     }
@@ -139,7 +148,7 @@ impl ChangeAdapter for CodexProviderSwitchAdapter<'_> {
     }
 
     fn inspect(&self) -> Result<Self::Inspection, ChangePlanErrorCode> {
-        inspect_codex_switch(self.state, self.target_provider_id)
+        inspect_codex_switch(self.state, self.target_provider_id, self.intent)
     }
 
     fn plan(&self, inspection: &Self::Inspection) -> ChangeAdapterPlanFields {
@@ -216,7 +225,11 @@ impl ChangeAdapter for CodexProviderUpsertAdapter<'_> {
     }
 
     fn inspect(&self) -> Result<Self::Inspection, ChangePlanErrorCode> {
-        inspect_codex_intended_provider(self.state, self.provider.clone())
+        inspect_codex_intended_provider(
+            self.state,
+            self.provider.clone(),
+            CodexSwitchIntent::Provider,
+        )
     }
 
     fn plan(&self, inspection: &Self::Inspection) -> ChangeAdapterPlanFields {
@@ -308,11 +321,13 @@ impl ChangeAdapter for CodexProviderUpsertAdapter<'_> {
         // inserted must still inspect the unchanged baseline from the frozen
         // draft — TargetNotFound is not a generic readback outage. Other
         // inspect errors stay fail-closed.
-        match inspect_codex_switch(self.state, &self.provider.id) {
+        match inspect_codex_switch(self.state, &self.provider.id, CodexSwitchIntent::Provider) {
             Ok(inspection) => Ok(inspection),
-            Err(ChangePlanErrorCode::TargetNotFound) => {
-                inspect_codex_intended_provider(self.state, self.provider.clone())
-            }
+            Err(ChangePlanErrorCode::TargetNotFound) => inspect_codex_intended_provider(
+                self.state,
+                self.provider.clone(),
+                CodexSwitchIntent::Provider,
+            ),
             Err(error) => Err(error),
         }
     }

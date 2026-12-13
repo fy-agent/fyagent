@@ -440,6 +440,8 @@ fn common_config_preserves_live_siblings_and_preview_matches_write() {
         let preview = crate::services::provider::build_codex_switch_target_live_projection(
             state,
             &original,
+            None,
+            crate::services::provider::CodexSwitchIntent::Provider,
             &environment,
         )
         .unwrap();

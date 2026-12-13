@@ -711,6 +711,8 @@ fn verify_subscription_cli_roundtrip(upstream_provider: ManagedAuthProvider) {
     crate::services::provider::build_codex_switch_target_live_projection(
         &state,
         &saved,
+        None,
+        crate::services::provider::CodexSwitchIntent::Provider,
         &environment,
     )
     .unwrap();

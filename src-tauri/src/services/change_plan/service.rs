@@ -13,7 +13,7 @@ use crate::services::provider::headers::{
     HeaderApply, HeaderCode, HeaderContext, HeaderDraft, HeaderError, HeaderPlan,
 };
 use crate::services::provider::{
-    build_codex_switch_target_live_projection, inspect_codex_switch_environment,
+    build_codex_switch_target_live_projection, inspect_codex_switch_environment, CodexSwitchIntent,
     QUICK_SETUP_CODEX_PROVIDER_ID,
 };
 use crate::services::workbuddy::subscription::{self, SubscriptionDraft};
@@ -287,7 +287,8 @@ impl ChangePlanService {
         }
 
         let _provider_guard = ProviderService::lock_provider_mutation(state, &AppType::Codex);
-        let plan = Self::codex_switch_locked(state, target_provider_id, now)?;
+        let plan =
+            Self::codex_switch_locked(state, target_provider_id, now, CodexSwitchIntent::Provider)?;
         state
             .db
             .insert_change_plan(&plan)
@@ -299,6 +300,7 @@ impl ChangePlanService {
         state: &AppState,
         target_provider_id: &str,
         now: i64,
+        intent: CodexSwitchIntent,
     ) -> Result<StoredChangePlan, ChangePlanErrorCode> {
         if let Some(provider) = state
             .db
@@ -310,7 +312,7 @@ impl ChangePlanService {
                 return Err(ChangePlanErrorCode::ManagedBindingUnavailable);
             }
         }
-        let adapter = CodexProviderSwitchAdapter::for_plan(state, target_provider_id);
+        let adapter = CodexProviderSwitchAdapter::for_plan(state, target_provider_id, intent);
         let inspection = adapter.inspect()?;
         let secret_capability = inspection.secret_capability;
         if inspection.is_fully_target() {
@@ -906,6 +908,11 @@ impl ChangePlanService {
                 CodexExecutionAdapter::Switch(CodexProviderSwitchAdapter::for_execution(
                     state,
                     &stored.public.target_provider_id,
+                    if approved.is_some() {
+                        CodexSwitchIntent::ReviewedRoute
+                    } else {
+                        CodexSwitchIntent::Provider
+                    },
                     switch_writer,
                 ))
             }
@@ -1858,9 +1865,11 @@ impl ChangePlanService {
             .get_change_job(job_id)
             .map_err(|_| ChangePlanErrorCode::Internal)?
             .ok_or(ChangePlanErrorCode::JobNotFound)?;
+        normalize_job_projection(&mut job);
         if !job.needs_reconcile() {
             return Ok(job);
         }
+        let previous = job.clone();
         let stored = state
             .db
             .get_stored_change_plan(&job.plan_id)
@@ -1887,7 +1896,11 @@ impl ChangePlanService {
                 {
                     Err(ChangePlanErrorCode::Stale)
                 } else {
-                    inspect_codex_switch(state, &stored.public.target_provider_id)
+                    inspect_codex_switch(
+                        state,
+                        &stored.public.target_provider_id,
+                        CodexSwitchIntent::Provider,
+                    )
                 };
                 classify_job(&stored, &mut job, Err(()), readback, now);
             }
@@ -1935,6 +1948,13 @@ impl ChangePlanService {
             finalize_status,
             "reconciled_without_replay",
         );
+        // Classification may refresh timestamps even when the evidence is
+        // unchanged. Repeated reads must not manufacture a new event.
+        job.updated_at = previous.updated_at;
+        normalize_job_projection(&mut job);
+        if job == previous {
+            return Ok(previous);
+        }
         let event = append_event(
             &mut job,
             ChangeStepKind::Finalize,
@@ -1976,6 +1996,51 @@ impl ChangePlanService {
             code,
             job_id: job_id.to_string(),
         })
+    }
+
+    /// Recovery after losing the *first* response has no job ID. Query the
+    /// admitted plan directly, including completed jobs. Do not reconcile from
+    /// this read path or re-run an adapter to discover its result.
+    pub(crate) fn read_receipts(
+        state: &AppState,
+        query: ChangeReceiptQuery,
+    ) -> Result<ChangeReceiptPage, ChangePlanErrorCode> {
+        if query.plan_id.is_some() && query.before_plan_id.is_some()
+            || query
+                .plan_id
+                .as_deref()
+                .is_some_and(|id| !is_safe_opaque_id(id))
+            || query
+                .before_plan_id
+                .as_deref()
+                .is_some_and(|id| !is_safe_opaque_id(id))
+        {
+            return Err(ChangePlanErrorCode::InvalidTarget);
+        }
+        let header = (query.operation == ChangeOperation::CodexProviderUpsertAndSwitch)
+            .then_some(HEADER_CONTRACT);
+        let mut page = state
+            .db
+            .gui_change_receipts(&query, CHANGE_PLAN_CONTRACT_VERSION, header)
+            .map_err(|_| ChangePlanErrorCode::Internal)?;
+        let expected = resources_for_operation(query.operation);
+        for item in &mut page.items {
+            let job = &mut item.job;
+            if !is_safe_opaque_id(&job.plan_id)
+                || !is_safe_opaque_id(&job.job_id)
+                || !is_safe_opaque_id(&job.target_provider_id)
+                || job.resources.len() != expected.len()
+                || !expected
+                    .iter()
+                    .all(|kind| job.resources.iter().any(|r| r.kind == *kind))
+            {
+                return Err(ChangePlanErrorCode::Internal);
+            }
+            item.target_provider_name =
+                super::sanitize::sanitize_display_name(&item.target_provider_name);
+            normalize_job_projection(job);
+        }
+        Ok(page)
     }
 
     pub(crate) fn list_recoverable_jobs_with_observer<O>(
@@ -2028,6 +2093,7 @@ fn codex_live_projection_digest(home: &std::path::Path, projection: &Value) -> S
 pub(crate) fn inspect_codex_switch(
     state: &AppState,
     target_provider_id: &str,
+    intent: CodexSwitchIntent,
 ) -> Result<CodexSwitchInspection, ChangePlanErrorCode> {
     if !is_safe_opaque_id(target_provider_id) {
         return Err(ChangePlanErrorCode::InvalidTarget);
@@ -2037,12 +2103,13 @@ pub(crate) fn inspect_codex_switch(
         .get_provider_by_id(target_provider_id, AppType::Codex.as_str())
         .map_err(|_| ChangePlanErrorCode::Internal)?
         .ok_or(ChangePlanErrorCode::TargetNotFound)?;
-    inspect_codex_intended_provider(state, target)
+    inspect_codex_intended_provider(state, target, intent)
 }
 
 pub(crate) fn inspect_codex_intended_provider(
     state: &AppState,
     target: Provider,
+    intent: CodexSwitchIntent,
 ) -> Result<CodexSwitchInspection, ChangePlanErrorCode> {
     if !is_safe_opaque_id(&target.id) {
         return Err(ChangePlanErrorCode::InvalidTarget);
@@ -2066,28 +2133,28 @@ pub(crate) fn inspect_codex_intended_provider(
     )?;
     let device_current_provider_id =
         validate_optional_provider_id(crate::settings::get_current_provider(&AppType::Codex))?;
-    let effective_current_provider_id = device_current_provider_id
+    // Match the direct writer without repairing a stale device preference during a preview.
+    let read_provider = |id: &String| {
+        state
+            .db
+            .get_provider_by_id(id, AppType::Codex.as_str())
+            .map_err(|_| ChangePlanErrorCode::Internal)
+    };
+    let current = match device_current_provider_id
         .as_ref()
-        .filter(|id| {
-            state
-                .db
-                .get_provider_by_id(id, AppType::Codex.as_str())
-                .ok()
-                .flatten()
-                .is_some()
-        })
-        .cloned()
-        .or_else(|| db_current_provider_id.clone());
-    let current_definition_digest = effective_current_provider_id
+        .map(read_provider)
+        .transpose()?
+        .flatten()
+    {
+        Some(provider) => Some(provider),
+        None => db_current_provider_id
+            .as_ref()
+            .map(|id| read_provider(id)?.ok_or(ChangePlanErrorCode::Internal))
+            .transpose()?,
+    };
+    let current_definition_digest = current
         .as_ref()
-        .map(|id| {
-            state
-                .db
-                .get_provider_by_id(id, AppType::Codex.as_str())
-                .map_err(|_| ChangePlanErrorCode::Internal)?
-                .ok_or(ChangePlanErrorCode::Internal)
-                .and_then(|provider| provider_definition_digest(&provider))
-        })
+        .map(provider_definition_digest)
         .transpose()?;
     let target_definition_digest = provider_definition_digest(&target)
         .map_err(|_| ChangePlanErrorCode::InvalidConfiguration)?;
@@ -2104,9 +2171,14 @@ pub(crate) fn inspect_codex_intended_provider(
     let codex_home = crate::codex_config::get_codex_config_dir();
     let live_projection_digest = codex_live_projection_digest(&codex_home, &live_projection);
     let live_projection_available = true;
-    let target_live_projection =
-        build_codex_switch_target_live_projection(state, &target, &environment)
-            .map_err(credential_failure)?;
+    let target_live_projection = build_codex_switch_target_live_projection(
+        state,
+        &target,
+        current.as_ref(),
+        intent,
+        &environment,
+    )
+    .map_err(credential_failure)?;
     let target_projection = credential_neutral_codex_projection(&target_live_projection)
         .map_err(|_| ChangePlanErrorCode::InvalidConfiguration)?;
     let target_projection_digest = codex_live_projection_digest(&codex_home, &target_projection);
@@ -3158,124 +3230,89 @@ mod tests {
         }
     }
 
-    #[test]
-    #[serial]
-    fn receipt515_completed_gui_write_remains_discoverable_after_lost_admission_reply() {
-        let (_home, _guard, db, state, _, target) = setup_switch_state();
-        let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
-        let calls = AtomicUsize::new(0);
-        let discarded = ChangePlanService::apply_codex_switch_at_with_writer(
-            &state,
-            &plan.plan_id,
-            &plan.plan_digest,
-            101,
-            |id| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                ProviderService::with_live_config_result(AppType::Codex, || {
-                    ProviderService::switch_with_lock_held(&state, AppType::Codex, id).map(|_| true)
-                })
-                .map(|result| WriterReceipt {
-                    live_config_changed: result.live_config_changed,
-                })
-            },
-        )
-        .unwrap();
-        drop(discarded);
-        let saved = db
-            .get_change_job_by_plan_id(&plan.plan_id)
-            .unwrap()
-            .unwrap();
-        let inspection = inspect_codex_switch(&state, &target.id);
-        let persisted = db.get_stored_change_plan(&plan.plan_id).unwrap().unwrap();
-        let authority = inspection.as_ref().map(|observed| {
-            (
-                definition_matches_after_first_secretref(&persisted, observed),
-                observed.live_projection_digest == persisted.target_projection_digest,
-                observed.live_projection_digest == observed.target_projection_digest,
-                observed.live_projection_available,
-            )
-        });
-        assert!(
-            !saved.needs_reconcile(),
-            "result={:?}, resources={:?}, authority={authority:?}",
-            saved.result_code,
-            saved.resources
-        );
-        let path = crate::codex_config::get_codex_config_path();
-        let before = std::fs::read(&path).unwrap();
-        let reopened = AppState::new(db.clone());
-        let visible =
-            ChangePlanService::list_recoverable_jobs_with_observer(&reopened, |_| {}).unwrap();
-        assert_eq!(
-            visible
-                .iter()
-                .find(|job| job.idempotency_key == plan.plan_id)
-                .map(|job| &job.job_id),
-            Some(&saved.job_id)
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(before, std::fs::read(path).unwrap());
+    fn switch_test_target(state: &AppState, id: &str) -> Result<WriterReceipt, ()> {
+        ProviderService::with_live_config_result(AppType::Codex, || {
+            ProviderService::switch_with_lock_held(state, AppType::Codex, id).map(|_| true)
+        })
+        .map(|result| WriterReceipt {
+            live_config_changed: result.live_config_changed,
+        })
+        .map_err(|_| ())
     }
 
     #[test]
     #[serial]
-    fn receipt515_saved_quick_setup_after_lost_admission_reply() {
-        let (_home, _guard, db, state, _, _) = setup_switch_state();
-        let target = provider("fyagent-v2-quick-setup-codex", "FyAgent Codex", "gpt-quick");
-        db.save_provider("codex", &target).unwrap();
-        let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
-        let calls = AtomicUsize::new(0);
-        let discarded = ChangePlanService::apply_codex_switch_at_with_writer(
-            &state,
-            &plan.plan_id,
-            &plan.plan_digest,
-            101,
-            |id| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                ProviderService::with_live_config_result(AppType::Codex, || {
-                    ProviderService::switch_with_lock_held(&state, AppType::Codex, id).map(|_| true)
-                })
-                .map(|result| WriterReceipt {
-                    live_config_changed: result.live_config_changed,
-                })
-            },
-        )
-        .unwrap();
-        drop(discarded);
-        let saved = db
-            .get_change_job_by_plan_id(&plan.plan_id)
-            .unwrap()
-            .unwrap();
-        let inspection = inspect_codex_switch(&state, &target.id);
-        let persisted = db.get_stored_change_plan(&plan.plan_id).unwrap().unwrap();
-        let authority = inspection.as_ref().map(|observed| {
-            (
-                definition_matches_after_first_secretref(&persisted, observed),
-                observed.live_projection_digest == persisted.target_projection_digest,
-                observed.live_projection_digest == observed.target_projection_digest,
-                observed.live_projection_available,
+    fn receipt515_completed_gui_write_remains_discoverable_after_lost_admission_reply() {
+        for quick in [false, true] {
+            let (_home, _guard, db, state, _, target) = setup_switch_state();
+            let target = if quick {
+                let saved = provider("fyagent-v2-quick-setup-codex", "FyAgent Codex", "gpt-quick");
+                db.save_provider("codex", &saved).unwrap();
+                saved
+            } else {
+                target
+            };
+            let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
+            let calls = AtomicUsize::new(0);
+            let discarded = ChangePlanService::apply_codex_switch_at_with_writer(
+                &state,
+                &plan.plan_id,
+                &plan.plan_digest,
+                101,
+                |id| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    switch_test_target(&state, id)
+                },
             )
-        });
-        assert!(
-            !saved.needs_reconcile(),
-            "result={:?}, resources={:?}, authority={authority:?}",
-            saved.result_code,
-            saved.resources
-        );
-        let path = crate::codex_config::get_codex_config_path();
-        let before = std::fs::read(&path).unwrap();
-        let reopened = AppState::new(db.clone());
-        let visible =
-            ChangePlanService::list_recoverable_jobs_with_observer(&reopened, |_| {}).unwrap();
-        assert_eq!(
-            visible
-                .iter()
-                .find(|job| job.idempotency_key == plan.plan_id)
-                .map(|job| &job.job_id),
-            Some(&saved.job_id)
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(before, std::fs::read(path).unwrap());
+            .unwrap();
+            drop(discarded);
+            let saved = db
+                .get_change_job_by_plan_id(&plan.plan_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                saved.status,
+                ChangeJobStatus::Succeeded,
+                "quick={quick}, result={:?}",
+                saved.result_code
+            );
+            let path = crate::codex_config::get_codex_config_path();
+            let before = std::fs::read(&path).unwrap();
+            let reopened = AppState::new(db.clone());
+            assert!(
+                ChangePlanService::list_recoverable_jobs_with_observer(&reopened, |_| {})
+                    .unwrap()
+                    .is_empty()
+            );
+            for plan_id in [None, Some(plan.plan_id.clone())] {
+                let page = ChangePlanService::read_receipts(
+                    &reopened,
+                    ChangeReceiptQuery {
+                        operation: ChangeOperation::CodexProviderSwitch,
+                        plan_id,
+                        before_plan_id: None,
+                    },
+                )
+                .unwrap();
+                assert_eq!(page.items.len(), 1);
+                let found = &page.items[0].job;
+                assert_eq!(found.idempotency_key, plan.plan_id);
+                assert_eq!(found.job_id, saved.job_id);
+                assert_eq!(found.status, saved.status);
+                assert_eq!(found.events, saved.events);
+                assert_eq!(found.snapshot_id, saved.snapshot_id);
+                let encoded = serde_json::to_string(&page).unwrap();
+                assert!(!encoded.contains("sentinel-"));
+            }
+            assert_eq!(
+                db.get_change_job_by_plan_id(&plan.plan_id)
+                    .unwrap()
+                    .unwrap(),
+                saved
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(before, std::fs::read(path).unwrap());
+        }
     }
 
     fn palette_contract() -> String {
@@ -4232,7 +4269,8 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(outcome.kind, ChangeApplyOutcomeKind::Admitted);
         assert_eq!(outcome.job.unwrap().status, ChangeJobStatus::Succeeded);
-        let readback = inspect_codex_switch(&state, &target.id).unwrap();
+        let readback =
+            inspect_codex_switch(&state, &target.id, CodexSwitchIntent::Provider).unwrap();
         assert_eq!(
             readback.live_projection_digest,
             readback.target_projection_digest
@@ -4330,7 +4368,7 @@ mod tests {
     #[test]
     #[serial]
     fn normal_apply_calls_writer_once_and_replay_stale_expired_call_zero_times() {
-        let (_home, _guard, db, state, _current, target) = setup_switch_state();
+        let (_home, _guard, _db, state, _current, target) = setup_switch_state();
         let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
         let calls = AtomicUsize::new(0);
         let outcome = ChangePlanService::apply_codex_switch_at_with_writer(
@@ -4340,13 +4378,7 @@ mod tests {
             101,
             |_| {
                 calls.fetch_add(1, Ordering::SeqCst);
-                db.set_current_provider(AppType::Codex.as_str(), &target.id)
-                    .unwrap();
-                crate::settings::set_current_provider(&AppType::Codex, Some(&target.id)).unwrap();
-                write_live_with_common_config(db.as_ref(), &AppType::Codex, &target).unwrap();
-                Ok::<_, ()>(WriterReceipt {
-                    live_config_changed: true,
-                })
+                switch_test_target(&state, &target.id)
             },
         )
         .unwrap();
@@ -4596,8 +4628,7 @@ mod tests {
         assert_eq!(first_review.revision, second_review.revision);
         assert_eq!(first_review.events, second_review.events);
 
-        crate::settings::set_current_provider(&AppType::Codex, Some(&target.id)).unwrap();
-        write_live_with_common_config(db.as_ref(), &AppType::Codex, &target).unwrap();
+        ProviderService::switch(&state, AppType::Codex, &target.id).unwrap();
         let converged = ChangePlanService::get_job(&state, &mixed.job_id).unwrap();
         assert_eq!(converged.status, ChangeJobStatus::Warning);
         assert_eq!(
@@ -4613,7 +4644,8 @@ mod tests {
         assert!(db.list_recoverable_change_jobs().unwrap().is_empty());
 
         let second = ChangePlanService::plan_codex_switch_at(&state, &current.id, 200).unwrap();
-        let inspected = inspect_codex_switch(&state, &current.id).unwrap();
+        let inspected =
+            inspect_codex_switch(&state, &current.id, CodexSwitchIntent::Provider).unwrap();
         db.admit_change_plan(
             &second.plan_id,
             &second.plan_digest,
@@ -4757,14 +4789,7 @@ mod tests {
                 201,
                 |_| {
                     writer_calls.fetch_add(1, Ordering::SeqCst);
-                    db.set_current_provider(AppType::Codex.as_str(), &target.id)
-                        .unwrap();
-                    crate::settings::set_current_provider(&AppType::Codex, Some(&target.id))
-                        .unwrap();
-                    write_live_with_common_config(db.as_ref(), &AppType::Codex, &target).unwrap();
-                    Ok::<_, ()>(WriterReceipt {
-                        live_config_changed: true,
-                    })
+                    switch_test_target(&state, &target.id)
                 },
                 |hint| {
                     let persisted = db.get_change_job(&hint.job_id).unwrap().unwrap();
@@ -4849,14 +4874,7 @@ mod tests {
                 201,
                 |_| {
                     writer_calls.fetch_add(1, Ordering::SeqCst);
-                    db.set_current_provider(AppType::Codex.as_str(), &target.id)
-                        .unwrap();
-                    crate::settings::set_current_provider(&AppType::Codex, Some(&target.id))
-                        .unwrap();
-                    write_live_with_common_config(db.as_ref(), &AppType::Codex, &target).unwrap();
-                    Ok::<_, ()>(WriterReceipt {
-                        live_config_changed: true,
-                    })
+                    switch_test_target(&state, &target.id)
                 },
                 |_| {},
                 Some(ChangeFaultPoint::AfterManagedWriteBeforeRecord),

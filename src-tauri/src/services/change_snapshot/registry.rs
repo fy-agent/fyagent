@@ -197,6 +197,7 @@ pub(crate) const COMMAND_REGISTRY: &[CommandRegistryEntry] = &[
     write("create_workbuddy_subscription_plan", WriteDomain::CredentialAuditAndUsage, UndoTier::AuditOnly),
     write("apply_change_plan", WriteDomain::BatchSyncAndUndo, UndoTier::Inherit),
     write("cancel_change_job", WriteDomain::CredentialAuditAndUsage, UndoTier::AuditOnly),
+    read_only("read_change_plan_receipts"),
     write("get_change_job", WriteDomain::CredentialAuditAndUsage, UndoTier::AuditOnly),
     write("list_recoverable_change_jobs", WriteDomain::CredentialAuditAndUsage, UndoTier::AuditOnly),
     read_only("preview_user_config_write"),

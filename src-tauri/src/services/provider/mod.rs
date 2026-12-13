@@ -140,9 +140,19 @@ pub(crate) fn inspect_codex_switch_environment(
     state.proxy_service.inspect_codex_switch_environment()
 }
 
+/// A command-palette selection patches only the approved model and route,
+/// even for a non-reserved row. A normal switch uses the direct writer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodexSwitchIntent {
+    Provider,
+    ReviewedRoute,
+}
+
 pub(crate) fn build_codex_switch_target_live_projection(
     state: &AppState,
     provider: &Provider,
+    previous: Option<&Provider>,
+    intent: CodexSwitchIntent,
     environment: &CodexSwitchEnvironment,
 ) -> Result<Value, AppError> {
     if environment.should_hot_switch() || provider.uses_subscription_proxy() {
@@ -157,44 +167,13 @@ pub(crate) fn build_codex_switch_target_live_projection(
         .map_err(AppError::Message);
     }
 
-    let mut effective_provider = provider.clone();
-    effective_provider.settings_config =
-        build_effective_settings_with_common_config(state.db.as_ref(), &AppType::Codex, provider)?;
-    if is_quick_setup_provider_id(&AppType::Codex, &effective_provider.id) {
-        return build_codex_quick_setup_live_projection(
-            &environment.live_settings,
-            &effective_provider,
-        );
+    let resolved = ProviderCredentials::resolve(state.db.as_ref(), "codex", provider)?;
+    if intent == CodexSwitchIntent::ReviewedRoute
+        || is_quick_setup_provider_id(&AppType::Codex, &resolved.id)
+    {
+        return build_codex_quick_setup_live_projection(&environment.live_settings, &resolved);
     }
-    let mut effective_settings = effective_provider.settings_config;
-    let snippet = state.db.get_config_snippet(AppType::Codex.as_str())?;
-    let common_snippet =
-        live::provider_uses_common_config(&AppType::Codex, provider, snippet.as_deref())
-            .then_some(snippet)
-            .flatten();
-    let config = crate::codex_config::project_codex_source_config(
-        environment
-            .live_settings
-            .get("config")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-        provider.category.as_deref(),
-        effective_settings.get("auth").unwrap_or(&Value::Null),
-        effective_settings
-            .get("config")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-        &crate::codex_config::get_codex_config_dir(),
-        crate::settings::unify_codex_session_history(),
-        common_snippet.as_deref(),
-    )?;
-    effective_settings["config"] = Value::String(config);
-    effective_settings["auth"] = environment
-        .live_settings
-        .get("auth")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    Ok(effective_settings)
+    codex_direct::preview_direct(&state.db, previous, &resolved, &environment.live_settings)
 }
 
 /// 统一会话开关变更后，立即按新开关状态重写当前官方 Codex 供应商的

@@ -2100,6 +2100,7 @@ pub fn run() {
             commands::create_workbuddy_subscription_plan,
             commands::apply_change_plan,
             commands::cancel_change_job,
+            commands::read_change_plan_receipts,
             commands::get_change_job,
             commands::list_recoverable_change_jobs,
             commands::preview_user_config_write,

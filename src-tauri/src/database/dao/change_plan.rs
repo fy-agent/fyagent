@@ -6,6 +6,7 @@ use crate::services::change_plan::{
     ChangePlanErrorCode, ChangePlanRisk, ChangeResultCode, ChangeStepKind, ChangeStepStatus,
     RestartRequirement, StoredChangePlan,
 };
+use crate::services::change_plan::{ChangeReceipt, ChangeReceiptPage, ChangeReceiptQuery};
 use rusqlite::{params, Connection, OptionalExtension};
 
 impl Database {
@@ -266,6 +267,77 @@ impl Database {
             );
         }
         Ok(jobs)
+    }
+
+    // This view is intentionally independent of reconciliation. A read must
+    // not advance a job, mark a receipt as delivered or trigger a second save.
+    pub(crate) fn gui_change_receipts(
+        &self,
+        query: &ChangeReceiptQuery,
+        contract: &str,
+        extra_contract: Option<&str>,
+    ) -> Result<ChangeReceiptPage, AppError> {
+        let conn = lock_conn!(self.conn);
+        let tx = conn.unchecked_transaction()?;
+        let operation = enum_json(query.operation)?;
+        let invalid = || AppError::Database("change_receipt_unavailable".into());
+        const SCOPE: &str = "FROM change_jobs j JOIN change_plans p ON p.plan_id=j.plan_id
+            WHERE p.operation=?1 AND p.contract_digest IN (?2,?3) AND p.status='consumed'";
+        let cursor: Option<(i64, i64)> = query
+            .before_plan_id
+            .as_deref()
+            .map(|id| {
+                tx.query_row(
+                    &format!("SELECT j.created_at,j.rowid {SCOPE} AND p.plan_id=?4"),
+                    params![operation, contract, extra_contract, id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|_| invalid())
+            })
+            .transpose()?;
+        let mut items = Vec::new();
+        let mut next_before_plan_id = None;
+        {
+            let mut select = tx.prepare(&format!(
+                "SELECT j.job_id,p.plan_id,p.target_provider_id,p.target_provider_name {SCOPE}
+                 AND (?4 IS NULL OR p.plan_id=?4)
+                 AND (?5 IS NULL OR (j.created_at,j.rowid) < (?5,?6))
+                 ORDER BY j.created_at DESC,j.rowid DESC LIMIT 11"
+            ))?;
+            let mut rows = select.query(params![
+                operation,
+                contract,
+                extra_contract,
+                query.plan_id,
+                cursor.map(|v| v.0),
+                cursor.map(|v| v.1)
+            ])?;
+            while let Some(row) = rows.next()? {
+                if items.len() == 10 {
+                    next_before_plan_id = items
+                        .last()
+                        .map(|item: &ChangeReceipt| item.job.plan_id.clone());
+                    break;
+                }
+                let job_id: String = row.get(0)?;
+                let job = Self::get_change_job_on_conn(&tx, &job_id)?.ok_or_else(invalid)?;
+                if job.plan_id != row.get::<_, String>(1)?
+                    || job.target_provider_id != row.get::<_, String>(2)?
+                {
+                    return Err(invalid());
+                }
+                items.push(ChangeReceipt {
+                    operation: query.operation,
+                    target_provider_name: row.get(3)?,
+                    job,
+                });
+            }
+        }
+        tx.commit()?;
+        Ok(ChangeReceiptPage {
+            items,
+            next_before_plan_id,
+        })
     }
 
     pub(crate) fn get_change_job_by_plan_id(
@@ -619,6 +691,176 @@ mod tests {
         let db = Database::memory().expect("database");
         db.create_change_plan_tables_for_tests().unwrap();
         db
+    }
+
+    fn receipt_record(
+        db: &Database,
+        plan_id: &str,
+        operation: ChangeOperation,
+        contract: &str,
+    ) -> ChangeJobSnapshot {
+        let mut plan = record(100);
+        plan.public.plan_id = plan_id.into();
+        plan.public.operation = operation;
+        plan.contract_digest = contract.into();
+        db.insert_change_plan(&plan).unwrap();
+        db.admit_change_plan(
+            plan_id,
+            "plan-digest",
+            "baseline-digest",
+            &format!("job-{plan_id}"),
+            101,
+        )
+        .unwrap()
+        .job
+        .unwrap()
+    }
+
+    #[test]
+    fn receipt515_index_is_exact_ordered_and_never_crosses_the_command_palette() {
+        use crate::services::change_plan::{ChangePlanService, ChangeReceiptQuery};
+        let db = database();
+        let gui = CHANGE_PLAN_CONTRACT_VERSION;
+        let op = ChangeOperation::CodexProviderSwitch;
+        for i in 0..12 {
+            receipt_record(&db, &format!("item-{i}"), op, gui);
+        }
+        receipt_record(
+            &db,
+            "subscription",
+            ChangeOperation::WorkbuddySubscriptionSave,
+            gui,
+        );
+        receipt_record(&db, "palette", op, "palette-scoped-never-gui");
+        let state = crate::store::AppState::new(std::sync::Arc::new(db));
+        let read = |id: Option<&str>, cursor: Option<&str>| {
+            ChangePlanService::read_receipts(
+                &state,
+                ChangeReceiptQuery {
+                    operation: op,
+                    plan_id: id.map(str::to_owned),
+                    before_plan_id: cursor.map(str::to_owned),
+                },
+            )
+        };
+        let page = read(None, None).unwrap();
+        assert_eq!(page.items.len(), 10);
+        assert_eq!(page.items[0].job.plan_id, "item-11");
+        assert_eq!(page.next_before_plan_id.as_deref(), Some("item-2"));
+        let next = read(None, page.next_before_plan_id.as_deref()).unwrap();
+        assert_eq!(next.items.len(), 2);
+        assert_eq!(next.items[1].job.plan_id, "item-0");
+        assert_eq!(next.next_before_plan_id, None);
+        let exact = read(Some("item-0"), None).unwrap();
+        assert_eq!(exact.items.len(), 1);
+        assert_eq!(exact.items[0].job.job_id, "job-item-0");
+        assert!(read(Some("item-0"), Some("item-1")).is_err());
+        assert!(read(Some("../../outside"), None).is_err());
+        for not_here in ["subscription", "palette", "not-found"] {
+            assert!(read(Some(not_here), None).unwrap().items.is_empty());
+            assert!(read(None, Some(not_here)).is_err());
+        }
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE change_jobs SET target_provider_id='unrelated' WHERE plan_id='item-0'",
+                [],
+            )
+            .unwrap();
+        assert!(read(Some("item-0"), None).is_err());
+    }
+
+    #[test]
+    fn receipt515_completed_job_is_readable_in_a_new_process_on_read_only_database() {
+        use crate::services::change_plan::{ChangePlanService, ChangeReceiptQuery};
+        use std::{env, process::Command};
+        const FLAG: &str = "FYAGENT_RECEIPT515_READONLY_DIR";
+        const PREFIX: &str = "fyagent-receipt515-";
+        let op = ChangeOperation::CodexProviderSwitch;
+        if let Some(path) = env::var_os(FLAG) {
+            let dir = std::path::PathBuf::from(path);
+            assert_eq!(dir.parent(), Some(env::temp_dir().as_path()));
+            assert!(dir
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(PREFIX));
+            let mut db = Database::memory().unwrap();
+            let file = dir.join("receipt.db");
+            let connection = rusqlite::Connection::open_with_flags(
+                file,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            db.conn = std::sync::Mutex::new(connection);
+            let state = crate::store::AppState::new(std::sync::Arc::new(db));
+            assert!(state.db.list_recoverable_change_jobs().unwrap().is_empty());
+            for id in [None, Some("original".to_owned())] {
+                let response = ChangePlanService::read_receipts(
+                    &state,
+                    ChangeReceiptQuery {
+                        operation: op,
+                        plan_id: id,
+                        before_plan_id: None,
+                    },
+                )
+                .unwrap();
+                assert_eq!(response.items.len(), 1);
+                let row = &response.items[0].job;
+                assert_eq!(row.idempotency_key, "original");
+                assert_eq!(row.job_id, "job-original");
+                assert_eq!(row.status, ChangeJobStatus::Succeeded);
+                assert_eq!(row.events.len(), 2);
+            }
+            std::fs::write(dir.join("read-complete"), b"yes").unwrap();
+            return;
+        }
+        let temp = tempfile::Builder::new().prefix(PREFIX).tempdir().unwrap();
+        let dir = temp.path();
+        let file = dir.join("receipt.db");
+        let mut db = Database::memory().unwrap();
+        db.conn = std::sync::Mutex::new(rusqlite::Connection::open(&file).unwrap());
+        db.create_change_plan_tables_for_tests().unwrap();
+        let mut job = receipt_record(&db, "original", op, CHANGE_PLAN_CONTRACT_VERSION);
+        job.status = ChangeJobStatus::Succeeded;
+        job.result_code = ChangeResultCode::Applied;
+        job.revision += 1;
+        job.event_seq += 1;
+        let event = ChangeJobEvent {
+            sequence: job.event_seq,
+            phase: ChangeStepKind::Finalize,
+            reason_code: "completed".into(),
+            created_at: 102,
+        };
+        db.save_change_job(&job, &event).unwrap();
+        drop(db);
+        let bytes = std::fs::read(&file).unwrap();
+        let full = concat!(
+            module_path!(),
+            "::receipt515_completed_job_is_readable_in_a_new_process_on_read_only_database"
+        );
+        let name = full.split_once("::").unwrap().1;
+        let result = Command::new(env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .current_dir(dir)
+            .env("FYAGENT_TEST_HOME", dir)
+            .env("HOME", dir)
+            .env("USERPROFILE", dir)
+            .env(FLAG, dir)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(std::fs::read(dir.join("read-complete")).unwrap(), b"yes");
+        assert_eq!(bytes, std::fs::read(file).unwrap());
     }
 
     #[test]

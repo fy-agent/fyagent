@@ -278,6 +278,29 @@ pub struct ChangePlan {
     pub evidence_note: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChangeReceiptQuery {
+    pub operation: ChangeOperation,
+    pub plan_id: Option<String>,
+    pub before_plan_id: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeReceipt {
+    pub operation: ChangeOperation,
+    pub target_provider_name: String,
+    pub job: ChangeJobSnapshot,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeReceiptPage {
+    pub items: Vec<ChangeReceipt>,
+    pub next_before_plan_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeJobSnapshot {

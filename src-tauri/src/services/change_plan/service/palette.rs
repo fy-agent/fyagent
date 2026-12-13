@@ -324,7 +324,7 @@ fn inspect(state: &AppState, fields: &Fields<'_>) -> Result<Baseline> {
     }
     let disposition = match &reuse {
         Some(id) => {
-            let inspection = inspect_codex_switch(state, id)?;
+            let inspection = inspect_codex_switch(state, id, CodexSwitchIntent::ReviewedRoute)?;
             if inspection.is_fully_target() {
                 check_live_key(fields.key)?;
                 Disposition::Unchanged
@@ -412,6 +412,7 @@ pub(crate) fn apply(
                 state,
                 intent.baseline.reuse.as_deref().ok_or(Invalid)?,
                 now,
+                CodexSwitchIntent::ReviewedRoute,
             )?,
             None,
         ),

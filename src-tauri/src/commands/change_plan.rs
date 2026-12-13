@@ -7,6 +7,7 @@ use crate::services::change_plan::{
     ChangeJobEventHint, ChangeJobSnapshot, ChangePlan, ChangePlanErrorCode, ChangePlanService,
     WriterReceipt,
 };
+use crate::services::change_plan::{ChangeReceiptPage, ChangeReceiptQuery};
 use crate::services::provider::headers::{
     self, HeaderApply, HeaderContext, HeaderDraft, HeaderError, HeaderSummary,
 };
@@ -226,6 +227,21 @@ pub async fn cancel_change_job(
             .try_state::<AppState>()
             .ok_or(ChangePlanErrorCode::Internal)?;
         ChangePlanService::cancel_job(&state, &job_id)
+    })
+    .await
+    .map_err(|_| ChangePlanErrorCode::Internal)?
+}
+
+#[tauri::command]
+pub async fn read_change_plan_receipts(
+    app_handle: AppHandle,
+    input: ChangeReceiptQuery,
+) -> Result<ChangeReceiptPage, ChangePlanErrorCode> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle
+            .try_state::<AppState>()
+            .ok_or(ChangePlanErrorCode::Internal)?;
+        ChangePlanService::read_receipts(&state, input)
     })
     .await
     .map_err(|_| ChangePlanErrorCode::Internal)?
