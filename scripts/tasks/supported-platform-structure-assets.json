@@ -163,7 +163,7 @@
     ],
     [
       "src-tauri/src/commands/credential_vault.rs",
-      "acd3dd4e7d9a671c3216631455046e68eb252e1f012b956decea20cf95cda48b"
+      "a4b096e075ba7d1940997e49f6aa70cdbb33b140b294ee076d0e9815d3c40d82"
     ],
     [
       "src-tauri/src/commands/provider/live_summary/tests.rs",
@@ -431,11 +431,11 @@
     ],
     [
       "src-tauri/src/services/secret/local_vault/mod.rs",
-      "e9e41d4cd0b1f902639fb240d1db4254c91aa9647bd9be5c903299fcf5ffb320"
+      "9730f5e7feb861e6265ffb04050b56f3d25f7436850e70f361b397b29332cb0a"
     ],
     [
       "src-tauri/src/services/secret/mod.rs",
-      "d3218b42e8d4c8e0c010f44468e6489b4089ecaf1c26925191ef9618e9534bd4"
+      "b00b578b97cf8b5058c22602480578c96ad6698178e2b50fb958efd5f871f628"
     ],
     [
       "src-tauri/src/services/secret/platform/mod.rs",
