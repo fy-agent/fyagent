@@ -245,6 +245,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn crash_report_omits_auth_payload_and_runtime_labels() {
+        const CHILD: &str = "FYAGENT_TEST_ISOLATED_CRASH_REPORT";
+        const MARKERS: [&str; 5] = [
+            "synthetic-auth-code-503",
+            "synthetic-auth-state-503",
+            "synthetic-refresh-503",
+            "synthetic-thread-503",
+            "synthetic-dir-503",
+        ];
+        if std::env::var_os(CHILD).is_some() {
+            let dir = std::env::current_dir().unwrap();
+            assert!(dir.ends_with(MARKERS[4]));
+            init_app_config_dir(dir);
+            setup_panic_hook();
+            std::thread::Builder::new()
+                .name(MARKERS[3].to_owned())
+                .spawn(|| {
+                    let result = panic::catch_unwind(|| {
+                        panic!(
+                            "http://127.0.0.1/callback?code={}&state={} refresh_token={}",
+                            MARKERS[0], MARKERS[1], MARKERS[2]
+                        )
+                    });
+                    assert!(result.is_err());
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            return;
+        }
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let dir = sandbox.path().join(MARKERS[4]);
+        fs::create_dir(&dir).unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(&dir)
+            .env(CHILD, "1")
+            .arg("--exact")
+            .arg(format!(
+                "{module}::crash_report_omits_auth_payload_and_runtime_labels"
+            ))
+            .arg("--nocapture")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let file = fs::read_to_string(dir.join("crash.log")).unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for report in [&file[..], &stderr[..]] {
+            assert!(report.contains("[CRASH REPORT]") && report.contains("panic_hook.rs"));
+        }
+        let hits = [file.as_str(), &stderr, &stdout]
+            .map(|sink| MARKERS.iter().filter(|m| sink.contains(**m)).count());
+        assert_eq!(
+            hits,
+            [0, 0, 0],
+            "unexpected markers on disk, stderr or stdout"
+        );
+    }
+
+    #[test]
     fn test_crash_log_path() {
         let path = get_crash_log_path();
         assert!(path.ends_with("crash.log"));
