@@ -319,4 +319,6 @@ impl DeliveryService {
 }
 
 #[cfg(test)]
+mod conformance;
+#[cfg(test)]
 mod tests;
