@@ -472,3 +472,62 @@ fn workbuddy_subscription_same_model_wrong_route_or_account_never_confirms() {
     assert_eq!(job.status, ChangeJobStatus::Failed);
     assert_eq!(job.recovery_state, RecoveryState::RecoveryRequired);
 }
+
+#[test]
+#[serial]
+fn gate507_no_workbuddy_preview_or_publication_without_consent() {
+    let fixture = subscription_plan_fixture();
+    let state = &fixture.state;
+    let path = fixture.home.path().join(".workbuddy/models.json");
+    let key_before = state.db.get_setting("proxy_access_key").unwrap();
+    let plan = ChangePlanService::plan_workbuddy_subscription(state, fixture.request());
+    let key_changed = state.db.get_setting("proxy_access_key").unwrap() != key_before;
+    if let Ok(public) = &plan {
+        let _ = apply(state, public, public.created_at + 1);
+    }
+    let running = tauri::async_runtime::block_on(state.proxy_service.is_running());
+    let bound = state
+        .db
+        .get_workbuddy_subscription_binding()
+        .unwrap()
+        .is_some();
+    assert_eq!(
+        (plan.is_ok(), key_changed, bound, path.exists(), running),
+        (false, false, false, false, false)
+    );
+}
+
+#[test]
+#[serial]
+fn gate507_workbuddy_offline_exit_cannot_leave_the_managed_model_behind() {
+    let fixture = subscription_plan_fixture();
+    let state = &fixture.state;
+    let path = fixture.home.path().join(".workbuddy/models.json");
+    let request = fixture.request();
+    let model = request.model_id.clone();
+    let plan = ChangePlanService::plan_workbuddy_subscription(state, request).unwrap();
+    let _ = apply(state, &plan, plan.created_at);
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let rows = config["models"].as_array_mut().unwrap();
+    assert!(rows.iter().any(|row| row["id"] == model));
+    let later = serde_json::json!({"id":"later","url":"https://example.test/v1","custom":true});
+    rows.push(later.clone());
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    tauri::async_runtime::block_on(state.proxy_service.stop()).unwrap();
+    let result =
+        tauri::async_runtime::block_on(subscription::deactivate_workbuddy_subscription(state))
+            .unwrap()
+            .unwrap();
+    assert!(!result.connected);
+    assert!(!tauri::async_runtime::block_on(
+        state.proxy_service.is_running()
+    ));
+    let after: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let rows = after["models"].as_array().unwrap();
+    assert!(rows.contains(&later));
+    assert!(
+        !rows.iter().any(|row| row["id"] == model),
+        "managed model still points to the stopped listener"
+    );
+}

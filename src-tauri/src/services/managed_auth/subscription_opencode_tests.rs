@@ -1224,3 +1224,6 @@ fn subscription_opencode_native_editor_round_trip_preserves_unrelated_changes() 
     assert_eq!(read(), expected);
     assert_eq!(std::fs::read(&auth_path).unwrap(), native_auth);
 }
+
+#[path = "subscription_gate_tests.rs"]
+mod gate_tests;
