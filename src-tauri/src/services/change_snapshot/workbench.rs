@@ -51,6 +51,46 @@ pub(crate) fn read<T: DeserializeOwned + Default>(key: &str) -> Result<Document<
     })
 }
 
+/// Enumerate only records in a native project namespace. All rows come
+/// from one read snapshot. A malformed item cannot silently become a
+/// different project's result or disappear from an export.
+pub(crate) fn scan<T: DeserializeOwned>(prefix: &str) -> Result<Vec<(Uuid, Uuid, T)>, AppError> {
+    as_user(|| {
+        let Some(db) = storage::reader(&storage::directory())? else {
+            return Ok(Vec::new());
+        };
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='private_workbench')",[],|r|r.get::<_,bool>(0))?{return Ok(Vec::new())}
+        let mut stmt=db.prepare("SELECT item,stamp,encrypted FROM private_workbench WHERE substr(item,1,length(?1))=?1 ORDER BY item")?;
+        let mut rows = stmt.query([prefix])?;
+        let mut cipher = None;
+        let mut values = Vec::new();
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let stamp: String = row.get(1)?;
+            let ciphertext: String = row.get(2)?;
+            let item = key.strip_prefix(prefix).ok_or_else(damaged)?;
+            let id = Uuid::parse_str(item).map_err(|_| damaged())?;
+            if id.to_string() != item || id.is_nil() {
+                return Err(damaged());
+            }
+            if cipher.is_none() {
+                cipher = Some(Cipher::load(&db)?)
+            }
+            let data = cipher
+                .as_ref()
+                .ok_or_else(damaged)?
+                .open_domain(&ad(&key, &stamp), &ciphertext)?;
+            let rev = Uuid::parse_str(&stamp).map_err(|_| damaged())?;
+            values.push((
+                id,
+                rev,
+                serde_json::from_value(data).map_err(|_| damaged())?,
+            ));
+        }
+        Ok(values)
+    })
+}
+
 // Fail an out-of-date window before changing any bytes. A new stamp also
 // survives an explicit clear so an old delayed write cannot recreate a draft.
 pub(crate) fn write<T: Serialize>(

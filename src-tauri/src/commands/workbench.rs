@@ -5,6 +5,7 @@ use RewriteError::{Storage, Unavailable, UnsafeInput};
 
 async fn run<T: Send + 'static>(
     window: Window,
+    scope: Option<uuid::Uuid>,
     operation: impl FnOnce(Window, &Host, Workspace) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     if window.label() != "main" {
@@ -18,7 +19,12 @@ async fn run<T: Send + 'static>(
             .db
             .clone();
         let host = window.try_state::<Host>().ok_or(Unavailable)?;
+        let _read = host
+            .project_gate
+            .try_read()
+            .map_err(|_| RewriteError::Stale)?;
         let ctx = Workspace::open(db)?;
+        ctx.verify_scope(scope)?;
         if entered != current_epoch() {
             return Err(RewriteError::NotFocused);
         }
@@ -29,16 +35,20 @@ async fn run<T: Send + 'static>(
 }
 
 #[tauri::command]
-pub(crate) async fn get_workbench_source(window: Window) -> Result<Option<Summary>> {
-    run(window, move |_, _, ctx| ctx.source()).await
+pub(crate) async fn get_workbench_source(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+) -> Result<Option<Summary>> {
+    run(window, scope, move |_, _, ctx| ctx.source()).await
 }
 
 #[tauri::command]
 pub(crate) async fn submit_workbench_task(
     window: Window,
+    scope: Option<uuid::Uuid>,
     request: Submission,
 ) -> Result<Completed> {
-    run(window, move |window, _, ctx| {
+    run(window, scope, move |window, _, ctx| {
         ctx.submit(focus(&window, false)?, request)
     })
     .await
@@ -47,22 +57,30 @@ pub(crate) async fn submit_workbench_task(
 #[tauri::command]
 pub(crate) async fn get_workbench_result(
     window: Window,
+    scope: Option<uuid::Uuid>,
     request: Lookup,
 ) -> Result<Option<Completed>> {
-    run(window, move |_, _, ctx| {
+    run(window, scope, move |_, _, ctx| {
         ctx.lookup(request.request_id, None)
     })
     .await
 }
 
 #[tauri::command]
-pub(crate) async fn get_workbench_draft(window: Window) -> Result<DraftView> {
-    run(window, move |_, host, ctx| host.draft(&ctx)).await
+pub(crate) async fn get_workbench_draft(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+) -> Result<DraftView> {
+    run(window, scope, move |_, host, ctx| host.draft(&ctx)).await
 }
 
 #[tauri::command]
-pub(crate) async fn save_workbench_draft(window: Window, request: SaveDraft) -> Result<DraftView> {
-    run(window, move |_, host, ctx| {
+pub(crate) async fn save_workbench_draft(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: SaveDraft,
+) -> Result<DraftView> {
+    run(window, scope, move |_, host, ctx| {
         host.update_draft(&ctx, request.expected_revision, Some(request.draft))
     })
     .await
@@ -71,30 +89,39 @@ pub(crate) async fn save_workbench_draft(window: Window, request: SaveDraft) -> 
 #[tauri::command]
 pub(crate) async fn clear_workbench_draft(
     window: Window,
+    scope: Option<uuid::Uuid>,
     request: ClearDraft,
 ) -> Result<DraftView> {
-    run(window, move |_, host, ctx| {
+    run(window, scope, move |_, host, ctx| {
         host.update_draft(&ctx, request.expected_revision, None)
     })
     .await
 }
 
 #[tauri::command]
-pub(crate) async fn record_workbench_metric(window: Window, request: Metric) -> Result<()> {
-    run(window, move |_, _, ctx| ctx.confirm(request)).await
+pub(crate) async fn record_workbench_metric(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: Metric,
+) -> Result<()> {
+    run(window, scope, move |_, _, ctx| ctx.confirm(request)).await
 }
 
 #[tauri::command]
-pub(crate) async fn get_selection_rewrite(window: Window) -> Result<Snapshot> {
-    run(window, move |_, host, ctx| host.read(&ctx)).await
+pub(crate) async fn get_selection_rewrite(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+) -> Result<Snapshot> {
+    run(window, scope, move |_, host, ctx| host.read(&ctx)).await
 }
 
 #[tauri::command]
 pub(crate) async fn save_selection_rewrite(
     window: Window,
+    scope: Option<uuid::Uuid>,
     request: SaveRequest,
 ) -> Result<Snapshot> {
-    run(window, move |window, host, ctx| {
+    run(window, scope, move |window, host, ctx| {
         host.save(&ctx, focus(&window, false)?, request)
     })
     .await
@@ -103,9 +130,10 @@ pub(crate) async fn save_selection_rewrite(
 #[tauri::command]
 pub(crate) async fn prepare_selection_rewrite(
     window: Window,
+    scope: Option<uuid::Uuid>,
     request: SelectionRequest,
 ) -> Result<Review> {
-    run(window, move |window, host, ctx| {
+    run(window, scope, move |window, host, ctx| {
         host.prepare(&ctx, focus(&window, true)?, request)
     })
     .await
@@ -114,9 +142,10 @@ pub(crate) async fn prepare_selection_rewrite(
 #[tauri::command]
 pub(crate) async fn generate_selection_rewrite(
     window: Window,
+    scope: Option<uuid::Uuid>,
     request: ConfirmRequest,
 ) -> Result<Snapshot> {
-    run(window, move |window, host, ctx| {
+    run(window, scope, move |window, host, ctx| {
         host.generate(&ctx, focus(&window, true)?, request)
     })
     .await
@@ -125,9 +154,10 @@ pub(crate) async fn generate_selection_rewrite(
 #[tauri::command]
 pub(crate) async fn replace_selection_rewrite(
     window: Window,
+    scope: Option<uuid::Uuid>,
     request: ReplaceRequest,
 ) -> Result<Snapshot> {
-    run(window, move |window, host, ctx| {
+    run(window, scope, move |window, host, ctx| {
         host.replace(&ctx, focus(&window, true)?, request)
     })
     .await
@@ -136,9 +166,10 @@ pub(crate) async fn replace_selection_rewrite(
 #[tauri::command]
 pub(crate) async fn undo_selection_rewrite(
     window: Window,
+    scope: Option<uuid::Uuid>,
     request: UndoRequest,
 ) -> Result<Snapshot> {
-    run(window, move |window, host, ctx| {
+    run(window, scope, move |window, host, ctx| {
         host.undo(&ctx, focus(&window, true)?, request)
     })
     .await

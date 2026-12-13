@@ -333,3 +333,155 @@ fn task510_late_clear_must_not_remove_new_revision_in_the_same_window() {
     ));
     assert_eq!(host.draft(&ctx).unwrap().draft.unwrap().content, "B");
 }
+
+#[test]
+#[serial_test::serial]
+fn project511_different_active_projects_do_not_share_draft_storage() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let ctx = workspace("https://primary.invalid");
+    let a = Host::default();
+    a.draft(&ctx).unwrap();
+    let draft = FirstDraft {
+        content: "A-only".into(),
+        preferred_agent_id: None,
+        updated_at_ms: now() - 1,
+    };
+    a.update_draft(&ctx, None, Some(draft)).unwrap();
+    let id = Uuid::new_v4();
+    let catalog = json!({"selected":id,"epoch":Uuid::new_v4(),"projects":[{"id":id,"name":"B","updatedAtMs":now()}]});
+    store::write(&ctx.key("projects"), None, &catalog, || true).unwrap();
+    let b = Workspace::open(ctx.db.clone()).unwrap();
+    assert!(Host::default().draft(&b).unwrap().draft.is_none());
+    assert_ne!(ctx.id, b.id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn project511_switch_back_revokes_old_views_and_only_hides_the_index() {
+    use projects::{Create, Index, Next, Read, Target};
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let (url, mut seen) = server().await;
+    let a = workspace(&url);
+    let id = Uuid::new_v4();
+    let version = a.source().unwrap().unwrap().selection().revision;
+    let send = |id: Uuid, text: &str| {
+        a.send(
+            main_focus(),
+            id,
+            NonZeroU64::MIN,
+            text.to_owned(),
+            version.clone(),
+            false,
+        )
+    };
+    send(id, "a-private-prompt").unwrap();
+    let other = Uuid::new_v4();
+    assert!(matches!(
+        send(other, "incomplete"),
+        Err(PendingVerification)
+    ));
+    let read = |ctx: &Workspace| {
+        ctx.project(Read {
+            project_id: Some(ctx.id),
+        })
+        .unwrap()
+    };
+    let revision = |v: &Value| v["current"]["revision"].as_str().unwrap().to_owned();
+    let view = read(&a);
+    assert_eq!(view["current"]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(view["current"]["pendingItems"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        view["current"]["resume"]["lastCompletedItemId"],
+        id.to_string()
+    );
+    assert!(!view.to_string().contains("改后"));
+    assert!(!view.to_string().contains("a-private"));
+    let old = || Index {
+        project_id: a.id,
+        item_id: id,
+        scope: None,
+        revision: revision(&view),
+    };
+    assert_eq!(a.open_item(old()).unwrap()["outputText"], "改后");
+    let req_id = Uuid::new_v4();
+    let create = || Create {
+        name: "项目 B".to_owned(),
+        request_id: req_id,
+        scope: None,
+        revision: revision(&view),
+    };
+    let new_view = a.create(create()).unwrap();
+    let b = Workspace::open(a.db.clone()).unwrap();
+    assert_ne!(b.id, a.id);
+    assert!(b.verify_scope(None).is_err());
+    assert_eq!(b.create(create()).unwrap(), new_view);
+    assert_eq!(new_view["projects"].as_array().unwrap().len(), 2);
+    assert!(new_view["current"]["items"].as_array().unwrap().is_empty());
+    assert!(b.open_item(old()).is_err());
+    assert!(b.remove(old()).is_err());
+    assert!(b
+        .project(Read {
+            project_id: Some(a.id)
+        })
+        .is_err());
+    assert!(b.lookup(id, None).unwrap().is_none());
+    let switched = b
+        .select(Target {
+            project_id: a.id,
+            scope: b.scope,
+            revision: revision(&new_view),
+        })
+        .unwrap();
+    let active = Workspace::open(b.db.clone()).unwrap();
+    assert_eq!(active.id, a.id);
+    assert!(active.verify_scope(None).is_err());
+    assert!(active.remove(old()).is_err());
+    let edited = active
+        .set_next(Next {
+            project_id: a.id,
+            next_step: "写复盘".into(),
+            scope: active.scope,
+            revision: revision(&switched),
+        })
+        .unwrap();
+    assert_eq!(edited["current"]["resume"]["nextStep"], "写复盘");
+    let remove = |item_id| Index {
+        project_id: a.id,
+        item_id,
+        scope: active.scope,
+        revision: revision(&edited),
+    };
+    assert!(matches!(
+        active.remove(remove(other)),
+        Err(PendingVerification)
+    ));
+    let hidden = active.remove(remove(id)).unwrap();
+    assert!(active.remove(remove(id)).is_err());
+    assert_eq!(hidden["current"]["items"].as_array().unwrap().len(), 1);
+    assert!(hidden["current"]["resume"]["lastCompletedItemId"].is_null());
+    assert_eq!(
+        active.lookup(id, None).unwrap().unwrap().output_text,
+        "改后"
+    );
+    let raw = active
+        .export_history(&Target {
+            project_id: a.id,
+            scope: active.scope,
+            revision: revision(&hidden),
+        })
+        .unwrap();
+    let json = String::from_utf8(raw).unwrap();
+    assert!(json.contains("removedFromIndex"));
+    assert!(json.contains(&id.to_string()));
+    assert!(
+        !json.contains("项目 B")
+            && !json.contains("a-private")
+            && !json.contains("改后")
+            && !json.contains("fixture-only")
+    );
+    assert!(seen.try_recv().is_ok());
+    assert!(seen.try_recv().is_ok());
+    assert!(seen.try_recv().is_err());
+}

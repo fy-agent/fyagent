@@ -396,3 +396,59 @@ impl DeliveryAdapter for Adapter {
         Observer(self.ctx.clone()).query_receipt(a)
     }
 }
+
+impl Workspace {
+    pub(super) fn outcomes(&self) -> Result<Vec<projects::Outcome>> {
+        let rows = store::scan::<Record>(&self.key("tasks/")).map_err(storage)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root = crate::config::get_app_config_dir();
+        let journal = if root.join("delivery-v1.installed").is_file() {
+            crate::database::dao::delivery::Journal::open(&root).ok()
+        } else {
+            None
+        };
+        rows.into_iter()
+            .map(|(id, stamp, record)| {
+                if record.action.idempotency_key != id
+                    || record.action.project_id != self.id
+                    || record.action.kind != ActionKind::Task
+                {
+                    return Err(Storage);
+                }
+                let proof = journal
+                    .as_ref()
+                    .and_then(|j| j.read(&record.action).ok().flatten());
+                let completed = proof == Some(Receipt::Completed)
+                    && record.result.as_ref().is_some_and(|r| {
+                        r.status == "completed" && !r.output_text.trim().is_empty()
+                    });
+                let failed = proof == Some(Receipt::Failed) && record.error.is_some();
+                let at = record
+                    .result
+                    .as_ref()
+                    .map_or(record.started, |r| r.delivered_at_ms);
+                Ok(projects::Outcome {
+                    id,
+                    stamp,
+                    rewrite: record.rewrite,
+                    completed,
+                    failed,
+                    at,
+                })
+            })
+            .collect()
+    }
+    pub(super) fn outcome_text(&self, id: Uuid, stamp: Uuid) -> Result<String> {
+        let doc = store::read::<Option<Record>>(&self.entry(id)).map_err(storage)?;
+        if doc.stamp != Some(stamp) {
+            return Err(Stale);
+        }
+        let record = doc.value.ok_or(Stale)?;
+        if record.action.idempotency_key != id || record.action.project_id != self.id {
+            return Err(Stale);
+        }
+        Ok(record.result.ok_or(PendingVerification)?.output_text)
+    }
+}

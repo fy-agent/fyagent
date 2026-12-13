@@ -506,6 +506,13 @@ pub(crate) const COMMAND_REGISTRY: &[CommandRegistryEntry] = &[
     read_only("get_available_providers_for_failover"),
     write("add_to_failover_queue", WriteDomain::SettingsPathsAndConnections, UndoTier::Guarded),
     write("remove_from_failover_queue", WriteDomain::SettingsPathsAndConnections, UndoTier::Guarded),
+    read_only("read_workbench_project"),
+    write("create_workbench_project", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
+    write("select_workbench_project", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
+    write("remove_workbench_index", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
+    write("save_workbench_next_step", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
+    read_only("open_workbench_outcome"),
+    write("export_workbench_history", WriteDomain::SettingsPathsAndConnections, UndoTier::AuditOnly),
     // Authoring state is local to the device and has its own checked undo.
     // Never replay a model dispatch or restore a capability via config undo.
     read_only("get_workbench_source"),

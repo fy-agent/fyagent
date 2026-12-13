@@ -2,6 +2,7 @@
 //! transport. An interrupted delivery leaves the durable pending marker intact.
 mod delivery;
 mod draft;
+pub(crate) mod projects;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -112,7 +113,9 @@ fn now() -> u64 {
 #[derive(Clone)]
 pub(crate) struct Workspace {
     db: Arc<Database>,
+    tenant: Uuid,
     id: Uuid,
+    scope: Option<Uuid>,
 }
 impl Workspace {
     pub(crate) fn open(db: Arc<Database>) -> Result<Self> {
@@ -120,7 +123,19 @@ impl Workspace {
         if id.is_nil() {
             return Err(Storage);
         }
-        Ok(Self { db, id })
+        let catalog = projects::load(id)?;
+        Ok(Self {
+            db,
+            tenant: id,
+            id: catalog.value.selected,
+            scope: catalog.value.epoch,
+        })
+    }
+    pub(crate) fn verify_scope(&self, scope: Option<Uuid>) -> Result<()> {
+        if self.scope != scope {
+            return Err(Stale);
+        }
+        Ok(())
     }
     fn key(&self, key: &str) -> String {
         format!("{}/{key}", self.id)
@@ -128,7 +143,7 @@ impl Workspace {
     fn active(&self) -> bool {
         self.db
             .route_incarnation()
-            .is_ok_and(|id| id == self.id.to_string())
+            .is_ok_and(|id| id == self.tenant.to_string())
     }
 }
 
@@ -139,6 +154,7 @@ struct Editor {
 }
 #[derive(Default)]
 pub(crate) struct Host {
+    pub(crate) project_gate: std::sync::RwLock<()>,
     editor: Mutex<Option<Editor>>,
 }
 
