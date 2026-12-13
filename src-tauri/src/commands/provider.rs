@@ -129,6 +129,8 @@ pub struct ProviderPublicSummaryResult {
     live: ProviderLiveSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     recovery_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_paths: Option<Vec<String>>,
 }
 
 const PROVIDER_PUBLIC_SUMMARY_UNAVAILABLE: &str = "Provider public summary is unavailable";
@@ -644,11 +646,13 @@ fn build_provider_public_summary_result(
     } else {
         live_summary::observe(app_type, &write_targets, &known_credentials)
     };
+    let (recovery_revision, recovery_paths) = live.recovery.take().unzip();
     Ok(ProviderPublicSummaryResult {
         providers,
         current_id,
         write_targets,
-        recovery_revision: live.recovery_revision.take(),
+        recovery_revision,
+        recovery_paths,
         live,
     })
 }

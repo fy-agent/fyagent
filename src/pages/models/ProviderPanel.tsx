@@ -1199,8 +1199,13 @@ export function ProviderPanel({
       });
       // The keyed panel may unmount on target switch while ModelsPage lives.
       // Preserve uncertain write authority in that parent before UI admission.
-      if (outcome.overall === "unknown" || outcome.overall === "partial")
-        onBlockWrites(app);
+      if (outcome.overall === "unknown" || outcome.overall === "partial") {
+        onBlockWrites(app, {
+          outcome:
+            outcome.overall === "partial" ? "rollback_failed" : "unknown",
+          paths: preview.writeTargets.map((item) => item.path),
+        });
+      }
       if (outcome.providerState === "applied") {
         markFirstUseGuideCompleted(queryClient, ports);
       }

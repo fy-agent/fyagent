@@ -1,3 +1,5 @@
+mod recovery;
+
 use super::collect_provider_credentials;
 use crate::app_config::AppType;
 use crate::services::provider_api::ApiProtocol;
@@ -24,7 +26,7 @@ struct LiveConnection {
 #[serde(rename_all = "camelCase")]
 pub(super) struct ProviderLiveSummary {
     #[serde(skip)]
-    pub(super) recovery_revision: Option<String>,
+    pub(super) recovery: Option<(String, Vec<String>)>,
     target: String,
     state: LiveState,
     exists: Option<bool>,
@@ -35,37 +37,12 @@ impl ProviderLiveSummary {
     pub(super) fn unreadable(app: &AppType, exists: Option<bool>) -> Self {
         Self {
             target: app.as_str().to_string(),
-            recovery_revision: None,
+            recovery: None,
             state: LiveState::Unreadable,
             exists,
             connection: None,
         }
     }
-}
-
-// Cover settings that are intentionally absent from the public projection.
-// This process-local tag cannot be used to identify settings across launches.
-fn recovery_revision(
-    app: &AppType,
-    targets: &[QuickSetupWriteTarget],
-    settings: Option<&serde_json::Value>,
-) -> Option<String> {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-    use std::sync::OnceLock;
-    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
-    let key = KEY.get_or_init(|| {
-        let mut bytes = [0; 32];
-        for chunk in bytes.chunks_exact_mut(16) {
-            chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        }
-        bytes
-    });
-    let bytes =
-        zeroize::Zeroizing::new(serde_json::to_vec(&(app.as_str(), targets, settings)).ok()?);
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
-    mac.update(&bytes);
-    Some(format!("{:x}", mac.finalize().into_bytes()))
 }
 
 pub(super) fn observe(
@@ -78,10 +55,15 @@ pub(super) fn observe(
     let [target] = targets else {
         return ProviderLiveSummary::unreadable(app, None);
     };
+    let before = recovery::capture(app, target);
+    let verify = || {
+        let observation = before?;
+        (recovery::capture(app, target)? == observation).then_some(observation)
+    };
     if !target.exists {
         return ProviderLiveSummary {
             target: app.as_str().to_string(),
-            recovery_revision: recovery_revision(app, targets, None),
+            recovery: verify(),
             state: LiveState::Missing,
             exists: Some(false),
             connection: None,
@@ -89,13 +71,10 @@ pub(super) fn observe(
     }
     let projected = ProviderService::read_live_settings(app.clone())
         .map_err(|_| ())
-        .and_then(|settings| {
-            let connection = project(app, &settings, known_credentials)?;
-            Ok((connection, recovery_revision(app, targets, Some(&settings))))
-        });
+        .and_then(|settings| project(app, &settings, known_credentials));
     match projected {
-        Ok((connection, recovery_revision)) => ProviderLiveSummary {
-            recovery_revision,
+        Ok(connection) => ProviderLiveSummary {
+            recovery: verify(),
             target: app.as_str().to_string(),
             state: if connection.is_some() {
                 LiveState::Configured

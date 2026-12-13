@@ -43,7 +43,10 @@ import {
   type ApiConnection,
 } from "../../../../domain/configuration/providerApi";
 import { invoke } from "@tauri-apps/api/core";
-import { parseFileWriteTarget as parseModelWriteTarget } from "../../../features/file-writes";
+import {
+  parseFileDisplayPath,
+  parseFileWriteTarget as parseModelWriteTarget,
+} from "../../../features/file-writes";
 import { createOmpModelsPort } from "./ompModels";
 import { parseProviderLiveSummary } from "./providerLiveSummary";
 
@@ -811,7 +814,7 @@ function parseProviderSummary(
     !hasRequiredAndOptionalKeys(
       value,
       ["providers", "currentId", "writeTargets"],
-      ["live", "recoveryRevision"],
+      ["live", "recoveryRevision", "recoveryPaths"],
     )
   )
     throw new Error("Provider public summary is unavailable");
@@ -829,6 +832,18 @@ function parseProviderSummary(
       !/^[a-f0-9]{64}$/.test(recoveryRevision))
   )
     throw new Error("Provider public summary is unavailable");
+  const paths = value.recoveryPaths;
+  const limit = app === "codex" ? 3 : app === "claude" ? 2 : 1;
+  if (
+    paths !== undefined &&
+    (!recoveryRevision ||
+      !Array.isArray(paths) ||
+      !paths.length ||
+      paths.length > limit ||
+      new Set(paths).size !== paths.length)
+  )
+    throw new Error("Provider public summary is unavailable");
+  const recoveryPaths = paths?.map(parseFileDisplayPath);
   const live = parseProviderLiveSummary(value.live, app);
   const providers: ProviderSummaryQueryData["providers"] = {};
   for (const [key, candidate] of Object.entries(value.providers)) {
@@ -867,7 +882,7 @@ function parseProviderSummary(
     writeTargets: value.writeTargets.map(parseModelWriteTarget),
     live,
     ...(recoveryRevision && live.state !== "unreadable"
-      ? { recoveryRevision }
+      ? { recoveryRevision, ...(recoveryPaths ? { recoveryPaths } : {}) }
       : {}),
   };
 }

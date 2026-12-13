@@ -70,6 +70,8 @@ export type ProviderLiveSummary = { target: ProviderAppId } & (
 export interface ProviderSummaryQueryData {
   /** Opaque within the native session. Never reuse across restarts. */
   recoveryRevision?: string;
+  /** Display locations covered by the native revision, never write authority. */
+  recoveryPaths?: readonly string[];
   providers: ProviderSummaryMap;
   currentId: string;
   writeTargets: ModelWriteTarget[];

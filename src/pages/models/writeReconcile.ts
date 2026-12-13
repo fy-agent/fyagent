@@ -133,7 +133,8 @@ async function inspectTarget(
           message: "当前配置文件无法正常读取，仍保持写入限制，请修复后再检查。",
         };
       }
-      const currentPaths = summary.writeTargets.map((item) => item.path);
+      const currentPaths =
+        summary.recoveryPaths ?? summary.writeTargets.map((item) => item.path);
       if (!coversOriginalFiles(currentPaths)) return wrongFiles;
       if (record?.outcome === "rollback_failed") {
         if (!summary.recoveryRevision)
