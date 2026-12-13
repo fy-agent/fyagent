@@ -282,3 +282,84 @@ it("同会话单点丢失回复，使用原操作的本机核对结果而不重�
   expect(submit).toHaveBeenCalledOnce();
   expect(ack).toHaveBeenCalledExactlyOnceWith(id);
 });
+
+it("重启恢复的未核对格在批量窗口也不可选，冲突核对只读且可重新预览", async () => {
+  const { ports, list, ack, pending, user, mount } = fixture();
+  list.mockResolvedValue([pending]);
+  mount();
+  await screen.findByRole("button", { name: "重新读取分配结果" });
+  await user.click(screen.getByRole("button", { name: "批量分配" }));
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "MCP 批量分配" }),
+  );
+  await user.selectOptions(
+    dialog.getByRole("combobox", { name: "目标软件" }),
+    "codex",
+  );
+  const choose = dialog.getByRole("checkbox", { name: "选择 演示资源" });
+  expect(choose).toBeDisabled();
+  list.mockResolvedValue([{ ...pending, state: "conflict" }]);
+  await user.click(dialog.getByRole("button", { name: "刷新核对" }));
+  await waitFor(() => expect(choose).toBeEnabled());
+  expect(ack).toHaveBeenCalledExactlyOnceWith(operationId);
+  expect(ports.changeSnapshots.assign).not.toHaveBeenCalled();
+});
+
+it("矩阵响应看似成功、页面读回不符时，应继续按原始待核对记录锁住，核实后清掉旧提示", async () => {
+  const { ports, list, ack, service, pending, user, mount, matrix } = fixture();
+  const submit = vi.fn<typeof ports.changeSnapshots.batchToggleMcpApp>(
+    async (args) => {
+      list.mockResolvedValue([{ ...pending, operationId: args.operationId! }]);
+      return { snapshotId };
+    },
+  );
+  ports.changeSnapshots.batchToggleMcpApp = submit;
+  mount();
+  const controls = await matrix();
+  const cell = controls.getByRole("checkbox", { name: "演示资源 · Codex" });
+  await user.click(cell);
+  await user.click(controls.getByRole("button", { name: "应用更改 (1)" }));
+  await user.click(controls.getByRole("button", { name: "确认应用 (1)" }));
+  const refresh = await screen.findByRole("button", {
+    name: "重新读取分配结果",
+  });
+  expect(cell).toBeDisabled();
+  expect(ack).not.toHaveBeenCalled();
+  service.apps.codex = true;
+  list.mockResolvedValue([
+    {
+      ...pending,
+      operationId: submit.mock.calls[0][0].operationId!,
+      state: "confirmed",
+      snapshotId,
+    },
+  ]);
+  await user.click(refresh);
+  await waitFor(() => expect(cell).toBeEnabled());
+  expect(cell).toBeChecked();
+  expect(
+    screen.queryByText(/仍待核对|仍在核对|重试|已暂停重复提交/),
+  ).toBeNull();
+  expect(submit).toHaveBeenCalledOnce();
+});
+
+it("来自同一编号但已换目标的回执不能解除原格锁定", async () => {
+  const { list, ack, pending, user, mount } = fixture();
+  list.mockResolvedValue([pending]);
+  mount();
+  const recheck = await screen.findByRole("button", {
+    name: "重新读取分配结果",
+  });
+  const toggle = screen.getByRole("switch", { name: "Codex MCP 分配" });
+  list.mockResolvedValue([
+    {
+      ...pending,
+      state: "unchanged",
+      operations: [{ id: "sample", target: "claude", enabled: false }],
+    },
+  ]);
+  await user.click(recheck);
+  await waitFor(() => expect(recheck).toBeEnabled());
+  expect(ack).not.toHaveBeenCalled();
+  expect(toggle).toBeDisabled();
+});

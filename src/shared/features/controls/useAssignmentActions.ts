@@ -209,6 +209,7 @@ export function useBulkAssignmentActions({
       setBusy(true);
       let readbackFailed = false;
       let installationChanged = false;
+      let received = false;
       try {
         const outcome = await executeBatchAssignmentWithSnapshot(
           plan,
@@ -235,13 +236,18 @@ export function useBulkAssignmentActions({
                 { outcome: "uncommitted" },
               );
             }
-            return ports.changeSnapshots.assign(assignTargetId, args);
+            const reply = await ports.changeSnapshots.assign(
+              assignTargetId,
+              args,
+            );
+            received = reply.operationId === plan.operationId;
+            return reply;
           },
           onResult,
         );
         if (installationChanged) return "installation_changed" as const;
         readbackFailed = outcome.submittedReadbackFailedCount > 0;
-        await recovery?.afterBatch(outcome);
+        await recovery?.afterBatch(outcome, received);
         const toast = resolveUndoToastForBulkAssignment(
           plan,
           outcome,
@@ -469,6 +475,7 @@ export function useSingleAssignmentAction<T extends SingleResource>({
         items: [toBulkItem(server)],
         ...(preconfigureOnly ? { preconfigureOnly: true } : {}),
       };
+      let received = false;
       const outcomeBox: { current: BatchAssignmentOutcome | null } = {
         current: null,
       };
@@ -479,17 +486,20 @@ export function useSingleAssignmentAction<T extends SingleResource>({
           outcomeBox.current = await executeBatchAssignmentWithSnapshot(
             trackedPlan,
             readItems,
-            (args) =>
-              ports.changeSnapshots.assign(
+            async (args) => {
+              const reply = await ports.changeSnapshots.assign(
                 kind === "MCP" ? "mcp.toggle" : "skill.bulk",
                 args,
-              ),
+              );
+              received = reply.operationId === trackedPlan.operationId;
+              return reply;
+            },
             onResult,
           );
         },
       });
       const outcome = outcomeBox.current;
-      if (outcome) await recovery?.afterBatch(outcome);
+      if (outcome) await recovery?.afterBatch(outcome, received);
       if (outcome && outcome.submittedReadbackFailedCount > 0) {
         void refresh().catch(() => {});
       } else {

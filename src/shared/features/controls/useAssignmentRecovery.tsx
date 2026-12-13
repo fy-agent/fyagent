@@ -47,6 +47,26 @@ function matches(
   });
 }
 
+function sameAssignment(
+  before: PendingAssignment | undefined,
+  next: PendingAssignment,
+) {
+  return (
+    !before ||
+    (before.targetId === next.targetId &&
+      before.preconfigureOnly === next.preconfigureOnly &&
+      before.operations.length === next.operations.length &&
+      before.operations.every((cell) =>
+        next.operations.some(
+          (other) =>
+            other.id === cell.id &&
+            other.target === cell.target &&
+            other.enabled === cell.enabled,
+        ),
+      ))
+  );
+}
+
 function lockCells(kind: BulkAssignmentKind, record: PendingAssignment) {
   return record.operations.flatMap(({ id, target, enabled }) => {
     const visible = SKILL_TARGET_IDS.find((t) => t === target);
@@ -75,6 +95,7 @@ export function useAssignmentRecovery(
   const visible = usePersistentVisibility();
   const tracked = useRef(new Map<string, PendingAssignment>());
   const revision = useRef(0);
+  const activePage = useRef(false);
   const [checking, setChecking] = useState(true);
   const [unavailable, setUnavailable] = useState(false);
   const [count, setCount] = useState(0);
@@ -82,6 +103,7 @@ export function useAssignmentRecovery(
   const [ackFailed, setAckFailed] = useState(false);
   const ack = useCallback(
     async (operationId: string) => {
+      if (!activePage.current) return;
       try {
         await port.acknowledgeAssignment(operationId);
       } catch {
@@ -92,10 +114,22 @@ export function useAssignmentRecovery(
   );
 
   const scan = useCallback(
-    async (local?: PendingAssignment, defer?: string, only?: string) => {
+    async ({
+      local,
+      defer,
+      only,
+      received,
+    }: {
+      local?: PendingAssignment;
+      defer?: string;
+      only?: string;
+      received?: boolean;
+    } = {}) => {
       const generation = ++revision.current;
-      const current = () => generation === revision.current;
+      const current = () =>
+        activePage.current && generation === revision.current;
       const states = new Map<string, State>();
+      if (!current()) return states;
       setChecking(true);
       setReport(null);
       if (local) tracked.current.set(local.operationId, local);
@@ -106,9 +140,19 @@ export function useAssignmentRecovery(
         if (!current()) return states;
         setUnavailable(false);
         setAckFailed(false);
+        // A returned write and a readable mismatch can be reviewed again if
+        // the native list has no outstanding operation. Lost replies stay locked.
+        if (
+          local &&
+          received &&
+          !records.some((r) => r.operationId === local.operationId)
+        ) {
+          tracked.current.delete(local.operationId);
+        }
         const observed = records.filter(
           (record) =>
             (!only || record.operationId === only) &&
+            sameAssignment(tracked.current.get(record.operationId), record) &&
             (!isBulkAssignmentOperationInFlight(record.operationId) ||
               record.operationId === defer),
         );
@@ -172,22 +216,24 @@ export function useAssignmentRecovery(
   useEffect(() => {
     // Do not start a duplicate native read for a discarded StrictMode mount.
     let active = visible;
+    activePage.current = visible;
     queueMicrotask(() => {
       if (active) void scan();
     });
     return () => {
       active = false;
+      activePage.current = false;
       cancelScan();
     };
   }, [visible, scan, cancelScan]);
 
   const afterBatch = useCallback(
-    async (outcome: BatchAssignmentOutcome) => {
+    async (outcome: BatchAssignmentOutcome, received: boolean) => {
       const id = outcome.operationId;
       if (!id) return;
       // The execution tracker owns same-session pending locks until it settles.
-      if (outcome.pendingVerificationCount) await scan(undefined, id, id);
-      else if (outcome.submittedCount || outcome.unchangedCount) await ack(id);
+      if (outcome.pendingVerificationCount) await scan({ defer: id, only: id });
+      else if (received) await ack(id);
     },
     [ack, scan],
   );
@@ -203,7 +249,7 @@ export function useAssignmentRecovery(
     ): Promise<BulkAssignmentResult[]> => {
       const id = plan.operationId ?? "";
       const record = tracked.current.get(id);
-      const state = (await scan(undefined, undefined, id)).get(id) ?? pending;
+      const state = (await scan({ only: id })).get(id) ?? pending;
       return ids.map((itemId) => {
         const known = record?.operations.some(
           (o) =>
@@ -230,9 +276,10 @@ export function useAssignmentRecovery(
       target: PendingAssignment["operations"][number]["target"];
       change: { itemId: string; enabled: boolean };
     }[],
+    received: boolean,
   ) => {
-    const result = await scan(
-      {
+    const result = await scan({
+      local: {
         operationId,
         snapshotId,
         targetId: kind === "MCP" ? "mcp.bulk" : "skill.bulk",
@@ -244,10 +291,13 @@ export function useAssignmentRecovery(
           enabled: change.enabled,
         })),
       },
-      undefined,
-      operationId,
+      only: operationId,
+      received,
+    });
+    return (
+      result.get(operationId) ??
+      (received && !tracked.current.has(operationId) ? null : pending)
     );
-    return result.get(operationId) ?? pending;
   };
 
   const retry = unavailable || count > 0 || ackFailed;

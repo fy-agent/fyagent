@@ -76,6 +76,7 @@ interface MatrixFeedbackDetail {
 }
 
 interface MatrixFeedback {
+  readonly awaiting?: readonly ResourceMatrixFailedChange[];
   readonly tone: "info" | "warning" | "error";
   readonly summary: string;
   readonly details: readonly MatrixFeedbackDetail[];
@@ -579,6 +580,7 @@ export function ResourceAssignmentMatrix({
         setFeedback({
           tone: "warning",
           summary: `${parts.join("，")}，${suffix}${retainedHiddenSuffix}`,
+          awaiting: allFailed.filter((entry) => entry.pendingVerification),
           details,
         });
       } else if (skippedCount > 0) {
@@ -884,7 +886,11 @@ export function ResourceAssignmentMatrix({
         </div>
       ) : null}
 
-      {feedback ? (
+      {feedback &&
+      (!feedback.awaiting?.length ||
+        feedback.awaiting.some(({ itemId, targetId }) =>
+          itemById.get(itemId)?.lockedTargets?.includes(targetId),
+        )) ? (
         <InlineNotice tone={feedback.tone}>
           <div className="fy-matrix-feedback">
             <p className="fy-matrix-feedback-summary">{feedback.summary}</p>

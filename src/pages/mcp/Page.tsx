@@ -459,19 +459,34 @@ export function McpPage({
           }
         }
 
+        const inspected = pendingOps.map(
+          ({ change, target, currentIdentity }) => {
+            const observed = readbackOk ? latest[change.itemId] : undefined;
+            const identityValid =
+              observed !== undefined &&
+              mcpMatrixIdentity(observed) === currentIdentity;
+
+            return { change, target, observed, identityValid };
+          },
+        );
+        const received = writeErrorMessage === null && readbackOk;
+        const mismatch = inspected.some(
+          ({ change, target, observed, identityValid }) =>
+            !identityValid || observed?.apps[target] !== change.enabled,
+        );
         const recoveryState =
-          !uncommitted && (writeErrorMessage !== null || !readbackOk)
-            ? await recovery.recoverMatrix(operationId, snapshotId, pendingOps)
+          !uncommitted && (!received || mismatch)
+            ? await recovery.recoverMatrix(
+                operationId,
+                snapshotId,
+                pendingOps,
+                received,
+              )
             : null;
         const confirmedApps = new Set<McpTargetId>();
         let batchConfirmed = 0;
 
-        for (const { change, target, currentIdentity } of pendingOps) {
-          const observed = readbackOk ? latest[change.itemId] : undefined;
-          const identityValid =
-            observed !== undefined &&
-            mcpMatrixIdentity(observed) === currentIdentity;
-
+        for (const { change, target, observed, identityValid } of inspected) {
           if (recoveryState === "pending_verification") {
             failed.push({
               itemId: change.itemId,
@@ -486,6 +501,7 @@ export function McpPage({
             continue;
           }
           if (
+            recoveryState === null &&
             writeErrorMessage === null &&
             readbackOk &&
             observed &&

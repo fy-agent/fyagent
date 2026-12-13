@@ -546,27 +546,42 @@ export function SkillsPage() {
           }
         }
 
+        const inspected = pendingOps.map(
+          ({ change, target, current, currentIdentity }) => {
+            const observed = readbackOk
+              ? latest.find((entry) => entry.id === change.itemId)
+              : undefined;
+            const observedIdentity = observed
+              ? skillMatrixIdentity(observed)
+              : undefined;
+            const identityValid =
+              observed !== undefined &&
+              (observedIdentity === currentIdentity ||
+                (current.contentHash == null &&
+                  skillReadbackIdentity(observed) ===
+                    skillReadbackIdentity(current)));
+
+            return { change, target, observed, identityValid };
+          },
+        );
+        const received = writeErrorMessage === null && readbackOk;
+        const mismatch = inspected.some(
+          ({ change, target, observed, identityValid }) =>
+            !identityValid || observed?.apps[target] !== change.enabled,
+        );
         const recoveryState =
-          !uncommitted && (writeErrorMessage !== null || !readbackOk)
-            ? await recovery.recoverMatrix(operationId, snapshotId, pendingOps)
+          !uncommitted && (!received || mismatch)
+            ? await recovery.recoverMatrix(
+                operationId,
+                snapshotId,
+                pendingOps,
+                received,
+              )
             : null;
         const confirmedApps = new Set<SkillTargetId>();
         let batchConfirmed = 0;
 
-        for (const { change, target, current, currentIdentity } of pendingOps) {
-          const observed = readbackOk
-            ? latest.find((entry) => entry.id === change.itemId)
-            : undefined;
-          const observedIdentity = observed
-            ? skillMatrixIdentity(observed)
-            : undefined;
-          const identityValid =
-            observed !== undefined &&
-            (observedIdentity === currentIdentity ||
-              (current.contentHash == null &&
-                skillReadbackIdentity(observed) ===
-                  skillReadbackIdentity(current)));
-
+        for (const { change, target, observed, identityValid } of inspected) {
           if (recoveryState === "pending_verification") {
             failed.push({
               itemId: change.itemId,
@@ -581,6 +596,7 @@ export function SkillsPage() {
             continue;
           }
           if (
+            recoveryState === null &&
             writeErrorMessage === null &&
             readbackOk &&
             observed &&
