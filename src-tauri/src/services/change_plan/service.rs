@@ -3381,6 +3381,40 @@ mod tests {
 
     #[test]
     #[serial]
+    fn codex515_parser_rejection_also_retires_the_review() {
+        let (_home, _guard, db, state, _, target) = setup_switch_state();
+        let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
+        let path = crate::codex_config::get_codex_config_path();
+        let before = std::fs::read(&path).unwrap();
+        let calls = AtomicUsize::new(0);
+        let apply = || {
+            ChangePlanService::apply_codex_switch_at_with_writer(
+                &state,
+                &plan.plan_id,
+                &plan.plan_digest,
+                101,
+                |id| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    switch_test_target(&state, id)
+                },
+            )
+            .unwrap()
+        };
+        std::fs::write(&path, "[unfinished").unwrap();
+        assert_eq!(apply().kind, ChangeApplyOutcomeKind::Rejected);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        std::fs::write(&path, before).unwrap();
+        let old = apply();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(old.error_code, Some(ChangePlanErrorCode::Stale));
+        assert!(db
+            .get_change_job_by_plan_id(&plan.plan_id)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    #[serial]
     fn codex515_lost_private_review_cannot_admit_a_saved_switch() {
         let (_home, _guard, db, state, _, target) = setup_switch_state();
         let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
@@ -3434,6 +3468,7 @@ mod tests {
         std::fs::write(&path, changed).unwrap();
         let fresh = ChangePlanService::plan_codex_switch_at(&state, &target.id, 102).unwrap();
         assert_ne!(fresh.plan_id, plan.plan_id);
+        assert_ne!(fresh.plan_digest, plan.plan_digest);
         let applied = ChangePlanService::apply_codex_switch_at_with_writer(
             &state,
             &fresh.plan_id,
