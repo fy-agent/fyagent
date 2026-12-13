@@ -2,8 +2,12 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
+import type { McpServer } from "@/shared/features/types";
 import { McpEditor } from "@/pages/mcp/McpEditor";
-import { parseMcpJsonSnippet } from "@/pages/mcp/parseMcpJsonSnippet";
+import {
+  parseMcpJsonSnippet,
+  parseMcpJsonSnippets,
+} from "@/pages/mcp/parseMcpJsonSnippet";
 
 describe("parseMcpJsonSnippet", () => {
   it("parses standard mcpServers stdio configuration", () => {
@@ -72,7 +76,7 @@ describe("parseMcpJsonSnippet", () => {
       headers: { "X-Api-Key": "k-123" },
     });
 
-    const multi = parseMcpJsonSnippet(
+    const multi = parseMcpJsonSnippets(
       JSON.stringify({
         mcpServers: {
           first: { command: "uvx", args: ["mcp-server-time"] },
@@ -80,13 +84,16 @@ describe("parseMcpJsonSnippet", () => {
         },
       }),
     );
-    expect(multi.id).toBe("first");
-    expect(multi.totalServers).toBe(2);
+    expect(multi.map((entry) => entry.id)).toEqual(["first", "second"]);
+    expect(multi.every((entry) => entry.totalServers === 2)).toBe(true);
   });
 
-  it("auto-fills McpEditor quick form from pasted JSON snippet", async () => {
+  it("keeps secrets out of the preview and submits the exact HTTP headers", async () => {
     const user = userEvent.setup();
-    const onSave = vi.fn(async () => null);
+    const onSaveMany = vi.fn(async (servers: readonly McpServer[]) => ({
+      confirmedIds: servers.map((server) => server.id),
+      failed: false,
+    }));
     render(
       <McpEditor
         originRef={{ current: null }}
@@ -94,7 +101,8 @@ describe("parseMcpJsonSnippet", () => {
         existingIds={new Set()}
         busy={false}
         onClose={vi.fn()}
-        onSave={onSave}
+        onSave={vi.fn()}
+        onSaveMany={onSaveMany}
       />,
     );
 
@@ -115,24 +123,18 @@ describe("parseMcpJsonSnippet", () => {
       }),
     );
     await user.click(
-      within(dialog).getByRole("button", { name: "解析并填入" }),
+      within(dialog).getByRole("button", { name: "解析并预览" }),
     );
 
     expect(
-      within(dialog).getByText(/已解析 「context7」 并自动填入表单/),
+      within(dialog).getByText(/mcp.context7.com · 敏感字段 1 项/),
     ).toBeVisible();
-    expect(within(dialog).getByLabelText("ID")).toHaveValue("context7");
-    expect(within(dialog).getByLabelText("名称")).toHaveValue("context7");
-    expect(within(dialog).getByLabelText("传输类型")).toHaveValue("http");
-    expect(within(dialog).getByLabelText("URL")).toHaveValue(
-      "https://mcp.context7.com/mcp",
-    );
-    expect(
-      within(dialog).getByLabelText("请求头（Name: Value 或 Name=Value）"),
-    ).toHaveValue("X-API-Key: ctx-key");
+    expect(dialog.innerHTML).not.toContain("ctx-key");
+    expect(within(dialog).queryByLabelText("URL")).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText(/请求头/)).not.toBeInTheDocument();
 
     await user.click(within(dialog).getByRole("button", { name: "保存" }));
-    expect(onSave).toHaveBeenCalledWith(
+    expect(onSaveMany).toHaveBeenCalledWith([
       expect.objectContaining({
         id: "context7",
         name: "context7",
@@ -142,8 +144,7 @@ describe("parseMcpJsonSnippet", () => {
           headers: { "X-API-Key": "ctx-key" },
         },
       }),
-      expect.anything(),
-    );
+    ]);
   });
 
   it("rejects malformed args, env, and headers values instead of silently filtering them (P2-7)", () => {
@@ -163,7 +164,7 @@ describe("parseMcpJsonSnippet", () => {
           env: { OK: "1", BAD: { nested: "nope" } },
         }),
       ),
-    ).toThrow(/env 中「BAD」的值格式无效/);
+    ).toThrow(/env 中第 2 项的值格式无效/);
 
     expect(() =>
       parseMcpJsonSnippet(
@@ -172,7 +173,7 @@ describe("parseMcpJsonSnippet", () => {
           headers: { Authorization: ["bad"] },
         }),
       ),
-    ).toThrow(/headers 中「Authorization」的值格式无效/);
+    ).toThrow(/headers 中第 1 项的值格式无效/);
   });
 
   it("preserves explicit transport='sse' alongside type='remote' (P2-8)", () => {
@@ -225,7 +226,10 @@ describe("parseMcpJsonSnippet", () => {
     ).toThrow(/仅支持 http:\/\/ 或 https:\/\/ 协议/);
 
     const user = userEvent.setup();
-    const onSave = vi.fn(async () => null);
+    const onSaveMany = vi.fn(async (servers: readonly McpServer[]) => ({
+      confirmedIds: servers.map((server) => server.id),
+      failed: false,
+    }));
     render(
       <McpEditor
         originRef={{ current: null }}
@@ -233,7 +237,8 @@ describe("parseMcpJsonSnippet", () => {
         existingIds={new Set()}
         busy={false}
         onClose={vi.fn()}
-        onSave={onSave}
+        onSave={vi.fn()}
+        onSaveMany={onSaveMany}
       />,
     );
     const dialog = await screen.findByRole("dialog", { name: "添加 MCP" });
@@ -248,12 +253,15 @@ describe("parseMcpJsonSnippet", () => {
     expect(
       within(dialog).getByText(/连接地址仅支持 http:\/\/ 或 https:\/\/ 协议/),
     ).toBeVisible();
-    expect(onSave).not.toHaveBeenCalled();
+    expect(onSaveMany).not.toHaveBeenCalled();
   });
 
-  it("keeps lossless JSON advanced mode when pasted args include empty string or newlines (P2-11)", async () => {
+  it("keeps pasted empty and multiline arguments intact without rendering them (P2-11)", async () => {
     const user = userEvent.setup();
-    const onSave = vi.fn(async () => null);
+    const onSaveMany = vi.fn(async (servers: readonly McpServer[]) => ({
+      confirmedIds: servers.map((server) => server.id),
+      failed: false,
+    }));
     render(
       <McpEditor
         originRef={{ current: null }}
@@ -261,7 +269,8 @@ describe("parseMcpJsonSnippet", () => {
         existingIds={new Set()}
         busy={false}
         onClose={vi.fn()}
-        onSave={onSave}
+        onSave={vi.fn()}
+        onSaveMany={onSaveMany}
       />,
     );
 
@@ -281,15 +290,13 @@ describe("parseMcpJsonSnippet", () => {
       }),
     );
     await user.click(
-      within(dialog).getByRole("button", { name: "解析并填入" }),
+      within(dialog).getByRole("button", { name: "解析并预览" }),
     );
 
-    expect(within(dialog).getByText(/已保持在 JSON 编辑模式/)).toBeVisible();
-    expect(
-      within(dialog).getByRole("tab", { name: "JSON 编辑", selected: true }),
-    ).toBeVisible();
+    expect(dialog.innerHTML).not.toContain("line1");
+    expect(within(dialog).getByText(/python · 敏感字段 3 项/)).toBeVisible();
     await user.click(within(dialog).getByRole("button", { name: "保存" }));
-    expect(onSave).toHaveBeenCalledWith(
+    expect(onSaveMany).toHaveBeenCalledWith([
       expect.objectContaining({
         id: "special-args",
         server: {
@@ -298,8 +305,7 @@ describe("parseMcpJsonSnippet", () => {
           args: ["-c", "", "line1\nline2"],
         },
       }),
-      expect.anything(),
-    );
+    ]);
   });
 
   it("strips Markdown code fences and trailing commas in objects and arrays without touching string literals", () => {
@@ -406,7 +412,7 @@ describe("parseMcpJsonSnippet", () => {
         type: "http",
         url: "   ",
         serverUrl: "https://mcp.example.com/fallback",
-        env: { BAD_LEAK: "line1\nline2", NESTED: { nope: true } },
+        env: { BAD_LEAK: "line1\nline2" },
         headers: { Authorization: "Bearer tok" },
       }),
     );
@@ -418,9 +424,12 @@ describe("parseMcpJsonSnippet", () => {
     expect("env" in parsed.spec).toBe(false);
   });
 
-  it("resets stale preset metadata on paste and preserves advanced JSON mode for whitespace/empty args, env, and headers", async () => {
+  it("resets stale preset metadata on paste and preserves whitespace or empty args, env and headers", async () => {
     const user = userEvent.setup();
-    const onSave = vi.fn(async () => null);
+    const onSaveMany = vi.fn(async (servers: readonly McpServer[]) => ({
+      confirmedIds: servers.map((server) => server.id),
+      failed: false,
+    }));
     render(
       <McpEditor
         originRef={{ current: null }}
@@ -428,11 +437,15 @@ describe("parseMcpJsonSnippet", () => {
         existingIds={new Set()}
         busy={false}
         onClose={vi.fn()}
-        onSave={onSave}
+        onSave={vi.fn()}
+        onSaveMany={onSaveMany}
       />,
     );
 
     const dialog = await screen.findByRole("dialog", { name: "添加 MCP" });
+    const details = within(dialog).getByText("更多信息").closest("details")!;
+    expect(details.open).toBe(false);
+    await user.click(within(dialog).getByText("更多信息"));
     // First select a preset that fills id, name, tags, homepage, docs.
     const presetSelect = within(dialog).getByLabelText("模板");
     const nonCustomOption = Array.from(
@@ -457,34 +470,38 @@ describe("parseMcpJsonSnippet", () => {
       }),
     );
     await user.click(
-      within(dialog).getByRole("button", { name: "解析并填入" }),
+      within(dialog).getByRole("button", { name: "解析并预览" }),
     );
 
-    // Preset resets to custom and stale preset metadata & auto-filled id/name are cleared.
-    expect(presetSelect).toHaveValue("custom");
     expect(within(dialog).getByLabelText("ID")).toHaveValue("");
     expect(within(dialog).getByLabelText("名称")).toHaveValue("");
-    expect(within(dialog).getByLabelText("描述")).toHaveValue("");
-    expect(within(dialog).getByLabelText("标签（逗号分隔）")).toHaveValue("");
-    expect(within(dialog).getByLabelText("主页")).toHaveValue("");
-    expect(within(dialog).getByLabelText("文档")).toHaveValue("");
-    // Lossless JSON advanced mode stays active for whitespace args / padded env.
-    expect(within(dialog).getByText(/已保持在 JSON 编辑模式/)).toBeVisible();
-    expect(
-      within(dialog).getByRole("tab", { name: "JSON 编辑", selected: true }),
-    ).toBeVisible();
+    expect(dialog.innerHTML).not.toContain("PADDED");
+    expect(within(dialog).getByText(/node · 敏感字段 3 项/)).toBeVisible();
+    await user.click(within(dialog).getByRole("button", { name: "重新粘贴" }));
+    expect(within(dialog).getByLabelText("模板")).toHaveValue("custom");
+    for (const label of ["描述", "标签（逗号分隔）", "主页", "文档"]) {
+      expect(within(dialog).getByLabelText(label)).toHaveValue("");
+    }
 
     // Manually typed ID/name are preserved across a subsequent bare paste.
     await user.type(within(dialog).getByLabelText("ID"), "manual-id");
     await user.type(within(dialog).getByLabelText("名称"), "Manual Name");
+    await user.click(within(dialog).getByLabelText("粘贴 MCP JSON 配置"));
+    await user.paste(
+      JSON.stringify({
+        command: "node",
+        args: ["   "],
+        env: { " PADDED ": " value ", EMPTY_VAL: "" },
+      }),
+    );
     await user.click(
-      within(dialog).getByRole("button", { name: "解析并填入" }),
+      within(dialog).getByRole("button", { name: "解析并预览" }),
     );
     expect(within(dialog).getByLabelText("ID")).toHaveValue("manual-id");
     expect(within(dialog).getByLabelText("名称")).toHaveValue("Manual Name");
 
     await user.click(within(dialog).getByRole("button", { name: "保存" }));
-    expect(onSave).toHaveBeenCalledWith(
+    expect(onSaveMany).toHaveBeenCalledWith([
       expect.objectContaining({
         id: "manual-id",
         name: "Manual Name",
@@ -495,8 +512,7 @@ describe("parseMcpJsonSnippet", () => {
           env: { " PADDED ": " value ", EMPTY_VAL: "" },
         },
       }),
-      expect.anything(),
-    );
+    ]);
   });
 
   it("parses OpenCode native local mcp wrapper with command array and environment", () => {
@@ -505,7 +521,12 @@ describe("parseMcpJsonSnippet", () => {
         mcp: {
           "local-docs": {
             type: "local",
-            command: ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+            command: [
+              "npx",
+              "-y",
+              "@modelcontextprotocol/server-filesystem",
+              "/tmp",
+            ],
             environment: { MCP_TOKEN: "secret-1", DEBUG: true },
           },
         },
