@@ -599,9 +599,13 @@ describe("SkillsPage assignment matrix view", () => {
               { id: "skill-review", target: "claude" as const, enabled: true },
             ],
             state: "conflict" as const,
+            changedIndices: [],
+            missingCount: 0,
             snapshotId: null,
           },
         ]);
+        ports.changeSnapshots.acknowledgeAssignment = async () =>
+          (await ports.changeSnapshots.pendingAssignments("skill"))[0];
         throw new Error("并发冲突: Skill skill-review");
       },
     );

@@ -1,3 +1,9 @@
+import {
+  isConsistentPendingAssignment,
+  type BatchToggleAssignmentResult,
+  type PendingAssignment,
+} from "../change-snapshots";
+import type { AssignmentRecovery } from "./useAssignmentRecovery";
 import { assignmentRequest } from "../assignment-request";
 import type { BulkAssignmentItem } from "../bulk-assignment";
 import type { SkillTargetId } from "../directory";
@@ -45,4 +51,83 @@ export async function verifyMatrixValue(
   } catch {
     return failure("无法核对目标配置，未改写。请检查后重新核对。");
   }
+}
+
+type MatrixCell = {
+  target: SkillTargetId;
+  change: Pick<ResourceMatrixChange, "itemId" | "enabled">;
+};
+
+/** Only the final acknowledgement can settle a recorded write. Recovery
+ * already owns its undo notification. A receipt can use a different order. */
+export async function settleMatrix(
+  recovery: AssignmentRecovery,
+  targetId: "mcp.bulk" | "skill.bulk",
+  operationId: string,
+  cells: readonly MatrixCell[],
+  response: BatchToggleAssignmentResult | undefined,
+  received: boolean,
+  mismatch: boolean,
+) {
+  const recovering = !received || mismatch;
+  let record: PendingAssignment | null;
+  if (recovering) {
+    const reviewed = await recovery.recoverMatrix(
+      operationId,
+      response?.snapshotId ?? null,
+      cells,
+      received,
+    );
+    if (reviewed === "pending_verification") return reviewed;
+    record = reviewed;
+  } else {
+    const expected: PendingAssignment = {
+      operationId,
+      targetId,
+      state: "pending_verification",
+      preconfigureOnly: false,
+      changedIndices: [],
+      missingCount: 0,
+      snapshotId: null,
+      operations: cells.map(({ change, target }) => ({
+        id: change.itemId,
+        target,
+        enabled: change.enabled,
+      })),
+    };
+    const ack = response?.changedIndices
+      ? await recovery.ack(operationId, expected, { trackOnFailure: true })
+      : await recovery.ack(operationId);
+    if (!ack.ok) return "pending_verification" as const;
+    record = ack.record;
+    if (record && !isConsistentPendingAssignment(expected, record))
+      return "conflict" as const;
+  }
+  if (!record) {
+    // Browser previews without a native ledger use the page's own readback.
+    return response?.changedIndices ? ("conflict" as const) : null;
+  }
+  if (record.state !== "confirmed" && record.state !== "unchanged")
+    return "conflict" as const;
+  if (response?.changedIndices && record.snapshotId !== response.snapshotId)
+    return "conflict" as const;
+  const changed = new Set<number>();
+  for (const index of record.changedIndices) {
+    const op = record.operations[index];
+    const requested = cells.findIndex(
+      ({ target, change }) =>
+        op.target === target &&
+        op.id === change.itemId &&
+        op.enabled === change.enabled,
+    );
+    if (requested < 0) return "conflict" as const;
+    changed.add(requested);
+  }
+  if (
+    response?.changedIndices &&
+    (response.changedIndices.length !== changed.size ||
+      response.changedIndices.some((i) => !changed.has(i)))
+  )
+    return "conflict" as const;
+  return { changed, recovering, snapshotId: record.snapshotId };
 }
