@@ -122,6 +122,12 @@ impl Workspace {
                 text.push_str(part["text"].as_str().ok_or(InvalidResult)?);
             }
         }
+        if rewrite {
+            text = text.replace("\r\n", "\n");
+            if text.contains('\r') {
+                return Err(InvalidResult);
+            }
+        }
         if text.trim().is_empty() || text.len() > 65536 || text.contains('\0') {
             return Err(InvalidResult);
         }

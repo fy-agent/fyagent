@@ -402,7 +402,7 @@ async fn project511_switch_back_revokes_old_views_and_only_hides_the_index() {
     let old = || Index {
         project_id: a.id,
         item_id: id,
-        scope: None,
+        scope: a.scope,
         revision: revision(&view),
     };
     assert_eq!(a.open_item(old()).unwrap()["outputText"], "改后");
@@ -410,7 +410,7 @@ async fn project511_switch_back_revokes_old_views_and_only_hides_the_index() {
     let create = || Create {
         name: "项目 B".to_owned(),
         request_id: req_id,
-        scope: None,
+        scope: a.scope,
         revision: revision(&view),
     };
     let new_view = a.create(create()).unwrap();
@@ -438,6 +438,7 @@ async fn project511_switch_back_revokes_old_views_and_only_hides_the_index() {
     let active = Workspace::open(b.db.clone()).unwrap();
     assert_eq!(active.id, a.id);
     assert!(active.verify_scope(None).is_err());
+    assert!(active.verify_scope(a.scope).is_err());
     assert!(active.remove(old()).is_err());
     let edited = active
         .set_next(Next {
@@ -502,7 +503,7 @@ async fn project511_lookup_index_and_recovery_agree_after_crash_before_journal_a
         NonZeroU64::MIN,
         "only".into(),
         revision,
-        true,
+        false,
     )
     .unwrap();
     let path = get_app_config_dir().join("delivery-v1.sqlite3");

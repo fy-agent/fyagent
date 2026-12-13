@@ -1,4 +1,5 @@
 use super::*;
+use crate::database::dao::delivery::Journal;
 use crate::services::delivery_contract::{
     graph::{Artifact, RevisionRef},
     Action, ActionKind, Capabilities, DeliveryAdapter, DeliveryError, DeliveryService, Evidence,
@@ -58,7 +59,43 @@ struct Record {
     result: Option<Completed>,
     error: Option<RewriteError>,
 }
+fn existing_journal() -> Option<Journal> {
+    let root = crate::config::get_app_config_dir();
+    if !root.join("delivery-v1.installed").is_file() {
+        return None;
+    }
+    Journal::open(&root).ok()
+}
 impl Record {
+    /// An encrypted terminal artifact may be durable just before the journal
+    /// acknowledgement. Require the matching durable claim, never recreate it.
+    fn observed(&self, journal: Option<&Journal>) -> Option<Receipt> {
+        let journal = journal?;
+        let receipt = journal.read(&self.action).ok()??;
+        let valid = self.result.as_ref().is_some_and(|r| {
+            r.status == "completed"
+                && !r.output_text.trim().is_empty()
+                && r.output_text.len() <= 65536
+                && !r.output_text.contains('\0')
+                && (!self.rewrite || !r.output_text.replace("\r\n", "\n").contains('\r'))
+        });
+        match receipt {
+            Receipt::Completed if valid => Some(Receipt::Completed),
+            Receipt::Failed if self.error.is_some() => Some(Receipt::Failed),
+            Receipt::OutcomeUnknown | Receipt::Delivered
+                if journal.can_query(&self.action).ok()? =>
+            {
+                if valid {
+                    Some(Receipt::Completed)
+                } else if self.error.is_some() && receipt == Receipt::OutcomeUnknown {
+                    Some(Receipt::Failed)
+                } else {
+                    Some(receipt)
+                }
+            }
+            _ => None,
+        }
+    }
     fn proof(&self) -> Proof {
         if self.result.is_some() {
             Proof::TerminalArtifact(self.action.idempotency_key)
@@ -106,6 +143,9 @@ impl Workspace {
             || rewrite_version.is_some_and(|v| record.action.draft_revision.get() != v)
         {
             return Err(Stale);
+        }
+        if record.observed(existing_journal().as_ref()) != Some(Receipt::Completed) {
+            return Ok(None);
         }
         Ok(record.result)
     }
@@ -193,6 +233,7 @@ impl Workspace {
         let prepared = service
             .prepare(&adapter, &action)
             .map_err(|_| SourceChanged)?;
+        self.anchor()?;
         let record = Record {
             action: action.clone(),
             rewrite,
@@ -403,12 +444,7 @@ impl Workspace {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let root = crate::config::get_app_config_dir();
-        let journal = if root.join("delivery-v1.installed").is_file() {
-            crate::database::dao::delivery::Journal::open(&root).ok()
-        } else {
-            None
-        };
+        let journal = existing_journal();
         rows.into_iter()
             .map(|(id, stamp, record)| {
                 if record.action.idempotency_key != id
@@ -417,14 +453,9 @@ impl Workspace {
                 {
                     return Err(Storage);
                 }
-                let proof = journal
-                    .as_ref()
-                    .and_then(|j| j.read(&record.action).ok().flatten());
-                let completed = proof == Some(Receipt::Completed)
-                    && record.result.as_ref().is_some_and(|r| {
-                        r.status == "completed" && !r.output_text.trim().is_empty()
-                    });
-                let failed = proof == Some(Receipt::Failed) && record.error.is_some();
+                let proof = record.observed(journal.as_ref());
+                let completed = proof == Some(Receipt::Completed);
+                let failed = proof == Some(Receipt::Failed);
                 let at = record
                     .result
                     .as_ref()

@@ -114,25 +114,79 @@ fn now() -> u64 {
 pub(crate) struct Workspace {
     db: Arc<Database>,
     tenant: Uuid,
+    route: Uuid,
     id: Uuid,
     scope: Option<Uuid>,
 }
 impl Workspace {
     pub(crate) fn open(db: Arc<Database>) -> Result<Self> {
-        let id = Uuid::parse_str(&db.route_incarnation().map_err(storage)?).map_err(|_| Storage)?;
-        if id.is_nil() {
+        let route =
+            Uuid::parse_str(&db.route_incarnation().map_err(storage)?).map_err(|_| Storage)?;
+        if route.is_nil() {
             return Err(Storage);
         }
-        let catalog = projects::load(id)?;
+        // This identity belongs to the local encrypted profile. Business
+        // database replacement rotates dispatch scope, never the profile.
+        // Before the first explicit write this is a read-only preview.
+        let tenant = store::read::<Option<Uuid>>(&Self::profile_key())
+            .map_err(storage)?
+            .value
+            .unwrap_or(route);
+        if tenant.is_nil() {
+            return Err(Storage);
+        }
+        let catalog = projects::load(tenant)?;
+        let scope = Some(Self::scope_id(route, catalog.value.epoch));
         Ok(Self {
             db,
-            tenant: id,
+            tenant,
+            route,
             id: catalog.value.selected,
-            scope: catalog.value.epoch,
+            scope,
         })
     }
+    fn profile_key() -> String {
+        #[cfg(not(test))]
+        {
+            "workbench-profile-v1".into()
+        }
+        #[cfg(test)]
+        {
+            // Unit tests share one synthetic snapshot database, but own a
+            // distinct test profile for each temporary application home.
+            use sha2::{Digest, Sha256};
+            format!(
+                "profile-{:x}",
+                Sha256::digest(crate::config::get_home_dir().as_os_str().as_encoded_bytes())
+            )
+        }
+    }
+    fn scope_id(route: Uuid, epoch: Option<Uuid>) -> Uuid {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"workbench-scope-v1");
+        h.update(route.as_bytes());
+        h.update(epoch.unwrap_or_default().as_bytes());
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&h.finalize()[..16]);
+        bytes[6] = (bytes[6] & 0x0f) | 0x80;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Uuid::from_bytes(bytes)
+    }
+    fn anchor(&self) -> Result<()> {
+        let key = Self::profile_key();
+        let doc = store::read::<Option<Uuid>>(&key).map_err(storage)?;
+        match doc.value {
+            Some(id) if id == self.tenant => Ok(()),
+            None if doc.stamp.is_none() && self.tenant == self.route => {
+                store::write(&key, None, &Some(self.tenant), || self.active()).map_err(storage)?;
+                Ok(())
+            }
+            _ => Err(Stale),
+        }
+    }
     pub(crate) fn verify_scope(&self, scope: Option<Uuid>) -> Result<()> {
-        if self.scope != scope {
+        if scope.is_none() || self.scope != scope {
             return Err(Stale);
         }
         Ok(())
@@ -143,12 +197,12 @@ impl Workspace {
     fn active(&self) -> bool {
         self.db
             .route_incarnation()
-            .is_ok_and(|id| id == self.tenant.to_string())
+            .is_ok_and(|id| id == self.route.to_string())
     }
 }
 
 struct Editor {
-    scope: Uuid,
+    scope: Option<Uuid>,
     stamp: Option<Uuid>,
     state: SelectionRewrite,
 }
@@ -170,9 +224,9 @@ impl Host {
         let mut cell = self.editor.lock().map_err(|_| Storage)?;
         let loaded = store::read::<Option<Checkpoint>>(&key).map_err(storage)?;
         let mut editor = match cell.take() {
-            Some(c) if c.scope == ctx.id && c.stamp == loaded.stamp => c,
+            Some(c) if c.scope == ctx.scope && c.stamp == loaded.stamp => c,
             _ => Editor {
-                scope: ctx.id,
+                scope: ctx.scope,
                 stamp: loaded.stamp,
                 state: loaded
                     .value
@@ -195,6 +249,7 @@ impl Host {
             if !valid() {
                 return Err(NotFocused);
             }
+            ctx.anchor()?;
             editor.stamp = Some(
                 store::write(&key, editor.stamp, &Some(editor.state.checkpoint()), valid)
                     .map_err(storage)?,

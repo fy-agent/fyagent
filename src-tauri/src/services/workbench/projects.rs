@@ -108,6 +108,7 @@ pub(super) struct Outcome {
 }
 
 struct State {
+    scope: Option<Uuid>,
     book: Book,
     index: usize,
     revision: String,
@@ -118,7 +119,7 @@ impl State {
         &self.book.value.projects[self.index]
     }
     fn check(&self, id: Uuid, scope: Option<Uuid>, revision: &str) -> Result<()> {
-        if id != self.current().id || scope != self.book.value.epoch || revision != self.revision {
+        if id != self.current().id || scope != self.scope || revision != self.revision {
             return Err(Stale);
         }
         Ok(())
@@ -154,7 +155,9 @@ impl State {
                 "工作台任务"
             };
             let (stage, evidence) = if task.completed {
-                latest.get_or_insert(task.id);
+                if !hidden {
+                    latest.get_or_insert(task.id);
+                }
                 ("completed", "本机已核实完整答复")
             } else {
                 pending.push(json!({"id":task.id,"title":"核对上次请求的结果","atMs":task.at,"itemId":task.id,"agentId":"codex"}));
@@ -189,14 +192,17 @@ impl State {
         if export {
             return Ok(current);
         }
-        Ok(json!({"scope":self.book.value.epoch,"projects":projects,"current":current}))
+        Ok(json!({"scope":self.scope,"projects":projects,"current":current}))
     }
 }
 
 impl Workspace {
     fn read_state(&self) -> Result<State> {
         let book = load(self.tenant)?;
-        if book.value.selected != self.id || book.value.epoch != self.scope || !self.active() {
+        if book.value.selected != self.id
+            || Some(Self::scope_id(self.route, book.value.epoch)) != self.scope
+            || !self.active()
+        {
             return Err(Stale);
         }
         let index = book
@@ -208,6 +214,7 @@ impl Workspace {
         let mut outcomes = self.outcomes()?;
         let mut digest = Sha256::new();
         digest.update(self.id.as_bytes());
+        digest.update(self.route.as_bytes());
         digest.update(book.stamp.unwrap_or_default().as_bytes());
         for item in &outcomes {
             digest.update(item.id.as_bytes());
@@ -217,6 +224,7 @@ impl Workspace {
         outcomes.sort_by_key(|item| std::cmp::Reverse((item.at, item.id)));
         let revision = format!("{:x}", digest.finalize());
         Ok(State {
+            scope: self.scope,
             book,
             index,
             revision,
@@ -224,6 +232,7 @@ impl Workspace {
         })
     }
     fn commit(&self, state: State) -> Result<Value> {
+        self.anchor()?;
         let book = state.book;
         let next = store::write(
             &format!("{}/projects", self.tenant),
@@ -236,7 +245,7 @@ impl Workspace {
         let saved = selected.read_state()?;
         if saved.book.stamp != Some(next)
             || selected.id != book.value.selected
-            || selected.scope != book.value.epoch
+            || selected.scope != Some(Self::scope_id(self.route, book.value.epoch))
         {
             return Err(Stale);
         }

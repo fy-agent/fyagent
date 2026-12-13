@@ -109,7 +109,10 @@ pub(crate) async fn export_workbench_history(window: Window, request: Target) ->
         if ctx.export_history(&request)? != preview {
             return Err(Stale);
         }
-        dest.publish(&preview).map_err(|_| Storage)?;
+        dest.publish(&preview).map_err(|e| match e {
+            crate::config::ExportFailure::Unknown => RewriteError::PendingVerification,
+            _ => Storage,
+        })?;
         Ok(json!({"projectId":request.project_id,"status":"exported"}))
     })
     .await

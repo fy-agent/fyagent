@@ -56,6 +56,7 @@ impl Host {
                 return Err(UnsafeInput);
             }
         }
+        ctx.anchor()?;
         let value = Record { last: now(), draft };
         let next =
             store::write(&ctx.key("first"), expected, &value, || ctx.active()).map_err(storage)?;
