@@ -219,16 +219,44 @@ async function wheelPoint(owner: Locator, direction: number) {
   );
 }
 
+type WheelWindow = Window & { __fyWheelOwner?: Element };
+async function settleCrossWheel(owner: Locator) {
+  const switched = await owner.evaluate(
+    (n) => ((window as WheelWindow).__fyWheelOwner ?? n) !== n,
+  );
+  if (!switched) return false;
+  await expect
+    .poll(() =>
+      owner.evaluate(async (n) => {
+        const p = (window as WheelWindow).__fyWheelOwner;
+        const snap = () => {
+          const b = n.getBoundingClientRect();
+          return [p?.scrollTop ?? 0, n.scrollTop, b.x, b.y, b.width, b.height];
+        };
+        await new Promise((r) => requestAnimationFrame(r));
+        const a = snap();
+        await new Promise((r) => requestAnimationFrame(r));
+        return snap().every((v, i) => Math.abs(v - a[i]) <= 0.5);
+      }),
+    )
+    .toBe(true);
+  return true;
+}
 async function wheelInside(page: Page, owner: Locator, delta: number) {
   const direction = Math.sign(delta);
+  const switched = await settleCrossWheel(owner);
+  if (switched)
+    await expect.poll(() => wheelPoint(owner, direction)).not.toBeNull();
   const point = await wheelPoint(owner, direction);
   expect(
     point,
     "A visible hit must belong to the direction's actual wheel receiver",
   ).not.toBeNull();
+  await page.mouse.move(point!.x, point!.y);
   expect(
     await owner.evaluate(
-      (node, { point, direction }) => {
+      async (node, { point, direction, switched }) => {
+        if (switched) await new Promise((r) => requestAnimationFrame(r));
         let receiver = document.elementFromPoint(point!.x, point!.y);
         while (receiver) {
           const style = getComputedStyle(receiver);
@@ -243,13 +271,13 @@ async function wheelInside(page: Page, owner: Locator, delta: number) {
           }
           receiver = receiver.parentElement;
         }
+        if (receiver === node) (window as WheelWindow).__fyWheelOwner = node;
         return receiver === node;
       },
-      { point, direction },
+      { point, direction, switched },
     ),
     `Wheel receiver must equal its owner: ${JSON.stringify({ point, direction })}`,
   ).toBe(true);
-  await page.mouse.move(point!.x, point!.y);
   await page.mouse.wheel(0, delta);
 }
 
@@ -386,6 +414,7 @@ async function expectIndependentWheel(page: Page, owner: Locator) {
     await owner.evaluate((node) => node.scrollHeight - node.clientHeight),
   ).toBeGreaterThan(100);
   await wheelToTop(page, owner);
+  await settleCrossWheel(owner);
   const before = await surroundings(page);
   const ownerIndex = await owner.evaluate(
     (ownerNode, selector) =>
