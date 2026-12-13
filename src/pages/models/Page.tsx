@@ -187,6 +187,7 @@ export function ModelsPage() {
   const { visible, searchParams, setSearchParams } =
     usePersistentSearchParams();
   const [blockedWrites, setBlockedWrites] = useState<BlockedWriteMap>({});
+  const currentBlocksRef = useRef<BlockedWriteMap>({});
   const [unresolvedBatchOutcomes, setUnresolvedBatchOutcomes] = useState<
     BatchTargetOutcome[]
   >([]);
@@ -223,6 +224,13 @@ export function ModelsPage() {
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const moreMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const moreMenuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const focusFirstMenuItemRef = useRef(false);
+  useLayoutEffect(() => {
+    if (moreMenuOpen && focusFirstMenuItemRef.current) {
+      moreMenuItemRefs.current[0]?.focus();
+    }
+    focusFirstMenuItemRef.current = false;
+  }, [moreMenuOpen]);
   const [importedForm, setImportedForm] = useState<{
     app: "claude" | "codex";
     sequence: number;
@@ -253,13 +261,10 @@ export function ModelsPage() {
 
   const blockTargets = useCallback((records: readonly BlockedWriteRecord[]) => {
     if (!pageMountedRef.current || records.length === 0) return;
-    setBlockedWrites((current) => {
-      const next: BlockedWriteMap = { ...current };
-      for (const record of records) {
-        next[record.target] = record;
-      }
-      return next;
-    });
+    const next = { ...currentBlocksRef.current };
+    for (const record of records) next[record.target] = record;
+    currentBlocksRef.current = next;
+    setBlockedWrites(next);
   }, []);
 
   const blockTarget = useCallback(
@@ -286,18 +291,20 @@ export function ModelsPage() {
   const recoverTargets = useCallback(
     (recovered: readonly BlockedModelTargetId[]) => {
       if (!pageMountedRef.current || recovered.length === 0) return;
-      setBlockedWrites((current) => {
-        const next: BlockedWriteMap = { ...current };
-        for (const item of recovered) {
-          delete next[item];
-        }
-        return next;
-      });
+      const next = { ...currentBlocksRef.current };
+      const matching = recovered.filter(
+        (target) =>
+          blockedWrites[target] && blockedWrites[target] === next[target],
+      );
+      if (!matching.length) return;
+      for (const item of matching) delete next[item];
+      currentBlocksRef.current = next;
+      setBlockedWrites(next);
       setUnresolvedBatchOutcomes((current) =>
-        current.filter((item) => !recovered.includes(item.target)),
+        current.filter((item) => !matching.includes(item.target)),
       );
     },
-    [],
+    [blockedWrites],
   );
 
   const recoverTarget = useCallback(
@@ -482,10 +489,12 @@ export function ModelsPage() {
                 onKeyDown={(event) => {
                   if (event.key === "ArrowDown") {
                     event.preventDefault();
-                    setMoreMenuOpen(true);
-                    window.requestAnimationFrame(() => {
+                    if (moreMenuOpen) {
                       moreMenuItemRefs.current[0]?.focus();
-                    });
+                    } else {
+                      focusFirstMenuItemRef.current = true;
+                      setMoreMenuOpen(true);
+                    }
                   }
                 }}
               >

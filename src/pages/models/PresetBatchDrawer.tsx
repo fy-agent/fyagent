@@ -56,10 +56,7 @@ import {
   type BlockedWriteMap,
   type BlockedWriteRecord,
 } from "./writeReceipts";
-import {
-  reconcileBlockedTargets,
-  type TargetReconciliationResult,
-} from "./writeReconcile";
+import { useReviewedRecovery } from "./useReviewedRecovery";
 import {
   BATCH_TARGET_AGENT_ID,
   OFFICIAL_ONLY_DIRECTORY_TARGETS,
@@ -243,11 +240,21 @@ export function PresetBatchDrawer({
   const outcomesRef = useRef<BatchTargetOutcome[] | null>(outcomes);
   const [localBlockedTargets, setLocalBlockedTargets] =
     useState<BlockedWriteMap>({});
-  const [recheckResults, setRecheckResults] = useState<
-    TargetReconciliationResult[] | null
-  >(null);
+  const effectiveBlockedTargets = useMemo<BlockedWriteMap>(
+    () =>
+      blockedTargets && onBlockTargets
+        ? blockedTargets
+        : { ...localBlockedTargets, ...blockedTargets },
+    [localBlockedTargets, blockedTargets, onBlockTargets],
+  );
+  const recovery = useReviewedRecovery(
+    ports,
+    queryClient,
+    open,
+    effectiveBlockedTargets,
+  );
+  const recheckBusy = recovery.busy;
   const [previewBusy, setPreviewBusy] = useState(false);
-  const [recheckBusy, setRecheckBusy] = useState(false);
   const [applying, setApplying] = useState(false);
   const busy = previewBusy || recheckBusy || applying;
   const [error, setError] = useState<string | null>(null);
@@ -269,13 +276,6 @@ export function PresetBatchDrawer({
     outcomesRef.current = outcomes;
   }, [outcomes]);
 
-  const effectiveBlockedTargets = useMemo<BlockedWriteMap>(
-    () => ({
-      ...localBlockedTargets,
-      ...(blockedTargets ?? {}),
-    }),
-    [localBlockedTargets, blockedTargets],
-  );
   const blockedRecordList = useMemo(
     () =>
       Object.values(effectiveBlockedTargets).filter(
@@ -713,38 +713,13 @@ export function PresetBatchDrawer({
       await invalidateModelQueries();
       return;
     }
-    setRecheckBusy(true);
     setError(null);
     setCommandError(null);
-    try {
-      const results = await reconcileBlockedTargets(
-        ports,
-        queryClient,
-        targetsToCheck,
-        effectiveBlockedTargets,
-      );
-      if (!mountedRef.current) return;
-      setRecheckResults(results);
-      const unlocked = results
-        .filter((item) => item.ok)
-        .map((item) => item.target);
-      if (unlocked.length > 0) {
-        releaseBlockedTargets(unlocked);
-      }
-      previewRequestGenRef.current += 1;
-      activePreviewGenRef.current = null;
-      setPreviewBusy(false);
-      setPreviewState(null);
-    } finally {
-      if (mountedRef.current) setRecheckBusy(false);
-    }
-  };
-
-  const handleConfirmDivergentTarget = (target: BlockedModelTargetId) => {
-    releaseBlockedTargets([target]);
-    setRecheckResults((prev) =>
-      prev ? prev.filter((item) => item.target !== target) : null,
-    );
+    if (!(await recovery.check(targetsToCheck, releaseBlockedTargets))) return;
+    previewRequestGenRef.current += 1;
+    activePreviewGenRef.current = null;
+    setPreviewBusy(false);
+    setPreviewState(null);
   };
 
   const handleApply = async () => {
@@ -1480,9 +1455,7 @@ export function PresetBatchDrawer({
               <strong>以下应用状态待确认或恢复未完成，已暂停写入：</strong>
               <ul>
                 {blockedRecordList.map((record) => {
-                  const recheck = recheckResults?.find(
-                    (item) => item.target === record.target,
-                  );
+                  const recheck = recovery.feedback(record);
                   return (
                     <li key={record.target}>
                       <strong>{TARGET_LABEL_MAP[record.target]}</strong> ·{" "}
@@ -1497,7 +1470,7 @@ export function PresetBatchDrawer({
                         <Button
                           disabled={busy || writing}
                           onClick={() =>
-                            handleConfirmDivergentTarget(record.target)
+                            void recovery.confirm(record, releaseBlockedTargets)
                           }
                         >
                           已核对 {TARGET_LABEL_MAP[record.target]}，解除限制

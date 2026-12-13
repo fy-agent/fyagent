@@ -63,10 +63,7 @@ import {
   type BlockedWriteMap,
   type BlockedWriteRecord,
 } from "./writeReceipts";
-import {
-  reconcileBlockedTargets,
-  type TargetReconciliationResult,
-} from "./writeReconcile";
+import { useReviewedRecovery } from "./useReviewedRecovery";
 
 const TARGET_LABEL_MAP: Readonly<Record<BatchSetupTargetId, string>> =
   Object.fromEntries(
@@ -366,12 +363,22 @@ export function ModelHealthDialog({
   const [outcomes, setOutcomes] = useState<BatchTargetOutcome[] | null>(null);
   const [localBlockedTargets, setLocalBlockedTargets] =
     useState<BlockedWriteMap>({});
-  const [recheckResults, setRecheckResults] = useState<
-    TargetReconciliationResult[] | null
-  >(null);
+  const effectiveBlockedTargets = useMemo<BlockedWriteMap>(
+    () =>
+      blockedTargets && onBlockTargets
+        ? blockedTargets
+        : { ...localBlockedTargets, ...blockedTargets },
+    [localBlockedTargets, blockedTargets, onBlockTargets],
+  );
+  const recovery = useReviewedRecovery(
+    ports,
+    queryClient,
+    open,
+    effectiveBlockedTargets,
+  );
+  const recheckBusy = recovery.busy;
   const [previewBusy, setPreviewBusy] = useState(false);
   const [applying, setApplying] = useState(false);
-  const [recheckBusy, setRecheckBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const previewGenRef = useRef(0);
   const activePreviewGenRef = useRef<number | null>(null);
@@ -418,13 +425,6 @@ export function ModelHealthDialog({
     };
   }, []);
 
-  const effectiveBlockedTargets = useMemo<BlockedWriteMap>(
-    () => ({
-      ...localBlockedTargets,
-      ...(blockedTargets ?? {}),
-    }),
-    [localBlockedTargets, blockedTargets],
-  );
   const blockedRecordList = useMemo(
     () =>
       Object.values(effectiveBlockedTargets).filter(
@@ -894,38 +894,13 @@ export function ModelHealthDialog({
     if (writeLockRef.current || busy) return;
     const targetsToCheck = blockedRecordList.map((item) => item.target);
     if (targetsToCheck.length === 0) return;
-    setRecheckBusy(true);
     setError(null);
-    try {
-      const results = await reconcileBlockedTargets(
-        ports,
-        queryClient,
-        targetsToCheck,
-        effectiveBlockedTargets,
-      );
-      if (!mountedRef.current) return;
-      setRecheckResults(results);
-      const unlocked = results
-        .filter((item) => item.ok)
-        .map((item) => item.target);
-      if (unlocked.length > 0) {
-        releaseBlockedTargets(unlocked);
-      }
-      previewGenRef.current += 1;
-      activePreviewGenRef.current = null;
-      setPreviewBusy(false);
-      setPreviewState(null);
-      setConfirmedPreviewKey(null);
-    } finally {
-      if (mountedRef.current) setRecheckBusy(false);
-    }
-  };
-
-  const handleConfirmDivergentHealthTarget = (target: BlockedModelTargetId) => {
-    releaseBlockedTargets([target]);
-    setRecheckResults((prev) =>
-      prev ? prev.filter((item) => item.target !== target) : null,
-    );
+    if (!(await recovery.check(targetsToCheck, releaseBlockedTargets))) return;
+    previewGenRef.current += 1;
+    activePreviewGenRef.current = null;
+    setPreviewBusy(false);
+    setPreviewState(null);
+    setConfirmedPreviewKey(null);
   };
 
   const handlePreviewClone = async (
@@ -2250,9 +2225,7 @@ export function ModelHealthDialog({
                 <strong>以下应用状态待确认或恢复未完成，已暂停写入：</strong>
                 <ul>
                   {blockedRecordList.map((record) => {
-                    const recheck = recheckResults?.find(
-                      (item) => item.target === record.target,
-                    );
+                    const recheck = recovery.feedback(record);
                     return (
                       <li key={record.target}>
                         <strong>{TARGET_LABEL_MAP[record.target]}</strong> ·{" "}
@@ -2264,7 +2237,10 @@ export function ModelHealthDialog({
                           <Button
                             disabled={busy}
                             onClick={() =>
-                              handleConfirmDivergentHealthTarget(record.target)
+                              void recovery.confirm(
+                                record,
+                                releaseBlockedTargets,
+                              )
                             }
                           >
                             已核对 {TARGET_LABEL_MAP[record.target]}，解除限制
@@ -2506,9 +2482,7 @@ export function ModelHealthDialog({
                 <strong>以下应用状态待确认或恢复未完成，已暂停写入：</strong>
                 <ul>
                   {blockedRecordList.map((record) => {
-                    const recheck = recheckResults?.find(
-                      (item) => item.target === record.target,
-                    );
+                    const recheck = recovery.feedback(record);
                     return (
                       <li key={record.target}>
                         <strong>{TARGET_LABEL_MAP[record.target]}</strong> ·{" "}
@@ -2520,7 +2494,10 @@ export function ModelHealthDialog({
                           <Button
                             disabled={busy}
                             onClick={() =>
-                              handleConfirmDivergentHealthTarget(record.target)
+                              void recovery.confirm(
+                                record,
+                                releaseBlockedTargets,
+                              )
                             }
                           >
                             已核对 {TARGET_LABEL_MAP[record.target]}，解除限制

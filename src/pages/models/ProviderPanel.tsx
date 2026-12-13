@@ -6,6 +6,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -129,6 +130,7 @@ import {
   type WriteOutcomeView,
 } from "./writeReceipts";
 import {
+  confirmReviewedTarget,
   reconcileTargetAuthority,
   type TargetReconciliationResult,
 } from "./writeReconcile";
@@ -338,8 +340,16 @@ export function ProviderPanel({
   const [directOutcomeView, setDirectOutcomeView] =
     useState<WriteOutcomeView | null>(null);
   const [showDirectDetails, setShowDirectDetails] = useState(false);
-  const [recheckFeedback, setRecheckFeedback] =
-    useState<TargetReconciliationResult | null>(null);
+  const currentBlockRef = useRef(blockedRecord);
+  const [review, setReview] = useState<{
+    block?: BlockedWriteRecord;
+    result: TargetReconciliationResult;
+  } | null>(null);
+  useLayoutEffect(() => {
+    currentBlockRef.current = blockedRecord;
+  }, [blockedRecord]);
+  const recheckFeedback =
+    review?.block === blockedRecord ? review?.result : null;
   const [claudeOutcome, setClaudeOutcome] =
     useState<ClaudeQuickSetupOutcome | null>(null);
   const previewGeneration = useRef(0);
@@ -1297,49 +1307,39 @@ export function ProviderPanel({
     }
   };
 
-  const handleRecheckDirect = async () => {
-    if (busy) return;
+  const handleRecheckDirect = async (confirm = false) => {
+    if (busy || (confirm && (!blockedRecord || !recheckFeedback))) return;
     setBusy(true);
-    setRecheckFeedback(null);
+    setReview(null);
+    const isCurrent = () =>
+      mountedRef.current && currentBlockRef.current === blockedRecord;
     try {
-      const result = await reconcileTargetAuthority(
-        ports,
-        queryClient,
-        app,
-        blockedRecord,
-      );
-      if (!mountedRef.current) return;
+      const result =
+        confirm && blockedRecord && recheckFeedback
+          ? await confirmReviewedTarget(
+              ports,
+              queryClient,
+              app,
+              blockedRecord,
+              recheckFeedback,
+              isCurrent,
+            )
+          : await reconcileTargetAuthority(
+              ports,
+              queryClient,
+              app,
+              blockedRecord,
+              isCurrent,
+            );
+      if (!isCurrent()) return;
       if (result.ok) {
         writeLock.current = false;
-        onRecoverWrites(app);
+        if (blockedRecord) onRecoverWrites(app);
         setDirectOutcomeView(null);
         setShowDirectDetails(false);
         setNotice(null);
       } else {
-        setRecheckFeedback(result);
-      }
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
-  };
-
-  const handleConfirmDivergentDirect = async () => {
-    if (busy) return;
-    setBusy(true);
-    try {
-      const reread = await summaryQuery.refetch();
-      if (!mountedRef.current) return;
-      if (
-        !reread.isError &&
-        reread.data &&
-        reread.data.live?.state !== "unreadable"
-      ) {
-        writeLock.current = false;
-        onRecoverWrites(app);
-        setRecheckFeedback(null);
-        setDirectOutcomeView(null);
-        setShowDirectDetails(false);
-        setNotice(null);
+        setReview({ block: blockedRecord, result });
       }
     } finally {
       if (mountedRef.current) setBusy(false);
@@ -1361,7 +1361,7 @@ export function ProviderPanel({
     setSaveCredentialError(null);
     setDirectOutcomeView(null);
     setShowDirectDetails(false);
-    setRecheckFeedback(null);
+    setReview(null);
     setWarningCodes([]);
     if (app === "codex") {
       submittedRevisionRef.current = submittedRevision;
@@ -2074,6 +2074,7 @@ export function ProviderPanel({
     credentialErrorPresentation ||
       notice ||
       directOutcomeView ||
+      blockedRecord ||
       claudeOutcome ||
       warningCodes.length > 0,
   );
@@ -2314,6 +2315,32 @@ export function ProviderPanel({
                 </InlineNotice>
               ) : null}
               <NoticeView notice={notice} />
+              {blockedRecord && !directOutcomeView && (
+                <InlineNotice tone="warning">
+                  当前应用的配置还需核对，已暂停写入。
+                  <Button
+                    disabled={busy}
+                    onClick={() => void handleRecheckDirect()}
+                  >
+                    重新检查
+                  </Button>
+                </InlineNotice>
+              )}
+              {recheckFeedback && !recheckFeedback.ok ? (
+                <InlineNotice tone="warning">
+                  <p>{recheckFeedback.message}</p>
+                  {recheckFeedback.requiresExplicitConfirm ? (
+                    <div className="fy-models-actions">
+                      <Button
+                        disabled={busy}
+                        onClick={() => void handleRecheckDirect(true)}
+                      >
+                        我已核对文件，解除限制
+                      </Button>
+                    </div>
+                  ) : null}
+                </InlineNotice>
+              ) : null}
               {directOutcomeView && (
                 <div data-testid="provider-write-outcome">
                   <div className="fy-models-actions">
@@ -2391,21 +2418,6 @@ export function ProviderPanel({
                       </Button>
                     )}
                   </div>
-                  {recheckFeedback && !recheckFeedback.ok ? (
-                    <InlineNotice tone="warning">
-                      <p>{recheckFeedback.message}</p>
-                      {recheckFeedback.requiresExplicitConfirm ? (
-                        <div className="fy-models-actions">
-                          <Button
-                            disabled={busy}
-                            onClick={() => void handleConfirmDivergentDirect()}
-                          >
-                            我已核对文件，解除限制
-                          </Button>
-                        </div>
-                      ) : null}
-                    </InlineNotice>
-                  ) : null}
                   {showDirectDetails ? (
                     <InlineNotice tone="info">
                       {directOutcomeView.stageLabel

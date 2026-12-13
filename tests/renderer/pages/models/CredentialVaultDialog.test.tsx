@@ -1,4 +1,10 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { MemoryRouter } from "react-router-dom";
@@ -134,6 +140,19 @@ describe("CredentialVault management panel and ModelsPage entry", () => {
     await waitFor(() => {
       expect(statusMock).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("moves focus into the tools menu before a second key in the same frame", () => {
+    stubMatchMedia(true);
+    const { ports } = makePorts(async () => makeStatus({ native: "ready" }));
+    renderModelsPage(ports);
+    const trigger = screen.getByRole("button", { name: "更多 ▾" });
+    trigger.focus();
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    const items = screen.getAllByRole("menuitem");
+    expect(items[0]).toHaveFocus();
+    fireEvent.keyDown(items[0]!, { key: "End" });
+    expect(items.at(-1)).toHaveFocus();
   });
 
   it("is keyboard reachable in narrow-screen 更多 ▾ menu and returns focus on Escape", async () => {

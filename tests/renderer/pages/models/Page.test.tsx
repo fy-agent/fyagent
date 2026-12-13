@@ -3140,12 +3140,14 @@ describe("production API presets", () => {
       allowedActions: [],
       reasonCodes: [],
     }));
+    let version = "1".repeat(64);
     let codexReadable = false;
     ports.providers.getSummary = vi.fn(async (app) => {
       if (app === "codex" && !codexReadable) {
         throw new Error("codex config unreadable");
       }
       return {
+        recoveryRevision: version,
         providers: {},
         currentId: "",
         writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
@@ -3307,7 +3309,22 @@ describe("production API presets", () => {
     expect(
       within(reopened).getByRole("checkbox", { name: "Codex" }),
     ).toBeDisabled();
+    version = "2".repeat(64);
     await user.click(confirmCodexBtn);
+    expect(
+      await within(reopened).findByText(/核对后配置又有改动/),
+    ).toBeVisible();
+    expect(
+      within(reopened).getByRole("checkbox", { name: "Codex" }),
+    ).toBeDisabled();
+    await user.click(
+      within(reopened).getByRole("button", { name: "重新检查" }),
+    );
+    await user.click(
+      await within(reopened).findByRole("button", {
+        name: "已核对 Codex，解除限制",
+      }),
+    );
     await waitFor(() =>
       expect(
         within(reopened).getByRole("checkbox", { name: "Codex" }),
