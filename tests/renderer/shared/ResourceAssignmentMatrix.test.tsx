@@ -754,3 +754,81 @@ it.each([
     expect(apply).not.toHaveBeenCalled();
   },
 );
+
+it.each([
+  { row: "代码审查专家", top: 532, inner: 0, outer: 1 },
+  { row: "周报整理", top: 127, inner: -1, outer: 0 },
+  { row: "周报整理", top: 247, inner: 1, outer: 0 },
+  { row: "周报整理", top: 175, inner: 0, outer: 0 },
+])(
+  "矩阵缩放后避开固定表头并按需滚动外层（$row，顶部 $top）",
+  async ({ row, top, inner, outer }) => {
+    const apply = vi.fn();
+    render(
+      <TooltipProvider>
+        <div data-testid="viewport" style={{ overflowY: "auto" }}>
+          <ResourceAssignmentMatrix
+            kind="MCP"
+            items={items}
+            targets={targets}
+            onApplyChanges={apply}
+          />
+        </div>
+      </TooltipProvider>,
+    );
+    const field = screen.getByRole("checkbox", {
+      name: row + " · Claude Code",
+    });
+    const pane = field.closest<HTMLElement>(".fy-matrix-scroll")!;
+    const viewport = screen.getByTestId("viewport");
+    const header = pane.querySelector("thead th")!;
+    pane.style.overflowY = "auto";
+    let zoomed = false;
+    const paneTop = () => (zoomed && outer ? 454 : 105);
+    Object.defineProperties(viewport, {
+      clientHeight: { value: 224 },
+      scrollHeight: { value: 748 },
+    });
+    Object.defineProperties(pane, {
+      clientHeight: { get: () => (zoomed && outer ? 348 : 150) },
+      scrollHeight: { value: 348 },
+    });
+    const initial = outer ? 0 : 90;
+    pane.scrollTop = initial;
+    vi.spyOn(viewport, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 68, 450, 224),
+    );
+    vi.spyOn(pane, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(19, paneTop(), 412, pane.clientHeight),
+    );
+    vi.spyOn(header, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(20, paneTop(), 141, 50),
+    );
+    vi.spyOn(field, "getBoundingClientRect").mockImplementation(
+      () =>
+        new DOMRect(
+          200,
+          (zoomed ? top : 182) - pane.scrollTop + initial - viewport.scrollTop,
+          18,
+          18,
+        ),
+    );
+    field.focus();
+    await new Promise(requestAnimationFrame);
+    expect([pane.scrollTop, viewport.scrollTop]).toEqual([initial, 0]);
+    zoomed = true;
+    window.dispatchEvent(new Event("resize"));
+    await new Promise(requestAnimationFrame);
+    expect(Math.sign(pane.scrollTop - initial)).toBe(inner);
+    expect(Math.sign(viewport.scrollTop)).toBe(outer);
+    const box = field.getBoundingClientRect();
+    expect(box.top).toBeGreaterThanOrEqual(
+      Math.max(68, paneTop() + 50 - viewport.scrollTop),
+    );
+    expect(box.bottom).toBeLessThanOrEqual(
+      Math.min(292, paneTop() + pane.clientHeight - viewport.scrollTop),
+    );
+    expect(field).toHaveFocus();
+    expect(apply).not.toHaveBeenCalled();
+  },
+);

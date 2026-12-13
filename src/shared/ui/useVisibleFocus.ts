@@ -1,8 +1,12 @@
 import { type FocusEvent, useCallback, useEffect, useRef } from "react";
 
 // The scroll owner can change at a breakpoint. Re-resolve it after layout,
-// without moving focus or scrolling the surrounding page or dialog.
-function revealField(field: HTMLElement) {
+// without moving focus. Stop at the first scroll owner for form controls.
+export function revealField(
+  field: HTMLElement,
+  scope: HTMLElement,
+  stickyHeader?: Element | null,
+) {
   for (let pane = field.parentElement; pane; pane = pane.parentElement) {
     if (
       pane.scrollHeight <= pane.clientHeight ||
@@ -11,12 +15,17 @@ function revealField(field: HTMLElement) {
       continue;
     const box = field.getBoundingClientRect();
     if (!box.height || box.height > pane.clientHeight) return;
-    const top = pane.getBoundingClientRect().top + pane.clientTop;
-    const bottom = top + pane.clientHeight;
+    const start = pane.getBoundingClientRect().top + pane.clientTop;
+    const bottom = start + pane.clientHeight;
+    const top =
+      pane === scope && stickyHeader
+        ? Math.max(start, stickyHeader.getBoundingClientRect().bottom)
+        : start;
     if (box.top < top) pane.scrollTop += Math.floor(box.top - top) - 4;
     else if (box.bottom > bottom)
       pane.scrollTop += Math.ceil(box.bottom - bottom) + 4;
-    return;
+    // A table can also be clipped by the page when the viewport shrinks.
+    if (pane !== scope || !stickyHeader) return;
   }
 }
 

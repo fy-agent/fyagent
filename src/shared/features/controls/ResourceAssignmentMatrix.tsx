@@ -3,7 +3,7 @@ import { classNames } from "../../design-system/classNames";
 import { Button } from "../../ui/Button";
 import { FeatureSearch } from "../../ui/FeatureSearch";
 import { Badge, Checkbox, InlineNotice, Tooltip } from "../../ui/primitives";
-import { useVisibleFocus } from "../../ui/useVisibleFocus";
+import { revealField, useVisibleFocus } from "../../ui/useVisibleFocus";
 import "./resource-assignment-matrix.css";
 
 export interface ResourceMatrixTarget {
@@ -129,6 +129,8 @@ export function resolvePendingMatrixChanges(
 // WebKit can leave Tab focus outside the scroller or under the sticky name
 // column on Shift+Tab. Reveal the column heading along with its checkbox.
 function revealMatrixCell(field: HTMLElement, pane: HTMLElement) {
+  if (field.closest("tbody"))
+    revealField(field, pane, pane.querySelector("thead th"));
   const cell = field.closest("td");
   const label = cell?.parentElement?.querySelector("th");
   if (!cell || !label || pane.scrollWidth <= pane.clientWidth) return;
