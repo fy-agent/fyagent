@@ -6,6 +6,7 @@ use tauri::State;
 use crate::app_config::AppType;
 use crate::error::AppError;
 use crate::prompt::Prompt;
+use crate::services::change_snapshot::{config_write::UserConfigWrite, receipts::WriteRequest};
 use crate::services::PromptService;
 use crate::store::AppState;
 
@@ -24,9 +25,12 @@ pub async fn upsert_prompt(
     id: String,
     prompt: Prompt,
     state: State<'_, AppState>,
-) -> Result<(), String> {
-    let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    PromptService::upsert_prompt(&state, app_type, &id, prompt).map_err(|e| e.to_string())
+    write: Option<WriteRequest>,
+) -> Result<serde_json::Value, String> {
+    let app = AppType::from_str(&app).map_err(|e| e.to_string())?;
+    UserConfigWrite::PromptUpsert { app, id, prompt }
+        .command(&state, write)
+        .await
 }
 
 #[tauri::command]
@@ -34,9 +38,12 @@ pub async fn delete_prompt(
     app: String,
     id: String,
     state: State<'_, AppState>,
-) -> Result<(), String> {
-    let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    PromptService::delete_prompt(&state, app_type, &id).map_err(|e| e.to_string())
+    write: Option<WriteRequest>,
+) -> Result<serde_json::Value, String> {
+    let app = AppType::from_str(&app).map_err(|e| e.to_string())?;
+    UserConfigWrite::PromptDelete { app, id }
+        .command(&state, write)
+        .await
 }
 
 #[tauri::command]
@@ -44,9 +51,12 @@ pub async fn enable_prompt(
     app: String,
     id: String,
     state: State<'_, AppState>,
-) -> Result<(), String> {
-    let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    PromptService::enable_prompt(&state, app_type, &id).map_err(|e| e.to_string())
+    write: Option<WriteRequest>,
+) -> Result<serde_json::Value, String> {
+    let app = AppType::from_str(&app).map_err(|e| e.to_string())?;
+    UserConfigWrite::PromptEnable { app, id }
+        .command(&state, write)
+        .await
 }
 
 #[tauri::command]

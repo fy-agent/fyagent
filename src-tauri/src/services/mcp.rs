@@ -1,6 +1,7 @@
 use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet};
 
+use super::change_snapshot::{config_write::UserConfigWrite, SnapshotDraft};
 use crate::app_config::{AppType, McpServer, McpTargetId};
 use crate::error::AppError;
 use crate::mcp;
@@ -108,7 +109,7 @@ impl McpService {
 
     // Whole-row writes must exclude every target's toggle/resync, including
     // previously disabled targets. Acquire in the shared Claude -> Codex order.
-    fn lock_all_targets(state: &AppState) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+    pub(crate) fn lock_all_targets(state: &AppState) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
         McpTargetId::all()
             .map(|target| {
                 futures::executor::block_on(
@@ -120,7 +121,9 @@ impl McpService {
 
     /// 添加或更新 MCP 服务器
     pub fn upsert_server(state: &AppState, server: McpServer) -> Result<(), AppError> {
-        Self::upsert_server_if(state, server, false, |_| true).map(|_| ())
+        UserConfigWrite::McpUpsert { server }
+            .apply(state, None)
+            .map(|_| ())
     }
 
     /// Check replacement under the same writer lock as the DB and live-file changes.
@@ -151,24 +154,32 @@ impl McpService {
             &server,
             removals.chain(writes),
             preserve_existing_live,
+            None,
             || state.db.save_mcp_server(&server),
         )
     }
 
     /// 删除 MCP 服务器
     pub fn delete_server(state: &AppState, id: &str) -> Result<bool, AppError> {
-        let _guards = Self::lock_all_targets(state);
-        let server = state.db.get_mcp_server(id)?;
+        UserConfigWrite::McpDelete { id: id.to_owned() }
+            .apply(state, None)
+            .map(|snapshot| snapshot.is_some())
+    }
 
-        if let Some(server) = server {
-            // 从所有应用的 live 配置中移除
-            Self::remove_server_from_all_apps(state, id, &server)?;
-            // 只有所有 live 清理都成功，才删除可重试的权威记录。
-            state.db.delete_mcp_server(id)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+    pub(crate) fn commit_snapshot(
+        server: &McpServer,
+        targets: &[McpTargetId],
+        present: bool,
+        draft: &SnapshotDraft,
+        commit: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let targets = targets.iter().map(|target| {
+            (
+                *target,
+                present && server.apps.is_enabled_for_target(target),
+            )
+        });
+        live_changes::apply_and_commit(server, targets, false, Some(draft), commit).map(|_| ())
     }
 
     /// 切换指定应用的启用状态
@@ -195,7 +206,7 @@ impl McpService {
         let Some(server) = state.db.get_mcp_server(server_id)? else {
             return Ok(());
         };
-        live_changes::apply_and_commit(&server, [(target, enabled)], false, || {
+        live_changes::apply_and_commit(&server, [(target, enabled)], false, None, || {
             state
                 .db
                 .update_mcp_server_target_enabled(server_id, &target, enabled)?
@@ -244,30 +255,6 @@ impl McpService {
                 mcp::sync_single_server_to_traework(&server.id, &server.server)?;
             }
         }
-        Ok(())
-    }
-
-    /// 从所有曾启用过该服务器的应用中移除
-    fn remove_server_from_all_apps(
-        state: &AppState,
-        id: &str,
-        server: &McpServer,
-    ) -> Result<(), AppError> {
-        for target in server.apps.enabled_targets() {
-            Self::disable_server_for_target(state, id, target)?;
-        }
-        Ok(())
-    }
-
-    fn disable_server_for_target(
-        state: &AppState,
-        id: &str,
-        target: McpTargetId,
-    ) -> Result<(), AppError> {
-        Self::remove_server_from_target(id, &target)?;
-        state
-            .db
-            .update_mcp_server_target_enabled(id, &target, false)?;
         Ok(())
     }
 

@@ -1,0 +1,395 @@
+use super::super::{list, receipts::lookup_operation, tests::fixture, undo};
+use super::*;
+use crate::services::snapshot_domains::ManagedSnapshotDomain;
+use std::{fs, sync::Arc};
+
+struct Home {
+    _temp: tempfile::TempDir,
+    _guard: config::TestHomeGuard,
+    settings: crate::settings::AppSettings,
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        crate::settings::replace_settings_in_memory_for_test(self.settings.clone())
+    }
+}
+
+fn setup() -> (Home, AppState) {
+    let (temp, root, _) = fixture();
+    let guard = config::TestHomeGuard::set(&root);
+    let settings = crate::settings::get_settings();
+    crate::settings::replace_settings_in_memory_for_test(Default::default());
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    state.db.ensure_route_incarnation().unwrap();
+    (
+        Home {
+            _temp: temp,
+            _guard: guard,
+            settings,
+        },
+        state,
+    )
+}
+
+fn prompt(id: &str, enabled: bool) -> Prompt {
+    Prompt {
+        id: id.into(),
+        name: "synthetic".into(),
+        content: format!("PRIVATE-SENTINEL-{id}"),
+        description: None,
+        created_at: Some(1),
+        updated_at: Some(2),
+        enabled,
+    }
+}
+
+fn upsert(prompt: Prompt) -> UserConfigWrite {
+    UserConfigWrite::PromptUpsert {
+        app: AppType::Claude,
+        id: prompt.id.clone(),
+        prompt,
+    }
+}
+
+fn apply(state: &AppState, request: UserConfigWrite) -> OperationReceipt {
+    let write = preview_user_config_write(state, request.clone()).unwrap();
+    let reply = request.execute(state, &write).unwrap();
+    assert_eq!(
+        reply,
+        lookup_operation(&write.operation_id).unwrap().unwrap()
+    );
+    assert_eq!(reply, request.execute(state, &write).unwrap());
+    assert!(!json!(reply).to_string().contains("PRIVATE-SENTINEL"));
+    reply
+}
+
+fn changed(state: &AppState, request: UserConfigWrite) -> String {
+    let result = apply(state, request);
+    assert_eq!(result.state, ItemState::Confirmed);
+    assert_eq!(result.confirmed_net_changed_count, 1);
+    result.snapshot_id.unwrap()
+}
+
+fn restore(state: &AppState, id: &str) {
+    assert_eq!(
+        undo(id, false, None, &ManagedSnapshotDomain(state))
+            .unwrap()
+            .status,
+        "undone"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_prompt_switch_edit_disable_delete_restore_only_owned_entries() {
+    let (_home, state) = setup();
+    let path = prompt_file_path(&AppType::Claude).unwrap();
+    let old = prompt("old", true);
+    let next = prompt("new", false);
+    let first = changed(&state, upsert(old.clone()));
+    changed(&state, upsert(next.clone()));
+    let switch = changed(
+        &state,
+        UserConfigWrite::PromptEnable {
+            app: AppType::Claude,
+            id: next.id.clone(),
+        },
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), next.content);
+    let mut p = next.clone();
+    p.enabled = true;
+    p.updated_at = Some(10);
+    assert_eq!(apply(&state, upsert(p.clone())).state, ItemState::Unchanged);
+    p.content = "PRIVATE-SENTINEL-edited".into();
+    let edit = changed(&state, upsert(p.clone()));
+    assert_eq!(fs::read_to_string(&path).unwrap(), p.content);
+    p.enabled = false;
+    let disable = changed(&state, upsert(p.clone()));
+    assert_eq!(fs::read(&path).unwrap(), b"");
+    let delete = changed(
+        &state,
+        UserConfigWrite::PromptDelete {
+            app: AppType::Claude,
+            id: p.id.clone(),
+        },
+    );
+    state
+        .db
+        .save_prompt("claude", &prompt("independent", false))
+        .unwrap();
+    restore(&state, &delete);
+    assert!(!state.db.get_prompts("claude").unwrap()[&p.id].enabled);
+    restore(&state, &disable);
+    assert_eq!(fs::read_to_string(&path).unwrap(), p.content);
+    restore(&state, &edit);
+    assert_eq!(fs::read_to_string(&path).unwrap(), next.content);
+    restore(&state, &switch);
+    assert_eq!(fs::read_to_string(&path).unwrap(), old.content);
+    let rows = state.db.get_prompts("claude").unwrap();
+    assert!(rows[&old.id].enabled);
+    assert!(!rows[&next.id].enabled);
+    assert!(rows.contains_key("independent"));
+    restore(&state, &first);
+    assert!(!path.exists());
+    assert!(!json!(list(None).unwrap())
+        .to_string()
+        .contains("PRIVATE-SENTINEL"));
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_snapshot_rejects_forced_file_and_database_drift() {
+    let (_home, state) = setup();
+    let domain = ManagedSnapshotDomain(&state);
+    let path = prompt_file_path(&AppType::Claude).unwrap();
+    let mut p = prompt("owned", true);
+    let id = changed(&state, upsert(p.clone()));
+    fs::write(&path, "outside").unwrap();
+    let conflict = undo(&id, false, None, &domain).unwrap();
+    assert_eq!(conflict.status, "conflict");
+    assert_eq!(
+        undo(&id, true, Some(&conflict.conflict_paths), &domain)
+            .unwrap()
+            .status,
+        "conflict"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "outside");
+    fs::write(&path, &p.content).unwrap();
+    p.name = "external title".into();
+    state.db.save_prompt("claude", &p).unwrap();
+    assert_eq!(undo(&id, true, None, &domain).unwrap().status, "conflict");
+    assert_eq!(fs::read_to_string(&path).unwrap(), p.content);
+    assert_eq!(state.db.get_prompts("claude").unwrap()[&p.id].name, p.name);
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_preview_binds_payload_file_rows_operation_and_database_incarnation() {
+    let (_home, state) = setup();
+    let p = prompt("bound", true);
+    let request = upsert(p.clone());
+    let path = prompt_file_path(&AppType::Claude).unwrap();
+    let before = json!(list(None).unwrap());
+    let mut changed_id = preview_user_config_write(&state, request.clone()).unwrap();
+    changed_id.operation_id = Uuid::new_v4().to_string();
+    assert_eq!(
+        request.execute(&state, &changed_id).unwrap().state,
+        ItemState::Conflict
+    );
+    let rebound = preview_user_config_write(&state, request.clone()).unwrap();
+    let different = upsert(prompt("other", true));
+    assert_eq!(
+        different.execute(&state, &rebound).unwrap().state,
+        ItemState::Conflict
+    );
+    assert_eq!(
+        request.execute(&state, &rebound).unwrap_err().reason,
+        "operation_conflict"
+    );
+    let old = preview_user_config_write(&state, request.clone()).unwrap();
+    let replacement = AppState::new(Arc::new(Database::memory().unwrap()));
+    replacement.db.ensure_route_incarnation().unwrap();
+    assert_ne!(
+        replacement.db.route_incarnation().unwrap(),
+        state.db.route_incarnation().unwrap()
+    );
+    assert_eq!(
+        request.execute(&replacement, &old).unwrap().state,
+        ItemState::Conflict
+    );
+    let old = preview_user_config_write(&state, request.clone()).unwrap();
+    state
+        .db
+        .save_prompt("claude", &prompt("bound", false))
+        .unwrap();
+    assert_eq!(
+        request.execute(&state, &old).unwrap().state,
+        ItemState::Conflict
+    );
+    assert!(!path.exists());
+    let old = preview_user_config_write(&state, request.clone()).unwrap();
+    config::write_text_file(&path, "external").unwrap();
+    assert_eq!(
+        request.execute(&state, &old).unwrap().state,
+        ItemState::Conflict
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "external");
+    assert_eq!(json!(list(None).unwrap()), before);
+    assert!(!state.db.get_prompts("claude").unwrap()[&p.id].enabled);
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_mcp_delete_undo_preserves_import_sources_and_live_config() {
+    let (_home, state) = setup();
+    let mut server = McpServer {
+        id: "managed".into(),
+        name: "PRIVATE-SENTINEL".into(),
+        server: json!({"command":"synthetic","env":{"API_KEY":"PRIVATE-SENTINEL"}}),
+        apps: Default::default(),
+        description: None,
+        homepage: None,
+        docs: None,
+        tags: vec![],
+    };
+    server.apps.claude = true;
+    let path = mcp::live_config_path(McpTargetId::Claude).unwrap();
+    // A fresh, uninstalled Claude intentionally receives no projected file.
+    config::write_text_file(&path, r#"{"mcpServers":{},"keep":true}"#).unwrap();
+    let insert = changed(
+        &state,
+        UserConfigWrite::McpUpsert {
+            server: server.clone(),
+        },
+    );
+    let raw = fs::read(&path).unwrap();
+    server.server["command"] = json!("edited");
+    let edit = changed(
+        &state,
+        UserConfigWrite::McpUpsert {
+            server: server.clone(),
+        },
+    );
+    assert_ne!(fs::read(&path).unwrap(), raw);
+    restore(&state, &edit);
+    assert_eq!(fs::read(&path).unwrap(), raw);
+    state
+        .db
+        .set_setting("mcp_import_sources_v1:managed", r#"["claude","codex"]"#)
+        .unwrap();
+    let old = state.db.mcp_image("managed").unwrap();
+    let deletion = changed(
+        &state,
+        UserConfigWrite::McpDelete {
+            id: server.id.clone(),
+        },
+    );
+    assert_eq!(
+        json!(state.db.mcp_image("managed").unwrap()),
+        json!([null, null])
+    );
+    restore(&state, &deletion);
+    assert_eq!(json!(state.db.mcp_image("managed").unwrap()), json!(old));
+    assert_eq!(fs::read(&path).unwrap(), raw);
+    assert_eq!(
+        undo(&insert, false, None, &ManagedSnapshotDomain(&state))
+            .unwrap()
+            .status,
+        "conflict"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_rotating_preimage_never_offers_an_undo() {
+    let (_home, state) = setup();
+    let mut p = prompt("private", false);
+    p.content = "refresh_token=PRIVATE-SENTINEL".into();
+    state.db.save_prompt("claude", &p).unwrap();
+    let result = apply(
+        &state,
+        UserConfigWrite::PromptDelete {
+            app: AppType::Claude,
+            id: p.id,
+        },
+    );
+    assert_eq!(result.state, ItemState::Confirmed);
+    assert!(result.snapshot_id.is_none());
+    let latest = &list(Some(1)).unwrap()[0];
+    assert!(!latest.can_undo);
+    assert!(undo(
+        &latest.snapshot_id,
+        false,
+        None,
+        &ManagedSnapshotDomain(&state)
+    )
+    .is_err());
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_escaped_authorization_and_postimage_do_not_issue_restore_authority() {
+    let (_home, state) = setup();
+    let mut p = prompt("nested", false);
+    p.content = r#"{"Authorization":"Bearer PRIVATE-SENTINEL"}"#.into();
+    let saved = apply(&state, upsert(p.clone()));
+    assert_eq!(saved.state, ItemState::Confirmed);
+    assert!(saved.snapshot_id.is_none());
+    let removed = apply(
+        &state,
+        UserConfigWrite::PromptDelete {
+            app: AppType::Claude,
+            id: p.id,
+        },
+    );
+    assert_eq!(removed.state, ItemState::Confirmed);
+    assert!(removed.snapshot_id.is_none());
+    for entry in list(Some(2)).unwrap() {
+        assert!(!entry.can_undo);
+        assert!(!entry.summary.contains("PRIVATE-SENTINEL"));
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_new_enabled_draft_refused_by_database_is_fully_compensated() {
+    let (_home, state) = setup();
+    let p = prompt("refused", true);
+    let live = prompt_file_path(&AppType::Claude).unwrap();
+    let old = prompt("original", true);
+    changed(&state, upsert(old.clone()));
+    let baseline = json!(list(None).unwrap());
+    state.db.reject_prompt_state_for_test(&p.id, true, true);
+    assert!(upsert(p.clone()).apply(&state, None).is_err());
+    let current = state.db.get_prompts("claude").unwrap();
+    assert!(current[&old.id].enabled);
+    assert!(!current.contains_key(&p.id));
+    assert_eq!(fs::read_to_string(live).unwrap(), old.content);
+    assert_eq!(json!(list(None).unwrap()), baseline);
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_legacy_delete_preserves_successful_targets_as_one_reversible_partial_change() {
+    let (_home, state) = setup();
+    let mut server = McpServer {
+        id: "retry".into(),
+        name: "synthetic".into(),
+        server: json!({"command":"synthetic"}),
+        apps: Default::default(),
+        description: None,
+        homepage: None,
+        docs: None,
+        tags: vec![],
+    };
+    server.apps.claude = true;
+    server.apps.codex = true;
+    let claude = mcp::live_config_path(McpTargetId::Claude).unwrap();
+    let codex = mcp::live_config_path(McpTargetId::Codex).unwrap();
+    let first = r#"{"mcpServers":{"retry":{"command":"synthetic"}},"keep":true}"#;
+    let broken = "[mcp_servers.retry\ncommand = \"synthetic\"";
+    config::write_text_file(&claude, first).unwrap();
+    config::write_text_file(&codex, broken).unwrap();
+    state.db.save_mcp_server(&server).unwrap();
+    let error = McpService::delete_server(&state, &server.id).unwrap_err();
+    let remaining = state.db.get_mcp_server(&server.id).unwrap().unwrap();
+    assert!(remaining.apps.codex);
+    assert!(
+        !remaining.apps.claude,
+        "successful cleanup must remain committed"
+    );
+    assert!(error.to_string().contains("部分"));
+    assert_eq!(fs::read_to_string(&codex).unwrap(), broken);
+    let next: Value = serde_json::from_slice(&fs::read(&claude).unwrap()).unwrap();
+    assert!(next.pointer("/mcpServers/retry").is_none());
+    let summary = &list(Some(1)).unwrap()[0];
+    assert!(summary.summary.contains("部分"));
+    restore(&state, &summary.snapshot_id);
+    assert_eq!(fs::read_to_string(&claude).unwrap(), first);
+    assert_eq!(fs::read_to_string(&codex).unwrap(), broken);
+    assert_eq!(
+        json!(state.db.get_mcp_server(&server.id).unwrap()),
+        json!(server)
+    );
+}

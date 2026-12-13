@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
+pub(crate) mod config_write;
 mod legacy_cleanup;
 mod legacy_inspection;
 mod operation_journal;
@@ -426,8 +427,8 @@ impl SnapshotDraft {
                 let encoded = self.protected_domain(&domain)?;
                 self.info.can_undo &= private_image::available(&encoded);
                 let updated = db.execute(
-                    "UPDATE history SET published=1,domain=?,paths=? WHERE id=? AND published IN (0,2)",
-                    params![encoded, affected, self.info.snapshot_id],
+                    "UPDATE history SET published=1,domain=?,paths=?,title=? WHERE id=? AND published IN (0,2)",
+                    params![encoded, affected, self.info.summary, self.info.snapshot_id],
                 )?;
                 if updated != 1 {
                     return Err(error("snapshot_stage_missing"));

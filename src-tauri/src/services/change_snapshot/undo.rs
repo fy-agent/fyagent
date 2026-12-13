@@ -247,6 +247,12 @@ pub(super) fn undo_at(
             Err(err) => return Err(err),
         }
     }
+    // Guarded catalogue writes never overwrite an external edit, including
+    // when an older renderer resubmits a confirmed list of conflict paths.
+    if document.get("kind").and_then(Value::as_str) == Some("configWrite") && !conflicts.is_empty()
+    {
+        unrestorable = true;
+    }
     if unrestorable || conflicts.iter().any(|path| !confirmed.contains(path)) {
         conflicts.sort();
         conflicts.dedup();
