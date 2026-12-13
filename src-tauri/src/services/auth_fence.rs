@@ -230,9 +230,10 @@ pub(crate) fn advance<B: SecretBackend>(
                 && !matches!(a.state, State::Transferring(_)) => {}
         (None, Some(a))
             if allow_fresh_login
-                && state == State::Active
-                && a.replacement.is_none()
-                && !matches!(a.state, State::Transferring(_)) => {}
+                && state == State::Suspended
+                && a.state == State::Deleted
+                && a.handle.is_none()
+                && a.replacement.is_none() => {}
         _ => return Err(Error::Stale),
     }
     let epoch = old

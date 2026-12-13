@@ -912,6 +912,16 @@ where
         } else {
             encode_for(&stored)?
         };
+        // Bind the random vault reference before writing any token. This
+        // reservation is not authority to refresh or use a partial login.
+        // Even an empty catalog restore can retire it after interruption.
+        fence::advance(
+            &self.secrets,
+            &stored,
+            None,
+            GrantState::Suspended,
+            input.migration_id.is_none(),
+        )?;
         let create_res = self.secrets.create_grant(&handle, encoded);
         let created = match create_res {
             Ok(_) => true,
@@ -964,9 +974,9 @@ where
             fence::advance(
                 &self.secrets,
                 &stored,
-                None,
+                Some((&stored, GrantState::Suspended)),
                 state,
-                input.migration_id.is_none(),
+                false,
             )?;
         } else if desired_status == CredentialStatus::Ready {
             fence::require(&self.secrets, &stored, GrantState::Active)?;
@@ -1357,7 +1367,13 @@ where
         if let Some(access) = bundle.access_token() {
             // A concurrent request may already have refreshed this same
             // lineage. Reuse that token, not another account or a re-login.
-            if !access_expired(current.access_expires_at) && rejected_access != Some(access) {
+            // A rejected token remains unusable even when Retry-After
+            // expires before its advertised lifetime. Only the exchange
+            // below may move a cooled grant back into active service.
+            if !access_expired(current.access_expires_at)
+                && rejected_access != Some(access)
+                && fence::read_state(&self.secrets, &current)? == GrantState::Active
+            {
                 return Ok(AccessMaterial {
                     access_token: Zeroizing::new(access.to_string()),
                     routing_subject: Some(identity.provider_subject.clone()),
