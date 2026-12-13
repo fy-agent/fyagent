@@ -29,6 +29,7 @@ import type {
   ModelWriteTarget,
   ProviderAppId,
 } from "../../shared/features/models";
+import { useExperimentalExitRevision } from "../../shared/features/controls/ExperimentalSubscriptionSettings";
 import { useFeatures } from "../../shared/features/provider";
 import {
   featureKeys,
@@ -160,7 +161,8 @@ export function XaiSubscriptionSection(props: Props) {
     : null;
 
   const [sessionEpoch, setSessionEpoch] = useState(0);
-  const liveSessionKey = `${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${props.app}|${showBody ? "1" : "0"}|${policyData?.riskVersion ?? ""}`;
+  const exitRevision = useExperimentalExitRevision(props.app);
+  const liveSessionKey = `${exitRevision}|${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${props.app}|${showBody ? "1" : "0"}|${policyData?.riskVersion ?? ""}`;
   const [prevSessionKey, setPrevSessionKey] = useState(liveSessionKey);
   if (prevSessionKey !== liveSessionKey) {
     setPrevSessionKey(liveSessionKey);

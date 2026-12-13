@@ -663,3 +663,35 @@ describe("Provider subscription exit", () => {
     ]);
   });
 });
+
+it.each([
+  ["codex", "Codex"],
+  ["claude", "Claude Code"],
+  ["grokbuild", "Grok Build"],
+] as const)(
+  "从 %s 代理区独立退出实验订阅，不能把未识别当作普通代理恢复",
+  async (app, label) => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    ports.experimentalSubscriptions.disconnect = vi.fn(async () => ({
+      disconnected: false,
+      restored: false,
+    }));
+    const { onBegin, onEnd } = renderRestore(ports, app);
+    await user.click(
+      await screen.findByRole("button", { name: `退出 ${label} 实验性订阅` }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "确认退出并恢复" }),
+    );
+    expect(await screen.findByText(/未识别到.*本次未更改/)).toHaveTextContent(
+      label,
+    );
+    expect(
+      ports.experimentalSubscriptions.disconnect,
+    ).toHaveBeenCalledExactlyOnceWith(app);
+    expect(onBegin).toHaveBeenCalledOnce();
+    expect(onEnd).toHaveBeenCalledOnce();
+    expect(ports.providers.restoreManagedProxy).not.toHaveBeenCalled();
+  },
+);

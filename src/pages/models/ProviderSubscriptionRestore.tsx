@@ -10,6 +10,7 @@ import {
   hasPausedCapabilityForTarget,
 } from "../../shared/features/experimental-subscriptions";
 import { CopyablePath } from "../../shared/features/controls/CopyablePath";
+import { ExperimentalSubscriptionExit } from "../../shared/features/controls/ExperimentalSubscriptionSettings";
 import { useFeatures } from "../../shared/features/provider";
 import { featureKeys } from "../../shared/features/queries";
 import { Button } from "../../shared/ui/Button";
@@ -234,6 +235,24 @@ export function ProviderSubscriptionRestore({
               暂时无法确认这些配置可安全恢复。请先退出相关软件，保留后续修改后重新检查。
             </p>
           ) : null}
+          <ExperimentalSubscriptionExit
+            key={app}
+            target={app}
+            disabled={
+              !active ||
+              disabled ||
+              busy ||
+              preview.isFetching ||
+              Boolean(pending)
+            }
+            onBeginWrite={onBeginWrite}
+            onEndWrite={onEndWrite}
+            onUnconfirmed={onUnconfirmed}
+          >
+            {current.targets.map(({ path }) => (
+              <CopyablePath key={path} label="相关配置" value={path} />
+            ))}
+          </ExperimentalSubscriptionExit>
           <Button
             ref={origin}
             disabled={

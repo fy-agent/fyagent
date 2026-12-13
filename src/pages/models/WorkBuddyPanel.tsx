@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   appendAgentReturnToPath,
   agentReturnDescriptorFromManagementSearch,
@@ -10,6 +10,8 @@ import type {
   ChangePlan,
   ChangePlanErrorCode,
 } from "../../shared/features/change-plans";
+import { experimentalSubscriptionsQueryOptions } from "../../shared/features/experimental-subscriptions";
+import { usePersistentVisibility } from "../../shared/ui/PersistentSurface";
 import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
 import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import type { FeaturePorts } from "../../shared/features/ports";
@@ -87,7 +89,16 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
   const queryClient = useQueryClient();
   const statusQuery = useWorkBuddyStatus(active);
   const modelIdsQuery = useWorkBuddyModelIds(active);
-  const [sourceMode, setSourceMode] = useState<"api" | "subscription">("api");
+  const surfaceVisible = usePersistentVisibility();
+  const policy = useQuery(
+    experimentalSubscriptionsQueryOptions(
+      ports.experimentalSubscriptions,
+      active && surfaceVisible,
+    ),
+  );
+  const showSubscription = policy.isSuccess && policy.data.visible;
+  const [selectedMode, setSourceMode] = useState<"api" | "subscription">("api");
+  const sourceMode = showSubscription ? selectedMode : "api";
   const sourceModeRef = useRef(sourceMode);
   useEffect(() => {
     sourceModeRef.current = sourceMode;
@@ -154,7 +165,9 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
 
   const openAuthPage = () => {
     const descriptor = agentReturnDescriptorFromManagementSearch(search);
-    navigate(descriptor ? appendAgentReturnToPath("/auth", descriptor) : "/auth");
+    navigate(
+      descriptor ? appendAgentReturnToPath("/auth", descriptor) : "/auth",
+    );
   };
 
   const handleCredentialAction = (kind: CredentialErrorActionKind) => {
@@ -754,20 +767,22 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
         >
           API Key 配置
         </Button>
-        <Button
-          aria-pressed={sourceMode === "subscription"}
-          disabled={
-            subscriptionWriting ||
-            busy !== null ||
-            Boolean(workBuddySaveRequest)
-          }
-          onClick={() => {
-            setSaveCredentialError(null);
-            setSourceMode("subscription");
-          }}
-        >
-          账号订阅
-        </Button>
+        {showSubscription && (
+          <Button
+            aria-pressed={sourceMode === "subscription"}
+            disabled={
+              subscriptionWriting ||
+              busy !== null ||
+              Boolean(workBuddySaveRequest)
+            }
+            onClick={() => {
+              setSaveCredentialError(null);
+              setSourceMode("subscription");
+            }}
+          >
+            账号订阅
+          </Button>
+        )}
       </div>
       <div hidden={sourceMode !== "subscription"}>
         <WorkBuddySubscriptionSection

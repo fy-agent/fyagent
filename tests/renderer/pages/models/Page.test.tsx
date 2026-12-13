@@ -1048,6 +1048,27 @@ describe("Models page", () => {
     expect(document.body.innerHTML).not.toContain(secret);
   });
 
+  it("关闭实验功能不显示 WorkBuddy 订阅入口，也不读取任何订阅账号或绑定", async () => {
+    const ports = workBuddyPorts();
+    ports.experimentalSubscriptions.get = vi.fn(async () => ({
+      visible: false,
+      riskVersion: "v1",
+      capabilities: [],
+    }));
+    ports.workbuddy.getSubscriptionSource = vi.fn();
+    ports.managedAuth.getOverview = vi.fn();
+    ports.providers.fetchXaiManagedModels = vi.fn();
+    renderPage(ports, "workbuddy");
+    await screen.findByText("已有第三方模型数量");
+    expect(
+      screen.queryByRole("button", { name: "账号订阅" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByLabelText("API Key")).toBeVisible();
+    expect(ports.workbuddy.getSubscriptionSource).not.toHaveBeenCalled();
+    expect(ports.managedAuth.getOverview).not.toHaveBeenCalled();
+    expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
+  });
+
   it("preserves separate WorkBuddy drafts and locks API writes during subscription preview", async () => {
     const ports = workBuddyPorts();
     enableExperimentalSubscriptions(ports);
@@ -1079,7 +1100,7 @@ describe("Models page", () => {
     fireEvent.change(screen.getByLabelText("自定义模型 ID"), {
       target: { value: "api-model" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "账号订阅" }));
+    fireEvent.click(await screen.findByRole("button", { name: "账号订阅" }));
     fireEvent.click(await screen.findByRole("radio", { name: /ChatGPT/ }));
     await confirmExperimentalRiskGate();
     fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
@@ -1088,7 +1109,7 @@ describe("Models page", () => {
     fireEvent.click(screen.getByRole("button", { name: "API Key 配置" }));
     expect(screen.getByLabelText("API Key")).toHaveValue("api-draft-secret");
     expect(screen.getByLabelText("自定义模型 ID")).toHaveValue("api-model");
-    fireEvent.click(screen.getByRole("button", { name: "账号订阅" }));
+    fireEvent.click(await screen.findByRole("button", { name: "账号订阅" }));
     expect(screen.getByLabelText("订阅模型 ID")).toBeDisabled();
     await confirmExperimentalRiskGate();
     fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
@@ -1135,7 +1156,7 @@ describe("Models page", () => {
     ports.workbuddy.saveModels = vi.fn();
     renderPage(ports, "workbuddy");
     await screen.findByText("已有第三方模型数量");
-    fireEvent.click(screen.getByRole("button", { name: "账号订阅" }));
+    fireEvent.click(await screen.findByRole("button", { name: "账号订阅" }));
     fireEvent.click(await screen.findByRole("radio", { name: /ChatGPT/ }));
     await confirmExperimentalRiskGate();
     fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
@@ -1168,13 +1189,16 @@ describe("Models page", () => {
   it("keeps the WorkBuddy save action in the sticky panel heading", async () => {
     const user = userEvent.setup();
     const ports = workBuddyPorts();
+    enableExperimentalSubscriptions(ports);
     renderPage(ports, "workbuddy");
 
     await screen.findByText("已有第三方模型数量");
     expect(
       screen.queryByRole("region", { name: "账号订阅设置" }),
     ).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "账号订阅" })).toBeVisible();
+    expect(
+      await screen.findByRole("button", { name: "账号订阅" }),
+    ).toBeVisible();
     const heading = screen.getByRole("heading", { name: "WorkBuddy" });
     const header = heading.closest("header");
     expect(header).not.toBeNull();

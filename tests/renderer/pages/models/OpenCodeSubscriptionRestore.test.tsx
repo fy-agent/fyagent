@@ -486,3 +486,31 @@ describe("OpenCode subscription restoration", () => {
     expect(onBlockWrites).not.toHaveBeenCalled();
   });
 });
+
+it("OpenCode 独立退出遇到配置冲突，不尝试整体恢复或覆盖普通模型", async () => {
+  const user = userEvent.setup();
+  const ports = configuredPorts();
+  ports.experimentalSubscriptions.disconnect = vi.fn(async () => ({
+    disconnected: true,
+    restored: false,
+  }));
+  const { onBegin, onEnd, onUnconfirmed, onRestored } = renderRestore(ports);
+  await user.click(
+    await screen.findByRole("button", { name: "退出 OpenCode 实验性订阅" }),
+  );
+  await user.click(
+    await screen.findByRole("button", { name: "确认退出并恢复" }),
+  );
+  expect(await screen.findByText(/已停止.*原配置未恢复/)).toHaveTextContent(
+    "OpenCode",
+  );
+  expect(
+    ports.experimentalSubscriptions.disconnect,
+  ).toHaveBeenCalledExactlyOnceWith("opencode");
+  expect(onBegin).toHaveBeenCalledOnce();
+  expect(onEnd).toHaveBeenCalledOnce();
+  expect(onUnconfirmed).toHaveBeenCalledOnce();
+  expect(onRestored).not.toHaveBeenCalled();
+  expect(ports.opencodeModels.restoreManagedProxy).not.toHaveBeenCalled();
+  expect(ports.opencodeModels.saveModels).not.toHaveBeenCalled();
+});

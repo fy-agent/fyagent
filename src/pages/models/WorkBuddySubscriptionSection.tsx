@@ -26,6 +26,11 @@ import type {
   ModelWriteTarget,
   WorkBuddySubscriptionPlanRequest,
 } from "../../shared/features/models";
+import {
+  ExperimentalSubscriptionExit,
+  useExperimentalExitRevision,
+} from "../../shared/features/controls/ExperimentalSubscriptionSettings";
+import { CopyablePath } from "../../shared/features/controls/CopyablePath";
 import { useFeatures } from "../../shared/features/provider";
 import { useManagedAuthOverview } from "../../shared/features/queries";
 import { isXaiSubscriptionModelId } from "../../shared/features/xai-subscription";
@@ -146,7 +151,8 @@ export function WorkBuddySubscriptionSection(props: Props) {
     : null;
 
   const [sessionEpoch, setSessionEpoch] = useState(0);
-  const liveSessionKey = `${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${policyData?.riskVersion ?? ""}`;
+  const exitRevision = useExperimentalExitRevision("workbuddy");
+  const liveSessionKey = `${exitRevision}|${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${policyData?.riskVersion ?? ""}`;
   const [prevSessionKey, setPrevSessionKey] = useState(liveSessionKey);
   if (prevSessionKey !== liveSessionKey) {
     setPrevSessionKey(liveSessionKey);
@@ -702,6 +708,17 @@ export function WorkBuddySubscriptionSection(props: Props) {
         使用订阅时需要 FyAgent 保持运行；退出后停止转发。OpenAI
         请填写账号可用的模型 ID，xAI 示例模型不代表账号真实可用性。
       </p>
+      <ExperimentalSubscriptionExit
+        target="workbuddy"
+        disabled={locked}
+        onBeginWrite={props.onBeginWrite}
+        onEndWrite={props.onEndWrite}
+        onUnconfirmed={props.onUnconfirmed}
+      >
+        {props.writeTargets.map(({ path }) => (
+          <CopyablePath key={path} label="相关配置" value={path} />
+        ))}
+      </ExperimentalSubscriptionExit>
       {overview.isError ? <p>无法读取订阅账号，请刷新后重试。</p> : null}
       {!overview.isPending && accounts.length === 0 ? (
         <p>请先到账号与认证登录 ChatGPT 或 xAI 账号。</p>

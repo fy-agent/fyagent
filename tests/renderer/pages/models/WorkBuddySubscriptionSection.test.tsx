@@ -627,3 +627,60 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
     expect(props.onSaved).not.toHaveBeenCalled();
   });
 });
+
+it("WorkBuddy 暂停后可独立退出，不保存普通配置或读取订阅来源", async () => {
+  const { ports, props } = setup(
+    plan,
+    workBuddyPolicy(true, RISK_VERSION_V1, {
+      openai: "paused_by_maintainer",
+      xai: "paused_by_maintainer",
+    }),
+  );
+  ports.experimentalSubscriptions.disconnect = vi.fn(async () => ({
+    disconnected: true,
+    restored: true,
+  }));
+  ports.workbuddy.saveModels = vi.fn();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "退出 WorkBuddy 实验性订阅" }),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "确认退出并恢复" }),
+  );
+  expect(await screen.findByText(/已退出.*并恢复原配置/)).toHaveTextContent(
+    "WorkBuddy",
+  );
+  expect(
+    ports.experimentalSubscriptions.disconnect,
+  ).toHaveBeenCalledExactlyOnceWith("workbuddy");
+  expect(props.onBeginWrite).toHaveBeenCalledOnce();
+  expect(props.onEndWrite).toHaveBeenCalledOnce();
+  expect(ports.workbuddy.getSubscriptionSource).not.toHaveBeenCalled();
+  expect(ports.workbuddy.saveModels).not.toHaveBeenCalled();
+  expect(
+    ports.changePlans.createWorkBuddySubscriptionPlan,
+  ).not.toHaveBeenCalled();
+});
+
+it("WorkBuddy 成功退出后先前选择的模型和风险确认立即失效", async () => {
+  const { ports } = setup();
+  ports.experimentalSubscriptions.disconnect = vi.fn(async () => ({
+    disconnected: true,
+    restored: true,
+  }));
+  await chooseOpenAI();
+  expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("gpt-test");
+  fireEvent.click(
+    screen.getByRole("button", { name: "退出 WorkBuddy 实验性订阅" }),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "确认退出并恢复" }),
+  );
+  expect(await screen.findByText(/已退出.*并恢复原配置/)).toBeVisible();
+  await waitFor(() =>
+    expect(screen.getByLabelText("订阅模型 ID")).toBeDisabled(),
+  );
+  expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("");
+  expect(screen.getByRole("button", { name: "了解风险并继续" })).toBeEnabled();
+  expect(ports.experimentalSubscriptions.accept).toHaveBeenCalledOnce();
+});

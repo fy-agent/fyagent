@@ -6,6 +6,7 @@ import {
   isManagedOpenCodeProvider,
   type ModelWriteTarget,
 } from "../../shared/features/models";
+import { ExperimentalSubscriptionExit } from "../../shared/features/controls/ExperimentalSubscriptionSettings";
 import { useFeatures } from "../../shared/features/provider";
 import { featureKeys } from "../../shared/features/queries";
 import { Button } from "../../shared/ui/Button";
@@ -105,6 +106,17 @@ export function OpenCodeSubscriptionRestore({
         <p className="fy-models-muted">
           即使实验开关已关闭、策略已暂停或本机代理已停止，也可直接恢复原有配置；退出仅解除本机转发与配置，不等于在服务商侧撤销账号授权。
         </p>
+        <ExperimentalSubscriptionExit
+          target="opencode"
+          disabled={disabled || busy || open}
+          onBeginWrite={onBeginWrite}
+          onEndWrite={onEndWrite}
+          onUnconfirmed={onUnconfirmed}
+        >
+          {writeTargets.map(({ path }) => (
+            <CopyablePath key={path} label="相关配置" value={path} />
+          ))}
+        </ExperimentalSubscriptionExit>
         <Button
           ref={origin}
           disabled={disabled || busy}

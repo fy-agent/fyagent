@@ -143,3 +143,99 @@ describe("ExperimentalSubscriptionSettings", () => {
     expect(toggle).toHaveAttribute("aria-checked", "false");
   });
 });
+
+it.each([
+  ["codex", "Codex", "success"],
+  ["claude", "Claude Code", "not_found"],
+  ["grokbuild", "Grok Build", "conflict"],
+  ["opencode", "OpenCode", "error"],
+  ["workbuddy", "WorkBuddy", "success"],
+] as const)(
+  "关闭入口时单独退出 %s，取消不操作、异常不回退普通恢复",
+  async (target, label, state) => {
+    const ports = createBrowserFeaturePorts();
+    const user = userEvent.setup();
+    ports.experimentalSubscriptions.get = vi.fn(async () => snapshot(false));
+    ports.experimentalSubscriptions.disconnect = vi.fn(async () => {
+      if (state === "error") throw new Error("private-secret");
+      return {
+        disconnected: state !== "not_found",
+        restored: state === "success",
+      };
+    });
+    ports.providers.restoreManagedProxy = vi.fn();
+    ports.opencodeModels.restoreManagedProxy = vi.fn();
+    ports.workbuddy.getSubscriptionSource = vi.fn();
+    ports.workbuddy.saveModels = vi.fn();
+    ports.providers.fetchXaiManagedModels = vi.fn();
+    ports.managedAuth.getOverview = vi.fn();
+    renderSettings(ports);
+    const select = await screen.findByRole("combobox", {
+      name: "要退出的软件",
+    });
+    await user.selectOptions(select, target);
+    const button = screen.getByRole("button", { name: "退出并恢复原配置" });
+    await user.click(button);
+    const dialog = await screen.findByRole("dialog", {
+      name: `退出 ${label} 实验性订阅`,
+    });
+    expect(dialog).toHaveTextContent("不等于在服务商侧撤销账号授权");
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    expect(ports.experimentalSubscriptions.disconnect).not.toHaveBeenCalled();
+    await user.click(button);
+    await user.click(
+      await screen.findByRole("button", { name: "确认退出并恢复" }),
+    );
+    const notice = await screen.findByText(
+      state === "success"
+        ? /已退出.*并恢复原配置/
+        : state === "not_found"
+          ? /未识别到.*本次未更改/
+          : state === "conflict"
+            ? /已停止.*原配置未恢复/
+            : /无法确认.*退出结果/,
+    );
+    expect(notice).toHaveTextContent(label);
+    expect(
+      ports.experimentalSubscriptions.disconnect,
+    ).toHaveBeenCalledExactlyOnceWith(target);
+    expect(ports.providers.restoreManagedProxy).not.toHaveBeenCalled();
+    expect(ports.opencodeModels.restoreManagedProxy).not.toHaveBeenCalled();
+    expect(ports.workbuddy.getSubscriptionSource).not.toHaveBeenCalled();
+    expect(ports.workbuddy.saveModels).not.toHaveBeenCalled();
+    expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
+    expect(ports.managedAuth.getOverview).not.toHaveBeenCalled();
+    expect(document.body).not.toHaveTextContent("private-secret");
+    if (state !== "success")
+      expect(screen.queryByText(/已退出.*并恢复原配置/)).toBeNull();
+  },
+);
+
+it("无法读取开关时也能退出，重复点击不重复提交", async () => {
+  const user = userEvent.setup();
+  const ports = createBrowserFeaturePorts();
+  const pending = deferred<{ disconnected: boolean; restored: boolean }>();
+  ports.experimentalSubscriptions.get = vi.fn(async () => {
+    throw new Error("offline");
+  });
+  ports.experimentalSubscriptions.disconnect = vi.fn(() => pending.promise);
+  renderSettings(ports);
+  await screen.findByText(/已默认隐藏/);
+  const select = screen.getByRole("combobox", { name: "要退出的软件" });
+  await user.selectOptions(select, "workbuddy");
+  await user.click(screen.getByRole("button", { name: "退出并恢复原配置" }));
+  await user.dblClick(
+    await screen.findByRole("button", { name: "确认退出并恢复" }),
+  );
+  expect(select).toBeDisabled();
+  expect(
+    ports.experimentalSubscriptions.disconnect,
+  ).toHaveBeenCalledExactlyOnceWith("workbuddy");
+  pending.resolve({ disconnected: true, restored: true });
+  expect(await screen.findByText(/已退出.*并恢复原配置/)).toHaveTextContent(
+    "WorkBuddy",
+  );
+  expect(select).toBeEnabled();
+  await user.selectOptions(select, "codex");
+  expect(screen.queryByText(/已退出.*并恢复原配置/)).toBeNull();
+});
