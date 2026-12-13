@@ -415,12 +415,14 @@ impl ChangePlanService {
             .map_err(|_| HeaderCode::Storage)?
             .ok_or(HeaderCode::PreviewExpired)?;
         if stored.public.plan_digest != plan_digest
+            || stored.contract_digest != HEADER_CONTRACT
             || stored.public.operation != ChangeOperation::CodexProviderUpsertAndSwitch
         {
             return Err(HeaderCode::Stale.into());
         }
-        if let Some(existing) = Self::idempotent_replay_if_consumed(state, plan_id, plan_digest)
-            .map_err(|_| HeaderCode::Unknown)?
+        if let Some(existing) =
+            Self::replay_with_contract(state, plan_id, plan_digest, HEADER_CONTRACT)
+                .map_err(|_| HeaderCode::Unknown)?
         {
             approval.check_replay(state, &context, plan_id)?;
             return Ok(existing);
@@ -760,6 +762,15 @@ impl ChangePlanService {
         plan_id: &str,
         plan_digest: &str,
     ) -> Result<Option<ApplyChangePlanOutcome>, ChangePlanErrorCode> {
+        Self::replay_with_contract(state, plan_id, plan_digest, CHANGE_PLAN_CONTRACT_VERSION)
+    }
+
+    fn replay_with_contract(
+        state: &AppState,
+        plan_id: &str,
+        plan_digest: &str,
+        contract: &str,
+    ) -> Result<Option<ApplyChangePlanOutcome>, ChangePlanErrorCode> {
         let stored = state
             .db
             .get_stored_change_plan(plan_id)
@@ -777,9 +788,7 @@ impl ChangePlanService {
         if stored.public.status != ChangePlanStatus::Consumed {
             return Ok(None);
         }
-        if (stored.contract_digest != CHANGE_PLAN_CONTRACT_VERSION
-            && stored.contract_digest != HEADER_CONTRACT
-            && !palette::is_order(&stored.contract_digest))
+        if (stored.contract_digest != contract && !palette::is_order(&stored.contract_digest))
             || stored.public.adapter != descriptor_for_operation(stored.public.operation)
         {
             return Ok(Some(ApplyChangePlanOutcome::rejected(

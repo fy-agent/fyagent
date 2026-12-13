@@ -390,7 +390,12 @@ fn undo_reviewed_at(
             continue;
         }
         let observed = digest(current.as_deref());
-        let codex_config = codex_provider && path == crate::codex_config::get_codex_config_path();
+        let codex_config =
+            codex_provider && path.file_name().is_some_and(|name| name == "config.toml");
+        if codex_config && path != crate::codex_config::get_codex_config_path() {
+            conflicts.push(config::display_user_path(&path));
+            unrestorable = true;
+        }
         if (guarded_assignment || guarded_headers || codex_config)
             && newer_file_owner(&db, &row.get::<_, String>(0)?, id)?
         {

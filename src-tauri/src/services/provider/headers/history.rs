@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct HeaderChange {
     provider: String,
     preview_id: String,
+    target: String,
     before: Option<Set>,
     // A staged snapshot without a verified postimage must not restore files.
     after: Option<Set>,
@@ -18,14 +19,52 @@ pub(crate) struct HeaderChange {
 
 pub(crate) use crate::database::dao::provider_headers::Direction;
 
-pub(crate) fn requires_binding(before: Option<&[u8]>, current: Option<&[u8]>) -> bool {
-    fn has_headers(bytes: Option<&[u8]>) -> bool {
-        bytes.is_some_and(|data| {
-            data.windows(b"http_headers".len())
-                .any(|name| name.eq_ignore_ascii_case(b"http_headers"))
-        })
+// Compare parsed header tables and their destinations. A comment or
+// unrelated model edit must not prevent an ordinary file undo.
+#[derive(PartialEq, Eq)]
+struct Section {
+    active: bool,
+    base_url: Option<String>,
+    headers: std::collections::BTreeMap<String, super::codex::Managed>,
+}
+
+fn sections(bytes: Option<&[u8]>) -> Option<std::collections::BTreeMap<String, Section>> {
+    let mut sections = std::collections::BTreeMap::new();
+    let Some(bytes) = bytes else {
+        return Some(sections);
+    };
+    let file = super::codex::parse(std::str::from_utf8(bytes).ok()?).ok()?;
+    let selected = file.get("model_provider").and_then(|v| v.as_str());
+    let Some(providers) = file.get("model_providers") else {
+        return Some(sections);
+    };
+    for (name, item) in providers.as_table_like()?.iter() {
+        let table = item.as_table_like()?;
+        let headers = super::codex::values(table).ok()?;
+        if headers.is_empty() {
+            continue;
+        }
+        let base_url = match table.get("base_url") {
+            Some(value) => Some(value.as_str()?.to_owned()),
+            None => None,
+        };
+        sections.insert(
+            name.to_owned(),
+            Section {
+                active: selected == Some(name),
+                base_url,
+                headers,
+            },
+        );
     }
-    if has_headers(before) || has_headers(current) {
+    Some(sections)
+}
+
+pub(crate) fn requires_binding(before: Option<&[u8]>, current: Option<&[u8]>) -> bool {
+    let (Some(previous), Some(active)) = (sections(before), sections(current)) else {
+        return true;
+    };
+    if previous != active {
         return true;
     }
     match Store::open(false) {
@@ -33,6 +72,16 @@ pub(crate) fn requires_binding(before: Option<&[u8]>, current: Option<&[u8]>) ->
         Ok(Some(store)) => store.ledger.has_active_headers().unwrap_or(true),
         Err(_) => true,
     }
+}
+
+fn target() -> Result<String, AppError> {
+    let path = crate::codex_config::get_codex_config_path();
+    let parent = crate::config::resolved_parent(path.parent().ok_or_else(conflict)?)
+        .map_err(|_| conflict())?;
+    Ok(store::fingerprint(&[
+        parent.to_str().ok_or_else(conflict)?,
+        "config.toml",
+    ]))
 }
 
 pub(crate) fn ledger_path() -> std::path::PathBuf {
@@ -65,12 +114,16 @@ impl HeaderChange {
         Ok(Self {
             provider: provider.to_owned(),
             preview_id: preview.preview_id.clone(),
+            target: target()?,
             before,
             after: None,
         })
     }
 
     pub(crate) fn finish(&mut self) -> Result<(), AppError> {
+        if self.target != target()? {
+            return Err(conflict());
+        }
         let after = observed(&self.provider)?.ok_or_else(conflict)?;
         if self
             .before
@@ -91,6 +144,9 @@ impl HeaderChange {
 
     pub(crate) fn check_undo(&self, state: &AppState) -> Result<(), AppError> {
         let after = self.after.as_ref().ok_or_else(conflict)?;
+        if self.target != target()? {
+            return Err(conflict());
+        }
         // Restoring a credential or environment binding needs a fresh approval
         // through the provider editor. Generic history confirmation cannot grant it.
         if let Some(before) = &self.before {
@@ -125,6 +181,9 @@ impl HeaderChange {
 
     pub(crate) fn apply(&self, state: &AppState, direction: Direction) -> Result<(), AppError> {
         let after = self.after.as_ref().ok_or_else(conflict)?;
+        if matches!(direction, Direction::Undo) && self.target != target()? {
+            return Err(conflict());
+        }
         let mut restored = self.before.clone();
         if let Some(set) = &mut restored {
             set.version = after.version.checked_add(1).ok_or_else(conflict)?;

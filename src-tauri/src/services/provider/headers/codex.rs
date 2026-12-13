@@ -8,6 +8,7 @@ use toml_edit::{DocumentMut, Item, TableLike};
 const DIRECT: &str = "http_headers";
 const ENV: &str = "env_http_headers";
 
+#[derive(PartialEq, Eq)]
 pub(super) struct Managed {
     pub(super) name: String,
     pub(super) env: bool,
