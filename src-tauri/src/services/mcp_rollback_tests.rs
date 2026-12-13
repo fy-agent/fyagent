@@ -1171,3 +1171,41 @@ fn review_499_same_value_inspection_does_not_create_a_receipt_or_overlook_drift(
 
 #[path = "mcp_preference_tests.rs"]
 mod preference_tests;
+
+#[test]
+#[serial_test::serial]
+fn review_499_recover_when_process_exits_between_publish_and_receipt() {
+    use crate::services::{
+        batch_toggle::recorded::{lookup, Request},
+        change_snapshot::receipts::{lookup_operation, lose_next_assignment_result},
+    };
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, "# prior\n");
+    state.db.save_mcp_server(&server("echo", &[])).unwrap();
+    let request = Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "mcp.bulk".into(),
+        operations: vec![operation(Codex, true, None)],
+        preconfigure_only: false,
+    };
+    let ticket = request.preview(&state).unwrap();
+    let history = snapshot_ids();
+    lose_next_assignment_result();
+    assert!(request.execute(&state, &ticket).is_err());
+    let after = snapshot_ids();
+    assert_eq!(after.len(), history.len() + 1);
+    let staged = lookup_operation(&request.operation_id).unwrap().unwrap();
+    assert_eq!(staged.pending_verification_count, 1);
+    let restarted = AppState::new(state.db.clone());
+    let recovered = lookup(&restarted, &request.operation_id, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered["receipt"]["state"], "confirmed");
+    assert_eq!(recovered["receipt"]["confirmedNetChangedCount"], 1);
+    assert_eq!(recovered["receipt"]["pendingVerificationCount"], 0);
+    assert!(recovered["receipt"]["snapshotId"].is_string());
+    assert_eq!(snapshot_ids(), after);
+}

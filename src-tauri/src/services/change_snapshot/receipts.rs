@@ -539,6 +539,15 @@ pub fn execute_recorded<I: Serialize>(
     execute_with_proof(write, target, input, None, |_| apply())
 }
 
+#[cfg(test)]
+thread_local! {
+    static LOSE_ASSIGNMENT_RESULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+pub(crate) fn lose_next_assignment_result() {
+    LOSE_ASSIGNMENT_RESULT.set(true);
+}
+
 pub(crate) fn execute_with_proof<I: Serialize>(
     write: &WriteRequest,
     target: &str,
@@ -620,6 +629,10 @@ pub(crate) fn execute_with_proof<I: Serialize>(
         });
     let mut reply = result.checked(write, count).ok_or_else(unknown)?;
     reply.assignment = assignment;
+    #[cfg(test)]
+    if reply.assignment.is_some() && LOSE_ASSIGNMENT_RESULT.replace(false) {
+        return Err(unknown());
+    }
     operation_journal::persist(&reply, &digest).map_err(|_| unknown())?;
     let observed = lookup()?;
     if reply != observed {
