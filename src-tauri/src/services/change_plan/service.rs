@@ -262,6 +262,10 @@ struct CodexApplyIdentity<'a> {
     now: i64,
 }
 
+// The header data stays in memory. A route match after a restart is
+// insufficient evidence of the header operation.
+const HEADER_CONTRACT: &str = "codex-provider-headers-v1";
+
 impl ChangePlanService {
     /// Create an immutable, credential-free plan. The existing Provider
     /// mutation guard makes the DB/device/live baseline one stable snapshot;
@@ -521,7 +525,15 @@ impl ChangePlanService {
             target_definition_digest: inspection.target_definition_digest,
             live_baseline_digest: inspection.live_projection_digest,
             target_projection_digest: inspection.target_projection_digest,
-            contract_digest: CHANGE_PLAN_CONTRACT_VERSION.to_string(),
+            contract_digest: if provider
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.native_header_plan.is_some())
+            {
+                HEADER_CONTRACT.to_owned()
+            } else {
+                CHANGE_PLAN_CONTRACT_VERSION.to_owned()
+            },
         };
         Ok((plan, provider))
     }
@@ -766,6 +778,7 @@ impl ChangePlanService {
             return Ok(None);
         }
         if (stored.contract_digest != CHANGE_PLAN_CONTRACT_VERSION
+            && stored.contract_digest != HEADER_CONTRACT
             && !palette::is_order(&stored.contract_digest))
             || stored.public.adapter != descriptor_for_operation(stored.public.operation)
         {
@@ -865,7 +878,10 @@ impl ChangePlanService {
         let contract = approved
             .as_ref()
             .map_or(CHANGE_PLAN_CONTRACT_VERSION, |a| a.contract);
-        if stored.contract_digest != contract {
+        let header_order = stored.contract_digest == HEADER_CONTRACT
+            && approved.is_none()
+            && stored.public.operation == ChangeOperation::CodexProviderUpsertAndSwitch;
+        if stored.contract_digest != contract && !header_order {
             return Ok(ApplyChangePlanOutcome::rejected(ChangePlanErrorCode::Stale));
         }
         if stored.public.adapter != descriptor_for_operation(stored.public.operation) {
@@ -921,7 +937,14 @@ impl ChangePlanService {
             target_definition_digest: stored.target_definition_digest.clone(),
             target_projection_digest: stored.target_projection_digest.clone(),
         };
-        if captured != expected {
+        if header_order
+            != observed
+                .target
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.native_header_plan.is_some())
+            || captured != expected
+        {
             return Ok(ApplyChangePlanOutcome::rejected(ChangePlanErrorCode::Stale));
         }
         let job_id = uuid::Uuid::new_v4().to_string();
@@ -1062,7 +1085,7 @@ impl ChangePlanService {
             .and_then(|meta| meta.native_header_plan.as_ref())
         {
             snapshot
-                .bind_headers(&observed.target.id, header_plan.preview.expected_version)
+                .bind_headers(&observed.target.id, &header_plan.preview)
                 .map_err(|_| ChangePlanErrorCode::Internal)?;
         }
         let writer_result = adapter.managed_write();
@@ -1108,7 +1131,9 @@ impl ChangePlanService {
         )?;
 
         let readback = adapter.verify().and_then(|checked| {
-            if approved.as_ref().is_some_and(|a| !(a.verified)()) {
+            if (header_order && writer_result.is_err())
+                || approved.as_ref().is_some_and(|a| !(a.verified)())
+            {
                 return Err(ChangePlanErrorCode::Stale);
             }
             Ok(checked)
@@ -1848,7 +1873,9 @@ impl ChangePlanService {
             | ChangeOperation::CodexProviderUpsertAndSwitch => {
                 // A restarted palette job no longer has its reviewed secret.
                 // A routing-only match cannot attest credential readback.
-                let readback = if palette::is_order(&stored.contract_digest) {
+                let readback = if palette::is_order(&stored.contract_digest)
+                    || stored.contract_digest == HEADER_CONTRACT
+                {
                     Err(ChangePlanErrorCode::Stale)
                 } else {
                     inspect_codex_switch(state, &stored.public.target_provider_id)

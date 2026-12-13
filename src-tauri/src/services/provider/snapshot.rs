@@ -317,11 +317,15 @@ impl Capture {
             headers: None,
         })
     }
-    pub(crate) fn bind_headers(&mut self, provider: &str, version: u64) -> Result<(), AppError> {
+    pub(crate) fn bind_headers(
+        &mut self,
+        provider: &str,
+        preview: &super::headers::HeaderPreview,
+    ) -> Result<(), AppError> {
         if self.app != "codex" || self.scope.targets.as_slice() != [provider] {
             return Err(invalid());
         }
-        let change = HeaderChange::start(provider, version)?;
+        let change = HeaderChange::start(provider, preview)?;
         let staged = Payload {
             app: self.app.clone(),
             rows: RowChanges::unverified(self.rows.clone(), self.scope.clone()),
@@ -331,7 +335,8 @@ impl Capture {
             database_path: Some(self.database_path.clone()),
             headers: Some(change.clone()),
         };
-        self.draft.checkpoint_domain(&domain_document(&staged))?;
+        self.draft
+            .stage_unverified_domain(&domain_document(&staged))?;
         self.headers = Some(change);
         Ok(())
     }
@@ -579,7 +584,7 @@ impl ProviderDomain<'_> {
             // The ledger is last. Its own compare-and-swap either commits the
             // complete set or leaves it untouched for the rollback below.
             if let Some(headers) = &p.headers {
-                headers.apply(direction)?;
+                headers.apply(self.0, direction)?;
             }
             Ok(())
         })();

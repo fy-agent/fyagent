@@ -5,6 +5,13 @@ use std::path::Path;
 
 pub(crate) struct Ledger(Connection);
 
+#[derive(Clone, Copy)]
+pub(crate) enum Direction {
+    Undo,
+    AbortSave,
+    AbortUndo,
+}
+
 pub(crate) struct Interrupted {
     pub operation: String,
     pub preview: String,
@@ -131,6 +138,11 @@ impl Ledger {
         }
         Ok(Self(conn))
     }
+    pub(crate) fn has_active_headers(&self) -> rusqlite::Result<bool> {
+        self.0.query_row("SELECT EXISTS(SELECT 1 FROM header_rules WHERE app_id='codex')
+            OR EXISTS(SELECT 1 FROM header_operations WHERE app_id='codex' AND status IN ('pending','unknown'))", [], |r|r.get(0))
+    }
+
     pub(crate) fn managed_names(&self) -> rusqlite::Result<Vec<String>> {
         let mut stmt = self.0.prepare(
             "SELECT name FROM header_rules WHERE app_id='codex'
@@ -173,7 +185,8 @@ impl Ledger {
         provider: &str,
         observed: Option<&Set>,
         replacement: Option<&Set>,
-        compensating: bool,
+        preview: &str,
+        direction: Direction,
     ) -> rusqlite::Result<()> {
         let tx = self
             .0
@@ -205,7 +218,7 @@ impl Ledger {
                 if row.source == "credential" {
                     // Only a failure of this very write may roll back its own
                     // retirement. A user undo must never reactivate a reference.
-                    if !compensating
+                    if matches!(direction, Direction::Undo)
                         || tx.execute(
                             "UPDATE header_credentials SET status='ready'
                          WHERE app_id='codex' AND provider_id=?1 AND owner=?2 AND origin=?3
@@ -235,6 +248,25 @@ impl Ledger {
             AND provider_id=?1 AND status='ready' AND ref_id NOT IN (
             SELECT argument FROM header_rules WHERE app_id='codex' AND provider_id=?1 AND kind='credential')",
             [provider])?;
+        let (from, to, applied) = if matches!(direction, Direction::AbortUndo) {
+            ("failed", "applied", replacement)
+        } else {
+            ("applied", "failed", observed)
+        };
+        let applied = applied.ok_or(rusqlite::Error::InvalidQuery)?;
+        if tx.execute("UPDATE header_operations SET status=?1 WHERE app_id='codex'
+            AND provider_id=?2 AND owner=?3 AND preview_id=?4 AND expected_version+1=?5 AND status=?6",
+            params![to,provider,applied.owner,preview,applied.version,from])? != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if matches!(direction, Direction::AbortSave) {
+            tx.execute(
+                "UPDATE header_credentials SET status='orphan' WHERE app_id='codex'
+                 AND provider_id=?1 AND owner=?2 AND status='retired' AND operation_id=(
+                    SELECT operation_id FROM header_operations WHERE preview_id=?3)",
+                params![provider, applied.owner, preview],
+            )?;
+        }
         if Self::read_set(&tx, provider)?.as_ref() != replacement {
             return Err(rusqlite::Error::InvalidQuery);
         }

@@ -311,6 +311,8 @@ fn undo_reviewed_at(
     };
     let guarded_headers = document.get("kind").and_then(Value::as_str) == Some("provider")
         && document.pointer("/payload/headers").is_some();
+    let codex_provider = document.get("kind").and_then(Value::as_str) == Some("provider")
+        && document.pointer("/payload/app").and_then(Value::as_str) == Some("codex");
     let guarded_assignment = matches!(
         document.get("kind").and_then(Value::as_str),
         Some("mcpAssignment" | "skillAssignment")
@@ -388,7 +390,8 @@ fn undo_reviewed_at(
             continue;
         }
         let observed = digest(current.as_deref());
-        if (guarded_assignment || guarded_headers)
+        let codex_config = codex_provider && path == crate::codex_config::get_codex_config_path();
+        if (guarded_assignment || guarded_headers || codex_config)
             && newer_file_owner(&db, &row.get::<_, String>(0)?, id)?
         {
             // A later operation still owns this file, even when it reproduced
@@ -409,6 +412,19 @@ fn undo_reviewed_at(
                 .ok_or_else(|| error("snapshot_path_encoding"))?,
             &encoded,
         )?;
+        // Unmarked snapshots predate the header ledger or belong to a
+        // different provider mutation. They cannot replace managed header
+        // values or reintroduce a retired header from a historical TOML file.
+        if codex_config
+            && !guarded_headers
+            && crate::services::provider::headers::history::requires_binding(
+                preimage.as_deref(),
+                current.as_deref(),
+            )
+        {
+            conflicts.push(config::display_user_path(&path));
+            unrestorable = true;
+        }
         writes.push(ChangeSnapshotFileEntry {
             path,
             preimage,

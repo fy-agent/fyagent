@@ -355,6 +355,23 @@ impl SnapshotDraft {
         })
     }
 
+    /// Until the header ledger has committed, the owner cannot supply an
+    /// undoable postimage. A crash leaves read-only recovery material.
+    pub(crate) fn stage_unverified_domain(&self, domain: &Value) -> Result<(), AppError> {
+        as_user(|| {
+            let db = storage::writer(&self._lease)?;
+            if db.execute(
+                "UPDATE history SET domain=?,published=0 WHERE id=? AND published=2",
+                params![self.protected_domain(domain)?, self.info.snapshot_id],
+            )? != 1
+            {
+                return Err(error("snapshot_stage_missing"));
+            }
+            db.execute_batch("COMMIT")?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn checkpoint_domain(&self, domain: &Value) -> Result<(), AppError> {
         as_user(|| {
             let db = storage::writer(&self._lease)?;

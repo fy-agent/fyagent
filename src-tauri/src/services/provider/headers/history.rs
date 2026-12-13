@@ -10,16 +10,29 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct HeaderChange {
     provider: String,
+    preview_id: String,
     before: Option<Set>,
     // A staged snapshot without a verified postimage must not restore files.
     after: Option<Set>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Direction {
-    Undo,
-    AbortSave,
-    AbortUndo,
+pub(crate) use crate::database::dao::provider_headers::Direction;
+
+pub(crate) fn requires_binding(before: Option<&[u8]>, current: Option<&[u8]>) -> bool {
+    fn has_headers(bytes: Option<&[u8]>) -> bool {
+        bytes.is_some_and(|data| {
+            data.windows(b"http_headers".len())
+                .any(|name| name.eq_ignore_ascii_case(b"http_headers"))
+        })
+    }
+    if has_headers(before) || has_headers(current) {
+        return true;
+    }
+    match Store::open(false) {
+        Ok(None) => false,
+        Ok(Some(store)) => store.ledger.has_active_headers().unwrap_or(true),
+        Err(_) => true,
+    }
 }
 
 pub(crate) fn ledger_path() -> std::path::PathBuf {
@@ -44,13 +57,14 @@ fn observed(provider: &str) -> Result<Option<Set>, AppError> {
 }
 
 impl HeaderChange {
-    pub(crate) fn start(provider: &str, version: u64) -> Result<Self, AppError> {
+    pub(crate) fn start(provider: &str, preview: &super::HeaderPreview) -> Result<Self, AppError> {
         let before = observed(provider)?;
-        if before.as_ref().map_or(0, |set| set.version) != version {
+        if before.as_ref().map_or(0, |set| set.version) != preview.expected_version {
             return Err(conflict());
         }
         Ok(Self {
             provider: provider.to_owned(),
+            preview_id: preview.preview_id.clone(),
             before,
             after: None,
         })
@@ -109,7 +123,7 @@ impl HeaderChange {
         Ok(self.after.is_some() && observed(&self.provider)? == self.after)
     }
 
-    pub(crate) fn apply(&self, direction: Direction) -> Result<(), AppError> {
+    pub(crate) fn apply(&self, state: &AppState, direction: Direction) -> Result<(), AppError> {
         let after = self.after.as_ref().ok_or_else(conflict)?;
         let mut restored = self.before.clone();
         if let Some(set) = &mut restored {
@@ -129,8 +143,19 @@ impl HeaderChange {
                 &self.provider,
                 expected,
                 replacement,
-                !matches!(direction, Direction::Undo),
+                &self.preview_id,
+                direction,
             )
-            .map_err(|_| conflict())
+            .map_err(|_| conflict())?;
+        if matches!(direction, Direction::AbortSave) {
+            let context = HeaderContext::for_database(&state.db);
+            if context.owner(&state.db, &self.provider).as_deref() == Ok(after.owner.as_str()) {
+                // An offline vault can be retried by the existing orphan collector.
+                let _ = context
+                    .credentials(&state.db)
+                    .cleanup(&store.ledger, &after.owner);
+            }
+        }
+        Ok(())
     }
 }
