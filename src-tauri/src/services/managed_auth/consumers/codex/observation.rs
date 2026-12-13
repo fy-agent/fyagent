@@ -98,7 +98,7 @@ pub(crate) fn observe_managed_auth(codex_home: &Path) -> CodexManagedAuthObserva
                 provider_route: CodexProviderRoute::Invalid,
                 request_mode: ManagedAuthRequestMode::Unknown,
                 request_provider_label: None,
-                auth_state: observe_auth_file(&auth_path).1,
+                auth_state: CodexNativeAuthState::Unreadable,
                 selector_commented: false,
                 may_need_restart: false,
             };
@@ -114,7 +114,13 @@ pub(crate) fn observe_managed_auth(codex_home: &Path) -> CodexManagedAuthObserva
     let (provider_route, request_mode, request_provider_label) =
         classify_provider_route(&config_text, config_ok);
 
-    let (auth_revision, auth_state) = observe_auth_file(&auth_path);
+    // A residual file proves nothing about the active credential store.
+    // Do not even fingerprint it, including when the config cannot be parsed.
+    let (auth_revision, auth_state) = if effective_store.allows_native_file_projection() {
+        observe_auth_file(&auth_path)
+    } else {
+        (None, CodexNativeAuthState::Unreadable)
+    };
 
     CodexManagedAuthObservation {
         config_revision: revision_for_bytes(config_text.as_bytes()),
