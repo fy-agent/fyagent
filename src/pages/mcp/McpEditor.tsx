@@ -552,11 +552,10 @@ export function McpEditor({
       );
     }
   };
-  if (closed) return null;
   return (
     <Dialog
       originRef={originRef}
-      open
+      open={!closed}
       onOpenChange={(next) => !next && close()}
       title={initial ? `编辑 ${initial.name}` : "添加 MCP"}
       size="wide"

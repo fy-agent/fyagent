@@ -287,12 +287,24 @@ test("a conditional editor gets a fresh form on programmatic rapid reopen while 
   await dialog.getByRole("button", { name: "取消", exact: true }).click();
   const exiting = page.locator('.fy-control-dialog[data-motion-phase="exit"]');
   await expect(exiting).toHaveCount(1);
+  // Inspect the outgoing layer and reopen in the same turn. Waiting for the
+  // inert title-bar button to disappear first would miss the entire exit.
+  const retired = await exiting.evaluate((layer) => {
+    const fields = layer.querySelectorAll(
+      "input, textarea, select, .fy-control-dialog-actions",
+    ).length;
+    const active = Array.from(layer.querySelectorAll("button")).some(
+      (node) => !node.closest("[inert][aria-hidden='true']"),
+    );
+    const leaked = layer.innerHTML.includes("discarded draft value");
+    const source = document.querySelector<HTMLButtonElement>(
+      '[data-test-reopen-source="true"]',
+    )!;
+    source.click();
+    return { fields, active, leaked };
+  });
+  expect(retired).toEqual({ fields: 0, active: false, leaked: false });
   await expect(exiting.locator("input, textarea, button")).toHaveCount(0);
-  // Controller-level reopen: physical outside clicks stay blocked while
-  // Radix still owns the old modal's decorative exit.
-  await page
-    .locator('[data-test-reopen-source="true"]')
-    .evaluate((node) => (node as HTMLButtonElement).click());
   await expect(dialog.getByLabel("名称", { exact: true })).toHaveValue("");
   expect(
     await page
@@ -307,11 +319,16 @@ test("a conditional editor gets a fresh form on programmatic rapid reopen while 
   await expect(
     page.locator('.fy-control-dialog[data-motion-phase="exit"]'),
   ).toHaveCount(0);
-  await dialog.getByRole("button", { name: "取消", exact: true }).click();
+  await dialog.getByLabel("名称", { exact: true }).fill("second draft");
+  await page.keyboard.press("Escape");
+  await expect(exiting).toHaveCount(1);
+  await expect(exiting.getByRole("button")).toHaveCount(0);
+  await expect(exiting.locator("input, textarea, button")).toHaveCount(0);
   await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(trigger).toBeFocused();
   expect(
     (await featureFixtureCalls(page)).filter((call) =>
-      /^(upsert|delete)_mcp/.test(call.command),
+      /^(create|upsert|delete)_mcp/.test(call.command),
     ),
   ).toEqual([]);
   await expectHealthyPage(page, health);

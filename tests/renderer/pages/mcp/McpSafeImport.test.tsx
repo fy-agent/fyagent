@@ -55,6 +55,21 @@ function expectHidden() {
   }
 }
 
+async function expectEditorDiscarded() {
+  // The shared dialog keeps only an inert frame until its exit completes.
+  const layer = screen.getByRole("dialog");
+  expect(layer).toHaveAttribute("data-motion-phase", "exit");
+  expect(
+    layer.querySelector("input,textarea,select,.fy-control-dialog-actions"),
+  ).toBeNull();
+  expect(layer.querySelector(".fy-dialog-foreground")).toHaveAttribute("inert");
+  expect(screen.queryAllByRole("button")).toHaveLength(0);
+  expect(layer.innerHTML).not.toContain("fixture-secret");
+  await waitFor(() =>
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+  );
+}
+
 describe("MCP 本地预览", () => {
   it.each([
     '{"mcpServers":{"ok":{"command":"npx"},"bad":{"args":[{}]}}}',
@@ -169,14 +184,14 @@ describe("MCP 本地预览", () => {
     ]);
   });
 
-  it("暂存粘贴框也不回显原文，取消后不写入", () => {
+  it("暂存粘贴框也不回显原文，取消后不写入", async () => {
     const view = editor();
     fireEvent.paste(screen.getByLabelText("粘贴 MCP JSON 配置"), {
       clipboardData: { getData: () => JSON.stringify(pair) },
     });
     expectHidden();
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await expectEditorDiscarded();
     expect(view.onSaveMany).not.toHaveBeenCalled();
     expect(view.onSave).not.toHaveBeenCalled();
   });
@@ -194,7 +209,7 @@ describe("MCP 本地预览", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     fireEvent.click(screen.getByRole("button", { name: /后台/ }));
     expect(view.onClose).toHaveBeenCalledOnce();
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await expectEditorDiscarded();
     view.rerender(
       <McpEditor
         key="new"
