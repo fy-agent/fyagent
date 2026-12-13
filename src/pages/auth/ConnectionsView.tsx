@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { isCodexFileDrift } from "../../shared/features/managed-auth";
+import { codexExternalLogin } from "../../shared/features/managed-auth";
 import type {
   ManagedAuthConnectionAction,
   ManagedAuthConnectionSummary,
@@ -95,7 +95,7 @@ function ConnectionCard({
     connection.provider !== null &&
     !connection.allowedActions.includes("connect_account") &&
     !connection.allowedActions.includes("switch_account") &&
-    !isCodexFileDrift(connection) &&
+    !codexExternalLogin(connection) &&
     !connection.reasonCodes.includes("native_projection_unavailable") &&
     !connection.reasonCodes.includes("connection_unavailable") &&
     !connection.reasonCodes.includes("observer_unavailable") &&

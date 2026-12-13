@@ -11,7 +11,7 @@ import {
   MANAGED_AUTH_CONSUMERS,
   MANAGED_AUTH_PROVIDERS,
   isCodexDriftAction,
-  isCodexFileDrift,
+  codexExternalLogin,
   parseManagedAuthCommandError,
   type ManagedAuthAccountRemovalPreview,
   type ManagedAuthAccountSummary,
@@ -634,7 +634,9 @@ export function AuthPage() {
         preferredAccountId: accountId ?? connectionAction.preferredAccountId,
         driftReview: "reading" as const,
       };
-      setConnectionAction(reading);
+      setConnectionAction((current) =>
+        current === connectionAction ? reading : current,
+      );
       void refetchOverview().then(({ isError }) => {
         setConnectionAction((current) =>
           current === reading
@@ -924,7 +926,7 @@ export function AuthPage() {
   ) => {
     if (
       !connection.allowedActions.includes(action) ||
-      (isCodexDriftAction(action) && !isCodexFileDrift(connection))
+      (isCodexDriftAction(action) && !codexExternalLogin(connection))
     )
       return;
     if (

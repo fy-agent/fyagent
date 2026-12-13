@@ -172,9 +172,9 @@ describe("Codex external login changes", () => {
 
   it("previews adoption without an account, explains its scope, and trusts only the returned overview", async () => {
     const { user, choose, confirm, preview, apply } = setup();
-    const adopted = changed([]);
+    const adopted = changed(["reapply_account"]);
     adopted.accounts[0].health = "requires_reauth";
-    adopted.connections[0].reasonCodes = [];
+    adopted.connections[0].reasonCodes = ["native_only"];
     apply
       .mockRejectedValueOnce(driftError)
       .mockResolvedValueOnce(mutationResultFixture(adopted));
@@ -204,6 +204,35 @@ describe("Codex external login changes", () => {
     );
     expect(result).not.toHaveTextContent(/计费|账单|已导入|已连接/);
     expect(screen.queryByRole("button", { name: "采用外部登录" })).toBeNull();
+    const detail = screen.getByRole("region", { name: "Codex 连接详情" });
+    expect(detail).toHaveTextContent("当前登录仅保留在 Codex 中");
+    expect(detail).not.toHaveTextContent(
+      /在外部变更|登录 OpenAI 账号|只能在 FyAgent 桌面应用/,
+    );
+    await user.click(button("重新应用所选账号"));
+    expect(preview).toHaveBeenCalledTimes(3);
+    expect(button("确认")).toBeDisabled();
+  });
+
+  it("retains an external logout without suggesting an account was imported or a conflict is pending", async () => {
+    const { user, choose, confirm, apply } = setup();
+    const loggedOut = changed(["connect_account"]);
+    loggedOut.connections[0].reasonCodes = [];
+    loggedOut.connections[0].officialSessionPreserved = false;
+    apply
+      .mockRejectedValueOnce(driftError)
+      .mockResolvedValueOnce(mutationResultFixture(loggedOut));
+    await choose();
+    await confirm();
+    await user.click(await findButton("采用外部登录"));
+    await confirm();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(
+      screen.getByRole("region", { name: "Codex 连接详情" }),
+    ).not.toHaveTextContent(
+      /在外部变更|重新应用所选账号|当前登录仅保留|采用外部登录/,
+    );
+    expect(apply).toHaveBeenCalledTimes(2);
   });
 
   it("never substitutes the first account when the selected one disappeared", async () => {

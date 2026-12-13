@@ -110,6 +110,36 @@ describe("managed auth wire contract", () => {
     }
   });
 
+  it("accepts reapplication after keeping the native login but never adopts that unbound slot again", () => {
+    const overview = managedAuthOverviewFixture();
+    overview.accounts[0].connectedConsumerCount--;
+    const slot = overview.connections[0];
+    Object.assign(slot, {
+      accountId: null,
+      authStatus: "disconnected",
+      reasonCodes: ["native_only"],
+      allowedActions: ["reapply_account", "refresh"],
+    });
+    expect(parseManagedAuthOverview(overview).connections[0]).toEqual(slot);
+    for (const patch of [
+      { allowedActions: ["adopt_external"] },
+      { allowedActions: ["reapply_account", "adopt_external"] },
+      { consumer: "opencode" },
+      { credentialManager: "unavailable" },
+      { reasonCodes: ["native_only", "native_projection_unavailable"] },
+    ]) {
+      expect(() =>
+        parseManagedAuthOverview({
+          ...overview,
+          connections: [
+            { ...slot, ...patch },
+            ...overview.connections.slice(1),
+          ],
+        }),
+      ).toThrow();
+    }
+  });
+
   it("treats Codex exit required as a pre-write response only", () => {
     const reasonCode = "codex_exit_required";
     expect(

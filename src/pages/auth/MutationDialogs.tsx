@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   connectionActionNeedsAccount,
   isCodexDriftAction,
-  isCodexFileDrift,
+  codexExternalLogin,
   parseManagedAuthCommandError,
 } from "../../shared/features/managed-auth";
 import type {
@@ -235,7 +235,7 @@ function ConnectionActionDialogContent({
     action &&
     live.revision === connection?.revision &&
     live.allowedActions.includes(action) &&
-    (!isCodexDriftAction(action) || isCodexFileDrift(live))
+    (!isCodexDriftAction(action) || codexExternalLogin(live))
   );
   const candidates = connection?.provider
     ? overview.accounts.filter(
@@ -324,7 +324,7 @@ function ConnectionActionDialogContent({
       !preview.isFetching &&
       (failure === "external_change_detected" ||
         (reasons.includes("external_change_detected") && !externalLogin))) ||
-      (!allowed && live && isCodexFileDrift(live)));
+      (!allowed && live && codexExternalLogin(live) === "changed"));
   useEffect(() => {
     if (drifted) onReviewDrift?.(selectedAccountId);
   }, [drifted, onReviewDrift, selectedAccountId]);
@@ -404,7 +404,7 @@ function ConnectionActionDialogContent({
           ) : driftReview !== "ready" ||
             overviewUnavailable ||
             !live ||
-            !isCodexFileDrift(live) ||
+            !codexExternalLogin(live) ||
             !live.allowedActions.some(isCodexDriftAction) ? (
             <>
               <InlineNotice tone="warning">

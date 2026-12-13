@@ -783,22 +783,33 @@ function parseConnection(value: unknown): ManagedAuthConnectionSummary {
   };
   if (
     connection.allowedActions.some(isCodexDriftAction) &&
-    !isCodexFileDrift(connection)
+    !codexExternalLogin(connection)
   )
     dataError();
   return connection;
 }
 
-export function isCodexFileDrift(connection: ManagedAuthConnectionSummary) {
-  return (
-    connection.consumer === "codex" &&
-    connection.provider === "openai" &&
-    connection.credentialManager === "codex" &&
-    connection.accountId === null &&
-    connection.authStatus === "disconnected" &&
-    connection.reasonCodes.includes("external_change_detected") &&
-    !connection.reasonCodes.includes("native_projection_unavailable")
-  );
+export function codexExternalLogin(
+  connection: ManagedAuthConnectionSummary,
+): "changed" | "retained" | null {
+  if (
+    connection.consumer !== "codex" ||
+    connection.provider !== "openai" ||
+    connection.credentialManager !== "codex" ||
+    connection.accountId !== null ||
+    connection.authStatus !== "disconnected" ||
+    connection.reasonCodes.includes("native_projection_unavailable")
+  )
+    return null;
+  if (connection.reasonCodes.includes("external_change_detected"))
+    return "changed";
+  // A retained login is no longer an unresolved conflict. It cannot be adopted again.
+  return connection.reasonCodes.length === 1 &&
+    connection.reasonCodes[0] === "native_only" &&
+    connection.allowedActions.includes("reapply_account") &&
+    !connection.allowedActions.includes("adopt_external")
+    ? "retained"
+    : null;
 }
 
 const OFFICIAL_HOST: Record<ManagedAuthProvider, string> = {

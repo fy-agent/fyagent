@@ -1,7 +1,7 @@
 import { errorMessage } from "../../shared/features/helpers";
 import {
   MANAGED_AUTH_QUOTA_WINDOW_IDS,
-  isCodexFileDrift,
+  codexExternalLogin,
   parseManagedAuthCommandError,
   type ManagedAuthAccountQuota,
   type ManagedAuthAccountSummary,
@@ -602,7 +602,15 @@ export function connectionPhaseCopy(
     };
   }
   if (connection.authStatus === "disconnected") {
-    if (isCodexFileDrift(connection)) {
+    const external = codexExternalLogin(connection);
+    if (external === "retained") {
+      return {
+        title: "当前登录仅保留在 Codex 中",
+        next: "FyAgent 未导入该账号。你仍可改用已保存的账号。",
+        explainedReason: "native_only",
+      };
+    }
+    if (external === "changed") {
       return {
         title: "Codex 登录已在外部变更",
         next: "请核对当前登录，再决定是否更改关联。",
@@ -765,7 +773,7 @@ export function loginRequiredConnectionsForAccount(
   return connections.filter((connection) => {
     if (connection.provider !== account.provider) return false;
     if (!provider.consumers.includes(connection.consumer)) return false;
-    if (isCodexFileDrift(connection)) return false;
+    if (codexExternalLogin(connection)) return false;
     if (
       connection.authStatus !== "disconnected" ||
       connection.reasonCodes.some(
