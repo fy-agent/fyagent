@@ -394,3 +394,55 @@ pub(crate) fn refuse_claimed<B: SecretBackend>(
     }
     Ok(())
 }
+
+/// The database holds only a random receipt, never a verifier of a native
+/// secret. A pending handoff survives SQLite restore, crashes and lost acks.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SlotProof {
+    pub receipt: Uuid,
+    pub credential: String,
+    pub binding: [u8; 32],
+    pub fingerprint: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeSlot {
+    pub active: Option<SlotProof>,
+    pub pending: Option<SlotChange>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) enum SlotChange {
+    Connect(SlotProof),
+    Disconnect(Uuid),
+}
+
+fn opencode_key(provider: &str) -> SecretHandle {
+    slot(&format!("opencode-slot-v1/{provider}"))
+}
+
+pub(crate) fn native_slot<B: SecretBackend>(
+    store: &SecretService<B>,
+    provider: &str,
+) -> Result<NativeSlot, Error> {
+    Ok(load(store, &opencode_key(provider))?.unwrap_or_default())
+}
+
+/// Called under the cross-process authorization lock. Check the old receipt
+/// again in case another installation has replaced it.
+pub(crate) fn commit_slot<B: SecretBackend>(
+    store: &SecretService<B>,
+    provider: &str,
+    expected: &NativeSlot,
+    next: &NativeSlot,
+) -> Result<(), Error> {
+    let key = opencode_key(provider);
+    let old = load::<_, NativeSlot>(store, &key)?;
+    if old.as_ref().unwrap_or(&NativeSlot::default()) != expected {
+        return Err(Error::Stale);
+    }
+    publish(store, &key, next, old.is_some())
+}

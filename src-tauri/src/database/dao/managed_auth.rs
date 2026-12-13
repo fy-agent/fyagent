@@ -284,7 +284,7 @@ impl Database {
         let updated = conn
             .execute(
                 "UPDATE managed_auth_credentials
-             SET secret_ref=?1,secret_version=?2,generation=generation+1,status='ready',
+             SET secret_ref=?1,secret_version=?2,generation=generation+1,status='ready',refresh_owner='fyagent',
                  access_expires_at=NULL,authenticated_at=?3,refreshed_at=?4,updated_at=?4
              WHERE credential_id=?5 AND identity_id=?6 AND generation=?7 AND refresh_owner=?8
                 AND status=?9 AND secret_ref=?10 AND secret_version=?11",
