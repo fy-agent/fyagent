@@ -14,6 +14,9 @@ export interface ResourceMatrixTarget {
   readonly revokeOnly?: boolean;
 }
 
+export type ResourceMatrixPermissionPreset = "write" | "read" | "unknown";
+export type ResourceMatrixAuditDrift = "changed" | "current" | "unknown";
+
 export interface ResourceMatrixItem {
   readonly id: string;
   readonly name: string;
@@ -23,6 +26,8 @@ export interface ResourceMatrixItem {
   readonly readOnlyTargets?: readonly string[];
   readonly lockedTargets?: readonly string[];
   readonly unsupportedTargets?: readonly string[];
+  readonly permissionPreset?: ResourceMatrixPermissionPreset;
+  readonly auditDrift?: ResourceMatrixAuditDrift;
 }
 
 export interface ResourceMatrixDraftEntry {
@@ -73,12 +78,87 @@ export interface ResourceMatrixApplyOutcome {
 
 type MatrixFilterMode = "all" | "enabled" | "disabled" | "partial" | "draft";
 
+type MatrixAuditFilterMode =
+  | "all"
+  | "write"
+  | "read"
+  | "permission-unknown"
+  | "changed"
+  | "drift-unknown";
+
+const MATRIX_AUDIT_FILTER_OPTIONS: readonly {
+  readonly value: MatrixAuditFilterMode;
+  readonly label: string;
+}[] = [
+  { value: "all", label: "全部权限与变化" },
+  { value: "write", label: "可写或外发预设" },
+  { value: "read", label: "只读预设" },
+  { value: "permission-unknown", label: "权限未知" },
+  { value: "changed", label: "已变化" },
+  { value: "drift-unknown", label: "变化待核对" },
+];
+
+function parseAuditFilterMode(value: string): MatrixAuditFilterMode {
+  switch (value) {
+    case "all":
+    case "write":
+    case "read":
+    case "permission-unknown":
+    case "changed":
+    case "drift-unknown":
+      return value;
+    default:
+      return "all";
+  }
+}
+
+function normalizePermissionPreset(
+  preset: ResourceMatrixItem["permissionPreset"],
+): ResourceMatrixPermissionPreset {
+  if (preset === "write" || preset === "read") return preset;
+  return "unknown";
+}
+
+function normalizeAuditDrift(
+  drift: ResourceMatrixItem["auditDrift"],
+): ResourceMatrixAuditDrift {
+  if (drift === "changed" || drift === "current") return drift;
+  return "unknown";
+}
+
+function matchesAuditFilter(
+  item: ResourceMatrixItem,
+  filter: MatrixAuditFilterMode,
+  draftDriftedItemIds: ReadonlySet<string>,
+  failedDriftedItemIds: ReadonlySet<string>,
+): boolean {
+  if (filter === "all") return true;
+  if (
+    filter === "write" ||
+    filter === "read" ||
+    filter === "permission-unknown"
+  ) {
+    const preset = normalizePermissionPreset(item.permissionPreset);
+    if (filter === "permission-unknown") return preset === "unknown";
+    return preset === filter;
+  }
+  const baseDrift = normalizeAuditDrift(item.auditDrift);
+  const isChanged =
+    baseDrift === "changed" ||
+    draftDriftedItemIds.has(item.id) ||
+    failedDriftedItemIds.has(item.id);
+  if (filter === "changed") return isChanged;
+  return !isChanged && baseDrift === "unknown";
+}
+
 interface MatrixFeedbackDetail {
   readonly key: string;
+  readonly itemId: string;
   readonly itemName: string;
   readonly targetLabel: string;
   readonly kind: "failed" | "skipped";
   readonly reason: string;
+  readonly drifted?: boolean;
 }
 
 interface MatrixFeedback {
@@ -179,8 +259,10 @@ export function ResourceAssignmentMatrix({
   ) => Promise<ResourceMatrixApplyOutcome>;
 }) {
   const visibleFocus = useVisibleFocus(revealMatrixCell);
+  const isMcp = kind === "MCP";
   const [search, setSearch] = useState("");
   const [filterMode, setFilterMode] = useState<MatrixFilterMode>("all");
+  const [auditFilter, setAuditFilter] = useState<MatrixAuditFilterMode>("all");
   const [installedOnly, setInstalledOnly] = useState(false);
   const [showCollapsedTargets, setShowCollapsedTargets] = useState(false);
   const [uncontrolledDraft, setUncontrolledDraft] =
@@ -298,6 +380,42 @@ export function ResourceAssignmentMatrix({
     return keys;
   }, [pendingChanges, draft, itemById]);
 
+  const draftDriftedItemIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const change of pendingChanges) {
+      if (preDriftedKeys.has(cellKey(change.itemId, change.targetId))) {
+        ids.add(change.itemId);
+      }
+    }
+    return ids;
+  }, [pendingChanges, preDriftedKeys]);
+
+  const visibleFeedback = useMemo(() => {
+    if (!feedback) return null;
+    if (
+      feedback.awaiting?.length &&
+      !feedback.awaiting.some(({ itemId, targetId }) =>
+        itemById.get(itemId)?.lockedTargets?.includes(targetId),
+      )
+    ) {
+      return null;
+    }
+    return feedback;
+  }, [feedback, itemById]);
+
+  const failedDriftedItemIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!visibleFeedback) return ids;
+    for (const detail of visibleFeedback.details) {
+      if (detail.kind === "failed" && detail.drifted) {
+        ids.add(detail.itemId);
+      }
+    }
+    return ids;
+  }, [visibleFeedback]);
+
+  const activeAuditFilter: MatrixAuditFilterMode = isMcp ? auditFilter : "all";
+
   const enableCount = useMemo(
     () => pendingChanges.filter((change) => change.enabled).length,
     [pendingChanges],
@@ -311,6 +429,16 @@ export function ResourceAssignmentMatrix({
         const hay =
           `${item.name} ${item.id} ${item.subtitle ?? ""}`.toLocaleLowerCase();
         if (!hay.includes(query)) return false;
+      }
+      if (
+        !matchesAuditFilter(
+          item,
+          activeAuditFilter,
+          draftDriftedItemIds,
+          failedDriftedItemIds,
+        )
+      ) {
+        return false;
       }
       if (filterMode === "draft") {
         return pendingItemIds.has(item.id);
@@ -347,7 +475,17 @@ export function ResourceAssignmentMatrix({
       }
       return true;
     });
-  }, [items, search, filterMode, statusTargets, draft, pendingItemIds]);
+  }, [
+    items,
+    search,
+    activeAuditFilter,
+    draftDriftedItemIds,
+    failedDriftedItemIds,
+    filterMode,
+    statusTargets,
+    draft,
+    pendingItemIds,
+  ]);
 
   const hiddenPendingKeys = useMemo(() => {
     const visibleItemIds = new Set(visibleItems.map((item) => item.id));
@@ -388,6 +526,8 @@ export function ResourceAssignmentMatrix({
   const revealAllDrafts = useCallback(() => {
     setSearch("");
     setFilterMode("draft");
+    setAuditFilter("all");
+    setConfirmedHiddenKey(null);
     if (
       !showCollapsedTargets &&
       pendingChanges.some(
@@ -614,6 +754,7 @@ export function ResourceAssignmentMatrix({
           );
           return {
             key: `failed:${entry.itemId}:${entry.targetId}:${index}`,
+            itemId: entry.itemId,
             itemName: resolved.itemName,
             targetLabel: resolved.targetLabel,
             kind: "failed" as const,
@@ -622,6 +763,7 @@ export function ResourceAssignmentMatrix({
               (entry.drifted
                 ? "资源内容已变化，未应用更改"
                 : "写入或状态确认失败"),
+            ...(entry.drifted ? { drifted: true } : {}),
           };
         }),
         ...skippedItems.map((entry, index) => {
@@ -633,6 +775,7 @@ export function ResourceAssignmentMatrix({
           );
           return {
             key: `skipped:${entry.itemId}:${entry.targetId}:${index}`,
+            itemId: entry.itemId,
             itemName: resolved.itemName,
             targetLabel: resolved.targetLabel,
             kind: "skipped" as const,
@@ -780,6 +923,27 @@ export function ResourceAssignmentMatrix({
           >
             有草稿 ({statusCounts.draft})
           </Button>
+          {isMcp ? (
+            <select
+              aria-label="权限与变化"
+              className={classNames(
+                "fy-control-select",
+                "fy-matrix-audit-select",
+                activeAuditFilter !== "all" && "fy-matrix-filter-active",
+              )}
+              value={activeAuditFilter}
+              onChange={(event) => {
+                setAuditFilter(parseAuditFilterMode(event.target.value));
+                setConfirmedHiddenKey(null);
+              }}
+            >
+              {MATRIX_AUDIT_FILTER_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          ) : null}
           {hasInstallSignal ? (
             <Button
               className={classNames(installedOnly && "fy-matrix-filter-active")}
@@ -994,17 +1158,15 @@ export function ResourceAssignmentMatrix({
         </div>
       ) : null}
 
-      {feedback &&
-      (!feedback.awaiting?.length ||
-        feedback.awaiting.some(({ itemId, targetId }) =>
-          itemById.get(itemId)?.lockedTargets?.includes(targetId),
-        )) ? (
-        <InlineNotice tone={feedback.tone}>
+      {visibleFeedback ? (
+        <InlineNotice tone={visibleFeedback.tone}>
           <div className="fy-matrix-feedback">
-            <p className="fy-matrix-feedback-summary">{feedback.summary}</p>
-            {feedback.details.length > 0 ? (
+            <p className="fy-matrix-feedback-summary">
+              {visibleFeedback.summary}
+            </p>
+            {visibleFeedback.details.length > 0 ? (
               <ul className="fy-matrix-feedback-list" aria-label="变更执行明细">
-                {feedback.details.map((detail) => (
+                {visibleFeedback.details.map((detail) => (
                   <li key={detail.key} className="fy-matrix-feedback-item">
                     <strong>
                       {detail.itemName} · {detail.targetLabel}
@@ -1069,7 +1231,10 @@ export function ResourceAssignmentMatrix({
                   ? `调整筛选条件即可查看其余条目。当前仍有 ${hiddenPendingCount} 项草稿被筛选隐藏，已安全保留。`
                   : "调整筛选条件即可查看其余条目。"}
           </p>
-          {items.length > 0 && (search.trim() || filterMode !== "all") ? (
+          {items.length > 0 &&
+          (search.trim() ||
+            filterMode !== "all" ||
+            activeAuditFilter !== "all") ? (
             <div className="fy-matrix-empty-actions">
               {hiddenPendingCount > 0 ? (
                 <Button onClick={revealAllDrafts}>查看全部草稿</Button>
@@ -1078,6 +1243,8 @@ export function ResourceAssignmentMatrix({
                 onClick={() => {
                   setSearch("");
                   setFilterMode("all");
+                  setAuditFilter("all");
+                  setConfirmedHiddenKey(null);
                 }}
               >
                 重置筛选

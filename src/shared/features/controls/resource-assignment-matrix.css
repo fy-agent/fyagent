@@ -44,6 +44,27 @@
   font-variant-numeric: tabular-nums;
 }
 
+.fy-matrix-audit-select {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 36px;
+  padding: 7px 11px;
+  font-size: var(--fy-font-control);
+  font-weight: var(--fy-weight-medium);
+  line-height: 1.4;
+  background: var(--fy-surface-primary);
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.fy-matrix-audit-select:hover:not(:disabled):not(.fy-matrix-filter-active) {
+  border-color: var(--fy-accent);
+  background: var(--fy-surface-hover);
+}
+
 .fy-matrix-filter-active {
   background: var(--fy-selected-bg);
   border-color: var(--fy-selected-border);
@@ -53,6 +74,7 @@
 }
 
 .fy-matrix-filters button:focus-visible,
+.fy-matrix-filters select:focus-visible,
 .fy-matrix-draft-actions button:focus-visible,
 .fy-matrix-draft-hidden-actions button:focus-visible {
   outline: 2px solid var(--fy-accent);
@@ -690,6 +712,7 @@
   .fy-matrix-item-link:focus-visible,
   .fy-matrix-readonly-pill:focus-visible,
   .fy-matrix-draft-remove:focus-visible,
+  .fy-matrix-audit-select:focus-visible,
   .fy-matrix-scroll:focus-visible {
     outline: 2px solid Highlight;
   }
