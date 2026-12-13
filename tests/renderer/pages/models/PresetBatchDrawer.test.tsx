@@ -841,6 +841,9 @@ describe("PresetBatchDrawer", () => {
 
     await user.click(screen.getByRole("radio", { name: /智谱 GLM/ }));
     expect(screen.getByPlaceholderText(/粘贴 智谱 GLM/)).toHaveValue("");
+    expect(
+      screen.getByRole("checkbox", { name: "Claude Code" }),
+    ).not.toBeChecked();
     expect(screen.queryByText("即将改动的配置文件")).toBeNull();
     expect(screen.queryByRole("button", { name: "确认一键写入" })).toBeNull();
 
@@ -850,6 +853,7 @@ describe("PresetBatchDrawer", () => {
       screen.getByPlaceholderText(/粘贴 团队网关/),
       "sk-team-secret-must-clear",
     );
+    await selectTargets(user, ["Claude Code"]);
     await user.click(screen.getByRole("button", { name: "预览改动范围" }));
     await screen.findByText("即将改动的配置文件");
 
@@ -1060,5 +1064,335 @@ describe("PresetBatchDrawer", () => {
         }),
       ]),
     );
+  });
+});
+
+const templateA = {
+  id: "demo-a",
+  name: "网关甲",
+  summary: "合成配置",
+  baseUrl: "https://a.example.test/v1",
+  defaultModelId: "model-a",
+  codexProtocol: "responses" as const,
+  updatedAt: 1,
+};
+const templateB = {
+  ...templateA,
+  id: "demo-b",
+  name: "网关乙",
+  baseUrl: "https://b.example.test/v1",
+};
+
+function renderTemplateSession(blockCodex = false) {
+  const ports = createBrowserFeaturePorts();
+  stubAllInstalledReadiness(ports);
+  ports.providers.listCustomGatewayTemplates = vi.fn(async () => [
+    templateA,
+    templateB,
+  ]);
+  ports.providers.previewBatchSetup = vi.fn(
+    async (request: BatchProviderPreviewRequest) => ({
+      previewId: "template-preview-1",
+      items: request.targets.map(({ target, baseUrl, modelId }) => ({
+        target,
+        baseUrl,
+        modelId,
+        ready: true,
+        paths: [],
+      })),
+    }),
+  );
+  ports.providers.applyBatchSetup = vi.fn(
+    async (
+      request: BatchProviderApplyRequest,
+    ): Promise<BatchProviderApplyResult> => ({
+      outcomes: request.targets.map(({ target }) => ({
+        target,
+        paths: [],
+        status: "applied",
+        message: "已更新",
+        receipt: {
+          targetId: target,
+          stage: "Readback",
+          reason: "confirmed",
+          outcome: "confirmed",
+          beforeRevision: "unversioned",
+        },
+      })),
+    }),
+  );
+  let queryClient!: QueryClient;
+  function CaptureQueryClient() {
+    queryClient = useQueryClient();
+    return null;
+  }
+  const onOpenChange = vi.fn();
+  const user = userEvent.setup();
+  render(
+    <MemoryRouter>
+      <FeatureProvider ports={ports}>
+        <CaptureQueryClient />
+        <PresetBatchDrawer
+          open
+          onOpenChange={onOpenChange}
+          blockedTargets={
+            blockCodex
+              ? { codex: { target: "codex", outcome: "unknown" } }
+              : undefined
+          }
+        />
+      </FeatureProvider>
+    </MemoryRouter>,
+  );
+  return { ports, user, queryClient, onOpenChange };
+}
+
+describe("template session", () => {
+  it("unbinds the old key and choices on a same-id endpoint change even when the old preview resolves late", async () => {
+    const { user, ports, queryClient } = renderTemplateSession();
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const preview = vi
+      .mocked(ports.providers.previewBatchSetup)
+      .getMockImplementation()!;
+    vi.mocked(ports.providers.previewBatchSetup).mockImplementationOnce(
+      async (request) => {
+        await delayed;
+        return preview(request);
+      },
+    );
+    await user.click(await screen.findByRole("radio", { name: /网关甲/ }));
+    const key = screen.getByPlaceholderText(/粘贴 网关甲/);
+    await user.type(key, "example-key-a");
+    await selectTargets(user, ["Codex", "Claude Code", "Claude Code"]);
+    expect(key).toHaveValue("example-key-a");
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    await waitFor(() =>
+      expect(ports.providers.previewBatchSetup).toHaveBeenCalledTimes(1),
+    );
+    await act(async () => {
+      queryClient.setQueryData(featureKeys.customGatewayTemplates, [
+        {
+          ...templateA,
+          baseUrl: "https://changed.example.test/v1",
+          summary: "已切换地址",
+        },
+        templateB,
+      ]);
+    });
+    await screen.findByRole("radio", { name: /网关甲.*已切换地址/ });
+    await act(async () => release());
+    await waitFor(() => expect(key).toHaveValue(""));
+    expect(screen.getByRole("checkbox", { name: "Codex" })).not.toBeChecked();
+    expect(screen.queryByRole("button", { name: "确认一键写入" })).toBeNull();
+    expect(ports.providers.applyBatchSetup).not.toHaveBeenCalled();
+    await act(async () => {
+      queryClient.setQueryData(featureKeys.customGatewayTemplates, [
+        templateA,
+        templateB,
+      ]);
+    });
+    await screen.findByRole("radio", { name: /网关甲.*合成配置/ });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "预览改动范围" }),
+      ).toBeDisabled(),
+    );
+    expect(key).toHaveValue("");
+    expect(screen.queryByRole("button", { name: "确认一键写入" })).toBeNull();
+  });
+
+  it("keeps choices on a metadata refresh but clears them when the selected model or template changes", async () => {
+    const { user, queryClient } = renderTemplateSession();
+    await user.click(await screen.findByRole("radio", { name: /网关甲/ }));
+    await user.type(screen.getByPlaceholderText(/粘贴 网关甲/), "sample-a");
+    await selectTargets(user, ["Codex"]);
+    await act(async () => {
+      queryClient.setQueryData(featureKeys.customGatewayTemplates, [
+        { ...templateA, updatedAt: 2 },
+        templateB,
+      ]);
+    });
+    const checkbox = screen.getByRole("checkbox", { name: "Codex" });
+    expect(checkbox).toBeChecked();
+    expect(screen.getByPlaceholderText(/粘贴 网关甲/)).toHaveValue("sample-a");
+    await act(async () => {
+      queryClient.setQueryData(featureKeys.customGatewayTemplates, [
+        { ...templateA, defaultModelId: "other-model" },
+        templateB,
+      ]);
+    });
+    await screen.findAllByText("other-model · responses");
+    expect(screen.getByPlaceholderText(/粘贴 网关甲/)).toHaveValue("");
+    expect(checkbox).not.toBeChecked();
+    await selectTargets(user, ["Codex"]);
+    await user.click(screen.getByRole("radio", { name: /网关乙/ }));
+    expect(screen.getByRole("checkbox", { name: "Codex" })).not.toBeChecked();
+  });
+
+  it("previews and applies only selected Claude while Codex still needs reconciliation", async () => {
+    const { user, ports } = renderTemplateSession(true);
+    await user.click(await screen.findByRole("radio", { name: /网关甲/ }));
+    await user.type(
+      screen.getByPlaceholderText(/粘贴 网关甲/),
+      "example-key-a",
+    );
+    const blocked = screen.getByRole("checkbox", { name: "Codex" });
+    expect(blocked).toBeDisabled();
+    await selectTargets(user, ["Claude Code"]);
+    expect(screen.getByRole("button", { name: "重新检查" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    await user.click(
+      await screen.findByRole("button", { name: "确认一键写入" }),
+    );
+    await waitFor(() =>
+      expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(1),
+    );
+    expect(
+      vi
+        .mocked(ports.providers.previewBatchSetup)
+        .mock.calls[0][0].targets.map((t) => t.target),
+    ).toEqual(["claude"]);
+    expect(
+      vi
+        .mocked(ports.providers.applyBatchSetup)
+        .mock.calls[0][0].targets.map((t) => t.target),
+    ).toEqual(["claude"]);
+    expect(blocked).toBeDisabled();
+    expect(
+      await screen.findByRole("button", { name: "重新检查" }),
+    ).toBeEnabled();
+  });
+
+  it("keeps uncertain writes blocked without offering old retry targets after the template changed during apply", async () => {
+    const { user, ports, queryClient } = renderTemplateSession();
+    let finish!: (result: BatchProviderApplyResult) => void;
+    vi.mocked(ports.providers.applyBatchSetup).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await user.click(await screen.findByRole("radio", { name: /网关甲/ }));
+    const key = screen.getByPlaceholderText(/粘贴 网关甲/);
+    await user.type(key, "sample-key-a");
+    await selectTargets(user, ["Codex", "Claude Code"]);
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    await user.click(
+      await screen.findByRole("button", { name: "确认一键写入" }),
+    );
+    await waitFor(() =>
+      expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(1),
+    );
+    await act(async () => {
+      queryClient.setQueryData(featureKeys.customGatewayTemplates, [
+        { ...templateA, codexProtocol: "chat" },
+        templateB,
+      ]);
+    });
+    await waitFor(() => expect(key).toHaveValue(""));
+    await act(async () =>
+      finish({
+        outcomes: [
+          {
+            target: "codex",
+            status: "failed",
+            message: "",
+            paths: [],
+            receipt: {
+              targetId: "codex",
+              stage: "Readback",
+              reason: "readback_failed",
+              outcome: "unknown",
+              beforeRevision: "unversioned",
+            },
+          },
+          {
+            target: "claude",
+            status: "failed",
+            message: "",
+            paths: [],
+            receipt: {
+              targetId: "claude",
+              stage: "Write",
+              reason: "lock_unavailable",
+              outcome: "not_written",
+              beforeRevision: "unversioned",
+            },
+          },
+        ],
+      }),
+    );
+    expect(await screen.findByText("结果待确认，已暂停写入")).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "Codex" })).toBeDisabled();
+    expect(
+      screen.getByRole("checkbox", { name: "Claude Code" }),
+    ).not.toBeChecked();
+    expect(screen.queryByRole("button", { name: /重新预览/ })).toBeNull();
+    expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves separate new and edit drafts while collapsed or switched until explicitly cancelled", async () => {
+    const { user } = renderTemplateSession();
+    const create = () => screen.getByRole("button", { name: /新建自定义模板/ });
+    const field = () => screen.getByLabelText("模板名称");
+    const edit = (name: string) =>
+      screen.getByRole("button", { name: "编辑模板 " + name });
+    await user.click(create());
+    await user.type(field(), "未保存新模板");
+    await user.click(screen.getByRole("button", { name: "收起模板编辑" }));
+    await user.click(create());
+    expect(field()).toHaveValue("未保存新模板");
+    await user.click(edit("网关甲"));
+    await user.type(field(), "草稿");
+    await user.click(edit("网关乙"));
+    expect(field()).toHaveValue("网关乙");
+    await user.click(edit("网关甲"));
+    expect(field()).toHaveValue("网关甲草稿");
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    await user.click(edit("网关甲"));
+    expect(field()).toHaveValue("网关甲");
+    await user.click(screen.getByRole("button", { name: "收起模板编辑" }));
+    await user.click(create());
+    expect(field()).toHaveValue("未保存新模板");
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    await user.click(create());
+    expect(field()).toHaveValue("");
+  });
+
+  it("locks editing and every close action until a delayed save fails and keeps the submitted draft", async () => {
+    const { user, ports, onOpenChange } = renderTemplateSession();
+    let fail!: (error: Error) => void;
+    ports.providers.saveCustomGatewayTemplate = vi.fn(
+      () =>
+        new Promise<never>((_, reject) => {
+          fail = reject;
+        }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "编辑模板 网关甲" }),
+    );
+    const field = screen.getByLabelText("模板名称");
+    await user.type(field, "待保存");
+    await user.click(screen.getByRole("button", { name: "保存模板" }));
+    await user.keyboard("{Escape}");
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
+    expect(field).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Chat Completions" }),
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "关闭" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "关闭窗口" })).toBeDisabled();
+    await user.type(field, "不会生效");
+    await act(async () => fail(new Error("synthetic-only")));
+    expect(await screen.findByText(/保存自定义模板失败/)).toBeVisible();
+    expect(field).toBeEnabled();
+    expect(field).toHaveValue("网关甲待保存");
+    expect(ports.providers.saveCustomGatewayTemplate).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).not.toContain("synthetic-only");
+    await user.keyboard("{Escape}");
+    expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 });
