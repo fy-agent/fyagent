@@ -10,6 +10,8 @@ export interface ResourceMatrixTarget {
   readonly id: string;
   readonly label: string;
   readonly installed?: boolean;
+  readonly collapsed?: boolean;
+  readonly revokeOnly?: boolean;
 }
 
 export interface ResourceMatrixItem {
@@ -109,6 +111,9 @@ export function resolvePendingMatrixChanges(
       }
       const entry = draft[key];
       const currentEnabled = Boolean(item.apps[target.id]);
+      if (target.revokeOnly && entry.enabled && !currentEnabled) {
+        continue;
+      }
       const identity = entry.identity ?? item.identity;
       list.push({
         itemId: item.id,
@@ -177,6 +182,7 @@ export function ResourceAssignmentMatrix({
   const [search, setSearch] = useState("");
   const [filterMode, setFilterMode] = useState<MatrixFilterMode>("all");
   const [installedOnly, setInstalledOnly] = useState(false);
+  const [showCollapsedTargets, setShowCollapsedTargets] = useState(false);
   const [uncontrolledDraft, setUncontrolledDraft] =
     useState<ResourceMatrixDraft>({});
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -204,15 +210,37 @@ export function ResourceAssignmentMatrix({
     [isControlled, onDraftChange],
   );
 
-  const hasInstallSignal = useMemo(
-    () => targets.some((target) => target.installed !== undefined),
+  const primaryTargets = useMemo(
+    () => targets.filter((target) => !target.collapsed),
     [targets],
+  );
+  const collapsedTargets = useMemo(
+    () => targets.filter((target) => target.collapsed === true),
+    [targets],
+  );
+  const firstCollapsedTargetId = collapsedTargets[0]?.id;
+
+  const hasInstallSignal = useMemo(
+    () => primaryTargets.some((target) => target.installed !== undefined),
+    [primaryTargets],
+  );
+
+  const expandedTargets = useMemo(
+    () => (showCollapsedTargets ? targets : primaryTargets),
+    [showCollapsedTargets, targets, primaryTargets],
   );
 
   const visibleTargets = useMemo(() => {
-    if (!installedOnly || !hasInstallSignal) return targets;
-    return targets.filter((target) => target.installed === true);
-  }, [targets, installedOnly, hasInstallSignal]);
+    if (!installedOnly || !hasInstallSignal) return expandedTargets;
+    return expandedTargets.filter(
+      (target) => target.installed === true || target.collapsed === true,
+    );
+  }, [expandedTargets, installedOnly, hasInstallSignal]);
+
+  const statusTargets = useMemo(
+    () => (installedOnly && hasInstallSignal ? visibleTargets : targets),
+    [installedOnly, hasInstallSignal, visibleTargets, targets],
+  );
 
   const itemById = useMemo(
     () => new Map(items.map((item) => [item.id, item])),
@@ -237,7 +265,7 @@ export function ResourceAssignmentMatrix({
     let enabled = 0;
     let disabled = 0;
     for (const item of items) {
-      const supportedTargets = visibleTargets.filter(
+      const supportedTargets = statusTargets.filter(
         (target) => !item.unsupportedTargets?.includes(target.id),
       );
       if (supportedTargets.length === 0) continue;
@@ -255,7 +283,7 @@ export function ResourceAssignmentMatrix({
       disabled,
       draft: pendingItemIds.size,
     };
-  }, [items, visibleTargets, pendingItemIds]);
+  }, [items, statusTargets, pendingItemIds]);
 
   const preDriftedKeys = useMemo(() => {
     const keys = new Set<string>();
@@ -294,17 +322,24 @@ export function ResourceAssignmentMatrix({
       if (filterMode === "all") {
         return true;
       }
-      const supportedTargets = visibleTargets.filter(
-        (target) => !item.unsupportedTargets?.includes(target.id),
-      );
-      if (supportedTargets.length === 0) return false;
-      if (filterMode === "enabled") {
-        return supportedTargets.some((target) => Boolean(item.apps[target.id]));
-      }
-      if (filterMode === "disabled") {
-        return supportedTargets.every((target) => !item.apps[target.id]);
+      if (filterMode === "enabled" || filterMode === "disabled") {
+        const supportedStatusTargets = statusTargets.filter(
+          (target) => !item.unsupportedTargets?.includes(target.id),
+        );
+        if (supportedStatusTargets.length === 0) return false;
+        if (filterMode === "enabled") {
+          return supportedStatusTargets.some((target) =>
+            Boolean(item.apps[target.id]),
+          );
+        }
+        return supportedStatusTargets.every((target) => !item.apps[target.id]);
       }
       if (filterMode === "partial") {
+        const supportedTargets = visibleTargets.filter(
+          (target) =>
+            !target.revokeOnly && !item.unsupportedTargets?.includes(target.id),
+        );
+        if (supportedTargets.length === 0) return false;
         const enabledTargets = supportedTargets.filter((target) => {
           const key = cellKey(item.id, target.id);
           return !item.readOnlyTargets?.includes(target.id) && key in draft
@@ -316,7 +351,15 @@ export function ResourceAssignmentMatrix({
       }
       return true;
     });
-  }, [items, search, filterMode, visibleTargets, draft, pendingItemIds]);
+  }, [
+    items,
+    search,
+    filterMode,
+    visibleTargets,
+    statusTargets,
+    draft,
+    pendingItemIds,
+  ]);
 
   const hiddenPendingKeys = useMemo(() => {
     const visibleItemIds = new Set(visibleItems.map((item) => item.id));
@@ -358,6 +401,14 @@ export function ResourceAssignmentMatrix({
     setSearch("");
     setFilterMode("draft");
     if (
+      !showCollapsedTargets &&
+      pendingChanges.some(
+        (change) => targetById.get(change.targetId)?.collapsed === true,
+      )
+    ) {
+      setShowCollapsedTargets(true);
+    }
+    if (
       installedOnly &&
       hasInstallSignal &&
       pendingChanges.some(
@@ -366,7 +417,13 @@ export function ResourceAssignmentMatrix({
     ) {
       setInstalledOnly(false);
     }
-  }, [installedOnly, hasInstallSignal, pendingChanges, targetById]);
+  }, [
+    showCollapsedTargets,
+    installedOnly,
+    hasInstallSignal,
+    pendingChanges,
+    targetById,
+  ]);
 
   const discardAllDrafts = useCallback(() => {
     if (locked) return;
@@ -414,6 +471,9 @@ export function ResourceAssignmentMatrix({
     }
     const key = cellKey(item.id, target.id);
     const baseline = Boolean(item.apps[target.id]);
+    if (target.revokeOnly && nextEnabled && !baseline) {
+      return;
+    }
     setFeedback(null);
     setConfirmedHiddenKey(null);
     if (nextEnabled === baseline) {
@@ -737,6 +797,19 @@ export function ResourceAssignmentMatrix({
               仅看已安装软件
             </Button>
           ) : null}
+          {collapsedTargets.length > 0 ? (
+            <Button
+              className={classNames(
+                showCollapsedTargets && "fy-matrix-filter-active",
+              )}
+              aria-expanded={showCollapsedTargets}
+              onClick={() => setShowCollapsedTargets((prev) => !prev)}
+            >
+              {showCollapsedTargets
+                ? `收起扩展列（${collapsedTargets.length}）`
+                : `展开扩展列（${collapsedTargets.length}）`}
+            </Button>
+          ) : null}
         </div>
       </div>
 
@@ -1056,7 +1129,12 @@ export function ResourceAssignmentMatrix({
                     <th
                       key={target.id}
                       scope="col"
-                      className="fy-matrix-target-col"
+                      className={classNames(
+                        "fy-matrix-target-col",
+                        target.collapsed && "fy-matrix-target-col-extended",
+                        target.id === firstCollapsedTargetId &&
+                          "fy-matrix-target-col-extended-start",
+                      )}
                     >
                       <div className="fy-matrix-target-head">
                         <span className="fy-matrix-target-label">
@@ -1066,6 +1144,8 @@ export function ResourceAssignmentMatrix({
                           <Badge tone={target.installed ? "accent" : "neutral"}>
                             {target.installed ? "已安装" : "未安装"}
                           </Badge>
+                        ) : target.revokeOnly ? (
+                          <Badge tone="neutral">兼容</Badge>
                         ) : null}
                       </div>
                     </th>
@@ -1160,6 +1240,9 @@ export function ResourceAssignmentMatrix({
                         );
                       }
 
+                      const revokeLocked =
+                        Boolean(target.revokeOnly) && !baseline && !isDirty;
+
                       const cellState = isDirty
                         ? checked
                           ? "draft-enable"
@@ -1176,19 +1259,24 @@ export function ResourceAssignmentMatrix({
 
                       const cellTitle = pending
                         ? "仍待核对，请重新读取分配结果。"
-                        : verifyOnly
-                          ? "草稿尚待核对，不会重复写入。"
-                          : isDirty
-                            ? `未应用草稿：${checked ? "待启用" : "待停用"}（当前已应用：${baseline ? "已启用" : "未启用"}）`
-                            : baseline
-                              ? "已应用：已启用"
-                              : "已应用：未启用";
+                        : revokeLocked
+                          ? "兼容目标仅支持核对或撤回已有绑定，不新增授权。"
+                          : verifyOnly
+                            ? "草稿尚待核对，不会重复写入。"
+                            : isDirty
+                              ? `未应用草稿：${checked ? "待启用" : "待停用"}（当前已应用：${baseline ? "已启用" : "未启用"}）`
+                              : baseline
+                                ? "已应用：已启用"
+                                : "已应用：未启用";
 
                       return (
                         <td
                           key={target.id}
                           className={classNames(
                             "fy-matrix-cell",
+                            target.collapsed && "fy-matrix-cell-extended",
+                            target.id === firstCollapsedTargetId &&
+                              "fy-matrix-cell-extended-start",
                             isDirty && "fy-matrix-cell-dirty",
                             cellState === "draft-enable" &&
                               "fy-matrix-cell-dirty-enable",
@@ -1203,7 +1291,7 @@ export function ResourceAssignmentMatrix({
                           <div className="fy-matrix-cell-inner">
                             <Checkbox
                               checked={checked}
-                              disabled={locked || pending}
+                              disabled={locked || pending || revokeLocked}
                               label={checkboxLabel}
                               onCheckedChange={(next) =>
                                 toggleCell(item, target, next)

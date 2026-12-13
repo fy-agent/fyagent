@@ -25,6 +25,11 @@ import {
   useWideFeatureLayout,
 } from "../../shared/features/responsive";
 import {
+  MCP_AUDIT_TARGET_IDS,
+  MCP_EXTENDED_TARGETS,
+  type McpAuditTargetId,
+} from "../../shared/features/directory";
+import {
   MCP_TARGET_IDS,
   MCP_TARGETS,
   PRODUCT_DIRECTORY,
@@ -88,6 +93,14 @@ import { DETAIL_PANE_SIZING } from "../../shared/ui/split/sizing";
 import { McpDiscovery } from "./Discovery";
 import { InspectorDialog } from "./InspectorDialog";
 import { McpEditor } from "./McpEditor";
+import {
+  describeMatrixCellFailure,
+  hasMatrixCommitEvidence,
+  inspectMatrixReadback,
+  isMcpExtendedTargetId,
+  toSettleMatrixCells,
+  verifyExtendedMatrixValue,
+} from "./matrixReadback";
 import { sameSavedServer, saveNewServers } from "./saveChecked";
 import { ServerDetail } from "./ServerDetail";
 import { transportOf } from "./constants";
@@ -115,12 +128,19 @@ export function McpPage({
     bulkOpen || editing !== null || tab === "installed",
   );
   const matrixTargets = useMemo<ResourceMatrixTarget[]>(
-    () =>
-      MCP_TARGETS.map((target) => ({
+    () => [
+      ...MCP_TARGETS.map((target) => ({
         id: target.id,
         label: target.label,
         installed: targetInstallStates[target.id],
       })),
+      ...MCP_EXTENDED_TARGETS.map((target) => ({
+        id: target.id,
+        label: target.label,
+        collapsed: true,
+        revokeOnly: true,
+      })),
+    ],
     [targetInstallStates],
   );
   const matrixItems = useMemo<ResourceMatrixItem[]>(
@@ -377,13 +397,15 @@ export function McpPage({
       let latest = await ports.mcp.getAll();
       const requestedOps: Array<{
         change: ResourceMatrixChange;
-        target: McpTargetId;
+        target: McpAuditTargetId;
         currentIdentity: string;
         parsedIdentity: Record<string, unknown> | undefined;
       }> = [];
 
       for (const change of changes) {
-        const target = MCP_TARGET_IDS.find((id) => id === change.targetId);
+        const target = MCP_AUDIT_TARGET_IDS.find(
+          (id) => id === change.targetId,
+        );
         if (!target) {
           failed.push({
             itemId: change.itemId,
@@ -391,6 +413,17 @@ export function McpPage({
             targetId: change.targetId,
             targetLabel: change.targetLabel,
             reason: "目标软件不受支持",
+          });
+          continue;
+        }
+        const extendedTarget = isMcpExtendedTargetId(target);
+        if (extendedTarget && change.enabled) {
+          failed.push({
+            itemId: change.itemId,
+            itemName: change.itemName,
+            targetId: target,
+            targetLabel: change.targetLabel,
+            reason: "兼容目标仅支持核对或撤回已有绑定，不支持新增授权",
           });
           continue;
         }
@@ -425,13 +458,20 @@ export function McpPage({
           change.verifyOnly ||
           Boolean(current.apps[target]) === change.enabled
         ) {
-          const failure = await verifyMatrixValue(
-            ports,
-            "mcp.bulk",
-            target,
-            change,
-            bulkItem(current),
-          );
+          const failure = extendedTarget
+            ? await verifyExtendedMatrixValue(
+                ports,
+                target,
+                change,
+                bulkItem(current),
+              )
+            : await verifyMatrixValue(
+                ports,
+                "mcp.bulk",
+                target,
+                change,
+                bulkItem(current),
+              );
           if (failure) failed.push(failure);
           continue;
         }
@@ -447,12 +487,28 @@ export function McpPage({
         requestedOps.push({ change, target, currentIdentity, parsedIdentity });
       }
 
-      const pendingOps = await rejectUninstalledMatrixTargets(
-        ports,
-        requestedOps,
-        failed,
+      const primaryRequestedOps = requestedOps.flatMap((op) => {
+        const primaryTarget = MCP_TARGET_IDS.find((id) => id === op.target);
+        return primaryTarget
+          ? [{ op, target: primaryTarget, change: op.change }]
+          : [];
+      });
+      const admittedPrimary = new Set(
+        primaryRequestedOps.length > 0
+          ? (
+              await rejectUninstalledMatrixTargets(
+                ports,
+                primaryRequestedOps,
+                failed,
+              )
+            ).map((entry) => entry.op)
+          : [],
+      );
+      const pendingOps = requestedOps.filter(
+        (op) => isMcpExtendedTargetId(op.target) || admittedPrimary.has(op),
       );
       if (pendingOps.length > 0) {
+        const preWriteLatest = latest;
         const operationId = createBulkAssignmentOperationId();
         let writeErrorMessage: string | null = null;
         let uncommitted = false;
@@ -492,44 +548,42 @@ export function McpPage({
           }
         }
 
-        const inspected = pendingOps.map(
-          ({ change, target, currentIdentity }) => {
-            const observed = readbackOk ? latest[change.itemId] : undefined;
-            const identityValid =
-              observed !== undefined &&
-              mcpMatrixIdentity(observed) === currentIdentity;
-
-            return { change, target, observed, identityValid };
-          },
-        );
+        const { inspected, hasUntouchedDrift, hasMismatch } =
+          inspectMatrixReadback(pendingOps, preWriteLatest, latest, readbackOk);
         const received = writeErrorMessage === null && readbackOk;
-        const mismatch = inspected.some(
-          ({ change, target, observed, identityValid }) =>
-            !identityValid || observed?.apps[target] !== change.enabled,
-        );
         const result = uncommitted
           ? null
-          : await settleMatrix(
-              recovery,
-              "mcp.bulk",
-              operationId,
-              pendingOps,
-              response,
-              received,
-              mismatch,
-            );
+          : hasUntouchedDrift
+            ? ("conflict" as const)
+            : await settleMatrix(
+                recovery,
+                "mcp.bulk",
+                operationId,
+                toSettleMatrixCells(pendingOps),
+                response,
+                received,
+                hasMismatch,
+              );
+        const hasCommitEvidence = hasMatrixCommitEvidence(response);
         const snapshotId =
           result === null
             ? response?.snapshotId
             : typeof result === "object" && !result.recovering
               ? result.snapshotId
               : null;
-        const confirmedApps = new Set<McpTargetId>();
+        const confirmedApps = new Set<McpAuditTargetId>();
         let batchConfirmed = 0;
 
         for (const [
           index,
-          { change, target, observed, identityValid },
+          {
+            change,
+            target,
+            observed,
+            identityValid,
+            untouchedValid,
+            flagMatches,
+          },
         ] of inspected.entries()) {
           if (result === "pending_verification") {
             failed.push({
@@ -546,8 +600,10 @@ export function McpPage({
               itemName: change.itemName,
               targetId: target,
               targetLabel: change.targetLabel,
-              reason: "分配结果与当前配置不一致。请核对后重新预览。",
-              ...(received ? { drifted: true } : {}),
+              reason: !untouchedValid
+                ? "分配后未触碰的已有绑定发生变化，未确认完成，请核对最新状态。"
+                : "分配结果与当前配置不一致。请核对后重新预览。",
+              ...(received || !untouchedValid ? { drifted: true } : {}),
             });
             continue;
           }
@@ -555,9 +611,11 @@ export function McpPage({
           if (
             result !== null ||
             (received &&
+              hasCommitEvidence &&
               observed &&
               identityValid &&
-              Boolean(observed.apps[target]) === change.enabled)
+              untouchedValid &&
+              flagMatches)
           ) {
             applied += 1;
             batchConfirmed += 1;
@@ -566,26 +624,18 @@ export function McpPage({
               workbuddyEnabledIds.push(change.itemId);
             }
           } else {
-            const driftedAfterWrite =
-              writeErrorMessage === null &&
-              readbackOk &&
-              observed !== undefined &&
-              !identityValid;
-            failed.push({
-              itemId: change.itemId,
-              itemName: change.itemName,
-              targetId: change.targetId,
-              targetLabel: change.targetLabel,
-              reason:
-                writeErrorMessage !== null
-                  ? writeErrorMessage || "写入失败，请刷新状态后重试"
-                  : !readbackOk
-                    ? "写入后读取最新状态失败，请刷新确认"
-                    : driftedAfterWrite
-                      ? "写入后资源配置发生变化，请刷新核对"
-                      : "分配状态未生效，请刷新后重试",
-              ...(driftedAfterWrite ? { drifted: true } : {}),
-            });
+            failed.push(
+              describeMatrixCellFailure({
+                change,
+                writeErrorMessage,
+                readbackOk,
+                observed,
+                identityValid,
+                untouchedValid,
+                flagMatches,
+                hasCommitEvidence,
+              }),
+            );
           }
         }
 

@@ -74,5 +74,27 @@ export const SKILL_TARGET_IDS = SKILL_TARGETS.map(({ id }) => id);
 export type McpTargetId = (typeof MCP_TARGET_IDS)[number];
 export type SkillTargetId = (typeof SKILL_TARGET_IDS)[number];
 
+// Rust `app_config.rs::McpTargetId` / `McpApps` supports the 7 primary targets
+// plus compatibility targets `gemini` and `hermes` (strictly excluding
+// `openclaw` and `omp`). Derive their labels from `PROMPT_ONLY_DIRECTORY`.
+const NATIVE_MCP_EXTENDED_IDS = ["gemini", "hermes"] as const;
+type NativeMcpExtendedId = (typeof NATIVE_MCP_EXTENDED_IDS)[number];
+
+function isNativeMcpExtendedId(id: string): id is NativeMcpExtendedId {
+  return (NATIVE_MCP_EXTENDED_IDS as readonly string[]).includes(id);
+}
+
+export const MCP_EXTENDED_TARGETS = PROMPT_ONLY_DIRECTORY.flatMap((entry) =>
+  isNativeMcpExtendedId(entry.promptAppId)
+    ? [{ id: entry.promptAppId, label: entry.displayName }]
+    : [],
+);
+export const MCP_EXTENDED_TARGET_IDS = MCP_EXTENDED_TARGETS.map(({ id }) => id);
+export type McpExtendedTargetId = (typeof MCP_EXTENDED_TARGET_IDS)[number];
+
+export const MCP_AUDIT_TARGETS = [...MCP_TARGETS, ...MCP_EXTENDED_TARGETS];
+export const MCP_AUDIT_TARGET_IDS = MCP_AUDIT_TARGETS.map(({ id }) => id);
+export type McpAuditTargetId = (typeof MCP_AUDIT_TARGET_IDS)[number];
+
 export const SUPPORTED_APPS = MCP_TARGETS;
 export const SUPPORTED_APP_IDS = MCP_TARGET_IDS;
