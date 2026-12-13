@@ -882,3 +882,5 @@ fn methods516_export_matches_preview_is_one_use_and_import_always_forks() {
     assert_eq!(rows.len(), 2);
     assert_ne!(rows[0]["id"], rows[1]["id"]);
 }
+
+mod method_bindings;
