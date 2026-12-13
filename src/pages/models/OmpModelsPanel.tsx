@@ -1,4 +1,11 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { CopyablePath } from "../../shared/features/controls/CopyablePath";
@@ -62,6 +69,7 @@ import {
   type WriteOutcomeView,
 } from "./writeReceipts";
 import {
+  confirmReviewedTarget,
   reconcileTargetAuthority,
   type TargetReconciliationResult,
 } from "./writeReconcile";
@@ -171,6 +179,20 @@ export function OmpModelsPanel({
   const effectiveBlockedRecord =
     blockedRecord ?? localBlockedRecord ?? undefined;
   const effectiveBlocked = Boolean(writesBlocked || effectiveBlockedRecord);
+  // Keep a distinct session even if a block arrives and is cleared mid-preview.
+  const currentBlock = useRef({ record: effectiveBlockedRecord });
+  useLayoutEffect(() => {
+    const previous = currentBlock.current.record;
+    if (previous === effectiveBlockedRecord) return;
+    currentBlock.current = { record: effectiveBlockedRecord };
+    setPendingSave(null);
+    setRecheckFeedback(null);
+    setShowOutcomeDetails(false);
+    if (previous || !outcomeView?.blocksWrites) setOutcomeView(null);
+    setNotice((previous) =>
+      !effectiveBlockedRecord && previous?.tone === "info" ? previous : null,
+    );
+  }, [effectiveBlockedRecord, outcomeView]);
 
   const read = configQuery.data;
   const effectiveSelection = selection ?? defaultOmpSelection(read);
@@ -183,18 +205,15 @@ export function OmpModelsPanel({
       : draftFromProvider(selectedProvider, read?.defaultModel ?? null);
 
   const markBlocked = (record: Omit<BlockedWriteRecord, "target">) => {
-    const fullRecord: BlockedWriteRecord = {
-      target: "omp",
-      ...record,
-    };
-    setLocalBlockedRecord(fullRecord);
-    onBlockWrites?.(record);
+    // A page-owned restriction may also be lifted from the batch drawer.
+    if (onBlockWrites) onBlockWrites(record);
+    else setLocalBlockedRecord({ target: "omp", ...record });
   };
 
   const clearBlocked = () => {
     setLocalBlockedRecord(null);
     setRecheckFeedback(null);
-    onRecoverWrites?.();
+    if (effectiveBlocked) onRecoverWrites?.();
   };
 
   const updateDraft = (patch: Partial<OmpDraft>) => {
@@ -226,53 +245,50 @@ export function OmpModelsPanel({
     setErrors({});
   };
 
-  const handleRecheck = async () => {
+  const handleRecheck = async (review?: TargetReconciliationResult) => {
     if (writeLockRef.current || busy) return;
+    const session = currentBlock.current;
+    const { record } = session;
+    const isCurrent = () =>
+      mountedRef.current && currentBlock.current === session;
+    if (review && !record) return;
     setPendingSave(null);
     setBusy(true);
     try {
-      const result = await reconcileTargetAuthority(
-        ports,
-        queryClient,
-        "omp",
-        effectiveBlockedRecord,
-      );
+      const result =
+        review && record
+          ? await confirmReviewedTarget(
+              ports,
+              queryClient,
+              "omp",
+              record,
+              review,
+              isCurrent,
+            )
+          : await reconcileTargetAuthority(
+              ports,
+              queryClient,
+              "omp",
+              record,
+              isCurrent,
+            );
+      if (!isCurrent()) return;
       void cliQuery.refetch();
-      if (!mountedRef.current) return;
       if (result.ok) {
         clearBlocked();
         setOutcomeView(null);
         setShowOutcomeDetails(false);
-        setNotice(null);
+        setNotice(
+          review
+            ? {
+                tone: "info",
+                title: "已载入当前磁盘配置",
+                description: "请检查下方配置内容后再决定是否保存。",
+              }
+            : null,
+        );
       } else {
         setRecheckFeedback(result);
-      }
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
-  };
-
-  const handleConfirmDivergentRecovery = async () => {
-    if (writeLockRef.current || busy) return;
-    setBusy(true);
-    try {
-      const reread = await configQuery.refetch();
-      if (!mountedRef.current) return;
-      if (
-        !reread.isError &&
-        reread.data &&
-        reread.data.modelsFileStatus !== "invalidYaml" &&
-        reread.data.configFileStatus !== "invalidYaml" &&
-        reread.data.modelsFileStatus !== "legacyJsonOnly"
-      ) {
-        clearBlocked();
-        setOutcomeView(null);
-        setShowOutcomeDetails(false);
-        setNotice({
-          tone: "info",
-          title: "已载入当前磁盘配置",
-          description: "请检查下方配置内容后再决定是否保存。",
-        });
       }
     } finally {
       if (mountedRef.current) setBusy(false);
@@ -455,6 +471,7 @@ export function OmpModelsPanel({
     setShowOutcomeDetails(false);
     setRecheckFeedback(null);
     const rev = commit.captureRevision();
+    const session = currentBlock.current;
     const expectedRevision = `${read.modelsRevision}|${read.configRevision}`;
     let preview: OmpSavePreview;
     let request: OmpSaveRequest;
@@ -476,6 +493,17 @@ export function OmpModelsPanel({
       }
       writeLockRef.current = false;
       if (mountedRef.current) setBusy(false);
+      return;
+    }
+    if (!mountedRef.current || currentBlock.current !== session) {
+      writeLockRef.current = false;
+      if (mountedRef.current) {
+        setBusy(false);
+        setNotice({
+          tone: "warning",
+          title: "配置状态已变化，请核对后重新保存。",
+        });
+      }
       return;
     }
     const write = buildOmpWriteRequest(preview, expectedRevision);
@@ -699,7 +727,7 @@ export function OmpModelsPanel({
                 <div className="fy-models-actions">
                   <Button
                     disabled={busy}
-                    onClick={() => void handleConfirmDivergentRecovery()}
+                    onClick={() => void handleRecheck(recheckFeedback)}
                   >
                     我已核对文件，解除限制
                   </Button>

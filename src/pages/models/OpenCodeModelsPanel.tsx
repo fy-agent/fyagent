@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { useFeatures } from "../../shared/features/provider";
@@ -56,6 +56,7 @@ import {
   type WriteOutcomeView,
 } from "./writeReceipts";
 import {
+  confirmReviewedTarget,
   reconcileTargetAuthority,
   type TargetReconciliationResult,
 } from "./writeReconcile";
@@ -126,6 +127,20 @@ export function OpenCodeModelsPanel({
   const deleteOriginRef = useRef<HTMLElement | null>(null);
   const writeLock = useRef(false);
   const mountedRef = useRef(true);
+  const currentBlock = useRef({ record: blockedRecord });
+  useLayoutEffect(() => {
+    const previous = currentBlock.current.record;
+    if (previous === blockedRecord) return;
+    currentBlock.current = { record: blockedRecord };
+    setPendingDeleteId(null);
+    setRecheckFeedback(null);
+    setShowSaveDetails(false);
+    if (previous) dismiss("existing");
+    if (previous || saveOutcomeView?.blocksWrites === false) {
+      setSaveOutcomeView(null);
+      dismiss("save");
+    }
+  }, [blockedRecord, dismiss, saveOutcomeView]);
   const baseUrlInputRef = useRef<HTMLInputElement>(null);
   const apiKeyInputRef = useRef<HTMLInputElement>(null);
   const manualModelsInputRef = useRef<HTMLInputElement>(null);
@@ -258,43 +273,40 @@ export function OpenCodeModelsPanel({
   const refreshAuthoritativeState = async (): Promise<boolean> =>
     (await refreshAuthoritativeSnapshot()).ok;
 
-  const handleRecheckBlocked = async () => {
+  const handleRecheckBlocked = async (review?: TargetReconciliationResult) => {
     if (writeLock.current || busy !== null) return;
+    if (review && !blockedRecord) return;
+    const session = currentBlock.current;
+    const isCurrent = () =>
+      mountedRef.current && currentBlock.current === session;
     setBusy("fetch");
     setRecheckFeedback(null);
     try {
-      const result = await reconcileTargetAuthority(
-        ports,
-        queryClient,
-        "opencode",
-        blockedRecord,
-      );
-      if (!mountedRef.current) return;
+      const result =
+        review && blockedRecord
+          ? await confirmReviewedTarget(
+              ports,
+              queryClient,
+              "opencode",
+              blockedRecord,
+              review,
+              isCurrent,
+            )
+          : await reconcileTargetAuthority(
+              ports,
+              queryClient,
+              "opencode",
+              blockedRecord,
+              isCurrent,
+            );
+      if (!isCurrent()) return;
       if (result.ok) {
-        onRecoverWrites?.();
+        if (writesBlocked) onRecoverWrites?.();
         setSaveOutcomeView(null);
         setShowSaveDetails(false);
         dismiss("save");
       } else {
         setRecheckFeedback(result);
-      }
-    } finally {
-      if (mountedRef.current) setBusy(null);
-    }
-  };
-
-  const handleConfirmDivergentOpenCode = async () => {
-    if (writeLock.current || busy !== null) return;
-    setBusy("fetch");
-    try {
-      const ok = await refreshAuthoritativeState();
-      if (!mountedRef.current) return;
-      if (ok) {
-        onRecoverWrites?.();
-        setRecheckFeedback(null);
-        setSaveOutcomeView(null);
-        setShowSaveDetails(false);
-        dismiss("save");
       }
     } finally {
       if (mountedRef.current) setBusy(null);
@@ -451,6 +463,23 @@ export function OpenCodeModelsPanel({
     return Object.freeze(request);
   };
 
+  const blockUnconfirmedWrite = (
+    view: WriteOutcomeView,
+    request: OpenCodeSaveModelsRequest,
+  ) => {
+    if (!view.blocksWrites) return;
+    const receipt = view.receipt;
+    onBlockWrites({
+      outcome:
+        view.outcome === "rollback_failed" ? "rollback_failed" : "unknown",
+      ...(receipt?.stage ? { stage: receipt.stage } : {}),
+      ...(receipt?.reason ? { reason: receipt.reason } : {}),
+      beforeRevision:
+        receipt?.beforeRevision ?? request.expectedRevision ?? "missing",
+      paths: writeTargets.map((item) => item.path),
+    });
+  };
+
   const saveRequest = async (
     request: OpenCodeSaveModelsRequest,
     submittedRevision: number,
@@ -458,6 +487,7 @@ export function OpenCodeModelsPanel({
     if (readOnlyProvider || writeLock.current || apiWritesBlocked) return;
     writeLock.current = true;
     const submittedTarget = selectedTargetRef.current;
+    const session = currentBlock.current;
     setBusy("save");
     clear();
     setSaveOutcomeView(null);
@@ -475,7 +505,9 @@ export function OpenCodeModelsPanel({
       if (
         result.state === "overwrite_confirmation_required" &&
         result.token &&
-        !request.overwriteToken
+        !request.overwriteToken &&
+        mountedRef.current &&
+        currentBlock.current === session
       ) {
         const overwriteRequest: OpenCodeSaveModelsRequest = {
           ...request,
@@ -495,18 +527,7 @@ export function OpenCodeModelsPanel({
         const view = describeReceiptOutcome(result.receipt, {
           targetLabel: "OpenCode",
         });
-        if (view.blocksWrites) {
-          onBlockWrites({
-            outcome:
-              view.outcome === "rollback_failed"
-                ? "rollback_failed"
-                : "unknown",
-            stage: result.receipt.stage,
-            reason: result.receipt.reason,
-            beforeRevision: result.receipt.beforeRevision,
-            paths: writeTargets.map((item) => item.path),
-          });
-        }
+        blockUnconfirmedWrite(view, request);
         if (mountedRef.current) {
           setSaveOutcomeView(view);
           show("save", view.notice);
@@ -586,19 +607,7 @@ export function OpenCodeModelsPanel({
         const view = describeReceiptOutcome(receipt, {
           targetLabel: "OpenCode",
         });
-        if (view.blocksWrites) {
-          onBlockWrites({
-            outcome:
-              view.outcome === "rollback_failed"
-                ? "rollback_failed"
-                : "unknown",
-            ...(receipt?.stage ? { stage: receipt.stage } : {}),
-            ...(receipt?.reason ? { reason: receipt.reason } : {}),
-            beforeRevision:
-              receipt?.beforeRevision ?? request.expectedRevision ?? "missing",
-            paths: writeTargets.map((item) => item.path),
-          });
-        }
+        blockUnconfirmedWrite(view, request);
         if (mountedRef.current) {
           setSaveOutcomeView(view);
           setShowSaveDetails(false);
@@ -680,11 +689,17 @@ export function OpenCodeModelsPanel({
     setBusy("delete");
     dismiss("existing");
     const request = buildSaveRequest([], [modelId]);
+    const session = currentBlock.current;
     let notice: Notice | null = null;
     try {
       const initialWrite = buildOpenCodeWriteRequest(request);
       let result = await ports.opencodeModels.saveModels(request, initialWrite);
-      if (result.state === "overwrite_confirmation_required" && result.token) {
+      if (
+        result.state === "overwrite_confirmation_required" &&
+        result.token &&
+        mountedRef.current &&
+        currentBlock.current === session
+      ) {
         const overwriteRequest: OpenCodeSaveModelsRequest = {
           ...request,
           overwriteToken: result.token,
@@ -703,10 +718,8 @@ export function OpenCodeModelsPanel({
         const view = describeReceiptOutcome(result.receipt, {
           targetLabel: "OpenCode",
         });
-        if (view.blocksWrites) onBlockWrites();
-        if (mountedRef.current) {
-          notice = view.notice;
-        }
+        blockUnconfirmedWrite(view, request);
+        if (mountedRef.current) show("existing", view.notice);
         return;
       }
       if (!mountedRef.current) return;
@@ -742,10 +755,8 @@ export function OpenCodeModelsPanel({
       const view = describeReceiptOutcome(receipt, {
         targetLabel: "OpenCode",
       });
-      if (view.blocksWrites) onBlockWrites();
-      if (mountedRef.current) {
-        notice = view.notice;
-      }
+      blockUnconfirmedWrite(view, request);
+      if (mountedRef.current) show("existing", view.notice);
     } finally {
       await refreshAuthoritativeState();
       if (mountedRef.current && notice) show("existing", notice);
@@ -858,21 +869,6 @@ export function OpenCodeModelsPanel({
               </Button>
             )}
           </div>
-          {recheckFeedback && !recheckFeedback.ok ? (
-            <InlineNotice tone="warning">
-              <p>{recheckFeedback.message}</p>
-              {recheckFeedback.requiresExplicitConfirm ? (
-                <div className="fy-models-actions">
-                  <Button
-                    disabled={busy !== null}
-                    onClick={() => void handleConfirmDivergentOpenCode()}
-                  >
-                    我已核对文件，解除限制
-                  </Button>
-                </div>
-              ) : null}
-            </InlineNotice>
-          ) : null}
           {showSaveDetails && snapshotQuery.data ? (
             <InlineNotice tone="info">
               {saveOutcomeView.stageLabel
@@ -883,6 +879,21 @@ export function OpenCodeModelsPanel({
           ) : null}
         </div>
       )}
+      {recheckFeedback && !recheckFeedback.ok ? (
+        <InlineNotice tone="warning">
+          <p>{recheckFeedback.message}</p>
+          {recheckFeedback.requiresExplicitConfirm ? (
+            <div className="fy-models-actions">
+              <Button
+                disabled={busy !== null}
+                onClick={() => void handleRecheckBlocked(recheckFeedback)}
+              >
+                我已核对文件，解除限制
+              </Button>
+            </div>
+          ) : null}
+        </InlineNotice>
+      ) : null}
       {writesBlocked && (
         <InlineNotice tone="warning">
           当前设置状态待核对，已暂停修改。
