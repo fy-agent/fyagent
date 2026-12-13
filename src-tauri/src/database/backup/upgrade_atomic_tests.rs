@@ -1,4 +1,3 @@
-#[cfg(test)]
 mod ac504_upgrade {
     use crate::database::backup::tests::{
         recovery_outcome_tests::IsolatedDatabaseHome, SettingsGuard,
@@ -77,13 +76,20 @@ mod ac504_upgrade {
         logical_image(&conn)
     }
 
-    // If upgrade points use a separate namespace, adapt only this enumerator
-    // to the verified upgrade-point reader. Do not weaken the image checks.
     fn available_backups(home: &IsolatedDatabaseHome) -> Result<Vec<PathBuf>, AppError> {
-        Ok(Database::list_backups()?
-            .into_iter()
-            .map(|entry| home.backup_dir().join(entry.filename))
-            .collect())
+        let dir = home.db_path().with_file_name("upgrade-snapshots");
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let e = entry.unwrap();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("v29-to-v30-") && name.ends_with(".sqlite3") {
+                found.push(e.path());
+            }
+        }
+        Ok(found)
     }
 
     fn require_preimage(home: &IsolatedDatabaseHome, expected: &str) -> Result<(), AppError> {

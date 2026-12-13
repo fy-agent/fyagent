@@ -267,14 +267,13 @@ impl Database {
                 log::info!(
                     "Creating pre-migration database backup (v{version} → v{SCHEMA_VERSION})"
                 );
-                db.create_validated_binary_backup()?.ok_or_else(|| {
-                    AppError::Database("database_upgrade_safety_backup_missing".into())
-                })?;
+                db.upgrade_from(version)?;
+            } else {
+                db.create_tables()?;
+                db.apply_schema_migrations()?;
             }
         }
 
-        db.create_tables()?;
-        db.apply_schema_migrations()?;
         if let Err(e) = db.ensure_incremental_auto_vacuum() {
             log::warn!("Failed to ensure incremental auto-vacuum: {e}");
         }

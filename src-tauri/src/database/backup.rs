@@ -2,6 +2,8 @@
 //!
 //! 提供 SQL 导出/导入和二进制快照备份功能。
 
+mod upgrade;
+
 use super::{lock_conn, open_existing_database, Database};
 use crate::config::get_app_config_dir;
 use crate::error::AppError;
@@ -986,6 +988,7 @@ impl Database {
         Ok(snapshot)
     }
 
+    #[cfg(test)]
     pub(crate) fn create_validated_binary_backup(&self) -> Result<Option<PathBuf>, AppError> {
         let lifecycle = BackupDirectoryLease::acquire();
         let conn = lock_conn!(self.conn);
