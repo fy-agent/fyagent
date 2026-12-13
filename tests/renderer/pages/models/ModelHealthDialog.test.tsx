@@ -1,5 +1,9 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  QueryClient,
+  QueryClientProvider,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
@@ -9,6 +13,7 @@ import { FeatureProvider } from "@/shared/features/provider";
 import type {
   ApiKeyRotationApplyRequest,
   ApiKeyRotationPreviewRequest,
+  BatchProviderPreviewResult,
   CloneModelConfigRequest,
   ModelHealthOverview,
   SavedModelProbeRequest,
@@ -120,14 +125,20 @@ function renderDialog(
   ports: ReturnType<typeof createBrowserFeaturePorts>,
   onSaveAsTemplate = vi.fn(),
 ) {
-  const queryClient = new QueryClient({
+  const outerClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  let innerClient: QueryClient | undefined;
+  function CaptureQueryClient() {
+    innerClient = useQueryClient();
+    return null;
+  }
   const onOpenChange = vi.fn();
   render(
     <MemoryRouter>
-      <QueryClientProvider client={queryClient}>
+      <QueryClientProvider client={outerClient}>
         <FeatureProvider ports={ports}>
+          <CaptureQueryClient />
           <ModelHealthDialog
             open
             onOpenChange={onOpenChange}
@@ -137,7 +148,11 @@ function renderDialog(
       </QueryClientProvider>
     </MemoryRouter>,
   );
-  return { onOpenChange, onSaveAsTemplate };
+  return {
+    onOpenChange,
+    onSaveAsTemplate,
+    getQueryClient: () => innerClient ?? outerClient,
+  };
 }
 
 describe("ModelHealthDialog", () => {
@@ -181,9 +196,7 @@ describe("ModelHealthDialog", () => {
     });
     await user.click(probeAllBtn);
     expect(ports.providers.probeSavedModel).not.toHaveBeenCalled();
-    await user.click(
-      screen.getByRole("button", { name: "确认发起测速 (3)" }),
-    );
+    await user.click(screen.getByRole("button", { name: "确认发起测速 (3)" }));
 
     await waitFor(() =>
       expect(ports.providers.probeSavedModel).toHaveBeenCalledTimes(3),
@@ -219,22 +232,29 @@ describe("ModelHealthDialog", () => {
     });
   });
 
-  it("previews cross-app clone, applies, and retries only failed targets", async () => {
+  it("previews cross-app clone, requires re-preview and fresh confirmation for failed targets only, shows preview changes, and never claims readback as adopted", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
     ports.providers.getModelHealthOverview = vi.fn(async () =>
       createSampleOverview(),
     );
+    let previewAttempt = 0;
     ports.providers.previewCloneModelConfig = vi.fn(
-      async (req: CloneModelConfigRequest) => ({
-        items: req.destinationTargets.map((target) => ({
-          target,
-          paths: [`~/.config/${target}/config`],
-          baseUrl: "https://api.deepseek.com/v1",
-          modelId: req.modelIdOverride || "deepseek-chat",
-          ready: true,
-        })),
-      }),
+      async (req: CloneModelConfigRequest) => {
+        previewAttempt += 1;
+        return {
+          items: req.destinationTargets.map((target) => ({
+            target,
+            paths: [`~/.config/${target}/config`],
+            baseUrl:
+              previewAttempt >= 2
+                ? "https://api.deepseek.com/v2"
+                : "https://api.deepseek.com/v1",
+            modelId: req.modelIdOverride || "deepseek-chat",
+            ready: true,
+          })),
+        };
+      },
     );
 
     let attempt = 0;
@@ -289,9 +309,7 @@ describe("ModelHealthDialog", () => {
       }),
     );
 
-    expect(
-      screen.getByRole("button", { name: "确认克隆写入" }),
-    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "确认克隆写入" })).toBeDisabled();
     await user.click(
       screen.getByRole("checkbox", {
         name: /我已知晓上述字段转换、丢弃与覆盖范围/,
@@ -299,9 +317,39 @@ describe("ModelHealthDialog", () => {
     );
     await user.click(screen.getByRole("button", { name: "确认克隆写入" }));
     expect(await screen.findByText("已验证恢复原配置")).toBeVisible();
+    expect(screen.getByText("已写回（读回一致）")).toBeVisible();
+    expect(document.body.textContent).not.toContain("已生效");
+    expect(document.body.textContent).not.toContain("已写入并生效");
     expect(document.body.textContent).not.toContain("RAW-CLONE-LEAK");
 
-    await user.click(screen.getByRole("button", { name: "重试失败项 (1)" }));
+    // Clicking retry MUST ONLY re-preview the failed target, MUST NOT apply immediately,
+    // MUST clear prior confirmation, and MUST display preview changes.
+    await user.click(
+      screen.getByRole("button", { name: "重新预览失败项 (1)" }),
+    );
+    expect(await screen.findByText("即将改动的配置文件")).toBeVisible();
+    expect(ports.providers.previewCloneModelConfig).toHaveBeenCalledTimes(2);
+    expect(
+      vi.mocked(ports.providers.previewCloneModelConfig).mock.calls[1][0]
+        .destinationTargets,
+    ).toEqual(["workbuddy"]);
+    expect(ports.providers.applyCloneModelConfig).toHaveBeenCalledTimes(1);
+
+    // Prior confirmation cleared; preview excludes already-succeeded Grok Build; shows URL change
+    const previewRegion = screen.getByRole("region", { name: "克隆预览" });
+    expect(previewRegion).toHaveTextContent("WorkBuddy");
+    expect(previewRegion).not.toHaveTextContent("Grok Build");
+    expect(document.body.textContent).toContain("https://api.deepseek.com/v2");
+    expect(document.body.textContent).toMatch(/上次预览|变化/);
+    expect(screen.getByRole("button", { name: "确认克隆写入" })).toBeDisabled();
+
+    // Only after explicit re-confirmation may apply run for failed target only
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /我已知晓上述字段转换、丢弃与覆盖范围/,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "确认克隆写入" }));
     await waitFor(() =>
       expect(ports.providers.applyCloneModelConfig).toHaveBeenCalledTimes(2),
     );
@@ -309,10 +357,9 @@ describe("ModelHealthDialog", () => {
       vi.mocked(ports.providers.applyCloneModelConfig).mock.calls[1][0]
         .destinationTargets,
     ).toEqual(["workbuddy"]);
-    expect(ports.providers.previewCloneModelConfig).toHaveBeenCalledTimes(2);
   });
 
-  it("pre-selects same-host targets for API key rotation, trims new key, and applies", async () => {
+  it("pre-selects same-host targets for API key rotation, trims new key, applies, and distinguishes readback from software adoption", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
     ports.providers.getModelHealthOverview = vi.fn(async () =>
@@ -336,6 +383,13 @@ describe("ModelHealthDialog", () => {
           status: "applied" as const,
           message: "API Key 已轮换并生效",
           paths: [`~/.config/${target}/config`],
+          receipt: {
+            targetId: target,
+            stage: "Readback" as const,
+            reason: "confirmed",
+            outcome: "confirmed" as const,
+            beforeRevision: "unversioned",
+          },
         })),
       }),
     );
@@ -366,7 +420,9 @@ describe("ModelHealthDialog", () => {
         apiKey: "sk-rotated-999",
       }),
     );
-    expect(await screen.findAllByText("已生效")).toHaveLength(2);
+    expect(await screen.findAllByText("已写回（读回一致）")).toHaveLength(2);
+    expect(document.body.textContent).not.toContain("已生效");
+    expect(document.body.textContent).not.toContain("已写入并生效");
   });
 
   it("discards late-arriving HTTP 200 probe responses when a target's model changes after refresh", async () => {
@@ -571,5 +627,559 @@ describe("ModelHealthDialog", () => {
     const ompRow = screen.getByTestId("health-row-omp");
     await user.click(within(ompRow).getByRole("button", { name: "测速" }));
     expect(await within(ompRow).findByText("凭据未通过 (401)")).toBeVisible();
+  });
+
+  it("requires re-preview and explicit confirmation for failed rotate targets only, and blocks blind retry on unknown receipts", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.providers.getModelHealthOverview = vi.fn(async () =>
+      createSampleOverview(),
+    );
+    let rotatePreviewCalls = 0;
+    ports.providers.previewApiKeyRotation = vi.fn(
+      async (req: ApiKeyRotationPreviewRequest) => {
+        rotatePreviewCalls += 1;
+        return {
+          items: req.targets.map((target) => ({
+            target,
+            paths: [`~/.config/${target}/config`],
+            baseUrl: "https://api.deepseek.com/v1",
+            modelId:
+              rotatePreviewCalls >= 2 ? "deepseek-chat-v2" : "deepseek-chat",
+            ready: true,
+          })),
+        };
+      },
+    );
+    ports.providers.applyApiKeyRotation = vi
+      .fn()
+      .mockResolvedValueOnce({
+        outcomes: [
+          {
+            target: "claude" as const,
+            status: "applied" as const,
+            message: "ok",
+            paths: ["~/.claude/settings.json"],
+            receipt: {
+              targetId: "claude",
+              stage: "Readback" as const,
+              reason: "confirmed",
+              outcome: "confirmed" as const,
+              beforeRevision: "unversioned",
+            },
+          },
+          {
+            target: "codex" as const,
+            status: "failed" as const,
+            message: "RAW-ROTATE-ERR",
+            paths: ["~/.codex/config.toml"],
+            receipt: {
+              targetId: "codex",
+              stage: "Write" as const,
+              reason: "write_failed",
+              outcome: "rollback_verified" as const,
+              beforeRevision: "unversioned",
+            },
+          },
+          {
+            target: "omp" as const,
+            status: "failed" as const,
+            message: "RAW-UNKNOWN-ERR",
+            paths: ["~/.omp/agent/models.yml"],
+            receipt: {
+              targetId: "omp",
+              stage: "Readback" as const,
+              reason: "readback_failed",
+              outcome: "unknown" as const,
+              beforeRevision: "unversioned",
+            },
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        outcomes: [
+          {
+            target: "codex" as const,
+            status: "applied" as const,
+            message: "ok",
+            paths: ["~/.codex/config.toml"],
+            receipt: {
+              targetId: "codex",
+              stage: "Readback" as const,
+              reason: "confirmed",
+              outcome: "confirmed" as const,
+              beforeRevision: "unversioned",
+            },
+          },
+        ],
+      });
+
+    renderDialog(ports);
+    const claudeRow = await screen.findByTestId("health-row-claude");
+    await user.click(
+      within(claudeRow).getByRole("button", { name: "轮换 Key" }),
+    );
+    await user.click(screen.getByRole("checkbox", { name: "Oh My Pi (omp)" }));
+    await user.type(
+      screen.getByPlaceholderText("粘贴新的 API Key"),
+      "sk-rotate-safe-123",
+    );
+    await user.click(screen.getByRole("button", { name: "预览轮换范围" }));
+    await screen.findByText("即将更新密钥的配置文件");
+    await user.click(screen.getByRole("button", { name: "确认一键轮换" }));
+
+    expect(await screen.findByText("已验证恢复原配置")).toBeVisible();
+    expect(screen.getByText("结果待确认")).toBeVisible();
+    expect(document.body.textContent).not.toContain("RAW-ROTATE-ERR");
+    expect(document.body.textContent).not.toContain("RAW-UNKNOWN-ERR");
+
+    // Only codex (rollback_verified) is retryable; claude (confirmed) and omp (unknown) MUST NOT be included.
+    await user.click(
+      screen.getByRole("button", { name: "重新预览失败项 (1)" }),
+    );
+    expect(await screen.findByText("即将更新密钥的配置文件")).toBeVisible();
+    expect(ports.providers.previewApiKeyRotation).toHaveBeenCalledTimes(2);
+    expect(
+      vi.mocked(ports.providers.previewApiKeyRotation).mock.calls[1][0].targets,
+    ).toEqual(["codex"]);
+    expect(ports.providers.applyApiKeyRotation).toHaveBeenCalledTimes(1);
+
+    // Changed modelId in retry preview requires explicit confirmation before applying
+    expect(document.body.textContent).toContain("deepseek-chat-v2");
+    const confirmRotateBtn = screen.getByRole("button", {
+      name: "确认一键轮换",
+    });
+    expect(confirmRotateBtn).toBeDisabled();
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /我已知晓上述预览变化/,
+      }),
+    );
+    expect(confirmRotateBtn).toBeEnabled();
+    await user.click(confirmRotateBtn);
+
+    await waitFor(() =>
+      expect(ports.providers.applyApiKeyRotation).toHaveBeenCalledTimes(2),
+    );
+    expect(
+      vi.mocked(ports.providers.applyApiKeyRotation).mock.calls[1][0].targets,
+    ).toEqual(["codex"]);
+  });
+
+  it("never offers retry when all failed outcomes have unknown or missing receipts", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.providers.getModelHealthOverview = vi.fn(async () =>
+      createSampleOverview(),
+    );
+    ports.providers.previewCloneModelConfig = vi.fn(
+      async (req: CloneModelConfigRequest) => ({
+        items: req.destinationTargets.map((target) => ({
+          target,
+          paths: [`~/.config/${target}/config`],
+          baseUrl: "https://api.deepseek.com/v1",
+          modelId: "deepseek-chat",
+          ready: true,
+        })),
+      }),
+    );
+    ports.providers.applyCloneModelConfig = vi.fn(async () => ({
+      outcomes: [
+        {
+          target: "workbuddy" as const,
+          status: "failed" as const,
+          message: "raw unknown",
+          paths: ["~/.workbuddy/models.json"],
+          receipt: {
+            targetId: "workbuddy",
+            stage: "Readback" as const,
+            reason: "readback_failed",
+            outcome: "unknown" as const,
+            beforeRevision: "unversioned",
+          },
+        },
+        {
+          target: "grokbuild" as const,
+          status: "failed" as const,
+          message: "missing receipt",
+          paths: ["~/.grok/config.toml"],
+        },
+      ],
+    }));
+
+    renderDialog(ports);
+    const claudeRow = await screen.findByTestId("health-row-claude");
+    await user.click(
+      within(claudeRow).getByRole("button", { name: "克隆到其他端" }),
+    );
+    await user.click(screen.getByRole("checkbox", { name: "Grok Build" }));
+    await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
+    await screen.findByText("即将改动的配置文件");
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /我已知晓上述字段转换、丢弃与覆盖范围/,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "确认克隆写入" }));
+
+    expect(await screen.findAllByText("结果待确认")).toHaveLength(2);
+    expect(
+      screen.queryByRole("button", { name: /重试失败项|重新预览失败项/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重新检查" })).toBeVisible();
+  });
+
+  it("invalidates stale confirmations across target, source, and overview/preview changes, and discards late preview responses", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    let overviewTick = 0;
+    ports.providers.getModelHealthOverview = vi.fn(async () => {
+      overviewTick += 1;
+      const base = createSampleOverview();
+      if (overviewTick >= 2) {
+        base.targets = base.targets.map((item) =>
+          item.target === "claude"
+            ? { ...item, modelId: "deepseek-chat-drifted" }
+            : item,
+        );
+      }
+      return base;
+    });
+
+    let resolveLateClonePreview!: (value: BatchProviderPreviewResult) => void;
+    let clonePreviewCall = 0;
+    ports.providers.previewCloneModelConfig = vi.fn(
+      (req: CloneModelConfigRequest) => {
+        clonePreviewCall += 1;
+        if (clonePreviewCall === 1) {
+          return new Promise<BatchProviderPreviewResult>((resolve) => {
+            resolveLateClonePreview = resolve;
+          });
+        }
+        return Promise.resolve({
+          items: req.destinationTargets.map((target) => ({
+            target,
+            paths: [`~/.config/${target}/config`],
+            baseUrl: "https://api.deepseek.com/v1",
+            modelId: req.modelIdOverride || "deepseek-chat",
+            ready: true,
+          })),
+        });
+      },
+    );
+    ports.providers.applyCloneModelConfig = vi.fn(
+      async (req: CloneModelConfigRequest) => ({
+        outcomes: req.destinationTargets.map((target) => ({
+          target,
+          status: "applied" as const,
+          message: "ok",
+          paths: [`~/.config/${target}/config`],
+          receipt: {
+            targetId: target,
+            stage: "Readback" as const,
+            reason: "confirmed",
+            outcome: "confirmed" as const,
+            beforeRevision: "unversioned",
+          },
+        })),
+      }),
+    );
+
+    const { getQueryClient } = renderDialog(ports);
+
+    const claudeRow = await screen.findByTestId("health-row-claude");
+    await user.click(
+      within(claudeRow).getByRole("button", { name: "克隆到其他端" }),
+    );
+    await user.click(screen.getByRole("checkbox", { name: "Grok Build" }));
+
+    // Preview #1 stays pending (slow response for ["workbuddy", "grokbuild"])
+    await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
+    expect(ports.providers.previewCloneModelConfig).toHaveBeenCalledTimes(1);
+
+    // User changes target & model override while Preview #1 is still in flight -> starts Preview #2
+    await user.click(screen.getByRole("checkbox", { name: "Grok Build" }));
+    await user.type(
+      screen.getByPlaceholderText("deepseek-chat"),
+      "override-model-v2",
+    );
+    await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
+    expect(await screen.findByText("即将改动的配置文件")).toBeVisible();
+    expect(screen.getByRole("region", { name: "克隆预览" })).toHaveTextContent(
+      "override-model-v2",
+    );
+
+    // User confirms Preview #2
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /我已知晓上述字段转换、丢弃与覆盖范围/,
+      }),
+    );
+    expect(screen.getByRole("button", { name: "确认克隆写入" })).toBeEnabled();
+
+    // Late Preview #1 arrives -> MUST be discarded and MUST NOT replace Preview #2
+    await act(async () => {
+      resolveLateClonePreview({
+        items: [
+          {
+            target: "workbuddy",
+            paths: ["~/.workbuddy/models.json"],
+            baseUrl: "https://stale.example/v1",
+            modelId: "stale-model-v1",
+            ready: true,
+          },
+          {
+            target: "grokbuild",
+            paths: ["~/.grok/config.toml"],
+            baseUrl: "https://stale.example/v1",
+            modelId: "stale-model-v1",
+            ready: true,
+          },
+        ],
+      });
+    });
+
+    const previewRegion = screen.getByRole("region", { name: "克隆预览" });
+    expect(previewRegion).toHaveTextContent("override-model-v2");
+    expect(previewRegion).not.toHaveTextContent("stale-model-v1");
+    expect(previewRegion).not.toHaveTextContent("Grok Build");
+
+    // Switching source invalidates confirmation
+    await user.click(screen.getByRole("button", { name: "返回总览" }));
+    const ompRow = await screen.findByTestId("health-row-omp");
+    await user.click(
+      within(ompRow).getByRole("button", { name: "克隆到其他端" }),
+    );
+    expect(
+      screen.queryByRole("button", { name: "确认克隆写入" }),
+    ).not.toBeInTheDocument();
+
+    // Rotate preview MUST ALSO invalidate when overview drifts
+    ports.providers.previewApiKeyRotation = vi.fn(
+      async (req: ApiKeyRotationPreviewRequest) => ({
+        items: req.targets.map((target) => ({
+          target,
+          paths: [`~/.config/${target}/config`],
+          baseUrl: "https://api.deepseek.com/v1",
+          modelId: "deepseek-chat",
+          ready: true,
+        })),
+      }),
+    );
+    await user.click(screen.getByRole("tab", { name: "Key 轮换" }));
+    await user.type(
+      screen.getByPlaceholderText("粘贴新的 API Key"),
+      "sk-drift-test-123",
+    );
+    await user.click(screen.getByRole("button", { name: "预览轮换范围" }));
+    expect(await screen.findByText("即将更新密钥的配置文件")).toBeVisible();
+    expect(screen.getByRole("button", { name: "确认一键轮换" })).toBeEnabled();
+
+    await act(async () => {
+      await getQueryClient().refetchQueries();
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "确认一键轮换" }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(screen.getByText(/版本漂移|配置状态已变化/)).toBeVisible();
+  });
+
+  it("rejects unexpected extra targets in retry preview, discards in-flight preview on overview drift, and blocks retry on contradictory receipts", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    let overviewRev = 1;
+    ports.providers.getModelHealthOverview = vi.fn(async () => {
+      const base = createSampleOverview();
+      if (overviewRev >= 2) {
+        base.targets = base.targets.map((item) =>
+          item.target === "claude"
+            ? { ...item, modelId: "deepseek-v4-live" }
+            : item,
+        );
+      }
+      return base;
+    });
+
+    let resolveInFlightPreview!: (value: BatchProviderPreviewResult) => void;
+    let previewCall = 0;
+    ports.providers.previewCloneModelConfig = vi.fn(
+      (req: CloneModelConfigRequest): Promise<BatchProviderPreviewResult> => {
+        previewCall += 1;
+        if (previewCall === 1) {
+          return new Promise<BatchProviderPreviewResult>((resolve) => {
+            resolveInFlightPreview = resolve;
+          });
+        }
+        if (previewCall === 3) {
+          // Simulate backend returning extra unexpected target ("grokbuild") during workbuddy-only retry
+          return Promise.resolve({
+            items: [
+              {
+                target: "workbuddy" as const,
+                paths: ["~/.workbuddy/models.json"],
+                baseUrl: "https://api.deepseek.com/v1",
+                modelId: "deepseek-v4-live",
+                ready: true,
+              },
+              {
+                target: "grokbuild" as const,
+                paths: ["~/.grok/config.toml"],
+                baseUrl: "https://api.deepseek.com/v1",
+                modelId: "deepseek-v4-live",
+                ready: true,
+              },
+            ],
+          });
+        }
+        return Promise.resolve({
+          items: req.destinationTargets.map((target) => ({
+            target,
+            paths: [`~/.config/${target}/config`],
+            baseUrl: "https://api.deepseek.com/v1",
+            modelId: "deepseek-v4-live",
+            ready: true,
+          })),
+        });
+      },
+    );
+
+    ports.providers.applyCloneModelConfig = vi.fn(async () => ({
+      outcomes: [
+        {
+          target: "workbuddy" as const,
+          status: "failed" as const,
+          message: "write failed",
+          paths: ["~/.workbuddy/models.json"],
+          receipt: {
+            targetId: "workbuddy",
+            stage: "Write" as const,
+            reason: "write_failed",
+            outcome: "rollback_verified" as const,
+            beforeRevision: "unversioned",
+          },
+        },
+        {
+          // Contradictory: status says applied, receipt says unknown -> MUST block retry
+          target: "grokbuild" as const,
+          status: "applied" as const,
+          message: "contradictory",
+          paths: ["~/.grok/config.toml"],
+          receipt: {
+            targetId: "grokbuild",
+            stage: "Readback" as const,
+            reason: "readback_failed",
+            outcome: "unknown" as const,
+            beforeRevision: "unversioned",
+          },
+        },
+      ],
+    }));
+
+    const { getQueryClient } = renderDialog(ports);
+    const claudeRow = await screen.findByTestId("health-row-claude");
+    await user.click(
+      within(claudeRow).getByRole("button", { name: "克隆到其他端" }),
+    );
+    await user.click(screen.getByRole("checkbox", { name: "Grok Build" }));
+
+    // 1. Overview refetches while Preview #1 is in flight -> Preview #1 MUST be discarded on arrival
+    await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
+    overviewRev = 2;
+    await act(async () => {
+      await getQueryClient().refetchQueries();
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByPlaceholderText("deepseek-v4-live"),
+      ).toBeInTheDocument(),
+    );
+    await act(async () => {
+      resolveInFlightPreview({
+        items: [
+          {
+            target: "workbuddy",
+            paths: ["~/.workbuddy/models.json"],
+            baseUrl: "https://api.deepseek.com/v1",
+            modelId: "deepseek-chat",
+            ready: true,
+          },
+          {
+            target: "grokbuild",
+            paths: ["~/.grok/config.toml"],
+            baseUrl: "https://api.deepseek.com/v1",
+            modelId: "deepseek-chat",
+            ready: true,
+          },
+        ],
+      });
+    });
+    expect(
+      screen.queryByRole("button", { name: "确认克隆写入" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/预览期间发生变化/)).toBeVisible();
+
+    // 2. Preview #2 succeeds, apply returns workbuddy=rollback_verified + grokbuild=contradictory(unknown)
+    await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
+    await screen.findByText("即将改动的配置文件");
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /我已知晓上述字段转换、丢弃与覆盖范围/,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "确认克隆写入" }));
+    expect(await screen.findByText("已验证恢复原配置")).toBeVisible();
+    expect(screen.getByText("结果待确认")).toBeVisible();
+
+    // 3. Only workbuddy is retryable; Preview #3 injects extra grokbuild -> MUST be rejected!
+    await user.click(
+      screen.getByRole("button", { name: "重新预览失败项 (1)" }),
+    );
+    expect(
+      await screen.findByText(/克隆预览返回的目标与所选范围不一致/),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "确认克隆写入" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("never exposes raw exception text or secret tokens in probe failures or preview warnings", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.providers.getModelHealthOverview = vi.fn(async () =>
+      createSampleOverview(),
+    );
+    ports.providers.probeSavedModel = vi.fn(async () => {
+      throw new Error("RAW_ERR_LEAK Bearer sk-topsecret1234567890");
+    });
+    ports.providers.previewCloneModelConfig = vi.fn(
+      async (req: CloneModelConfigRequest) => ({
+        items: req.destinationTargets.map((target) => ({
+          target,
+          paths: [`~/.config/${target}/config`],
+          baseUrl: "https://api.deepseek.com/v1",
+          modelId: "deepseek-chat",
+          ready: true,
+          warning: "Error: invalid auth sk-previewsecret9876543210",
+        })),
+      }),
+    );
+
+    renderDialog(ports);
+    const claudeRow = await screen.findByTestId("health-row-claude");
+    await user.click(within(claudeRow).getByRole("button", { name: "测速" }));
+    expect(await within(claudeRow).findByText("测速请求失败")).toBeVisible();
+    expect(document.body.textContent).not.toContain("RAW_ERR_LEAK");
+    expect(document.body.textContent).not.toContain("sk-topsecret1234567890");
+
+    await user.click(
+      within(claudeRow).getByRole("button", { name: "克隆到其他端" }),
+    );
+    await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
+    expect(await screen.findByText("即将改动的配置文件")).toBeVisible();
+    expect(document.body.textContent).not.toContain(
+      "sk-previewsecret9876543210",
+    );
   });
 });

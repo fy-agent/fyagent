@@ -28,6 +28,10 @@ import {
 import {
   buildCloneFieldPlans,
   computeOverviewFingerprint,
+  computePreviewItemsDigest,
+  describePreviewChanges,
+  sanitizeDisplayWarning,
+  sanitizeUrlForDisplay,
 } from "./cloneFieldPlan";
 import { ModelClonePreview } from "./ModelClonePreview";
 import { formatSavedProbeFailureMessage } from "./probePresentation";
@@ -35,6 +39,7 @@ import {
   describeBatchTargetOutcome,
   mergeBatchOutcomes,
   reconcileBatchOutcomes,
+  type BatchTargetOutcomeView,
   type BlockedModelTargetId,
   type BlockedWriteMap,
   type BlockedWriteRecord,
@@ -147,23 +152,118 @@ function formatProbeSummary(entry: ProbeEntry | undefined): {
 
 interface BoundHealthPreview {
   readonly view: "clone" | "rotate";
+  readonly confirmationKey: string;
   readonly baseDraftSignature: string;
   readonly overviewFingerprint: string;
+  readonly sourceTarget?: BatchSetupTargetId;
   readonly targets: readonly BatchSetupTargetId[];
+  readonly items: readonly BatchProviderPreviewItem[];
+  readonly isRetry: boolean;
+  readonly retryChanges: readonly string[];
+  readonly hasUnready: boolean;
+}
+
+interface LastAppliedPreview {
+  readonly view: "clone" | "rotate";
+  readonly sourceTarget?: BatchSetupTargetId;
+  readonly overviewFingerprint: string;
   readonly items: readonly BatchProviderPreviewItem[];
 }
 
-function previewCoversRequestedTargets(
+function buildCloneSignature(
+  source: BatchSetupTargetId | null,
+  destinations: readonly BatchSetupTargetId[],
+  modelOverride: string,
+  claudeUrlOverride: string,
+): string {
+  return `${source ?? ""}::${destinations.join(",")}::${modelOverride.trim()}::${claudeUrlOverride.trim()}`;
+}
+
+function buildRotateSignature(
+  keyRevision: number,
+  targets: readonly BatchSetupTargetId[],
+): string {
+  return `${keyRevision}::${targets.join(",")}`;
+}
+
+function dedupTargetIds(
+  targets: readonly BatchSetupTargetId[],
+): BatchSetupTargetId[] {
+  return [...new Set(targets)];
+}
+
+function previewMatchesRequestedTargets(
   requested: readonly BatchSetupTargetId[],
   items: readonly BatchProviderPreviewItem[],
 ): boolean {
-  if (items.length === 0) return false;
+  if (requested.length === 0 || items.length !== requested.length) return false;
+  const requestedSet = new Set<BatchSetupTargetId>(requested);
+  if (requestedSet.size !== requested.length) return false;
   const seen = new Set<BatchSetupTargetId>();
   for (const item of items) {
-    if (seen.has(item.target)) return false;
+    if (!requestedSet.has(item.target) || seen.has(item.target)) return false;
     seen.add(item.target);
   }
-  return requested.every((target) => seen.has(target));
+  return seen.size === requestedSet.size;
+}
+
+function isSafeRetryableOutcome(view: BatchTargetOutcomeView): boolean {
+  if (view.blocksRetry || !view.canRetry || view.confirmed) {
+    return false;
+  }
+  return (
+    view.effectiveOutcome === "not_written" ||
+    view.effectiveOutcome === "rollback_verified"
+  );
+}
+
+function formatHealthOutcomeDisplay(
+  outcome: BatchTargetOutcome,
+  view: BatchTargetOutcomeView,
+): {
+  readonly badgeTone: "accent" | "warning";
+  readonly badgeLabel: string;
+  readonly summary: string;
+} {
+  if (view.confirmed) {
+    if (outcome.receipt?.outcome === "confirmed") {
+      return {
+        badgeTone: "accent",
+        badgeLabel: "已写回（读回一致）",
+        summary:
+          "配置文件已写入且读回内容一致，尚不代表目标软件已真实采用；请重启或在目标软件中新建会话验证。",
+      };
+    }
+    return {
+      badgeTone: "warning",
+      badgeLabel: "已写入（未含读回回执）",
+      summary:
+        "仅收到写入返回，未附带读回校验回执，不能确认读回一致或目标软件已真实采用；请核对配置文件并在目标软件中新建会话验证。",
+    };
+  }
+  return {
+    badgeTone: view.badgeTone,
+    badgeLabel: view.badgeLabel,
+    summary: view.summary,
+  };
+}
+
+function synthesizeUnknownOutcomes(
+  targets: readonly BatchSetupTargetId[],
+): BatchTargetOutcome[] {
+  return targets.map((target) => ({
+    target,
+    status: "failed",
+    message: "",
+    paths: [],
+    receipt: {
+      targetId: target,
+      stage: "Readback",
+      reason: "readback_failed",
+      outcome: "unknown",
+      beforeRevision: "unversioned",
+    },
+  }));
 }
 
 export function ModelHealthDialog({
@@ -194,7 +294,9 @@ export function ModelHealthDialog({
 
   const [view, setView] = useState<DialogView>("overview");
   const [confirmingProbeAll, setConfirmingProbeAll] = useState(false);
-  const [lossyCloneConfirmed, setLossyCloneConfirmed] = useState(false);
+  const [confirmedPreviewKey, setConfirmedPreviewKey] = useState<string | null>(
+    null,
+  );
   const [probeMap, setProbeMap] = useState<
     Partial<Record<BatchSetupTargetId, ProbeEntry>>
   >({});
@@ -229,11 +331,19 @@ export function ModelHealthDialog({
   const [recheckResults, setRecheckResults] = useState<
     TargetReconciliationResult[] | null
   >(null);
-  const [busy, setBusy] = useState(false);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [recheckBusy, setRecheckBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const previewGenRef = useRef(0);
+  const activePreviewGenRef = useRef<number | null>(null);
+  const sessionGenRef = useRef(0);
+  const lastAppliedPreviewRef = useRef<LastAppliedPreview | null>(null);
   const writeLockRef = useRef(false);
   const mountedRef = useRef(true);
+
+  const writing = applying || recheckBusy;
+  const busy = previewBusy || writing;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -310,24 +420,42 @@ export function ModelHealthDialog({
     [rotateTargets, effectiveBlockedTargets],
   );
 
-  const cloneSignature = `${cloneSource ?? ""}::${activeCloneDestinations.join(",")}::${cloneModelOverride.trim()}::${cloneClaudeUrlOverride.trim()}`;
-  const rotateSignature = `${rotateKeyRevision}::${activeRotateTargets.join(",")}`;
+  const cloneSignature = buildCloneSignature(
+    cloneSource,
+    activeCloneDestinations,
+    cloneModelOverride,
+    cloneClaudeUrlOverride,
+  );
+  const rotateSignature = buildRotateSignature(
+    rotateKeyRevision,
+    activeRotateTargets,
+  );
   const clonePreviewDrifted = Boolean(
     view === "clone" &&
       previewState &&
       previewState.view === "clone" &&
+      previewState.sourceTarget === cloneSource &&
       previewState.baseDraftSignature === cloneSignature &&
+      previewState.overviewFingerprint !== overviewFingerprint,
+  );
+  const rotatePreviewDrifted = Boolean(
+    view === "rotate" &&
+      previewState &&
+      previewState.view === "rotate" &&
+      previewState.baseDraftSignature === rotateSignature &&
       previewState.overviewFingerprint !== overviewFingerprint,
   );
   const activePreview =
     previewState &&
     ((view === "clone" &&
       previewState.view === "clone" &&
+      previewState.sourceTarget === cloneSource &&
       previewState.baseDraftSignature === cloneSignature &&
       previewState.overviewFingerprint === overviewFingerprint) ||
       (view === "rotate" &&
         previewState.view === "rotate" &&
-        previewState.baseDraftSignature === rotateSignature))
+        previewState.baseDraftSignature === rotateSignature &&
+        previewState.overviewFingerprint === overviewFingerprint))
       ? previewState
       : null;
   const cloneFieldAnalysis = useMemo(
@@ -342,6 +470,41 @@ export function ModelHealthDialog({
         : null,
     [activeCloneSnapshot, activePreview, targetsById],
   );
+  const isPreviewConfirmed =
+    activePreview !== null &&
+    confirmedPreviewKey === activePreview.confirmationKey;
+  const cloneRequiresExplicitConfirm = Boolean(
+    activePreview?.view === "clone" &&
+      (Boolean(cloneFieldAnalysis?.hasLossyChanges) ||
+        (activePreview.isRetry && activePreview.retryChanges.length > 0)),
+  );
+  const rotateRequiresExplicitConfirm = Boolean(
+    activePreview?.view === "rotate" &&
+      activePreview.isRetry &&
+      activePreview.retryChanges.length > 0,
+  );
+
+  const latestViewRef = useRef<DialogView>(view);
+  const latestOverviewFingerprintRef = useRef(overviewFingerprint);
+  const latestBlockedTargetsRef = useRef<BlockedWriteMap>(
+    effectiveBlockedTargets,
+  );
+  const latestOutcomesRef = useRef<BatchTargetOutcome[] | null>(outcomes);
+  const latestRotateKeyRevisionRef = useRef(rotateKeyRevision);
+
+  useEffect(() => {
+    latestViewRef.current = view;
+    latestOverviewFingerprintRef.current = overviewFingerprint;
+    latestBlockedTargetsRef.current = effectiveBlockedTargets;
+    latestOutcomesRef.current = outcomes;
+    latestRotateKeyRevisionRef.current = rotateKeyRevision;
+  }, [
+    view,
+    overviewFingerprint,
+    effectiveBlockedTargets,
+    outcomes,
+    rotateKeyRevision,
+  ]);
 
   const recordBlockedTargets = (records: readonly BlockedWriteRecord[]) => {
     if (records.length === 0) return;
@@ -350,13 +513,15 @@ export function ModelHealthDialog({
       ...record,
       undoEpochAtBlock: record.undoEpochAtBlock ?? epoch,
     }));
-    setLocalBlockedTargets((prev) => {
-      const next: BlockedWriteMap = { ...prev };
-      for (const item of enriched) {
-        next[item.target] = item;
-      }
-      return next;
-    });
+    if (mountedRef.current) {
+      setLocalBlockedTargets((prev) => {
+        const next: BlockedWriteMap = { ...prev };
+        for (const item of enriched) {
+          next[item.target] = item;
+        }
+        return next;
+      });
+    }
     onBlockTargets?.(enriched);
   };
 
@@ -375,12 +540,17 @@ export function ModelHealthDialog({
     );
   };
 
-  const resetActionState = () => {
+  const resetActionState = (options?: { clearLastApplied?: boolean }) => {
     previewGenRef.current += 1;
+    activePreviewGenRef.current = null;
+    setPreviewBusy(false);
     setPreviewState(null);
-    setLossyCloneConfirmed(false);
+    setConfirmedPreviewKey(null);
     setConfirmingProbeAll(false);
     setError(null);
+    if (options?.clearLastApplied) {
+      lastAppliedPreviewRef.current = null;
+    }
     // Preserve unresolved/blocked target outcomes across draft edits or closing
     setOutcomes((prev) => {
       if (!prev) return null;
@@ -438,6 +608,7 @@ export function ModelHealthDialog({
         modelId: snapshot.modelId,
       });
       if (
+        !mountedRef.current ||
         probeGenRef.current !== gen ||
         latestScopeKeysRef.current[snapshot.target] !== scopeKey
       ) {
@@ -447,8 +618,9 @@ export function ModelHealthDialog({
         ...prev,
         [snapshot.target]: { scopeKey, status: "done", result },
       }));
-    } catch (err) {
+    } catch {
       if (
+        !mountedRef.current ||
         probeGenRef.current !== gen ||
         latestScopeKeysRef.current[snapshot.target] !== scopeKey
       ) {
@@ -459,7 +631,7 @@ export function ModelHealthDialog({
         [snapshot.target]: {
           scopeKey,
           status: "error",
-          error: err instanceof Error ? err.message : "测速请求失败",
+          error: "测速请求失败",
         },
       }));
     }
@@ -474,7 +646,11 @@ export function ModelHealthDialog({
       const workers = Array.from(
         { length: Math.min(PROBE_CONCURRENCY, queue.length) },
         async () => {
-          while (queue.length > 0 && probeGenRef.current === gen) {
+          while (
+            queue.length > 0 &&
+            mountedRef.current &&
+            probeGenRef.current === gen
+          ) {
             const next = queue.shift();
             if (next) await probeSingle(next, gen);
           }
@@ -482,14 +658,15 @@ export function ModelHealthDialog({
       );
       await Promise.all(workers);
     } finally {
-      if (probeGenRef.current === gen) {
+      if (mountedRef.current && probeGenRef.current === gen) {
         setProbingAll(false);
       }
     }
   };
 
   const openCloneFlow = (source: TargetModelSnapshot) => {
-    resetActionState();
+    sessionGenRef.current += 1;
+    resetActionState({ clearLastApplied: true });
     setCloneSource(source.target);
     const unconfiguredOthers = targets
       .filter(
@@ -513,8 +690,10 @@ export function ModelHealthDialog({
   };
 
   const openRotateFlow = (anchor?: TargetModelSnapshot) => {
-    resetActionState();
+    sessionGenRef.current += 1;
+    resetActionState({ clearLastApplied: true });
     setRotateApiKey("");
+    setRotateKeyRevision((value) => value + 1);
     if (anchor?.endpointHost) {
       const sameHost = rotatableTargets
         .filter((item) => item.endpointHost === anchor.endpointHost)
@@ -528,9 +707,11 @@ export function ModelHealthDialog({
     setView("rotate");
   };
 
-  const buildClonePayload = (overrideTargets?: BatchSetupTargetId[]) => {
+  const buildClonePayload = (
+    overrideTargets?: readonly BatchSetupTargetId[],
+  ) => {
     if (!cloneSource) return null;
-    const destinationTargets = overrideTargets ?? cloneDestinations;
+    const destinationTargets = [...(overrideTargets ?? cloneDestinations)];
     const baseUrlOverrides: Partial<Record<BatchSetupTargetId, string>> = {};
     if (
       cloneSource !== "claude" &&
@@ -553,7 +734,7 @@ export function ModelHealthDialog({
     if (writeLockRef.current || busy) return;
     const targetsToCheck = blockedRecordList.map((item) => item.target);
     if (targetsToCheck.length === 0) return;
-    setBusy(true);
+    setRecheckBusy(true);
     setError(null);
     try {
       const results = await reconcileBlockedTargets(
@@ -571,9 +752,12 @@ export function ModelHealthDialog({
         releaseBlockedTargets(unlocked);
       }
       previewGenRef.current += 1;
+      activePreviewGenRef.current = null;
+      setPreviewBusy(false);
       setPreviewState(null);
+      setConfirmedPreviewKey(null);
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current) setRecheckBusy(false);
     }
   };
 
@@ -584,117 +768,244 @@ export function ModelHealthDialog({
     );
   };
 
-  const handlePreviewClone = async () => {
-    if (writeLockRef.current || busy) return;
-    const payload = buildClonePayload(activeCloneDestinations);
+  const handlePreviewClone = async (
+    overrideTargets?: readonly BatchSetupTargetId[],
+  ) => {
+    if (writeLockRef.current || writing) return;
+    if (!cloneSource || !activeCloneSnapshot?.canCloneSource) {
+      setPreviewState(null);
+      setConfirmedPreviewKey(null);
+      setError(
+        "当前来源配置不可克隆（可能已切换为官方订阅或缺少可用凭据），请返回总览重新选择。",
+      );
+      return;
+    }
+    const isRetry = Boolean(overrideTargets);
+    const outcomeViewByTarget = new Map<
+      BatchSetupTargetId,
+      BatchTargetOutcomeView
+    >(
+      (latestOutcomesRef.current ?? []).map((item) => [
+        item.target,
+        describeBatchTargetOutcome(item),
+      ]),
+    );
+    const reqTargets = dedupTargetIds(
+      overrideTargets ?? activeCloneDestinations,
+    ).filter((id) => {
+      if (id === cloneSource || effectiveBlockedTargets[id]) return false;
+      if (isRetry) {
+        const outcomeView = outcomeViewByTarget.get(id);
+        return Boolean(outcomeView && isSafeRetryableOutcome(outcomeView));
+      }
+      return true;
+    });
+    const payload = buildClonePayload(reqTargets);
     if (!payload || payload.destinationTargets.length === 0) {
       setError(
         hasBlockedTargets
           ? "当前已选目标处于待核对状态，请先重新检查或选择其他目标。"
-          : "请至少勾选 1 个目标应用",
+          : isRetry
+            ? "当前没有可安全重试的失败项。"
+            : "请至少勾选 1 个目标应用",
       );
       return;
     }
+    if (isRetry) {
+      setCloneDestinations([...reqTargets]);
+    }
     const reqGen = ++previewGenRef.current;
-    const reqSig = cloneSignature;
+    const reqSig = buildCloneSignature(
+      cloneSource,
+      reqTargets,
+      cloneModelOverride,
+      cloneClaudeUrlOverride,
+    );
     const reqFingerprint = overviewFingerprint;
-    const reqTargets = [...payload.destinationTargets];
-    setBusy(true);
-    setLossyCloneConfirmed(false);
+    const reqSource = cloneSource;
+    activePreviewGenRef.current = reqGen;
+    setPreviewBusy(true);
+    setPreviewState(null);
+    setConfirmedPreviewKey(null);
     setError(null);
+    const isCurrent = () =>
+      mountedRef.current &&
+      previewGenRef.current === reqGen &&
+      latestViewRef.current === "clone" &&
+      reqTargets.every((id) => !latestBlockedTargetsRef.current[id]);
     try {
       const result = await ports.providers.previewCloneModelConfig(payload);
-      if (!mountedRef.current || previewGenRef.current !== reqGen) return;
-      if (!previewCoversRequestedTargets(reqTargets, result.items)) {
+      if (!isCurrent()) return;
+      if (latestOverviewFingerprintRef.current !== reqFingerprint) {
         setPreviewState(null);
-        setError("克隆预览缺少部分目标信息，已拒绝继续写入，请重新预览。");
+        setError(
+          "检测到配置状态在预览期间发生变化，原预览已丢弃，请重新点击「预览克隆范围」。",
+        );
         return;
       }
+      if (!previewMatchesRequestedTargets(reqTargets, result.items)) {
+        setPreviewState(null);
+        setError(
+          "克隆预览返回的目标与所选范围不一致，已拒绝继续写入，请重新预览。",
+        );
+        return;
+      }
+      const prevApplied =
+        isRetry &&
+        lastAppliedPreviewRef.current?.view === "clone" &&
+        lastAppliedPreviewRef.current.sourceTarget === reqSource
+          ? lastAppliedPreviewRef.current
+          : null;
+      const retryChanges = prevApplied
+        ? describePreviewChanges(
+            prevApplied.items,
+            result.items,
+            TARGET_LABEL_MAP,
+            prevApplied.overviewFingerprint !== reqFingerprint,
+          )
+        : [];
+      const confirmationKey = [
+        "clone",
+        String(reqGen),
+        reqSource,
+        reqSig,
+        reqFingerprint,
+        computePreviewItemsDigest(result.items),
+      ].join("::");
       setPreviewState({
         view: "clone",
+        confirmationKey,
         baseDraftSignature: reqSig,
         overviewFingerprint: reqFingerprint,
+        sourceTarget: reqSource,
         targets: reqTargets,
         items: result.items,
+        isRetry,
+        retryChanges,
+        hasUnready: result.items.some((item) => !item.ready),
       });
     } catch {
-      if (!mountedRef.current || previewGenRef.current !== reqGen) return;
+      if (!isCurrent()) return;
       setPreviewState(null);
       setError("无法生成克隆预览，请检查配置文件权限后重试。");
     } finally {
-      if (mountedRef.current && previewGenRef.current === reqGen) {
-        setBusy(false);
+      if (mountedRef.current && activePreviewGenRef.current === reqGen) {
+        activePreviewGenRef.current = null;
+        setPreviewBusy(false);
       }
     }
   };
 
-  const handleApplyClone = async (retryTargets?: BatchSetupTargetId[]) => {
+  const handleApplyClone = async () => {
     if (writeLockRef.current || busy) return;
-    const isRetry = Boolean(retryTargets);
-    const requestedTargets = (retryTargets ?? activeCloneDestinations).filter(
-      (id) => !effectiveBlockedTargets[id],
-    );
-    if (requestedTargets.length === 0) {
+    if (!cloneSource || !activeCloneSnapshot?.canCloneSource) {
+      setPreviewState(null);
+      setConfirmedPreviewKey(null);
+      setError(
+        "当前来源配置不可克隆（可能已切换为官方订阅或缺少可用凭据），请返回总览重新选择。",
+      );
+      return;
+    }
+    if (!activePreview || activePreview.view !== "clone") {
+      setError("配置已变更或尚未预览，请先点击“预览克隆范围”。");
+      return;
+    }
+    if (
+      activePreview.sourceTarget !== cloneSource ||
+      activePreview.baseDraftSignature !== cloneSignature ||
+      activePreview.overviewFingerprint !== overviewFingerprint
+    ) {
+      setPreviewState(null);
+      setConfirmedPreviewKey(null);
+      setError("配置、来源或目标已变化，请重新预览后再确认写入。");
+      return;
+    }
+    if (
+      activePreview.targets.some((id) => Boolean(effectiveBlockedTargets[id]))
+    ) {
+      setPreviewState(null);
+      setConfirmedPreviewKey(null);
+      setError("当前预览包含待核对阻断的应用，请先完成重新检查后重新预览。");
+      return;
+    }
+    if (
+      !previewMatchesRequestedTargets(
+        activePreview.targets,
+        activePreview.items,
+      )
+    ) {
+      setPreviewState(null);
+      setConfirmedPreviewKey(null);
+      setError("克隆预览与所选目标不一致，已拒绝写入，请重新预览。");
+      return;
+    }
+    if (
+      activePreview.hasUnready ||
+      activePreview.items.some((item) => !item.ready)
+    ) {
+      setError("存在未就绪目标，请先处理预览提示或取消勾选后重新预览。");
+      return;
+    }
+    if (
+      cloneRequiresExplicitConfirm &&
+      confirmedPreviewKey !== activePreview.confirmationKey
+    ) {
+      setError("请先核对最新预览中的变更范围并勾选确认后再写入。");
+      return;
+    }
+    if (activePreview.isRetry && latestOutcomesRef.current) {
+      const outcomeViewByTarget = new Map<
+        BatchSetupTargetId,
+        BatchTargetOutcomeView
+      >(
+        latestOutcomesRef.current.map((item) => [
+          item.target,
+          describeBatchTargetOutcome(item),
+        ]),
+      );
+      if (
+        activePreview.targets.some((id) => {
+          const entry = outcomeViewByTarget.get(id);
+          return !entry || !isSafeRetryableOutcome(entry);
+        })
+      ) {
+        setPreviewState(null);
+        setConfirmedPreviewKey(null);
+        setError("重试范围状态已变化，请重新预览失败项后再确认写入。");
+        return;
+      }
+    }
+
+    const submittedPreview = activePreview;
+    const submittedTargets = [...submittedPreview.targets];
+    const payload = buildClonePayload(submittedTargets);
+    if (!payload || payload.destinationTargets.length === 0) {
       setError("没有可写入的目标应用");
       return;
     }
-    let boundItems: readonly BatchProviderPreviewItem[] = [];
-    if (!isRetry) {
-      if (!activePreview || activePreview.view !== "clone") {
-        setError("配置已变更或尚未预览，请先点击“预览克隆范围”。");
-        return;
-      }
-      if (
-        !previewCoversRequestedTargets(requestedTargets, activePreview.items)
-      ) {
-        setError("克隆预览缺少部分目标信息，已拒绝写入。");
-        return;
-      }
-      boundItems = activePreview.items;
-    }
 
+    lastAppliedPreviewRef.current = {
+      view: "clone",
+      sourceTarget: submittedPreview.sourceTarget,
+      overviewFingerprint: submittedPreview.overviewFingerprint,
+      items: submittedPreview.items,
+    };
+
+    // Consume preview and confirmation immediately before starting IPC write
+    previewGenRef.current += 1;
+    activePreviewGenRef.current = null;
+    setPreviewBusy(false);
+    setPreviewState(null);
+    setConfirmedPreviewKey(null);
+
+    const applySessionGen = sessionGenRef.current;
     writeLockRef.current = true;
-    setBusy(true);
+    setApplying(true);
     setError(null);
-    let readyTargets: BatchSetupTargetId[] = [];
     try {
-      if (isRetry) {
-        const retryPreviewPayload = buildClonePayload(requestedTargets);
-        if (!retryPreviewPayload) return;
-        const freshPreview =
-          await ports.providers.previewCloneModelConfig(retryPreviewPayload);
-        if (!mountedRef.current) return;
-        if (
-          !previewCoversRequestedTargets(requestedTargets, freshPreview.items)
-        ) {
-          setError("重新预览缺少部分目标信息，已拒绝写入。");
-          return;
-        }
-        boundItems = freshPreview.items;
-      }
-
-      const itemByTarget = new Map<
-        BatchSetupTargetId,
-        BatchProviderPreviewItem
-      >(boundItems.map((item) => [item.target, item]));
-      readyTargets = requestedTargets.filter((id) => {
-        const row = itemByTarget.get(id);
-        return row !== undefined && row.ready === true;
-      });
-      const payload = buildClonePayload(readyTargets);
-      if (!payload || payload.destinationTargets.length === 0) {
-        setError("没有可写入的目标应用");
-        return;
-      }
-
       const res = await ports.providers.applyCloneModelConfig(payload);
-      if (!mountedRef.current) return;
-      const reconciled = reconcileBatchOutcomes(readyTargets, res.outcomes);
-      const merged = mergeBatchOutcomes(outcomes, reconciled);
-      setOutcomes(merged);
-      previewGenRef.current += 1;
-      setPreviewState(null);
-
+      const reconciled = reconcileBatchOutcomes(submittedTargets, res.outcomes);
+      const merged = mergeBatchOutcomes(latestOutcomesRef.current, reconciled);
       const reconciledViews = reconciled.map((item) => ({
         outcome: item,
         view: describeBatchTargetOutcome(item),
@@ -722,154 +1033,266 @@ export function ModelHealthDialog({
         recordBlockedTargets(newlyBlocked);
       }
 
-      setProbeMap((prev) => {
-        const next = { ...prev };
-        for (const entry of reconciledViews) {
-          if (entry.view.confirmed) delete next[entry.outcome.target];
+      if (mountedRef.current) {
+        if (sessionGenRef.current === applySessionGen) {
+          setOutcomes(merged);
         }
-        return next;
-      });
+        setProbeMap((prev) => {
+          const next = { ...prev };
+          for (const entry of reconciledViews) {
+            if (entry.view.confirmed) delete next[entry.outcome.target];
+          }
+          return next;
+        });
+      }
       await invalidateModelQueries();
     } catch {
-      if (!mountedRef.current) return;
-      const affected =
-        readyTargets.length > 0 ? readyTargets : requestedTargets;
       recordBlockedTargets(
-        affected.map((target) => ({
+        submittedTargets.map((target) => ({
           target,
           outcome: "unknown",
           stage: "Readback",
           reason: "readback_failed",
         })),
       );
-      setError("克隆写入结果待确认，已暂停继续写入，请先重新检查受影响应用。");
+      if (mountedRef.current && sessionGenRef.current === applySessionGen) {
+        setOutcomes(
+          mergeBatchOutcomes(
+            latestOutcomesRef.current,
+            synthesizeUnknownOutcomes(submittedTargets),
+          ),
+        );
+        setError(
+          "克隆写入结果待确认，已暂停继续写入，请先重新检查受影响应用。",
+        );
+      }
     } finally {
       writeLockRef.current = false;
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current) setApplying(false);
     }
   };
 
-  const handlePreviewRotate = async () => {
-    if (writeLockRef.current || busy) return;
+  const handlePreviewRotate = async (
+    overrideTargets?: readonly BatchSetupTargetId[],
+  ) => {
+    if (writeLockRef.current || writing) return;
     if (!rotateApiKey.trim()) {
       setError("请先粘贴新的 API Key");
       return;
     }
-    if (activeRotateTargets.length === 0) {
+    const isRetry = Boolean(overrideTargets);
+    const outcomeViewByTarget = new Map<
+      BatchSetupTargetId,
+      BatchTargetOutcomeView
+    >(
+      (latestOutcomesRef.current ?? []).map((item) => [
+        item.target,
+        describeBatchTargetOutcome(item),
+      ]),
+    );
+    const reqTargets = dedupTargetIds(
+      overrideTargets ?? activeRotateTargets,
+    ).filter((id) => {
+      if (effectiveBlockedTargets[id]) return false;
+      if (isRetry) {
+        const outcomeView = outcomeViewByTarget.get(id);
+        return Boolean(outcomeView && isSafeRetryableOutcome(outcomeView));
+      }
+      return true;
+    });
+    if (reqTargets.length === 0) {
       setError(
         hasBlockedTargets
           ? "当前已选目标处于待核对状态，请先重新检查或选择其他目标。"
-          : "请至少勾选 1 个要轮换 Key 的应用",
+          : isRetry
+            ? "当前没有可安全重试的失败项。"
+            : "请至少勾选 1 个要轮换 Key 的应用",
       );
       return;
     }
+    if (isRetry) {
+      setRotateTargets([...reqTargets]);
+    }
     const reqGen = ++previewGenRef.current;
-    const reqSig = rotateSignature;
+    const reqKeyRev = rotateKeyRevision;
+    const reqSig = buildRotateSignature(reqKeyRev, reqTargets);
     const reqFingerprint = overviewFingerprint;
-    const reqTargets = [...activeRotateTargets];
-    setBusy(true);
+    activePreviewGenRef.current = reqGen;
+    setPreviewBusy(true);
+    setPreviewState(null);
+    setConfirmedPreviewKey(null);
     setError(null);
+    const isCurrent = () =>
+      mountedRef.current &&
+      previewGenRef.current === reqGen &&
+      latestViewRef.current === "rotate" &&
+      latestRotateKeyRevisionRef.current === reqKeyRev &&
+      reqTargets.every((id) => !latestBlockedTargetsRef.current[id]);
     try {
       const result = await ports.providers.previewApiKeyRotation({
         targets: reqTargets,
       });
-      if (!mountedRef.current || previewGenRef.current !== reqGen) return;
-      if (!previewCoversRequestedTargets(reqTargets, result.items)) {
+      if (!isCurrent()) return;
+      if (latestOverviewFingerprintRef.current !== reqFingerprint) {
         setPreviewState(null);
-        setError("轮换预览缺少部分目标信息，已拒绝继续写入，请重新预览。");
+        setError(
+          "检测到配置状态在预览期间发生变化，原预览已丢弃，请重新点击「预览轮换范围」。",
+        );
         return;
       }
+      if (!previewMatchesRequestedTargets(reqTargets, result.items)) {
+        setPreviewState(null);
+        setError(
+          "轮换预览返回的目标与所选范围不一致，已拒绝继续写入，请重新预览。",
+        );
+        return;
+      }
+      const prevApplied =
+        isRetry && lastAppliedPreviewRef.current?.view === "rotate"
+          ? lastAppliedPreviewRef.current
+          : null;
+      const retryChanges = prevApplied
+        ? describePreviewChanges(
+            prevApplied.items,
+            result.items,
+            TARGET_LABEL_MAP,
+            prevApplied.overviewFingerprint !== reqFingerprint,
+          )
+        : [];
+      const confirmationKey = [
+        "rotate",
+        String(reqGen),
+        reqSig,
+        reqFingerprint,
+        computePreviewItemsDigest(result.items),
+      ].join("::");
       setPreviewState({
         view: "rotate",
+        confirmationKey,
         baseDraftSignature: reqSig,
         overviewFingerprint: reqFingerprint,
         targets: reqTargets,
         items: result.items,
+        isRetry,
+        retryChanges,
+        hasUnready: result.items.some((item) => !item.ready),
       });
     } catch {
-      if (!mountedRef.current || previewGenRef.current !== reqGen) return;
+      if (!isCurrent()) return;
       setPreviewState(null);
       setError("无法生成轮换预览，请检查配置文件权限后重试。");
     } finally {
-      if (mountedRef.current && previewGenRef.current === reqGen) {
-        setBusy(false);
+      if (mountedRef.current && activePreviewGenRef.current === reqGen) {
+        activePreviewGenRef.current = null;
+        setPreviewBusy(false);
       }
     }
   };
 
-  const handleApplyRotate = async (retryTargets?: BatchSetupTargetId[]) => {
+  const handleApplyRotate = async () => {
     if (writeLockRef.current || busy) return;
     const trimmedKey = rotateApiKey.trim();
     if (!trimmedKey) {
       setError("请先粘贴新的 API Key");
       return;
     }
-    const isRetry = Boolean(retryTargets);
-    const requestedTargets = (retryTargets ?? activeRotateTargets).filter(
-      (id) => !effectiveBlockedTargets[id],
-    );
-    if (requestedTargets.length === 0) {
-      setError("没有可轮换的目标应用");
+    if (!activePreview || activePreview.view !== "rotate") {
+      setError("配置已变更或尚未预览，请先点击“预览轮换范围”。");
       return;
     }
-    let boundItems: readonly BatchProviderPreviewItem[] = [];
-    if (!isRetry) {
-      if (!activePreview || activePreview.view !== "rotate") {
-        setError("配置已变更或尚未预览，请先点击“预览轮换范围”。");
-        return;
-      }
+    if (
+      activePreview.baseDraftSignature !== rotateSignature ||
+      activePreview.overviewFingerprint !== overviewFingerprint
+    ) {
+      setPreviewState(null);
+      setConfirmedPreviewKey(null);
+      setError("配置或目标已变化，请重新预览后再确认轮换。");
+      return;
+    }
+    if (
+      activePreview.targets.some((id) => Boolean(effectiveBlockedTargets[id]))
+    ) {
+      setPreviewState(null);
+      setConfirmedPreviewKey(null);
+      setError("当前预览包含待核对阻断的应用，请先完成重新检查后重新预览。");
+      return;
+    }
+    if (
+      !previewMatchesRequestedTargets(
+        activePreview.targets,
+        activePreview.items,
+      )
+    ) {
+      setPreviewState(null);
+      setConfirmedPreviewKey(null);
+      setError("轮换预览与所选目标不一致，已拒绝写入，请重新预览。");
+      return;
+    }
+    if (
+      activePreview.hasUnready ||
+      activePreview.items.some((item) => !item.ready)
+    ) {
+      setError("存在未就绪目标，请先处理预览提示或取消勾选后重新预览。");
+      return;
+    }
+    if (
+      rotateRequiresExplicitConfirm &&
+      confirmedPreviewKey !== activePreview.confirmationKey
+    ) {
+      setError("请先核对最新预览变化并勾选确认后再执行轮换。");
+      return;
+    }
+    if (activePreview.isRetry && latestOutcomesRef.current) {
+      const outcomeViewByTarget = new Map<
+        BatchSetupTargetId,
+        BatchTargetOutcomeView
+      >(
+        latestOutcomesRef.current.map((item) => [
+          item.target,
+          describeBatchTargetOutcome(item),
+        ]),
+      );
       if (
-        !previewCoversRequestedTargets(requestedTargets, activePreview.items)
+        activePreview.targets.some((id) => {
+          const entry = outcomeViewByTarget.get(id);
+          return !entry || !isSafeRetryableOutcome(entry);
+        })
       ) {
-        setError("轮换预览缺少部分目标信息，已拒绝写入。");
+        setPreviewState(null);
+        setConfirmedPreviewKey(null);
+        setError("重试范围状态已变化，请重新预览失败项后再确认轮换。");
         return;
       }
-      boundItems = activePreview.items;
     }
 
+    const submittedPreview = activePreview;
+    const submittedTargets = [...submittedPreview.targets];
+    const submittedKeyRevision = rotateKeyRevision;
+
+    lastAppliedPreviewRef.current = {
+      view: "rotate",
+      overviewFingerprint: submittedPreview.overviewFingerprint,
+      items: submittedPreview.items,
+    };
+
+    // Consume preview and confirmation immediately before starting IPC write
+    previewGenRef.current += 1;
+    activePreviewGenRef.current = null;
+    setPreviewBusy(false);
+    setPreviewState(null);
+    setConfirmedPreviewKey(null);
+
+    const applySessionGen = sessionGenRef.current;
     writeLockRef.current = true;
-    setBusy(true);
+    setApplying(true);
     setError(null);
-    let readyTargets: BatchSetupTargetId[] = [];
     try {
-      if (isRetry) {
-        const freshPreview = await ports.providers.previewApiKeyRotation({
-          targets: requestedTargets,
-        });
-        if (!mountedRef.current) return;
-        if (
-          !previewCoversRequestedTargets(requestedTargets, freshPreview.items)
-        ) {
-          setError("重新预览缺少部分目标信息，已拒绝写入。");
-          return;
-        }
-        boundItems = freshPreview.items;
-      }
-
-      const itemByTarget = new Map<
-        BatchSetupTargetId,
-        BatchProviderPreviewItem
-      >(boundItems.map((item) => [item.target, item]));
-      readyTargets = requestedTargets.filter((id) => {
-        const row = itemByTarget.get(id);
-        return row !== undefined && row.ready === true;
-      });
-      if (readyTargets.length === 0) {
-        setError("没有可轮换的目标应用");
-        return;
-      }
-
       const res = await ports.providers.applyApiKeyRotation({
         apiKey: trimmedKey,
-        targets: readyTargets,
+        targets: submittedTargets,
       });
-      if (!mountedRef.current) return;
-      const reconciled = reconcileBatchOutcomes(readyTargets, res.outcomes);
-      const merged = mergeBatchOutcomes(outcomes, reconciled);
-      setOutcomes(merged);
-      previewGenRef.current += 1;
-      setPreviewState(null);
-
+      const reconciled = reconcileBatchOutcomes(submittedTargets, res.outcomes);
+      const merged = mergeBatchOutcomes(latestOutcomesRef.current, reconciled);
       const reconciledViews = reconciled.map((item) => ({
         outcome: item,
         view: describeBatchTargetOutcome(item),
@@ -897,58 +1320,81 @@ export function ModelHealthDialog({
         recordBlockedTargets(newlyBlocked);
       }
 
-      setProbeMap((prev) => {
-        const next = { ...prev };
-        for (const entry of reconciledViews) {
-          if (entry.view.confirmed) delete next[entry.outcome.target];
+      if (mountedRef.current) {
+        if (sessionGenRef.current === applySessionGen) {
+          setOutcomes(merged);
         }
-        return next;
-      });
+        setProbeMap((prev) => {
+          const next = { ...prev };
+          for (const entry of reconciledViews) {
+            if (entry.view.confirmed) delete next[entry.outcome.target];
+          }
+          return next;
+        });
 
-      const mergedViews = merged.map(describeBatchTargetOutcome);
-      const exactResponseComplete =
-        res.outcomes.length === readyTargets.length &&
-        reconciledViews.every((entry) => entry.view.confirmed);
-      const hasAnyUnresolvedAfterMerge =
-        newlyBlocked.length > 0 ||
-        hasBlockedTargets ||
-        mergedViews.some((entry) => !entry.confirmed);
-      if (exactResponseComplete && !hasAnyUnresolvedAfterMerge) {
-        setRotateApiKey("");
+        const mergedViews = merged.map(describeBatchTargetOutcome);
+        const exactResponseComplete =
+          res.outcomes.length === submittedTargets.length &&
+          reconciledViews.every((entry) => entry.view.confirmed);
+        const hasAnyUnresolvedAfterMerge =
+          newlyBlocked.length > 0 ||
+          Object.values(latestBlockedTargetsRef.current).some(Boolean) ||
+          mergedViews.some((entry) => !entry.confirmed);
+        if (
+          sessionGenRef.current === applySessionGen &&
+          latestRotateKeyRevisionRef.current === submittedKeyRevision &&
+          exactResponseComplete &&
+          !hasAnyUnresolvedAfterMerge
+        ) {
+          setRotateApiKey("");
+        }
       }
       await invalidateModelQueries();
     } catch {
-      if (!mountedRef.current) return;
-      const affected =
-        readyTargets.length > 0 ? readyTargets : requestedTargets;
       recordBlockedTargets(
-        affected.map((target) => ({
+        submittedTargets.map((target) => ({
           target,
           outcome: "unknown",
           stage: "Readback",
           reason: "readback_failed",
         })),
       );
-      setError("Key 轮换结果待确认，已暂停继续写入，请先重新检查受影响应用。");
+      if (mountedRef.current && sessionGenRef.current === applySessionGen) {
+        setOutcomes(
+          mergeBatchOutcomes(
+            latestOutcomesRef.current,
+            synthesizeUnknownOutcomes(submittedTargets),
+          ),
+        );
+        setError(
+          "Key 轮换结果待确认，已暂停继续写入，请先重新检查受影响应用。",
+        );
+      }
     } finally {
       writeLockRef.current = false;
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current) setApplying(false);
     }
   };
 
   const handleClose = () => {
+    sessionGenRef.current += 1;
     setRotateApiKey("");
+    setRotateKeyRevision((value) => value + 1);
     setView("overview");
-    resetActionState();
+    resetActionState({ clearLastApplied: true });
     onOpenChange(false);
   };
 
   const outcomeEntries = useMemo(
     () =>
-      outcomes?.map((outcome) => ({
-        outcome,
-        view: describeBatchTargetOutcome(outcome),
-      })) ?? null,
+      outcomes?.map((outcome) => {
+        const viewModel = describeBatchTargetOutcome(outcome);
+        return {
+          outcome,
+          view: viewModel,
+          display: formatHealthOutcomeDisplay(outcome, viewModel),
+        };
+      }) ?? null,
     [outcomes],
   );
 
@@ -956,7 +1402,8 @@ export function ModelHealthDialog({
     outcomeEntries
       ?.filter(
         (entry) =>
-          entry.view.canRetry && !effectiveBlockedTargets[entry.outcome.target],
+          isSafeRetryableOutcome(entry.view) &&
+          !effectiveBlockedTargets[entry.outcome.target],
       )
       .map((entry) => entry.outcome.target) ?? [];
 
@@ -971,9 +1418,9 @@ export function ModelHealthDialog({
 
   const description =
     view === "clone"
-      ? "按目标逐项核对保留、转换、丢弃与覆盖字段后再写入，写入前自动备份。"
+      ? "按目标逐项核对保留、转换、丢弃与覆盖字段后再写入，写入前自动备份；配置写入并读回一致不代表目标软件已真实采用。"
       : view === "rotate"
-        ? "输入新 API Key，批量更新所选软件的密钥并保留各自原有模型与接口地址。"
+        ? "输入新 API Key，批量更新所选软件的密钥并保留各自原有模型与接口地址；配置写入并读回一致不代表目标软件已真实采用。"
         : "默认仅执行本地只读体检；联网测速、跨端克隆与 Key 轮换均需另行手动触发。";
 
   return (
@@ -983,9 +1430,11 @@ export function ModelHealthDialog({
       originRef={originRef}
       onOpenChange={(next) => {
         if (!next) {
+          sessionGenRef.current += 1;
           setRotateApiKey("");
+          setRotateKeyRevision((value) => value + 1);
           setView("overview");
-          resetActionState();
+          resetActionState({ clearLastApplied: true });
         }
         onOpenChange(next);
       }}
@@ -1052,16 +1501,56 @@ export function ModelHealthDialog({
         ) : (
           <>
             <Button
-              disabled={busy}
+              disabled={writing}
               onClick={() => {
+                sessionGenRef.current += 1;
                 setRotateApiKey("");
+                setRotateKeyRevision((value) => value + 1);
                 setView("overview");
-                resetActionState();
+                resetActionState({ clearLastApplied: true });
               }}
             >
               返回总览
             </Button>
-            {outcomes && retryableFailedTargets.length > 0 ? (
+            {activePreview ? (
+              <>
+                {hasBlockedTargets ? (
+                  <Button
+                    disabled={busy}
+                    onClick={() => void handleRecheckBlocked()}
+                  >
+                    重新检查
+                  </Button>
+                ) : null}
+                <Button disabled={writing} onClick={() => resetActionState()}>
+                  返回修改
+                </Button>
+                <Button
+                  className="fy-control-button-primary"
+                  disabled={
+                    busy ||
+                    activePreview.hasUnready ||
+                    (view === "clone" &&
+                      cloneRequiresExplicitConfirm &&
+                      !isPreviewConfirmed) ||
+                    (view === "rotate" &&
+                      rotateRequiresExplicitConfirm &&
+                      !isPreviewConfirmed)
+                  }
+                  onClick={() =>
+                    void (view === "clone"
+                      ? handleApplyClone()
+                      : handleApplyRotate())
+                  }
+                >
+                  {applying
+                    ? "正在写入…"
+                    : view === "clone"
+                      ? "确认克隆写入"
+                      : "确认一键轮换"}
+                </Button>
+              </>
+            ) : outcomes && retryableFailedTargets.length > 0 ? (
               <>
                 {hasBlockedTargets ? (
                   <Button
@@ -1076,14 +1565,16 @@ export function ModelHealthDialog({
                   disabled={busy}
                   onClick={() =>
                     void (view === "clone"
-                      ? handleApplyClone(retryableFailedTargets)
-                      : handleApplyRotate(retryableFailedTargets))
+                      ? handlePreviewClone(retryableFailedTargets)
+                      : handlePreviewRotate(retryableFailedTargets))
                   }
                 >
-                  重试失败项 ({retryableFailedTargets.length})
+                  {previewBusy
+                    ? "正在检查…"
+                    : `重新预览失败项 (${retryableFailedTargets.length})`}
                 </Button>
               </>
-            ) : hasBlockedTargets && !activePreview ? (
+            ) : hasBlockedTargets ? (
               <Button
                 className="fy-control-button-primary"
                 disabled={busy}
@@ -1091,32 +1582,6 @@ export function ModelHealthDialog({
               >
                 重新检查
               </Button>
-            ) : activePreview ? (
-              <>
-                <Button disabled={busy} onClick={resetActionState}>
-                  返回修改
-                </Button>
-                <Button
-                  className="fy-control-button-primary"
-                  disabled={
-                    busy ||
-                    (view === "clone" &&
-                      Boolean(cloneFieldAnalysis?.hasLossyChanges) &&
-                      !lossyCloneConfirmed)
-                  }
-                  onClick={() =>
-                    void (view === "clone"
-                      ? handleApplyClone()
-                      : handleApplyRotate())
-                  }
-                >
-                  {busy
-                    ? "正在写入…"
-                    : view === "clone"
-                      ? "确认克隆写入"
-                      : "确认一键轮换"}
-                </Button>
-              </>
             ) : (
               <Button
                 className="fy-control-button-primary"
@@ -1127,7 +1592,7 @@ export function ModelHealthDialog({
                     : handlePreviewRotate())
                 }
               >
-                {busy
+                {previewBusy
                   ? "正在检查…"
                   : view === "clone"
                     ? "预览克隆范围"
@@ -1149,11 +1614,13 @@ export function ModelHealthDialog({
           className={
             view === "overview" ? "fy-control-button-primary" : undefined
           }
-          disabled={busy || probingAll}
+          disabled={writing || probingAll}
           onClick={() => {
+            sessionGenRef.current += 1;
             setRotateApiKey("");
+            setRotateKeyRevision((value) => value + 1);
             setView("overview");
-            resetActionState();
+            resetActionState({ clearLastApplied: true });
           }}
         >
           只读体检
@@ -1162,10 +1629,9 @@ export function ModelHealthDialog({
           role="tab"
           aria-selected={view === "clone"}
           className={view === "clone" ? "fy-control-button-primary" : undefined}
-          disabled={busy || probingAll || cloneableSources.length === 0}
+          disabled={writing || probingAll || cloneableSources.length === 0}
           onClick={() => {
-            const seed =
-              activeCloneSnapshot ?? cloneableSources[0] ?? null;
+            const seed = activeCloneSnapshot ?? cloneableSources[0] ?? null;
             if (seed) openCloneFlow(seed);
           }}
         >
@@ -1177,7 +1643,7 @@ export function ModelHealthDialog({
           className={
             view === "rotate" ? "fy-control-button-primary" : undefined
           }
-          disabled={busy || probingAll || rotatableTargets.length === 0}
+          disabled={writing || probingAll || rotatableTargets.length === 0}
           onClick={() => openRotateFlow()}
         >
           Key 轮换
@@ -1199,7 +1665,8 @@ export function ModelHealthDialog({
                         `${TARGET_LABEL_MAP[item.target]}（${item.modelId}）`,
                     )
                     .join("、")}
-                  。预计发起 {probeableTargets.length} 次真实请求，可能产生少量模型用量费用。请点击下方「确认发起测速」后执行。
+                  。预计发起 {probeableTargets.length}{" "}
+                  次真实请求，可能产生少量模型用量费用。请点击下方「确认发起测速」后执行。
                 </p>
               </div>
             </InlineNotice>
@@ -1218,7 +1685,7 @@ export function ModelHealthDialog({
               <details className="fy-models-details">
                 <summary>测速说明</summary>
                 <p className="fy-model-health-meta">
-                  「配置已写」表示本地配置已保存；「接口连通」表示已收到有效接口响应。切换模型后请在目标软件中新建会话验证。
+                  「配置已写」仅表示本地配置已保存；「已写回（读回一致）」仅表示文件写回后读回同值，二者均不代表目标软件已真实采用；「接口连通」表示已收到有效接口响应。修改模型后请在目标软件中重启或新建会话验证。
                 </p>
               </details>
               <ul
@@ -1270,7 +1737,10 @@ export function ModelHealthDialog({
                                 <span> · 共 {snapshot.modelCount} 个模型</span>
                               ) : null}
                               {snapshot.statusNote ? (
-                                <span> · {snapshot.statusNote}</span>
+                                <span>
+                                  {" · "}
+                                  {sanitizeDisplayWarning(snapshot.statusNote)}
+                                </span>
                               ) : null}
                               {activeEntry?.status === "done" &&
                               activeEntry.result ? (
@@ -1294,7 +1764,8 @@ export function ModelHealthDialog({
                             </>
                           ) : (
                             <span>
-                              {snapshot.statusNote || "尚未配置第三方模型"}
+                              {sanitizeDisplayWarning(snapshot.statusNote) ||
+                                "尚未配置第三方模型"}
                             </span>
                           )}
                         </p>
@@ -1392,7 +1863,7 @@ export function ModelHealthDialog({
                   <label key={item.id} className="fy-preset-batch-target-row">
                     <Checkbox
                       checked={!blocked && cloneDestinations.includes(item.id)}
-                      disabled={blocked || busy}
+                      disabled={blocked || writing}
                       onCheckedChange={(checked) => {
                         if (blocked) return;
                         resetActionState();
@@ -1423,6 +1894,7 @@ export function ModelHealthDialog({
               <span>目标模型 ID（留空则沿用来源模型）</span>
               <Input
                 value={cloneModelOverride}
+                disabled={writing}
                 onChange={(e) => {
                   setCloneModelOverride(e.target.value);
                   resetActionState();
@@ -1436,6 +1908,7 @@ export function ModelHealthDialog({
                 <span>Claude 专用地址（选填，留空则自动匹配）</span>
                 <Input
                   value={cloneClaudeUrlOverride}
+                  disabled={writing}
                   onChange={(e) => {
                     setCloneClaudeUrlOverride(e.target.value);
                     resetActionState();
@@ -1495,30 +1968,64 @@ export function ModelHealthDialog({
           {activePreview &&
           activePreview.view === "clone" &&
           cloneFieldAnalysis ? (
-            <ModelClonePreview
-              plans={cloneFieldAnalysis.plans}
-              hasLossyChanges={cloneFieldAnalysis.hasLossyChanges}
-              lossyConfirmed={lossyCloneConfirmed}
-              onLossyConfirmedChange={setLossyCloneConfirmed}
-              disabled={busy}
-            />
+            <>
+              {activePreview.isRetry ? (
+                <InlineNotice
+                  tone={
+                    activePreview.retryChanges.length > 0 ? "warning" : "info"
+                  }
+                >
+                  <div>
+                    <strong>
+                      已仅针对 {activePreview.targets.length}{" "}
+                      个失败项重新生成最新预览（不含已写回项），前次确认已清除，请核对后再次确认。
+                    </strong>
+                    {activePreview.retryChanges.length > 0 ? (
+                      <ul>
+                        {activePreview.retryChanges.map((change) => (
+                          <li key={change}>{change}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p>
+                        与上次预览相比字段未变化，仍需明确再次确认后才可写入。
+                      </p>
+                    )}
+                  </div>
+                </InlineNotice>
+              ) : null}
+              {activePreview.hasUnready ? (
+                <InlineNotice tone="warning">
+                  存在未就绪目标，请先处理预览中的提示或取消勾选后重新预览。
+                </InlineNotice>
+              ) : null}
+              <ModelClonePreview
+                plans={cloneFieldAnalysis.plans}
+                hasLossyChanges={cloneRequiresExplicitConfirm}
+                lossyConfirmed={isPreviewConfirmed}
+                onLossyConfirmedChange={(checked) =>
+                  setConfirmedPreviewKey(
+                    checked ? activePreview.confirmationKey : null,
+                  )
+                }
+                disabled={busy}
+              />
+            </>
           ) : null}
 
           {outcomeEntries ? (
             <section className="fy-preset-batch-outcomes" aria-label="克隆结果">
               <strong>执行结果</strong>
               <ul>
-                {outcomeEntries.map(({ outcome, view: itemView }) => (
+                {outcomeEntries.map(({ outcome, view: itemView, display }) => (
                   <li
                     key={outcome.target}
                     className="fy-preset-batch-outcome-row"
                   >
-                    <Badge tone={itemView.badgeTone}>
-                      {itemView.badgeLabel}
-                    </Badge>
+                    <Badge tone={display.badgeTone}>{display.badgeLabel}</Badge>
                     <strong>{TARGET_LABEL_MAP[outcome.target]}</strong>
                     <span>
-                      {itemView.summary}
+                      {display.summary}
                       {itemView.blocksRetry && outcome.paths.length > 0
                         ? `（受影响文件：${outcome.paths.join(" , ")}）`
                         : ""}
@@ -1536,6 +2043,7 @@ export function ModelHealthDialog({
             <Input
               type="password"
               value={rotateApiKey}
+              disabled={writing}
               onChange={(e) => {
                 setRotateKeyRevision((value) => value + 1);
                 setRotateApiKey(e.target.value);
@@ -1565,7 +2073,7 @@ export function ModelHealthDialog({
                         checked={
                           !blocked && rotateTargets.includes(item.target)
                         }
-                        disabled={blocked || busy}
+                        disabled={blocked || writing}
                         onCheckedChange={(checked) => {
                           if (blocked) return;
                           resetActionState();
@@ -1635,6 +2143,11 @@ export function ModelHealthDialog({
               </div>
             </InlineNotice>
           ) : null}
+          {rotatePreviewDrifted ? (
+            <InlineNotice tone="warning">
+              检测到配置状态已变化（版本漂移），原轮换预览已失效，请重新点击「预览轮换范围」后再确认写入。
+            </InlineNotice>
+          ) : null}
           {error ? <InlineNotice tone="error">{error}</InlineNotice> : null}
 
           {activePreview && activePreview.view === "rotate" ? (
@@ -1642,27 +2155,79 @@ export function ModelHealthDialog({
               <strong>即将更新密钥的配置文件</strong>
               <p className="fy-preset-batch-paths">
                 仅替换对应供应商的 API
-                Key，完整保留原有模型、服务地址、聊天记录及其他手改字段，写入前自动备份。
+                Key，完整保留原有模型、服务地址、聊天记录及其他手改字段，写入前自动备份；配置写入并读回一致不等于目标软件已真实采用。
               </p>
+              {activePreview.isRetry ? (
+                <InlineNotice
+                  tone={
+                    activePreview.retryChanges.length > 0 ? "warning" : "info"
+                  }
+                >
+                  <div>
+                    <strong>
+                      已仅针对 {activePreview.targets.length}{" "}
+                      个失败项重新生成最新预览（不含已写回项），前次确认已清除，请核对后再次确认。
+                    </strong>
+                    {activePreview.retryChanges.length > 0 ? (
+                      <ul>
+                        {activePreview.retryChanges.map((change) => (
+                          <li key={change}>{change}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p>
+                        与上次预览相比字段未变化，仍需明确再次确认后才可写入。
+                      </p>
+                    )}
+                  </div>
+                </InlineNotice>
+              ) : null}
+              {activePreview.hasUnready ? (
+                <InlineNotice tone="warning">
+                  存在未就绪目标，请先处理预览中的提示或取消勾选后重新预览。
+                </InlineNotice>
+              ) : null}
               <ul>
-                {activePreview.items.map((item) => (
-                  <li key={item.target}>
-                    <div>
-                      <strong>{TARGET_LABEL_MAP[item.target]}</strong> ·
-                      保留模型 <code>{item.modelId}</code> · 地址{" "}
-                      <code>{item.baseUrl}</code>
-                    </div>
-                    {item.paths.length > 0 ? (
-                      <div className="fy-preset-batch-paths">
-                        文件：{item.paths.join(" , ")}
+                {activePreview.items.map((item) => {
+                  const safeWarning = sanitizeDisplayWarning(item.warning);
+                  return (
+                    <li key={item.target}>
+                      <div>
+                        <strong>{TARGET_LABEL_MAP[item.target]}</strong> ·
+                        保留模型 <code>{item.modelId}</code> · 地址{" "}
+                        <code>{sanitizeUrlForDisplay(item.baseUrl)}</code>
                       </div>
-                    ) : null}
-                    {item.warning ? (
-                      <InlineNotice tone="warning">{item.warning}</InlineNotice>
-                    ) : null}
-                  </li>
-                ))}
+                      {item.paths.length > 0 ? (
+                        <div className="fy-preset-batch-paths">
+                          文件：{item.paths.join(" , ")}
+                        </div>
+                      ) : null}
+                      {safeWarning ? (
+                        <InlineNotice tone="warning">
+                          {safeWarning}
+                        </InlineNotice>
+                      ) : null}
+                    </li>
+                  );
+                })}
               </ul>
+              {rotateRequiresExplicitConfirm ? (
+                <div className="fy-models-checkbox-row fy-models-checkbox-row-inline">
+                  <Checkbox
+                    checked={isPreviewConfirmed}
+                    disabled={busy}
+                    onCheckedChange={(checked) =>
+                      setConfirmedPreviewKey(
+                        checked ? activePreview.confirmationKey : null,
+                      )
+                    }
+                    label="我已知晓上述预览变化，确认仅对上述失败项执行 Key 轮换"
+                  />
+                  <span>
+                    我已知晓上述预览变化，确认仅对上述失败项执行 Key 轮换
+                  </span>
+                </div>
+              ) : null}
             </section>
           ) : null}
 
@@ -1670,17 +2235,15 @@ export function ModelHealthDialog({
             <section className="fy-preset-batch-outcomes" aria-label="轮换结果">
               <strong>执行结果</strong>
               <ul>
-                {outcomeEntries.map(({ outcome, view: itemView }) => (
+                {outcomeEntries.map(({ outcome, view: itemView, display }) => (
                   <li
                     key={outcome.target}
                     className="fy-preset-batch-outcome-row"
                   >
-                    <Badge tone={itemView.badgeTone}>
-                      {itemView.badgeLabel}
-                    </Badge>
+                    <Badge tone={display.badgeTone}>{display.badgeLabel}</Badge>
                     <strong>{TARGET_LABEL_MAP[outcome.target]}</strong>
                     <span>
-                      {itemView.summary}
+                      {display.summary}
                       {itemView.blocksRetry && outcome.paths.length > 0
                         ? `（受影响文件：${outcome.paths.join(" , ")}）`
                         : ""}
