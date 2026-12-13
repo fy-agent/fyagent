@@ -55,7 +55,7 @@
     ],
     [
       "src-tauri/Cargo.toml",
-      "4066dff4fd18568cdabbb390350259b07d0f778c7f6044107ed707eb40d414b1"
+      "ce74049defb1f6de02d04bbc43be6c8ed604b60208577d2bb1c522af299230e2"
     ],
     [
       "src-tauri/src/agent_install/desktop.rs",
@@ -171,7 +171,7 @@
     ],
     [
       "src-tauri/src/config.rs",
-      "075400058f5db6a423acae45b4da31a87fca2fa093444ae86ba56c583ea0ae85"
+      "462347d26dcae170d99dfe9a7d0828417d11bc2fba8c4ca801a5497da7d94345"
     ],
     [
       "src-tauri/src/config/legacy.rs",
@@ -531,7 +531,7 @@
     ],
     [
       "src-tauri/src/services/workbench/memory/rules/tests.rs",
-      "68429f1ae0a8637a3b318eb740a932a01f1662f74a8ea7230d43dd075de4aaa1"
+      "236fb5fdfe85e05512a94a0f62d16b90794f0e0ccddf031940917180f9d3c362"
     ],
     [
       "src-tauri/src/services/workbuddy/config.rs",
