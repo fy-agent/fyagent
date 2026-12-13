@@ -85,10 +85,15 @@ struct ReportedConflicts {
     id: String,
     paths: Vec<String>,
     multiple_prompts: bool,
+    images: Vec<(PathBuf, Option<String>)>,
 }
 static REPORTED: Mutex<VecDeque<ReportedConflicts>> = Mutex::new(VecDeque::new());
 
-fn remember_conflicts(id: &str, paths: &[String], retry: bool) {
+fn remember_conflicts(id: &str, paths: &[String], retry: bool, writes: &[ChangeSnapshotFileEntry]) {
+    let images: Vec<_> = writes
+        .iter()
+        .map(|w| (w.path.clone(), w.observed.clone()))
+        .collect();
     let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = reported.iter_mut().find(|entry| entry.id == id) {
         if !retry {
@@ -98,8 +103,10 @@ fn remember_conflicts(id: &str, paths: &[String], retry: bool) {
             // With multiple outstanding legacy prompts the caller cannot tell
             // us which one it confirmed. Only their common paths are safe.
             entry.paths.retain(|path| paths.contains(path));
+            entry.images.retain(|image| images.contains(image));
         } else {
             entry.paths = paths.to_vec();
+            entry.images = images;
         }
     } else {
         if reported.len() >= 30 {
@@ -109,6 +116,7 @@ fn remember_conflicts(id: &str, paths: &[String], retry: bool) {
             id: id.to_owned(),
             paths: paths.to_vec(),
             multiple_prompts: false,
+            images,
         });
     }
 }
@@ -159,6 +167,10 @@ pub(super) fn undo_at(
     } else {
         domain.lock_for_undo(&document)?
     };
+    let guarded_assignment = matches!(
+        document.get("kind").and_then(Value::as_str),
+        Some("mcpAssignment" | "skillAssignment")
+    );
     let mut writes = vec![];
     let mut conflicts = vec![];
     let mut unrestorable = false;
@@ -210,7 +222,36 @@ pub(super) fn undo_at(
             continue;
         }
         let observed = digest(current.as_deref());
+        if guarded_assignment
+            && db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM files f JOIN history newer ON newer.id=f.id
+              WHERE f.path=?1 AND newer.seq>(SELECT seq FROM history WHERE id=?2)
+              AND newer.published IN (1,2) AND newer.undone IS NULL)",
+                rusqlite::params![row.get::<_, String>(0)?, id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            // A later operation still owns this file, even when it reproduced
+            // exactly the same bytes. Undo that operation first.
+            conflicts.push(config::display_user_path(&path));
+            unrestorable = true;
+        }
         if row.get::<_, Option<String>>(2)? != observed {
+            if guarded_assignment && force {
+                let reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+                let reviewed = reported
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .is_some_and(|entry| {
+                        entry
+                            .images
+                            .iter()
+                            .any(|(file, hash)| *file == path && *hash == observed)
+                    });
+                if !reviewed {
+                    unrestorable = true;
+                }
+            }
             conflicts.push(config::display_user_path(&path));
         }
         let encoded: Vec<u8> = row.get(1)?;
@@ -257,7 +298,7 @@ pub(super) fn undo_at(
         conflicts.sort();
         conflicts.dedup();
         if expected_conflict_paths.is_none() {
-            remember_conflicts(id, &conflicts, force);
+            remember_conflicts(id, &conflicts, force, &writes);
         }
         return Ok(UndoChangeSnapshotResult {
             status: "conflict".into(),

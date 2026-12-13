@@ -11,6 +11,10 @@ use std::path::Path;
 use std::sync::{mpsc, Arc};
 
 const HANDWRITTEN: &str = "# maintained by the user\r\n[mcp_servers.managed]\r\ncommand = 'manual'\r\nargs = ['one', 'two']\r\n[mcp_servers.sibling]\r\ncommand = 'other'\r\n";
+const CODEX_SIBLING: &str =
+    "# maintained by the user\r\n[mcp_servers.sibling]\r\ncommand = 'other'\r\n";
+const MANAGED_CLAUDE: &str = r#"{ "custom": 123, "mcpServers": {"managed":{"command":"echo"}} }"#;
+const EMPTY_CLAUDE: &str = r#"{ "custom": 123, "mcpServers": {} }"#;
 const BROKEN_JSON: &str = "{broken";
 const CLAUDE_FILE: &str =
     "{ \"custom\" : 123, \"mcpServers\": {\"managed\":{\"command\":\"local\"}} }\r\n";
@@ -286,7 +290,7 @@ fn bulk_assignment_undo_preserves_drift_then_restores_flags_and_exact_config() {
     let _home = HomeGuard::new(home.path());
     let state = state();
     let path = crate::mcp::live_config_path(Codex).unwrap();
-    seed(&path, HANDWRITTEN);
+    seed(&path, CODEX_SIBLING);
     let ids = vec!["managed".to_owned(), "other".to_owned()];
     for id in &ids {
         let mut item = server("echo", &[]);
@@ -316,7 +320,7 @@ fn bulk_assignment_undo_preserves_drift_then_restores_flags_and_exact_config() {
     assert_eq!(affected, expected);
     assert_eq!(fs::read_to_string(&path).unwrap(), "# external edit");
     assert_eq!(undo(&id, true, None, &domain).unwrap().status, "undone");
-    assert_eq!(fs::read_to_string(&path).unwrap(), HANDWRITTEN);
+    assert_eq!(fs::read_to_string(&path).unwrap(), CODEX_SIBLING);
     assert!(ids
         .iter()
         .all(|id| !state.db.get_mcp_server(id).unwrap().unwrap().apps.codex));
@@ -329,7 +333,7 @@ fn bulk_assignment_undo_db_failure_restores_the_whole_file_and_all_flags() {
     let _home = HomeGuard::new(home.path());
     let state = state();
     let path = crate::mcp::live_config_path(Codex).unwrap();
-    seed(&path, HANDWRITTEN);
+    seed(&path, CODEX_SIBLING);
     let ids = vec!["managed".to_owned(), "other".to_owned()];
     for id in &ids {
         let mut item = server("echo", &[]);
@@ -347,7 +351,7 @@ fn bulk_assignment_undo_db_failure_restores_the_whole_file_and_all_flags() {
         )
         .unwrap();
     assert!(super::bulk_assignment::apply(&state, &ids, Codex, true).is_err());
-    assert_eq!(fs::read_to_string(&path).unwrap(), HANDWRITTEN);
+    assert_eq!(fs::read_to_string(&path).unwrap(), CODEX_SIBLING);
     assert!(ids
         .iter()
         .all(|id| !state.db.get_mcp_server(id).unwrap().unwrap().apps.codex));
@@ -461,8 +465,8 @@ fn bulk_assignment_stages_one_mixed_snapshot_and_undo_confirms_every_drifted_res
     let state = state();
     let claude = crate::mcp::live_config_path(Claude).unwrap();
     let codex = crate::mcp::live_config_path(Codex).unwrap();
-    seed(&claude, CLAUDE_FILE);
-    seed(&codex, HANDWRITTEN);
+    seed(&claude, MANAGED_CLAUDE);
+    seed(&codex, CODEX_SIBLING);
     let item = server("echo", &[Claude]);
     state.db.save_mcp_server(&item).unwrap();
 
@@ -534,8 +538,8 @@ fn bulk_assignment_stages_one_mixed_snapshot_and_undo_confirms_every_drifted_res
         undo(&id, true, Some(&conflicts), &domain).unwrap().status,
         "undone"
     );
-    assert_eq!(fs::read_to_string(&claude).unwrap(), CLAUDE_FILE);
-    assert_eq!(fs::read_to_string(&codex).unwrap(), HANDWRITTEN);
+    assert_eq!(fs::read_to_string(&claude).unwrap(), MANAGED_CLAUDE);
+    assert_eq!(fs::read_to_string(&codex).unwrap(), CODEX_SIBLING);
     assert_eq!(catalogue(&state)["managed"], original);
 }
 
@@ -549,8 +553,8 @@ fn mixed_mcp_batch_rolls_back_both_targets_when_later_db_update_fails() {
     let state = state();
     let claude = crate::mcp::live_config_path(Claude).unwrap();
     let codex = crate::mcp::live_config_path(Codex).unwrap();
-    seed(&claude, CLAUDE_FILE);
-    seed(&codex, HANDWRITTEN);
+    seed(&claude, MANAGED_CLAUDE);
+    seed(&codex, CODEX_SIBLING);
     let item = server("echo", &[Claude]);
     state.db.save_mcp_server(&item).unwrap();
     state
@@ -570,8 +574,8 @@ fn mixed_mcp_batch_rolls_back_both_targets_when_later_db_update_fails() {
         &[operation(Claude, false, None), operation(Codex, true, None)],
     )
     .is_err());
-    assert_eq!(fs::read_to_string(&claude).unwrap(), CLAUDE_FILE);
-    assert_eq!(fs::read_to_string(&codex).unwrap(), HANDWRITTEN);
+    assert_eq!(fs::read_to_string(&claude).unwrap(), MANAGED_CLAUDE);
+    assert_eq!(fs::read_to_string(&codex).unwrap(), CODEX_SIBLING);
     assert_eq!(
         catalogue(&state)["managed"],
         serde_json::to_value(&item).unwrap()
@@ -591,8 +595,8 @@ fn bulk_identity_accepts_the_view_shape_and_rejects_any_drift_before_writing() {
     let state = state();
     let claude = crate::mcp::live_config_path(Claude).unwrap();
     let codex = crate::mcp::live_config_path(Codex).unwrap();
-    seed(&claude, CLAUDE_FILE);
-    seed(&codex, HANDWRITTEN);
+    seed(&claude, EMPTY_CLAUDE);
+    seed(&codex, CODEX_SIBLING);
     let mut item = server("echo", &[]);
     item.server = json!({"command":"echo", "env":{"A":"one","B":"two"}});
     state.db.save_mcp_server(&item).unwrap();
@@ -620,8 +624,8 @@ fn bulk_identity_accepts_the_view_shape_and_rejects_any_drift_before_writing() {
             catalogue(&state)["managed"],
             serde_json::to_value(&item).unwrap()
         );
-        assert_eq!(fs::read_to_string(&claude).unwrap(), CLAUDE_FILE);
-        assert_eq!(fs::read_to_string(&codex).unwrap(), HANDWRITTEN);
+        assert_eq!(fs::read_to_string(&claude).unwrap(), EMPTY_CLAUDE);
+        assert_eq!(fs::read_to_string(&codex).unwrap(), CODEX_SIBLING);
         assert_eq!(snapshot_ids(), snapshots_before);
     }
 

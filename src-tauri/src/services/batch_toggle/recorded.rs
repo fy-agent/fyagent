@@ -162,9 +162,11 @@ impl Request {
                 .map_err(|e| {
                     TargetReceipt::from_error(
                         &self.target_id,
-                        Stage::Readback,
+                        Stage::PathPolicy,
                         &e,
-                        Outcome::Unknown,
+                        // All post-write failures are resolved inside commit.
+                        // Errors propagated here precede the first mutation.
+                        Outcome::NotWritten,
                     )
                 })
         })

@@ -37,7 +37,7 @@ fn backup_mcp_path() -> PathBuf {
     workbuddy_home().join("mcp.json.backup")
 }
 
-fn should_sync_workbuddy_mcp() -> bool {
+pub(super) fn should_sync_workbuddy_mcp() -> bool {
     workbuddy_home().exists() || canonical_mcp_path().exists()
 }
 

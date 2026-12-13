@@ -131,3 +131,20 @@ pub(crate) fn live_config_contains_id(
         }
     })
 }
+
+pub(crate) fn target_ready_for_assignment(
+    target: crate::app_config::McpTargetId,
+) -> Result<bool, crate::error::AppError> {
+    use crate::app_config::McpTargetId::*;
+    Ok(match target {
+        Claude => claude::should_sync_claude_mcp(),
+        Codex => codex::should_sync_codex_mcp(),
+        Gemini => gemini::should_sync_gemini_mcp(),
+        GrokBuild => grokbuild::should_sync_grokbuild_mcp(),
+        OpenCode => opencode::should_sync_opencode_mcp()?,
+        Hermes => hermes::should_sync_hermes_mcp(),
+        WorkBuddy => workbuddy::should_sync_workbuddy_mcp(),
+        QoderWork => qoderwork::should_sync_qoderwork_mcp(),
+        TraeWork => traework::should_sync_traework_mcp(),
+    })
+}

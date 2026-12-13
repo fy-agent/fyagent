@@ -186,7 +186,22 @@ pub(crate) fn apply_operations(
 ) -> Result<Option<String>, AppError> {
     let _transaction = transaction_lock()?;
     let _targets = lock_operations(state, operations)?;
-    apply_locked(state, operations, false, None)
+    let _restore = crate::services::database_restore::restore_mutex()
+        .try_lock()
+        .map_err(|_| database_conflict())?;
+    let before = observe(state, operations, false)?;
+    if before.drift.contains(&true) {
+        return Err(database_conflict());
+    }
+    if !before.changes.contains(&true) {
+        return Ok(None);
+    }
+    let snapshot = apply_locked(state, operations, false, Some(&before.files))?;
+    let after = observe(state, operations, false)?;
+    if after.drift.contains(&true) || after.changes.contains(&true) {
+        return Err(database_conflict());
+    }
+    Ok(snapshot)
 }
 
 pub(crate) fn lock_operations(
@@ -213,21 +228,7 @@ pub(super) fn toggle(
         enabled,
         expected_identity: None,
     }];
-    let _transaction = transaction_lock()?;
-    let _targets = lock_operations(state, &operations)?;
-    let _restore = crate::services::database_restore::restore_mutex()
-        .try_lock()
-        .map_err(|_| database_conflict())?;
-    let before = observe(state, &operations, false)?;
-    if before.drift[0] {
-        return Err(database_conflict());
-    }
-    apply_locked(state, &operations, false, Some(&before.files))?;
-    let after = observe(state, &operations, false)?;
-    if after.drift[0] || after.changes[0] {
-        return Err(database_conflict());
-    }
-    Ok(())
+    apply_operations(state, &operations).map(|_| ())
 }
 
 pub(crate) fn observe(
@@ -250,10 +251,7 @@ pub(crate) fn observe(
             .as_ref()
             .is_some_and(|e| !identity_matches(e, &server));
         if !preconfigure {
-            if enabled != op.enabled
-                && target == McpTargetId::Codex
-                && !crate::codex_config::get_codex_config_dir().is_dir()
-            {
+            if enabled != op.enabled && !mcp::target_ready_for_assignment(target)? {
                 drift = true;
             }
             let path = mcp::live_config_path(target)?;
