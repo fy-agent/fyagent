@@ -240,11 +240,13 @@ also applies when recovering active sessions from the account overview.
   account on the accounts view. There is no polling, timer, extra cache store,
   retry, refetch-on-focus or refetch-on-reconnect. One read runs when that
   account is selected; later reads are explicit refresh. Switching accounts
-  must not keep the previous account's windows. A Query error withholds the
-  previous snapshot so a failed refresh cannot present stale remaining
-  percents. `native_refresh_required` copy is 「请重新登录以读取额度」;
-  FyAgent-owned reauth stays 「登录已失效，请重新登录。」 Unknown plan text is
-  omitted.
+  discards the previous account's windows. A Query error hides the old result.
+  Only a native `stale` response may show older values. Show its age and
+  unavailable refresh status together. Use `planSummary` only when supplied
+  and validated. An account revision change or removal discards old readings.
+  Keep subscription windows separate from usage estimates and invoices.
+  For `native_refresh_required` show 「请重新登录以读取额度」. For expired
+  FyAgent-managed login show 「登录已失效，请重新登录。」.
 - Login-session polling/recovery is owned by one hook. Remount resumes the
   backend session instead of starting a duplicate. Polling stops while the
   persistent route is hidden and on terminal/unmount.
