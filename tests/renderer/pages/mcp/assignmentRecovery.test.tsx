@@ -850,6 +850,73 @@ it("问题 4 补充：全部目录移走返回空 operations + missingCount>0，
   expect(getUndoToastsSnapshot()).toHaveLength(0);
 });
 
+it.each(["timeout", "disputed"] as const)(
+  "重新读取已完成时，过期核对返回 %s 不得重新加锁或覆盖反馈",
+  async (outcome) => {
+    const { ports, list, ack, service, pending } = fixture();
+    service.apps.codex = true;
+    const confirmed: PendingAssignment = {
+      ...pending,
+      state: "confirmed",
+      snapshotId,
+      changedIndices: [0],
+    };
+    const deliver = vi.fn(async () => {});
+    ports.changeSnapshots.confirmAssignmentDelivery = deliver;
+    const readPage = async () => [mcpAssignmentItem(service)];
+    let api!: AssignmentRecovery;
+    function Harness() {
+      api = useAssignmentRecovery("MCP", ports.changeSnapshots, readPage);
+      return api.notice;
+    }
+    render(<Harness />);
+    await waitFor(() => expect(api.blocked).toBe(false));
+    list.mockResolvedValue([confirmed]);
+    let finish!: () => void;
+    ack
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            finish = () =>
+              outcome === "timeout"
+                ? reject(new Error("timeout"))
+                : resolve({
+                    ...confirmed,
+                    snapshotId: "77777777-aaaa-4aaa-8aaa-aaaaaaaaaaa3",
+                  });
+          }),
+      )
+      .mockResolvedValue(confirmed);
+
+    let first!: ReturnType<typeof api.recoverMatrix>;
+    await act(async () => {
+      first = api.recoverMatrix(
+        operationId,
+        snapshotId,
+        [{ target: "codex", change: { itemId: "sample", enabled: true } }],
+        true,
+        [0],
+      );
+    });
+    await waitFor(() => expect(ack).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await api.scan();
+    });
+    await waitFor(() => expect(deliver).toHaveBeenCalledOnce());
+    expect(screen.getByText(/已核对上次分配/)).toBeVisible();
+    await act(async () => {
+      finish();
+      await first;
+    });
+    expect(screen.queryByText(/未能保存核对结果/)).toBeNull();
+    expect(screen.getByText(/已核对上次分配/)).toBeVisible();
+    expect(api.owns(operationId)).toBe(false);
+    expect(getBulkAssignmentPendingLocksSnapshot()).toEqual({});
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(getUndoToastsSnapshot()).toHaveLength(1);
+  },
+);
+
 it("recoverMatrix 返回 PendingAssignment | 'pending_verification' | null，仅在 ack 完整验证后才返回终态并发一次撤销入口", async () => {
   const { ports, list, ack, service } = fixture("mcp");
   service.apps.codex = true;

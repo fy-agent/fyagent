@@ -1869,7 +1869,7 @@ describe("FyAgent #514 AC-C4: 禁止未验证显示成功", () => {
     ).toBeDisabled();
   });
 
-  it.each(["bad-snap", "no-receipt"] as const)(
+  it.each(["bad-snap", "no-receipt", "no-receipt-edited"] as const)(
     "mcp.bulk 响应有 snapshotId 无 changedIndices 且直连 ack 超时后，重扫（%s）不得错投递且无记录时应解锁",
     async (scenario) => {
       const env = createAlphaMatrixEnv();
@@ -1909,6 +1909,7 @@ describe("FyAgent #514 AC-C4: 禁止未验证显示成功", () => {
         name: "重新读取分配结果",
       });
 
+      if (scenario === "no-receipt-edited") env.servers.alpha.apps.codex = true;
       const listBeforeScan = env.list.mock.calls.length;
       await env.user.click(retryBtn);
       await waitFor(() =>
