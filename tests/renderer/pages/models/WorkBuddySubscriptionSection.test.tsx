@@ -253,7 +253,7 @@ async function chooseOpenAI() {
   });
 }
 
-async function previewElevated() {
+async function previewSubscription() {
   fireEvent.click(
     screen.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
   );
@@ -299,7 +299,7 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
     expect(screen.getByLabelText("订阅模型 ID")).toBeDisabled();
 
     await chooseOpenAI();
-    await previewElevated();
+    await previewSubscription();
     expect(
       ports.changePlans.createWorkBuddySubscriptionPlan,
     ).toHaveBeenCalledWith({
@@ -401,7 +401,7 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
     fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
       target: { value: "grok-manual" },
     });
-    await previewElevated();
+    await previewSubscription();
     expect(
       ports.changePlans.createWorkBuddySubscriptionPlan,
     ).toHaveBeenCalledWith(
@@ -414,7 +414,22 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
     expect(document.body).not.toHaveTextContent("oauth-secret-sentinel");
   });
 
-  it("auto-applies a ready non-elevated plan in one click, serializes clicks, verifies fresh source, and fires undo toast", async () => {
+  it("returns to the chosen subscription on Escape without treating risk consent as write approval", async () => {
+    const { ports, props } = setup();
+    await chooseOpenAI();
+    await previewSubscription();
+    const confirm = screen.getByRole("button", { name: "应用更改" });
+    fireEvent.keyDown(confirm, { key: "Escape" });
+    expect(screen.queryByRole("button", { name: "应用更改" })).toBeNull();
+    expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("gpt-test");
+    expect(ports.experimentalSubscriptions.accept).toHaveBeenCalledOnce();
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    expect(props.onEndWrite).toHaveBeenCalledOnce();
+    expect(props.onSaved).not.toHaveBeenCalled();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+  });
+
+  it("requires confirmation of a notice-only subscription plan after consent, serializes clicks and verifies fresh source before undo", async () => {
     const { ports, props } = setup();
     vi.mocked(ports.workbuddy.getSubscriptionSource)
       .mockResolvedValueOnce({
@@ -439,6 +454,25 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
     });
     fireEvent.click(saveButton);
     fireEvent.click(saveButton);
+    await waitFor(() =>
+      expect(
+        ports.changePlans.createWorkBuddySubscriptionPlan,
+      ).toHaveBeenCalledOnce(),
+    );
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    expect(ports.workbuddy.getSubscriptionSource).toHaveBeenCalledOnce();
+    expect(ports.experimentalSubscriptions.accept).toHaveBeenCalledOnce();
+    expect(props.onSaved).not.toHaveBeenCalled();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    const summary = within(
+      await screen.findByTestId("change-plan-three-line-summary"),
+    );
+    expect(summary.getByText("影响哪些软件")).toBeVisible();
+    expect(summary.getByText("将开放哪些权限")).toBeVisible();
+    expect(summary.getByText("将走哪份计费来源")).toBeVisible();
+    const confirm = screen.getByRole("button", { name: "应用更改" });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
     await screen.findByText("WorkBuddy 订阅配置已保存");
     expect(
       ports.changePlans.createWorkBuddySubscriptionPlan,
@@ -449,6 +483,7 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
     });
     expect(ports.workbuddy.getSubscriptionSource).toHaveBeenCalledTimes(2);
     expect(props.onSaved).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
     expect(props.onEndWrite).toHaveBeenCalledOnce();
     expect(props.onUnconfirmed).not.toHaveBeenCalled();
     expect(
@@ -474,7 +509,7 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
   ])("blocks rewrites and never claims saved on %s", async (failure) => {
     const { ports, props } = setup(elevatedPlan);
     await chooseOpenAI();
-    await previewElevated();
+    await previewSubscription();
     const source = {
       accountId: OPENAI_ACCOUNT_ID,
       modelId: "gpt-test",
@@ -555,7 +590,7 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
   it("revokes confirmation when the selected account expires during preview", async () => {
     const { ports } = setup(elevatedPlan);
     await chooseOpenAI();
-    await previewElevated();
+    await previewSubscription();
     fireEvent.click(screen.getByRole("button", { name: "Expire account" }));
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "应用更改" })).toBeNull(),
@@ -566,7 +601,7 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
   it("withholds workspace success while fresh source readback is pending", async () => {
     const { ports } = setup(elevatedPlan);
     await chooseOpenAI();
-    await previewElevated();
+    await previewSubscription();
     let resolve!: (
       result: Awaited<ReturnType<typeof ports.workbuddy.getSubscriptionSource>>,
     ) => void;
@@ -602,7 +637,7 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
   it("never lets late source readback override a job refresh failure", async () => {
     const { ports, props } = setup(elevatedPlan);
     await chooseOpenAI();
-    await previewElevated();
+    await previewSubscription();
     let resolve!: (
       result: Awaited<ReturnType<typeof ports.workbuddy.getSubscriptionSource>>,
     ) => void;
@@ -964,7 +999,7 @@ describe("WorkBuddy billing identity disambiguation and proxy eligibility (#507)
     fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
       target: { value: "gpt-test" },
     });
-    await previewElevated();
+    await previewSubscription();
     expect(document.body).not.toHaveTextContent("wb-shared@company.com");
     expect(
       screen.getByText(/6666bbbb.*gpt-test|gpt-test.*6666bbbb/),
@@ -1031,7 +1066,7 @@ describe("WorkBuddy billing identity disambiguation and proxy eligibility (#507)
     fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
       target: { value: "gpt-test" },
     });
-    await previewElevated();
+    await previewSubscription();
     expect(screen.getByRole("button", { name: "应用更改" })).toBeEnabled();
   });
 });

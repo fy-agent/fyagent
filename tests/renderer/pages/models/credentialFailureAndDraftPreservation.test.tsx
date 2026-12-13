@@ -259,6 +259,10 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
         await user.click(
           screen.getByRole("button", { name: "保存并设为当前配置" }),
         );
+        if (delivery === "apply_rejected")
+          await user.click(
+            await screen.findByRole("button", { name: "应用更改" }),
+          );
 
         const feedback = await screen.findByTestId("models-save-feedback");
         expect(feedback).toBeVisible();
@@ -357,6 +361,9 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
         await user.click(
           screen.getByRole("button", { name: "保存并设为当前配置" }),
         );
+        await user.click(
+          await screen.findByRole("button", { name: "应用更改" }),
+        );
         await screen.findByText(
           matches ? "模型设置已保存并设为当前配置" : "模型设置已保存，待确认",
         );
@@ -400,6 +407,7 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
       await user.click(
         screen.getByRole("button", { name: "保存并设为当前配置" }),
       );
+      await user.click(await screen.findByRole("button", { name: "应用更改" }));
 
       expect(await screen.findByText("模型设置已保存，待确认")).toBeVisible();
       expect(screen.getByLabelText("API Key")).toHaveValue(secret);
@@ -432,6 +440,7 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
       await user.click(
         screen.getByRole("button", { name: "保存并设为当前配置" }),
       );
+      await user.click(await screen.findByRole("button", { name: "应用更改" }));
 
       expect(await screen.findByText("无法确认当前设置")).toBeVisible();
       expect(
@@ -467,6 +476,7 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
       await user.click(
         screen.getByRole("button", { name: "保存并设为当前配置" }),
       );
+      await user.click(await screen.findByRole("button", { name: "应用更改" }));
 
       expect(
         await screen.findByRole("button", { name: "重新生成预览" }),
@@ -519,6 +529,7 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
       await user.click(
         screen.getByRole("button", { name: "保存并设为当前配置" }),
       );
+      await user.click(await screen.findByRole("button", { name: "应用更改" }));
 
       await waitFor(() =>
         expect(ports.providers.getSummary).toHaveBeenCalledTimes(2),
@@ -916,6 +927,7 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
       await user.type(screen.getByLabelText("API Key"), secret);
       await user.type(screen.getByLabelText("自定义模型 ID"), "wb-new-model");
       await user.click(screen.getByRole("button", { name: "保存并应用" }));
+      await user.click(await screen.findByRole("button", { name: "应用更改" }));
 
       expect(
         await screen.findByText(/暂时无法刷新页面|暂时无法确认/),

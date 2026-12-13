@@ -72,6 +72,10 @@ function renderPage(ports: FeaturePorts, target?: string) {
 async function expectSavePreview() {
   await screen.findByRole("button", { name: "应用更改" });
   expect(screen.queryByRole("dialog", { name: "保存前确认" })).toBeNull();
+  const summary = within(screen.getByTestId("change-plan-three-line-summary"));
+  expect(summary.getByText("影响哪些软件")).toBeVisible();
+  expect(summary.getByText("将开放哪些权限")).toBeVisible();
+  expect(summary.getByText("将走哪份计费来源")).toBeVisible();
   expect(screen.getByText("将修改")).toBeVisible();
   expect(screen.getByText("备份位置")).toBeVisible();
 }
@@ -1730,7 +1734,7 @@ describe("Models page", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("keeps a saved Codex key native when editing with blank input", async () => {
+  it("requires confirmation of a notice-only Codex plan and keeps the saved key native", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
     ports.providers.getSummary = vi.fn(async () => ({
@@ -1750,6 +1754,7 @@ describe("Models page", () => {
     }));
     stubCodexSavePlan(ports);
     renderPage(ports, "codex");
+    await screen.findByTestId("provider-status");
     await user.type(
       screen.getByLabelText("服务地址"),
       "https://codex.example/v1",
@@ -1759,6 +1764,10 @@ describe("Models page", () => {
     await user.click(
       screen.getByRole("button", { name: "保存并设为当前配置" }),
     );
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    await expectSavePreview();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "应用更改" }));
     await screen.findByText("模型设置已保存并设为当前配置");
     expect(
       ports.changePlans.createCodexProviderUpsertPlan,
@@ -2042,6 +2051,8 @@ describe("Models page", () => {
     await user.click(
       screen.getByRole("button", { name: "保存并设为当前配置" }),
     );
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole("button", { name: "应用更改" }));
 
     await waitFor(() =>
       expect(
@@ -2146,6 +2157,8 @@ describe("Models page", () => {
     await user.click(
       screen.getByRole("button", { name: "保存并设为当前配置" }),
     );
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole("button", { name: "应用更改" }));
 
     await screen.findByText("无法确认当前设置");
     expect(document.body).not.toHaveTextContent("partial-secret");
@@ -2225,6 +2238,8 @@ describe("Models page", () => {
     await user.click(
       screen.getByRole("button", { name: "保存并设为当前配置" }),
     );
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole("button", { name: "应用更改" }));
     expect(ports.providers.applyQuickSetupWithResult).not.toHaveBeenCalled();
 
     expect(
@@ -2325,6 +2340,8 @@ describe("Models page", () => {
     await user.click(
       screen.getByRole("button", { name: "保存并设为当前配置" }),
     );
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole("button", { name: "应用更改" }));
 
     expect(await screen.findByText("模型设置已保存，待确认")).toBeVisible();
     expect(
@@ -2698,79 +2715,101 @@ describe("production API presets", () => {
     );
   });
 
-  it("preserves recovery_required write blocking even when switching targets during Codex quick-save", async () => {
-    const user = userEvent.setup();
-    const ports = createBrowserFeaturePorts();
-    ports.providers.getSummary = vi.fn(async () => ({
-      providers: {},
-      currentId: "",
-      writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
-    }));
-    const recoveryJob: ChangeJobSnapshot = {
-      ...succeededCodexJob(),
-      status: "failed",
-      resultCode: "recovery_required",
-      recoveryState: "recovery_required",
-      resources: [
-        { kind: "provider_db_current", status: "matched", code: "ok" },
-        { kind: "device_current", status: "matched", code: "ok" },
-        { kind: "target_definition", status: "unavailable", code: "unknown" },
-        {
-          kind: "codex_live_projection",
-          status: "unavailable",
-          code: "unknown",
-        },
-      ],
-    };
-    let resolveApply!: (value: {
-      kind: "admitted";
-      job: ChangeJobSnapshot;
-    }) => void;
-    const pendingApply = new Promise<{
-      kind: "admitted";
-      job: ChangeJobSnapshot;
-    }>((resolve) => {
-      resolveApply = resolve;
-    });
-    ports.changePlans.createCodexProviderUpsertPlan = vi.fn(
-      async () => changePlanUpsertWire,
-    );
-    ports.changePlans.applyChangePlan = vi.fn(() => pendingApply);
-    ports.changePlans.getChangeJob = vi.fn(async () => recoveryJob);
-    renderPage(ports, "codex");
+  it.each(["apply", "readback", "replay"] as const)(
+    "preserves recovery_required write blocking when switching targets during Codex %s",
+    async (stage) => {
+      const user = userEvent.setup();
+      const ports = createBrowserFeaturePorts();
+      ports.providers.getSummary = vi.fn(async () => ({
+        providers: {},
+        currentId: "",
+        writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
+      }));
+      const recoveryJob: ChangeJobSnapshot = {
+        ...succeededCodexJob(),
+        status: "failed",
+        resultCode: "recovery_required",
+        recoveryState: "recovery_required",
+        resources: [
+          { kind: "provider_db_current", status: "matched", code: "ok" },
+          { kind: "device_current", status: "matched", code: "ok" },
+          { kind: "target_definition", status: "unavailable", code: "unknown" },
+          {
+            kind: "codex_live_projection",
+            status: "unavailable",
+            code: "unknown",
+          },
+        ],
+      };
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      ports.changePlans.createCodexProviderUpsertPlan = vi.fn(
+        async () => changePlanUpsertWire,
+      );
+      ports.changePlans.applyChangePlan = vi.fn(async () => {
+        if (stage === "readback") {
+          return {
+            kind: "admitted" as const,
+            job: {
+              ...succeededCodexJob(),
+              revision: 1,
+              status: "running" as const,
+              resultCode: "running" as const,
+            },
+          };
+        }
+        await gate;
+        return stage === "replay"
+          ? { kind: "idempotent_replay" as const, job: recoveryJob }
+          : { kind: "admitted" as const, job: recoveryJob };
+      });
+      ports.changePlans.getChangeJob = vi.fn(async () => {
+        await gate;
+        return recoveryJob;
+      });
+      renderPage(ports, "codex");
 
-    await screen.findByTestId("provider-status");
-    expect(
-      screen.getByText("本地配置文件与备份包内含明文密钥，请勿分享这些文件。"),
-    ).toBeVisible();
-    await user.type(
-      screen.getByLabelText("服务地址"),
-      "https://unmount.example/v1",
-    );
-    await user.type(screen.getByLabelText("API Key"), "unmount-secret");
-    await user.type(screen.getByLabelText("模型 ID"), "gpt-unmount");
-    await user.click(
-      screen.getByRole("button", { name: "保存并设为当前配置" }),
-    );
-    await waitFor(() =>
-      expect(ports.changePlans.applyChangePlan).toHaveBeenCalledTimes(1),
-    );
-
-    // Switch away to Claude BEFORE applyChangePlan resolves with recovery_required.
-    await user.click(screen.getByTestId("model-target-claude"));
-    await screen.findByRole("heading", { name: "Claude Code" });
-
-    resolveApply({ kind: "admitted", job: recoveryJob });
-
-    // Switch back to Codex: writes must stay blocked in parent ModelsPage.
-    await user.click(screen.getByTestId("model-target-codex"));
-    await screen.findByRole("heading", { name: "Codex" });
-    await waitFor(() => {
+      await screen.findByTestId("provider-status");
       expect(
-        screen.getByRole("button", { name: "暂时无法确认当前设置" }),
-      ).toBeDisabled();
-    });
-  });
+        screen.getByText(
+          "本地配置文件与备份包内含明文密钥，请勿分享这些文件。",
+        ),
+      ).toBeVisible();
+      await user.type(
+        screen.getByLabelText("服务地址"),
+        "https://unmount.example/v1",
+      );
+      await user.type(screen.getByLabelText("API Key"), "unmount-secret");
+      await user.type(screen.getByLabelText("模型 ID"), "gpt-unmount");
+      await user.click(
+        screen.getByRole("button", { name: "保存并设为当前配置" }),
+      );
+      expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+      await user.click(await screen.findByRole("button", { name: "应用更改" }));
+      await waitFor(() =>
+        expect(ports.changePlans.applyChangePlan).toHaveBeenCalledTimes(1),
+      );
+
+      if (stage === "readback")
+        expect(ports.changePlans.getChangeJob).toHaveBeenCalledOnce();
+      // Leave the form before the native receipt carrying recovery_required returns.
+      await user.click(screen.getByTestId("model-target-claude"));
+      await screen.findByRole("heading", { name: "Claude Code" });
+
+      await act(async () => release());
+
+      // Switch back to Codex: writes must stay blocked in parent ModelsPage.
+      await user.click(screen.getByTestId("model-target-codex"));
+      await screen.findByRole("heading", { name: "Codex" });
+      await waitFor(() => {
+        expect(
+          screen.getByRole("button", { name: "暂时无法确认当前设置" }),
+        ).toBeDisabled();
+      });
+    },
+  );
 
   it("keeps header Save disabled when an empty input is edited and cleared back to blank (#471) and marks first-use guide done on real save", async () => {
     const user = userEvent.setup();
@@ -2797,14 +2836,13 @@ describe("production API presets", () => {
       async () => "dismissed" as const,
     );
     const job = succeededCodexJob();
-    ports.changePlans.createCodexProviderUpsertPlan = vi.fn(async () => {
+    ports.changePlans.createCodexProviderUpsertPlan = vi.fn(
+      async () => changePlanUpsertWire,
+    );
+    ports.changePlans.applyChangePlan = vi.fn(async () => {
       currentId = QUICK_SETUP_PROVIDER_IDS.codex;
-      return changePlanUpsertWire;
+      return { kind: "admitted" as const, job };
     });
-    ports.changePlans.applyChangePlan = vi.fn(async () => ({
-      kind: "admitted" as const,
-      job,
-    }));
     ports.changePlans.getChangeJob = vi.fn(async () => job);
     renderPage(ports, "codex");
 
@@ -2828,6 +2866,8 @@ describe("production API presets", () => {
     await user.type(screen.getByLabelText("API Key"), "sk-done");
     await user.type(screen.getByLabelText("模型 ID"), "gpt-5.4");
     await user.click(saveButton);
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole("button", { name: "应用更改" }));
 
     await screen.findByText("模型设置已保存并设为当前配置");
     await waitFor(() => {
@@ -2836,7 +2876,49 @@ describe("production API presets", () => {
     expect(saveButton).toBeDisabled();
   });
 
-  it("auto-applies a notice-only WorkBuddy API model plan in one click with silent snapshot and undo toast", async () => {
+  it("discards an outdated WorkBuddy preview on edit and preserves the new draft when confirmation loses its receipt", async () => {
+    const user = userEvent.setup();
+    const ports = workBuddyPorts();
+    stubWorkBuddySavePlan(ports, succeededWorkBuddyJob(), {
+      ...changePlanWorkBuddyWire,
+      risks: [],
+    });
+    vi.mocked(ports.changePlans.applyChangePlan).mockRejectedValueOnce(
+      new Error("untrusted-apply-detail"),
+    );
+    renderPage(ports, "workbuddy");
+    await screen.findByText("已有第三方模型数量");
+    await user.type(
+      screen.getByLabelText("服务地址"),
+      "https://workbuddy.example/v1",
+    );
+    await user.type(screen.getByLabelText("API Key"), "wb-draft-secret");
+    await user.type(screen.getByLabelText("自定义模型 ID"), "original-model");
+    const save = screen.getByRole("button", { name: "保存并应用" });
+    await user.click(save);
+    await expectSavePreview();
+    await user.type(screen.getByLabelText("自定义模型 ID"), "edited-model");
+    expect(screen.queryByRole("button", { name: "应用更改" })).toBeNull();
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    await user.click(save);
+    await expectSavePreview();
+    expect(ports.changePlans.createWorkBuddySavePlan).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        manualModelIds: ["original-model", "edited-model"],
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "应用更改" }));
+    await screen.findByText("无法确认当前配置");
+    await user.click(screen.getByRole("button", { name: "关闭" }));
+    expect(save).toBeDisabled();
+    expect(screen.getByLabelText("API Key")).toHaveValue("wb-draft-secret");
+    expect(document.body).not.toHaveTextContent("untrusted-apply-detail");
+    expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+    expect(ports.workbuddy.saveModels).not.toHaveBeenCalled();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+  });
+
+  it("requires confirmation of a notice-only WorkBuddy API model plan, preserves the draft on cancel and offers undo after applying", async () => {
     const user = userEvent.setup();
     const ports = workBuddyPorts();
     const snapshotId = "22222222-2222-4222-8222-222222222201";
@@ -2859,10 +2941,20 @@ describe("production API presets", () => {
     await user.type(screen.getByLabelText("自定义模型 ID"), "new-wb-model");
     await user.click(screen.getByRole("button", { name: "保存并应用" }));
 
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    await expectSavePreview();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "关闭" }));
+    expect(screen.getByLabelText("API Key")).toHaveValue("wb-silent-secret");
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    expect(ports.workbuddy.saveModels).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "保存并应用" }));
+    await expectSavePreview();
+    const confirm = screen.getByRole("button", { name: "应用更改" });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
     await screen.findByText("WorkBuddy 模型配置已保存");
-    expect(
-      screen.queryByRole("region", { name: "保存 WorkBuddy 模型设置" }),
-    ).toBeNull();
+    expect(ports.changePlans.applyChangePlan).toHaveBeenCalledTimes(1);
     expect(ports.changePlans.applyChangePlan).toHaveBeenCalledWith({
       planId: noticeOnlyPlan.planId,
       planDigest: noticeOnlyPlan.planDigest,

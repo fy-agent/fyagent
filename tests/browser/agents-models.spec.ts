@@ -65,6 +65,14 @@ async function expectSingleSavePreview(
   await expect(page.getByRole("button", { name: "应用更改" })).toBeVisible();
   await expect(page.getByRole("dialog", { name: "保存前确认" })).toHaveCount(0);
   await expect(page.getByText("将修改")).toBeVisible();
+  await expect(
+    page.getByTestId("change-plan-three-line-summary").locator("dt"),
+  ).toHaveText(["影响哪些软件", "将开放哪些权限", "将走哪份计费来源"]);
+  expect(
+    (await featureFixtureCalls(page)).filter(
+      (call) => call.command === "apply_change_plan",
+    ),
+  ).toHaveLength(0);
 }
 
 test("Agent directory keeps exact native order and accessible configuration entry points", async ({
@@ -591,6 +599,8 @@ test("WorkBuddy write failures keep the credential in its masked field only", as
   await page.getByLabel("API Key", { exact: true }).fill(apiKey);
   await page.getByLabel("自定义模型 ID").fill("failure-model");
   await page.getByRole("button", { name: "保存并应用" }).click();
+  await expectSingleSavePreview(page);
+  await page.getByRole("button", { name: "应用更改" }).click();
 
   await expect(page.locator("body")).toContainText("保存失败，已恢复原配置");
   await expect(page.locator("body")).not.toContainText(apiKey);
@@ -630,6 +640,8 @@ test("WorkBuddy concurrent modification rereads authority instead of claiming su
     .fill("browser-conflict-secret");
   await page.getByLabel("自定义模型 ID").fill("conflict-model");
   await page.getByRole("button", { name: "保存并应用" }).click();
+  await expectSingleSavePreview(page);
+  await page.getByRole("button", { name: "应用更改" }).click();
 
   await expect(page.locator("body")).toContainText("预览已过期");
   await expect(page.locator("body")).not.toContainText(
@@ -699,6 +711,8 @@ test("Codex quick setup locks duplicate submission and sends exact provider payl
   await page.evaluate(() =>
     window.__FYAGENT_FEATURE_FIXTURE__.releaseProviderWrite(),
   );
+  await expectSingleSavePreview(page);
+  await page.getByRole("button", { name: "应用更改" }).click();
   await expect(page.getByLabel("API Key", { exact: true })).toHaveValue("");
   await expect(page.locator("body")).toContainText(
     "模型设置已保存并设为当前配置",
@@ -903,6 +917,8 @@ test("Provider atomic failure reports rollback instead of a partial result", asy
   await page.getByLabel("API Key", { exact: true }).fill("partial-secret");
   await page.getByLabel("模型 ID", { exact: true }).fill("partial-model");
   await page.getByRole("button", { name: "保存并设为当前配置" }).click();
+  await expectSingleSavePreview(page);
+  await page.getByRole("button", { name: "应用更改" }).click();
 
   await expect(page.locator("body")).toContainText(
     "未能保存设置，已还原之前的状态",

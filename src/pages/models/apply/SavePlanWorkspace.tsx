@@ -26,6 +26,9 @@ export interface SavePlanWorkspaceProps<Request> {
   initialJob?: ChangeJobSnapshot | null;
   onApplyStart?: () => void;
   onApplyError?: (code?: ChangePlanErrorCode) => void;
+  // Report unknown admission or a receipt arriving after the form closed.
+  // Never send the draft or revive the closed workspace.
+  onUnobservedApply?: (job: ChangeJobSnapshot | null) => void;
   onCredentialAction?: (kind: CredentialErrorActionKind) => void;
   writeTargets?: readonly FileWriteTarget[];
   request: Request | null;
@@ -43,6 +46,7 @@ export function SavePlanWorkspace<Request>({
   initialJob = null,
   onApplyStart,
   onApplyError,
+  onUnobservedApply,
   onCredentialAction,
   writeTargets,
   request,
@@ -155,28 +159,47 @@ export function SavePlanWorkspace<Request>({
     const revision = begin();
     if (revision === null) return;
     onApplyStart?.();
+    let admittedJob: ChangeJobSnapshot | null = null;
     try {
       const outcome = await ports.changePlans.applyChangePlan(input);
-      if (requestRevision.current !== revision) return;
       if (outcome.kind === "rejected") {
-        onApplyError?.(outcome.errorCode);
-        setError({ code: outcome.errorCode });
+        if (requestRevision.current === revision) {
+          onApplyError?.(outcome.errorCode);
+          setError({ code: outcome.errorCode });
+        }
+        return;
+      }
+      admittedJob = outcome.job;
+      if (requestRevision.current !== revision) {
+        onUnobservedApply?.(admittedJob);
         return;
       }
       onPlanChange(
         plan?.planId === input.planId ? { ...plan, status: "consumed" } : plan,
       );
-      setJob(outcome.job);
-      notifyTerminal(outcome.job);
-      const refreshed = await ports.changePlans.getChangeJob(outcome.job.jobId);
-      if (requestRevision.current !== revision) return;
+      setJob(admittedJob);
+      notifyTerminal(admittedJob);
+      const refreshed = await ports.changePlans.getChangeJob(admittedJob.jobId);
+      if (requestRevision.current !== revision) {
+        if (
+          isActiveJobStatus(admittedJob.status) ||
+          refreshed.revision > admittedJob.revision
+        ) {
+          onUnobservedApply?.(refreshed);
+        }
+        return;
+      }
       setJob(refreshed);
       notifyTerminal(refreshed);
     } catch (cause) {
-      if (requestRevision.current === revision) {
+      if (!admittedJob && onUnobservedApply) {
+        onUnobservedApply(null);
+      } else if (requestRevision.current === revision) {
         const code = changePlanErrorCode(cause);
         onApplyError?.(code);
         setError({ code });
+      } else if (admittedJob && isActiveJobStatus(admittedJob.status)) {
+        onUnobservedApply?.(admittedJob);
       }
     } finally {
       finish(revision);

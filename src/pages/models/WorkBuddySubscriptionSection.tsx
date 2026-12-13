@@ -4,7 +4,6 @@ import type {
   ChangeJobSnapshot,
   ChangePlan,
 } from "../../shared/features/change-plans";
-import { isActiveJobStatus } from "../../shared/features/change-plans-ui/changePlanErrors";
 import {
   hasUnconfirmedAuthority,
   type SaveReconciliation,
@@ -46,7 +45,6 @@ import {
   ExperimentalSubscriptionRiskGate,
   SelectedAccountIdentityCard,
 } from "./ExperimentalSubscriptionRiskGate";
-import { hasElevatedPlanRisk } from "./apply/planRisk";
 import { WorkBuddySubscriptionPlanWorkspace } from "./apply/WorkBuddySubscriptionPlanWorkspace";
 import { FieldFeedback, ModelsSection, type Notice } from "./feedback";
 import { GroupedModelChips } from "./modelChips";
@@ -106,7 +104,6 @@ export function WorkBuddySubscriptionSection(props: Props) {
     value: PendingSubscription;
   } | null>(null);
   const [hasAttemptedApply, setHasAttemptedApply] = useState(false);
-  const [autoJob, setAutoJob] = useState<ChangeJobSnapshot | null>(null);
   const [reconciliation, setReconciliation] = useState<SaveReconciliation>({
     status: "pending",
   });
@@ -500,10 +497,8 @@ export function WorkBuddySubscriptionSection(props: Props) {
 
   const terminal = async (
     job: ChangeJobSnapshot,
-    context: PendingSubscription | null = pending,
-    releaseWriteLock = false,
+    context: PendingSubscription,
   ) => {
-    if (!context) return;
     const revision = generation.current;
     const readbackRevision = ++readbackGeneration.current;
     const submittedScopeKey = consentScopeKey;
@@ -569,10 +564,6 @@ export function WorkBuddySubscriptionSection(props: Props) {
             "请保持 FyAgent 运行，并在 WorkBuddy 中检查模型。保存配置不代表对话调用成功。",
         },
       });
-      if (releaseWriteLock) {
-        localLock.current = false;
-        props.onEndWrite();
-      }
       props.onSaved();
     } catch {
       if (
@@ -604,7 +595,6 @@ export function WorkBuddySubscriptionSection(props: Props) {
     setHasAttemptedApply(false);
     uncertain.current = false;
     setReconciliation({ status: "pending" });
-    setAutoJob(null);
     setBusy(true);
     setNoticeState(null);
     const revision = ++generation.current;
@@ -693,48 +683,6 @@ export function WorkBuddySubscriptionSection(props: Props) {
       setBusy(false);
       return;
     }
-    if (context.plan.status === "ready" && !hasElevatedPlanRisk(context.plan)) {
-      attempted.current = true;
-      setHasAttemptedApply(true);
-      try {
-        const outcome = await ports.changePlans.applyChangePlan({
-          planId: context.plan.planId,
-          planDigest: context.plan.planDigest,
-        });
-        if (!mounted.current || revision !== generation.current) return;
-        if (outcome.kind === "rejected") {
-          markUnconfirmed();
-          return;
-        }
-        let finalJob = outcome.job;
-        try {
-          finalJob = await ports.changePlans.getChangeJob(outcome.job.jobId);
-        } catch {
-          if (mounted.current && revision === generation.current)
-            markUnconfirmed();
-          return;
-        }
-        if (!mounted.current || revision !== generation.current) return;
-        if (isActiveJobStatus(finalJob.status)) {
-          setAutoJob(finalJob);
-          setPendingState({
-            scopeKey: submittedScopeKey,
-            value: {
-              ...context,
-              plan: { ...context.plan, status: "consumed" },
-            },
-          });
-          return;
-        }
-        await terminal(finalJob, context, true);
-      } catch {
-        if (mounted.current && revision === generation.current)
-          markUnconfirmed();
-      } finally {
-        if (mounted.current && revision === generation.current) setBusy(false);
-      }
-      return;
-    }
     setPendingState({ scopeKey: submittedScopeKey, value: context });
     if (mounted.current && revision === generation.current) setBusy(false);
   };
@@ -743,7 +691,6 @@ export function WorkBuddySubscriptionSection(props: Props) {
     generation.current++;
     setPendingState(null);
     setHasAttemptedApply(false);
-    setAutoJob(null);
     localLock.current = false;
     if (attempted.current || uncertain.current) markUnconfirmed();
     else props.onEndWrite();
@@ -863,7 +810,6 @@ export function WorkBuddySubscriptionSection(props: Props) {
           <WorkBuddySubscriptionPlanWorkspace
             reconciliation={reconciliation}
             active={props.active}
-            initialJob={autoJob}
             request={pending.request}
             plan={pending.plan}
             writeTargets={props.writeTargets}
@@ -891,7 +837,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
                     : null,
                 );
             }}
-            onTerminal={(job) => void terminal(job, pending, false)}
+            onTerminal={(job) => void terminal(job, pending)}
             onDismiss={dismiss}
           />
         </>

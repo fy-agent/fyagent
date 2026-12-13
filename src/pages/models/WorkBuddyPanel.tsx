@@ -51,7 +51,6 @@ import {
 } from "./modelsShared";
 import { WorkBuddySubscriptionSection } from "./WorkBuddySubscriptionSection";
 import { WorkBuddySavePlanWorkspace, hasUnconfirmedAuthority } from "./apply";
-import { hasElevatedPlanRisk } from "./apply/planRisk";
 import {
   changePlanErrorCode,
   isActiveJobStatus,
@@ -115,8 +114,8 @@ export function WorkBuddyPanel({
   const saveFeedbackRef = useRef<HTMLDivElement>(null);
   const submittedSourceModeRef = useRef<"api" | "subscription">("api");
   const [subscriptionWriting, setSubscriptionWriting] = useState(false);
-  const [subscriptionBlocked, setSubscriptionBlocked] = useState(false);
-  const writesPaused = writesBlocked || subscriptionBlocked;
+  const [localWritesBlocked, setLocalWritesBlocked] = useState(false);
+  const writesPaused = writesBlocked || localWritesBlocked;
   // A later recheck must not revive a plan started before the block.
   const writeGeneration = useRef(0);
   useLayoutEffect(() => {
@@ -150,8 +149,6 @@ export function WorkBuddyPanel({
   const [workBuddySavePlan, setWorkBuddySavePlan] = useState<ChangePlan | null>(
     null,
   );
-  const [workBuddyAutoJob, setWorkBuddyAutoJob] =
-    useState<ChangeJobSnapshot | null>(null);
   const [workBuddySavePreviewError, setWorkBuddySavePreviewError] = useState<{
     code: ChangePlanErrorCode;
     message?: string;
@@ -164,11 +161,22 @@ export function WorkBuddyPanel({
   const manualModelsInputRef = useRef<HTMLInputElement>(null);
   const draftCommit = useModelsDraftCommit();
 
+  const markDraftChanged = () => {
+    draftCommit.markDirty();
+    if (
+      workBuddySaveRequest &&
+      workBuddySavePlan?.status !== "consumed" &&
+      !writeLock.current
+    ) {
+      handleWorkBuddySaveDismiss();
+    }
+  };
+
   const setApiKey = (value: string) => {
     apiKeyRef.current = value;
     setApiKeyState(value);
     setSaveCredentialError(null);
-    draftCommit.markDirty();
+    markDraftChanged();
   };
   const clearApiKey = () => {
     apiKeyRef.current = "";
@@ -293,6 +301,8 @@ export function WorkBuddyPanel({
 
   const fetchModels = async () => {
     if (writeLock.current || !validateConnection()) return;
+    if (workBuddySaveRequest && workBuddySavePlan?.status !== "consumed")
+      handleWorkBuddySaveDismiss();
     const submittedApiKey = apiKeyRef.current.trim();
     writeLock.current = true;
     setBusy("fetch");
@@ -313,7 +323,7 @@ export function WorkBuddyPanel({
         throw new Error("credential-model-id-conflict");
       }
       setDraftModelIds((current) => addUniqueModelIds(current, result.models));
-      draftCommit.markDirty();
+      markDraftChanged();
       setFetchedSourceIds(new Set(result.models));
       setTruncated(result.truncated);
       show("fetch", {
@@ -361,7 +371,7 @@ export function WorkBuddyPanel({
     }
     setDraftModelIds((current) => addUniqueModelIds(current, pending));
     setManualDraft("");
-    draftCommit.markDirty();
+    markDraftChanged();
     dismiss("draft");
   };
 
@@ -369,7 +379,7 @@ export function WorkBuddyPanel({
     setDraftModelIds([]);
     setFetchedSourceIds(new Set());
     setTruncated(false);
-    draftCommit.markDirty();
+    markDraftChanged();
   };
 
   const buildSaveRequest = (draftIds: string[]): WorkBuddySaveRequest => {
@@ -453,7 +463,6 @@ export function WorkBuddyPanel({
     clear();
     setSaveCredentialError(null);
     setWorkBuddySavePreviewError(null);
-    setWorkBuddyAutoJob(null);
     let nextPlan: ChangePlan;
     try {
       nextPlan = await ports.changePlans.createWorkBuddySavePlan(request);
@@ -476,95 +485,13 @@ export function WorkBuddyPanel({
       }
       return;
     }
-    if (!mountedRef.current || generation !== writeGeneration.current) {
+    if (
+      !mountedRef.current ||
+      generation !== writeGeneration.current ||
+      !draftCommit.isCurrentRevision(submittedRevision)
+    ) {
       writeLock.current = false;
       if (mountedRef.current) setBusy(null);
-      return;
-    }
-    if (nextPlan.status === "ready" && !hasElevatedPlanRisk(nextPlan)) {
-      let outcome: Awaited<
-        ReturnType<typeof ports.changePlans.applyChangePlan>
-      >;
-      try {
-        outcome = await ports.changePlans.applyChangePlan({
-          planId: nextPlan.planId,
-          planDigest: nextPlan.planDigest,
-        });
-      } catch (applyCause) {
-        // Admission unknown: preserve API key and draft while blocking further writes.
-        if (mountedRef.current) {
-          setWorkBuddySaveRequest(request);
-          setWorkBuddySavePlan(nextPlan);
-          setWorkBuddySavePreviewError({
-            code: changePlanErrorCode(applyCause),
-          });
-          show("save", {
-            tone: "warning",
-            title: "无法确认当前配置",
-            description: "请重新打开页面并检查当前设置后再保存。",
-          });
-          setBusy(null);
-        }
-        return;
-      }
-      if (outcome.kind === "rejected") {
-        writeLock.current = false;
-        if (mountedRef.current) {
-          setBusy(null);
-          if (isCredentialChangePlanErrorCode(outcome.errorCode)) {
-            setWorkBuddySaveRequest(null);
-            setWorkBuddySavePlan(null);
-            setWorkBuddySavePreviewError(null);
-            presentCredentialError(outcome.errorCode);
-          } else {
-            setWorkBuddySaveRequest(request);
-            setWorkBuddySavePlan(nextPlan);
-            setWorkBuddySavePreviewError({ code: outcome.errorCode });
-          }
-        }
-        return;
-      }
-      let finalJob = outcome.job;
-      try {
-        finalJob = await ports.changePlans.getChangeJob(outcome.job.jobId);
-      } catch {
-        // Retain the admitted job snapshot when status readback fails.
-      }
-      const unconfirmed = hasUnconfirmedAuthority(finalJob);
-      if (!mountedRef.current) {
-        if (
-          !isActiveJobStatus(finalJob.status) &&
-          !unconfirmed &&
-          (finalJob.status === "succeeded" || finalJob.status === "warning")
-        ) {
-          markFirstUseGuideCompleted(queryClient, ports);
-          if (isChangeSnapshotId(finalJob.snapshotId)) {
-            notifyUndoableChange({
-              snapshotId: finalJob.snapshotId,
-              summary: "保存 WorkBuddy 模型配置",
-              apps: ["workbuddy"],
-            });
-          }
-        }
-        return;
-      }
-      const consumedPlan: ChangePlan = { ...nextPlan, status: "consumed" };
-      if (!isActiveJobStatus(finalJob.status)) {
-        if (finalJob.status === "succeeded" && !unconfirmed) {
-          setBusy(null);
-          handleWorkBuddySaveTerminal(finalJob);
-          return;
-        }
-        setWorkBuddySaveRequest(request);
-        setWorkBuddySavePlan(consumedPlan);
-        setWorkBuddyAutoJob(finalJob);
-        setBusy(null);
-        return;
-      }
-      setWorkBuddySaveRequest(request);
-      setWorkBuddySavePlan(consumedPlan);
-      setWorkBuddyAutoJob(finalJob);
-      setBusy(null);
       return;
     }
     setWorkBuddySaveRequest(request);
@@ -576,7 +503,6 @@ export function WorkBuddyPanel({
   const handleWorkBuddySaveDismiss = () => {
     setWorkBuddySaveRequest(null);
     setWorkBuddySavePlan(null);
-    setWorkBuddyAutoJob(null);
     setWorkBuddySavePreviewError(null);
     setWorkBuddyWriteTargets([]);
     writeLock.current = false;
@@ -586,6 +512,32 @@ export function WorkBuddyPanel({
   const handleWorkBuddySavePlanChange = (plan: ChangePlan | null) => {
     setWorkBuddySavePlan(plan);
     if (plan) setWorkBuddySavePreviewError(null);
+  };
+
+  const handleUnobservedWorkBuddyApply = (job: ChangeJobSnapshot | null) => {
+    if (!job) {
+      if (!mountedRef.current) return;
+      writeLock.current = true;
+      setLocalWritesBlocked(true);
+      show("save", {
+        tone: "warning",
+        title: "无法确认当前配置",
+        description: "请重新打开页面并检查当前设置后再保存。",
+      });
+    } else if (
+      !isActiveJobStatus(job.status) &&
+      !hasUnconfirmedAuthority(job) &&
+      (job.status === "succeeded" || job.status === "warning")
+    ) {
+      markFirstUseGuideCompleted(queryClient, ports);
+      if (isChangeSnapshotId(job.snapshotId)) {
+        notifyUndoableChange({
+          snapshotId: job.snapshotId,
+          summary: "保存 WorkBuddy 模型配置",
+          apps: ["workbuddy"],
+        });
+      }
+    }
   };
 
   const handleWorkBuddySaveTerminal = (job: ChangeJobSnapshot) => {
@@ -841,7 +793,7 @@ export function WorkBuddyPanel({
           }}
           onUnconfirmed={() => {
             writeLock.current = true;
-            setSubscriptionBlocked(true);
+            setLocalWritesBlocked(true);
             setSubscriptionWriting(false);
           }}
           onSaved={() => {
@@ -897,13 +849,17 @@ export function WorkBuddyPanel({
         <WorkBuddySavePlanWorkspace
           key={workBuddySavePlan?.planId ?? "workbuddy-save-preview"}
           active={active}
-          canApply={!writesPaused}
-          initialJob={workBuddyAutoJob}
+          canApply={!writesPaused && busy === null}
+          onApplyStart={() => {
+            writeLock.current = true;
+          }}
+          onUnobservedApply={handleUnobservedWorkBuddyApply}
           writeTargets={workBuddyWriteTargets}
           request={workBuddySaveRequest}
           plan={workBuddySavePlan}
           previewError={workBuddySavePreviewError}
           onApplyError={(code) => {
+            writeLock.current = false;
             if (isCredentialChangePlanErrorCode(code)) {
               handleWorkBuddySaveDismiss();
               presentCredentialError(code);
@@ -990,7 +946,7 @@ export function WorkBuddyPanel({
                 value={baseUrl}
                 onChange={(event) => {
                   setBaseUrl(event.target.value);
-                  draftCommit.markDirty();
+                  markDraftChanged();
                   dismiss("baseUrl");
                 }}
                 placeholder="https://gateway.example/v1"
@@ -1035,7 +991,7 @@ export function WorkBuddyPanel({
               checked={allowNoApiKey}
               onCheckedChange={(checked) => {
                 setAllowNoApiKey(checked);
-                draftCommit.markDirty();
+                markDraftChanged();
                 if (checked) dismiss("apiKey");
               }}
               disabled={busy !== null}
@@ -1070,7 +1026,7 @@ export function WorkBuddyPanel({
               setDraftModelIds((current) =>
                 current.filter((id) => id !== modelId),
               );
-              draftCommit.markDirty();
+              markDraftChanged();
             }}
             emptyLabel={
               draftSearch.trim()
@@ -1133,7 +1089,7 @@ export function WorkBuddyPanel({
                 value={manualDraft}
                 onChange={(event) => {
                   setManualDraft(event.target.value);
-                  draftCommit.markDirty();
+                  markDraftChanged();
                   dismiss("draft");
                 }}
                 onKeyDown={(event) => {

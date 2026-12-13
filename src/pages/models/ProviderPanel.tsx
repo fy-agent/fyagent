@@ -111,7 +111,6 @@ import {
 } from "./modelsShared";
 import { XaiSubscriptionSection } from "./XaiSubscriptionSection";
 import { CodexSavePlanWorkspace, hasUnconfirmedAuthority } from "./apply";
-import { hasElevatedPlanRisk } from "./apply/planRisk";
 import {
   changePlanErrorCode,
   isActiveJobStatus,
@@ -1475,123 +1474,20 @@ export function ProviderPanel({
         }
         return;
       }
-      if (!mountedRef.current) {
+      if (
+        !mountedRef.current ||
+        !draftCommit.isCurrentRevision(submittedRevision) ||
+        currentScopeKey() !== submittedScopeKey
+      ) {
         writeLock.current = false;
+        if (mountedRef.current) setBusy(false);
         return;
       }
       setWarningCodes(
         sanitizeWarningCodes(nextPlan.risks.map((risk) => risk.code)),
       );
-      if (headerDraft || nextPlan.requestHeaderPreview) {
-        setCodexSaveRequest(request);
-        setCodexHeaderDraft(headerDraft ?? null);
-        setCodexCredentialStorage(credentialStorage ?? null);
-        setCodexSavePlan(nextPlan);
-        setCodexHeaderApplyError(null);
-        setBusy(false);
-        return;
-      }
-      if (
-        !credentialStorage &&
-        nextPlan.status === "ready" &&
-        !hasElevatedPlanRisk(nextPlan)
-      ) {
-        let outcome: Awaited<
-          ReturnType<typeof ports.changePlans.applyChangePlan>
-        >;
-        try {
-          outcome = await ports.changePlans.applyChangePlan({
-            planId: nextPlan.planId,
-            planDigest: nextPlan.planDigest,
-          });
-        } catch (applyCause) {
-          // Admission is unknown after applyChangePlan throws; preserve writes block AND draft/API key.
-          onBlockWrites(app);
-          if (mountedRef.current) {
-            setCodexSaveRequest(request);
-            setCodexSavePlan(nextPlan);
-            setCodexSavePreviewError({
-              code: changePlanErrorCode(applyCause),
-            });
-            setNotice({
-              tone: "error",
-              title: "无法确认当前设置",
-              description:
-                "为避免覆盖现有设置，已暂停继续保存。请重新打开页面并检查当前配置。",
-            });
-            setBusy(false);
-          }
-          return;
-        }
-        if (outcome.kind === "rejected") {
-          writeLock.current = false;
-          if (mountedRef.current) {
-            setBusy(false);
-            if (isCredentialChangePlanErrorCode(outcome.errorCode)) {
-              setCodexSaveRequest(null);
-              setCodexSavePlan(null);
-              setCodexSavePreviewError(null);
-              presentCredentialError(outcome.errorCode);
-            } else {
-              setCodexSaveRequest(request);
-              setCodexSavePlan(nextPlan);
-              setCodexSavePreviewError({ code: outcome.errorCode });
-            }
-          }
-          return;
-        }
-        let finalJob = outcome.job;
-        try {
-          finalJob = await ports.changePlans.getChangeJob(outcome.job.jobId);
-        } catch {
-          // Retain the admitted job snapshot when status readback fails.
-        }
-        const unconfirmed = hasUnconfirmedAuthority(finalJob);
-        if (unconfirmed) {
-          onBlockWrites(app);
-        }
-        if (!mountedRef.current) {
-          if (isActiveJobStatus(finalJob.status)) {
-            onBlockWrites(app);
-          } else if (
-            !unconfirmed &&
-            (finalJob.status === "succeeded" || finalJob.status === "warning")
-          ) {
-            markFirstUseGuideCompleted(queryClient, ports);
-            if (isChangeSnapshotId(finalJob.snapshotId)) {
-              notifyUndoableChange({
-                snapshotId: finalJob.snapshotId,
-                summary: "保存 Codex 模型配置",
-                apps: ["codex"],
-              });
-            }
-          }
-          void queryClient.invalidateQueries({
-            queryKey: featureKeys.providerSummary(app),
-          });
-          void refreshProviderModes();
-          return;
-        }
-        const consumedPlan: ChangePlan = { ...nextPlan, status: "consumed" };
-        if (!isActiveJobStatus(finalJob.status)) {
-          if (finalJob.status === "succeeded" && !unconfirmed) {
-            setBusy(false);
-            handleCodexSaveTerminal(finalJob);
-            return;
-          }
-          setCodexSaveRequest(request);
-          setCodexSavePlan(consumedPlan);
-          setCodexAutoJob(finalJob);
-          setBusy(false);
-          return;
-        }
-        setCodexSaveRequest(request);
-        setCodexSavePlan(consumedPlan);
-        setCodexAutoJob(finalJob);
-        setBusy(false);
-        return;
-      }
       setCodexSaveRequest(request);
+      setCodexHeaderDraft(headerDraft ?? null);
       setCodexCredentialStorage(credentialStorage ?? null);
       setCodexSavePlan(nextPlan);
       setBusy(false);
@@ -1858,6 +1754,35 @@ export function ProviderPanel({
       );
     }
   }, []);
+
+  const handleUnobservedCodexApply = (job: ChangeJobSnapshot | null) => {
+    if (!job || isActiveJobStatus(job.status) || hasUnconfirmedAuthority(job)) {
+      onBlockWrites(app);
+      if (mountedRef.current) {
+        setNotice({
+          tone: "error",
+          title: "无法确认当前设置",
+          description:
+            "为避免覆盖现有设置，已暂停继续保存。请重新打开页面并检查当前配置。",
+        });
+      }
+    } else if (job.status === "succeeded" || job.status === "warning") {
+      markFirstUseGuideCompleted(queryClient, ports);
+      if (isChangeSnapshotId(job.snapshotId)) {
+        notifyUndoableChange({
+          snapshotId: job.snapshotId,
+          summary: "保存 Codex 模型配置",
+          apps: ["codex"],
+        });
+      }
+    }
+    if (job) {
+      void queryClient.invalidateQueries({
+        queryKey: featureKeys.providerSummary(app),
+      });
+      void refreshProviderModes();
+    }
+  };
 
   const handleCodexSaveTerminal = useCallback(
     (job: ChangeJobSnapshot) => {
@@ -2243,6 +2168,8 @@ export function ProviderPanel({
             key={codexSavePlan?.planId ?? "codex-save-preview"}
             active={active}
             initialJob={codexAutoJob}
+            canApply={!writesBlocked}
+            onUnobservedApply={handleUnobservedCodexApply}
             writeTargets={codexWriteTargets}
             request={codexSaveRequest}
             requestHeaderDraft={codexHeaderDraft}

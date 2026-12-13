@@ -66,23 +66,22 @@ and `SavePlanWorkspace` never forwards its request to apply.
 
 ### Default silent snapshots and focused confirmation
 
-Ordinary model configuration saves across managed clients (Codex, WorkBuddy,
-Claude Code, OpenCode, Grok Build, and Oh My Pi) apply directly by default,
-backed by silent atomic local snapshots (`~/.fyagent/change-snapshots`), a
-10-second one-click Undo Toast (`notifyUndoableChange`), and the TopBar Change
+Model configuration saves retain atomic local snapshots
+(`~/.fyagent/change-snapshots`), a 10-second Undo Toast for eligible changes
+(`notifyUndoableChange`), and the TopBar Change
 History timeline (`#464`). Single low-risk Skill/MCP switches apply directly
 through ordinary save without an Undo Toast, while bulk Skill/MCP assignments
 use explicit preview-then-confirm (`预览所选 -> 确认执行` or matrix draft apply)
 and record an atomic batch snapshot with undo support.
 
-`SavePlanWorkspace` and `ChangePlanWorkspace` are used for in-progress queued or
-running jobs (`planned` / `running`), elevated-risk plans requiring pre-apply
-review (for example, `hasElevatedPlanRisk(nextPlan)`), preview/apply recovery
-states, and explicit saved Codex source switching in Auth. When a Codex or
-WorkBuddy form save enters `SavePlanWorkspace` before apply due to elevated risk
-or preview recovery, keep the submitted draft while previewing and return to
-that draft when the workspace closes without applying. Neither preview creation
-nor cancellation writes files.
+Codex and WorkBuddy plan creation opens a single confirmation workspace,
+including plans with only notices, informational risks, or no warnings.
+Show the affected software, permission changes and billing source before
+enabling explicit confirmation. WorkBuddy subscription consent authorizes
+selection only. It never submits the model configuration. Keep the submitted
+draft on close. Preview and cancellation must make zero configuration writes.
+Use the same workspace for progress and recovery, and keep saved Codex source
+switching in Auth.
 
 When a confirmation workspace is shown before admission, display the concise
 operation summary, deduplicated native write scope, and actionable warnings.
@@ -132,9 +131,10 @@ apply still sends only the existing opaque plan identity/digest.
   [Renderer and Build Input Security](./security-boundaries.md).
 - `ApplyWorkspace` and each owning controller use synchronous refs in addition
   to rendered disabled state, so two same-tick activations admit one operation.
-- Closing or unmounting increments the owning request generation and rejects
-  late UI replies. It removes that observer; it does not cancel an already
-  admitted native job.
+- Closing or unmounting invalidates late UI replies. The native job may
+  continue. A detached receipt or lost reply can still reach the owning
+  write guard via `onUnobservedApply` without sending the draft or reviving
+  the closed preview. Unknown admission must never trigger a write retry.
 - Saved-source switching treats an apply exception before admission can be
   classified (`admissionUnknown`) as unknown authority. It locks later
   source/account writes and prompts the user to reopen FyAgent to inspect the
@@ -206,11 +206,9 @@ apply still sends only the existing opaque plan identity/digest.
 
 ## 5. Good / Base / Bad Cases
 
-- **Good:** Models creates a typed Codex/WorkBuddy plan from the mounted draft,
-  applies `{planId, planDigest}` directly when ready without elevated risk (and
-  renders `SavePlanWorkspace` while queued/running, on elevated risk, or on
-  recovery), observes the parsed job through `useChangeJob`, and commits state
-  only after owner readback.
+- **Good:** Models displays the parsed preview in `SavePlanWorkspace`, sends
+  `{planId, planDigest}` once on confirmation, observes the job through
+  `useChangeJob`, and commits state only after owner readback.
 - **Good:** Auth switches a saved Codex source, keeps the admitted job visible
   after `currentId` changes, then rereads both Provider and account authority.
 - **Base:** a persistent route is hidden while a native job continues. Query

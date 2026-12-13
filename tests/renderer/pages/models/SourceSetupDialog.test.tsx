@@ -993,6 +993,10 @@ describe("#512 source setup entry and capability filtering", () => {
         expect(apply).not.toHaveBeenCalled();
         await user.click(save);
         expect(create).toHaveBeenCalledTimes(1);
+        expect(apply).not.toHaveBeenCalled();
+        await user.click(
+          await screen.findByRole("button", { name: "应用更改" }),
+        );
         expect(apply).toHaveBeenCalledTimes(1);
       }
     },
