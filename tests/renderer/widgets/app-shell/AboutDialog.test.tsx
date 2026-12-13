@@ -118,7 +118,12 @@ it("从关于进入系统与安全，在展开前不读取策略，关闭实验�
   ports.providers.fetchXaiManagedModels = vi.fn();
   ports.workbuddy.getSubscriptionSource = vi.fn();
   ports.managedAuth.getOverview = vi.fn();
-  await user.click(screen.getByRole("button", { name: "关于 FyAgent" }));
+  const openAbout = async () => {
+    await user.click(screen.getByRole("button", { name: "系统与安全" }));
+    const panel = await screen.findByRole("dialog", { name: "系统与安全" });
+    await user.click(within(panel).getByRole("button", { name: "关于 FyAgent" }));
+  };
+  await openAbout();
   await act(async () => {
     await vi.dynamicImportSettled();
   });
@@ -155,7 +160,7 @@ it("从关于进入系统与安全，在展开前不读取策略，关闭实验�
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   const reads = vi.mocked(ports.experimentalSubscriptions.get).mock.calls
     .length;
-  await user.click(screen.getByRole("button", { name: "关于 FyAgent" }));
+  await openAbout();
   const reopened = within(
     await screen.findByRole("dialog", { name: "关于 FyAgent" }),
   );

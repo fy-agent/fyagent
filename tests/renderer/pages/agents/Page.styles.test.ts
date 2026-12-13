@@ -63,7 +63,7 @@ describe("shared catalog presentation styles", () => {
       /\.fy-(?:agents|models)-page\s*\{[^}]*(?:gap|padding-top)\s*:/s,
     );
     const splitViewports = rule(
-      splitCss.replaceAll("\r\n", "\n"),
+      splitCss.replace(/\r\n/g, "\n"),
       [
         ".fy-content-viewport:has(> :not([hidden]) .fy-split-page)",
         ".fy-workspace-stage:has(> :not([hidden]) .fy-split-page)",
