@@ -483,7 +483,7 @@ test("subscription rejection remains local to its target", async ({ page }) => {
   );
   await section.getByRole("button", { name: "管理订阅账号" }).click();
   await expect(page).toHaveURL(
-    /#\/auth\?view=accounts&agentReturn=grokbuild&agentSection=models$/,
+    /#\/connections\/sources\/auth\?view=accounts&agentReturn=grokbuild&agentSection=models$/,
   );
   const calls = await featureFixtureCalls(page);
   expect(
