@@ -720,9 +720,12 @@ fn identity_from_claims(
     }))?;
     // The account ID routes requests to a workspace, not to a human.
     // Never use email or array position as member evidence.
+    // An explicit member selects the stable identity, but cannot excuse
+    // contradictory subjects in the same grant.
+    let subject_claim = unique_claim(claims().map(|c| c.sub.as_deref()))?;
     let member = match member {
         Some(id) => Some(("member", id)),
-        None => unique_claim(claims().map(|c| c.sub.as_deref()))?.map(|id| ("sub", id)),
+        None => subject_claim.map(|id| ("sub", id)),
     };
     let org = unique_claim(claims().flat_map(|c| {
         [

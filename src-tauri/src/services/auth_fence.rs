@@ -42,6 +42,10 @@ struct Anchor {
     state: State,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replacement: Option<Replacement>,
+    // An in-place refresh may switch banks before the SQL CAS fails. This
+    // generation is usable only for disposing of the same suspended root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retirement_generation: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -167,6 +171,20 @@ pub(crate) fn require<B: SecretBackend>(
     Ok(())
 }
 
+pub(crate) fn may_retire_generation<B: SecretBackend>(
+    store: &SecretService<B>,
+    row: &CredentialRecord,
+    generation: u64,
+) -> Result<bool, Error> {
+    let mark = load::<_, Anchor>(store, &slot(&row.credential_id))?.ok_or(Error::Conflict)?;
+    Ok(matches!(mark.state, State::Suspended | State::Deleted)
+        && mark.fingerprint == binding(row)
+        && mark.installation == current_in(store)?.installation
+        && mark.epoch != 0
+        && mark.retirement_generation == Some(generation)
+        && row.generation.checked_add(1) == Some(generation))
+}
+
 pub(crate) fn read_state<B: SecretBackend>(
     store: &SecretService<B>,
     credential: &CredentialRecord,
@@ -202,8 +220,13 @@ pub(crate) fn advance<B: SecretBackend>(
         (None, Some(a))
             if state == State::Deleted
                 && a.fingerprint == binding(subject)
-                && a.replacement.is_none() => {}
-        (None, Some(_)) if allow_fresh_login && state == State::Active => {}
+                && a.replacement.is_none()
+                && !matches!(a.state, State::Transferring(_)) => {}
+        (None, Some(a))
+            if allow_fresh_login
+                && state == State::Active
+                && a.replacement.is_none()
+                && !matches!(a.state, State::Transferring(_)) => {}
         _ => return Err(Error::Stale),
     }
     let epoch = old
@@ -215,10 +238,61 @@ pub(crate) fn advance<B: SecretBackend>(
         installation: invalidate(store)?.installation,
         epoch,
         fingerprint: binding(subject),
+        retirement_generation: old
+            .as_ref()
+            .filter(|a| state == State::Deleted && a.fingerprint == binding(subject))
+            .and_then(|a| a.retirement_generation),
         state,
         replacement: None,
     };
     publish(store, &key, &mark, old.is_some())
+}
+
+/// A confirmed new login may follow restoration of an older catalog with
+/// no account row. The OS record remains the only source of both handles.
+/// Keep it intact until all deletions succeed, so a crash can be retried.
+pub(crate) fn retire_orphaned_replacement<B: SecretBackend>(
+    store: &SecretService<B>,
+    id: &str,
+    check: impl Fn(&SecretHandle) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let key = slot(id);
+    let Some(mut mark) = load::<_, Anchor>(store, &key)? else {
+        return Ok(());
+    };
+    let Some(proof) = mark.replacement.as_ref() else {
+        return if matches!(mark.state, State::Transferring(_) | State::Replacing(_)) {
+            Err(Error::Stale)
+        } else {
+            Ok(())
+        };
+    };
+    if !matches!(mark.state, State::Replacing(_))
+        || mark.epoch == 0
+        || mark.installation != current_in(store)?.installation
+    {
+        return Err(Error::Conflict);
+    }
+    let mut handles = vec![&proof.previous_handle];
+    if proof.previous_handle.secret_ref() != proof.successor_handle.secret_ref() {
+        handles.push(&proof.successor_handle);
+    }
+    for handle in &handles {
+        check(handle)?;
+    }
+    for handle in handles {
+        if let Err(e) = store.delete_grant(handle) {
+            if e.code() != SecretErrorCode::Missing {
+                return Err(e.into());
+            }
+        }
+    }
+    mark.state = State::Deleted;
+    mark.epoch = mark.epoch.checked_add(1).ok_or(Error::InvalidData)?;
+    mark.replacement = None;
+    mark.retirement_generation = None;
+    invalidate(store)?;
+    publish(store, &key, &mark, true)
 }
 
 /// The successor is inert until SQLite points at it and we have retired
@@ -268,6 +342,7 @@ fn stage_successor<B: SecretBackend>(
         epoch: old.epoch.checked_add(1).ok_or(Error::InvalidData)?,
         fingerprint: binding(next),
         state: State::Replacing(Uuid::new_v4()),
+        retirement_generation: None,
         replacement: Some(Replacement {
             previous: binding(before),
             previous_handle: before.secret_handle.clone(),
@@ -326,6 +401,14 @@ pub(crate) fn reconcile_replacement<B: SecretBackend>(
         installation: invalidate(store)?.installation,
         epoch: mark.epoch.checked_add(1).ok_or(Error::InvalidData)?,
         fingerprint: current,
+        retirement_generation: if state == State::Suspended
+            && pending.previous == current
+            && pending.successor_handle.secret_ref() == row.secret_handle.secret_ref()
+        {
+            row.generation.checked_add(1)
+        } else {
+            None
+        },
         state,
         replacement: None,
     };
@@ -411,6 +494,8 @@ pub(crate) struct SlotProof {
 pub(crate) struct NativeSlot {
     pub active: Option<SlotProof>,
     pub pending: Option<SlotChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disconnected: Option<Uuid>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -298,15 +298,13 @@ where
     }
 
     pub(crate) fn legacy_store_sealed(&self, migration_id: &str) -> bool {
-        // Never fall through to a rotating plaintext grant after a blocked
-        // import or when the OS continuity record is unavailable. Copilot's
-        // independent non-rotating credential retains its own migration policy.
-        let rotating = matches!(migration_id, CODEX_MIGRATION_ID | XAI_MIGRATION_ID);
-        if rotating && self.fail_closed_snapshot().secret_unavailable {
+        // An absent migration row does not prove absence of a legacy file.
+        // A read failure can precede the journal, or a restored file can
+        // appear after startup. Only the importer may read rotating grants.
+        if matches!(migration_id, CODEX_MIGRATION_ID | XAI_MIGRATION_ID) {
             return true;
         }
         match self.repository.get_migration(migration_id) {
-            Ok(Some(_)) if rotating => true,
             Ok(Some(record)) => matches!(
                 record.status,
                 MigrationStatus::Prepared | MigrationStatus::Completed
@@ -906,6 +904,21 @@ where
             if let Some(token) = &input.refresh_token {
                 fence::refuse_claimed(&self.secrets, token)?;
             }
+        }
+        if existing.is_none() && input.migration_id.is_none() {
+            fence::retire_orphaned_replacement(&self.secrets, &credential_id, |key| {
+                match self.readback_bundle(key) {
+                    Ok(bundle)
+                        if bundle.credential_id() == credential_id
+                            && bundle.provider() == input.provider =>
+                    {
+                        Ok(())
+                    }
+                    Err(ManagedAuthCoreError::SecretMissing) => Ok(()),
+                    Err(e) => Err(e),
+                    _ => Err(ManagedAuthCoreError::Conflict),
+                }
+            })?;
         }
         let stored_res = self.repository.begin_provisioning(&new_credential);
         let stored = stored_res?;
@@ -1715,6 +1728,13 @@ where
                 .iter()
                 .filter(|other| other.identity.identity_id == row.identity.identity_id)
             {
+                if self.detached_opencode(&sibling.credential)
+                    && !account
+                        .reauth_consumers
+                        .contains(&ManagedAuthConsumer::Opencode)
+                {
+                    account.reauth_consumers.push(ManagedAuthConsumer::Opencode);
+                }
                 let Some(&reason) = advisories.get(sibling.credential.credential_id.as_str())
                 else {
                     continue;
@@ -2044,6 +2064,15 @@ where
         self.settle_slot(provider, true)
             .map_err(ManagedAuthErrorDto::from_core)?;
         let observed = opencode::observe_auth_store(&self.opencode_auth_path());
+        if observed.readable
+            && observed.revision == expected_revision
+            && observed.slot_empty(provider)
+        {
+            self.acknowledge_empty_slot(provider)
+                .map_err(ManagedAuthErrorDto::from_core)?;
+            drop(authority);
+            return Ok(self.mutation_result(ManagedAuthMutationOutcome::Completed, None));
+        }
         let owned = self
             .owned_slot(provider)
             .map_err(ManagedAuthErrorDto::from_core)?
@@ -3798,13 +3827,20 @@ mod tests {
     }
 
     #[test]
-    fn empty_legacy_store_is_left_unsealed() {
+    fn empty_rotating_store_is_preserved_but_cannot_be_repopulated_as_a_fallback() {
         let (service, dir) = service_with_memory();
         let source = dir.path().join("codex_oauth_auth.json");
         std::fs::write(&source, r#"{"version":2,"accounts":{}}"#).expect("write");
         service.startup().expect("startup");
         assert!(source.exists());
-        assert!(!service.legacy_store_sealed(CODEX_MIGRATION_ID));
+        assert!(service.legacy_store_sealed(CODEX_MIGRATION_ID));
+        assert!(service.legacy_store_sealed(XAI_MIGRATION_ID));
+        assert!(!service.legacy_store_sealed(COPILOT_MIGRATION_ID));
+        assert!(service
+            .repository
+            .get_migration(CODEX_MIGRATION_ID)
+            .unwrap()
+            .is_none());
         assert!(service.overview().accounts.is_empty());
     }
 

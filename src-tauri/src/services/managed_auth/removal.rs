@@ -82,6 +82,13 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         // reference. Even an old unanchored row needs a matching grant.
         match self.readback_bundle(&c.secret_handle) {
             Ok(bundle) if bundle_matches_credential(&bundle, c) => Ok(()),
+            Ok(bundle)
+                if bundle.credential_id() == c.credential_id
+                    && bundle.provider() == c.provider
+                    && fence::may_retire_generation(&self.secrets, c, bundle.generation())? =>
+            {
+                Ok(())
+            }
             Err(ManagedAuthCoreError::SecretMissing) => {
                 let probe = self
                     .secrets
@@ -103,6 +110,11 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         receipt: &mut RemovalReceipt,
     ) -> Result<(), ManagedAuthCoreError> {
         for c in rows {
+            if c.purpose == CredentialPurpose::OpencodeProvider {
+                // A pending handoff may change the reviewed owner. Resolve
+                // under this lease, then require a new preview if it did.
+                self.settle_slot(c.provider, true)?;
+            }
             let live = self
                 .repository
                 .get_credential(&c.credential_id)?
@@ -134,6 +146,16 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         receipt.refresh = Step::Completed;
         receipt.connections = Step::Unknown;
         for c in rows {
+            if c.purpose == CredentialPurpose::OpencodeProvider {
+                let slot = fence::native_slot(&self.secrets, c.provider.as_str())?;
+                if slot.active.as_ref().is_some_and(|p| {
+                    p.credential == c.credential_id && p.binding == fence::binding(c)
+                }) {
+                    let mut retired = slot.clone();
+                    retired.active = None;
+                    fence::commit_slot(&self.secrets, c.provider.as_str(), &slot, &retired)?;
+                }
+            }
             self.repository
                 .delete_connections_for_credential(&c.credential_id)?;
         }

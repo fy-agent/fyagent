@@ -266,6 +266,11 @@ pub struct XaiOAuthManager {
 
 impl XaiOAuthManager {
     pub fn new(data_dir: PathBuf) -> Self {
+        Self::with_store_policy(data_dir, true)
+    }
+
+    #[cfg(test)]
+    fn open_legacy_fixture(data_dir: PathBuf) -> Self {
         Self::with_store_policy(data_dir, false)
     }
 
@@ -1199,12 +1204,14 @@ mod tests {
     #[tokio::test]
     async fn sealed_legacy_source_cannot_serve_reintroduced_json() {
         let dir = tempfile::tempdir().unwrap();
-        let writer = XaiOAuthManager::new(dir.path().into());
+        let writer = XaiOAuthManager::open_legacy_fixture(dir.path().into());
         writer
             .add_account_internal("account".into(), None, "fixture".into(), None, None)
             .await
             .unwrap();
-        let live = XaiOAuthManager::new(dir.path().into());
+        let protected = XaiOAuthManager::new(dir.path().into());
+        assert!(protected.list_accounts().await.is_empty());
+        let live = XaiOAuthManager::open_legacy_fixture(dir.path().into());
         assert_eq!(live.list_accounts().await.len(), 1);
         let restored = XaiOAuthManager::with_store_policy(dir.path().into(), true);
         assert!(restored.list_accounts().await.is_empty());
@@ -1409,7 +1416,7 @@ mod tests {
     #[tokio::test]
     async fn account_store_round_trips_and_persists_reauth_state() {
         let data_dir = tempfile::tempdir().unwrap();
-        let manager = XaiOAuthManager::new(data_dir.path().to_path_buf());
+        let manager = XaiOAuthManager::open_legacy_fixture(data_dir.path().to_path_buf());
         manager
             .add_account_internal(
                 "account-one".to_string(),
@@ -1432,7 +1439,7 @@ mod tests {
             .unwrap();
         manager.set_default_account("account-one").await.unwrap();
 
-        let reloaded = XaiOAuthManager::new(data_dir.path().to_path_buf());
+        let reloaded = XaiOAuthManager::open_legacy_fixture(data_dir.path().to_path_buf());
         let status = reloaded.get_status().await;
         assert_eq!(status.accounts.len(), 2);
         assert_eq!(status.default_account_id.as_deref(), Some("account-one"));
@@ -1442,7 +1449,7 @@ mod tests {
             .all(|account| !account.requires_reauth));
 
         reloaded.mark_reauth_required("account-one").await.unwrap();
-        let after_reauth = XaiOAuthManager::new(data_dir.path().to_path_buf())
+        let after_reauth = XaiOAuthManager::open_legacy_fixture(data_dir.path().to_path_buf())
             .get_status()
             .await;
         assert_eq!(
@@ -1472,7 +1479,7 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         let blocker = data_dir.path().join("not-a-directory");
         fs::write(&blocker, b"block").unwrap();
-        let manager = XaiOAuthManager::new(blocker);
+        let manager = XaiOAuthManager::open_legacy_fixture(blocker);
 
         let result = manager
             .add_account_internal(
@@ -1490,7 +1497,7 @@ mod tests {
     #[tokio::test]
     async fn cached_token_cannot_bypass_account_state() {
         let data_dir = tempfile::tempdir().unwrap();
-        let manager = XaiOAuthManager::new(data_dir.path().to_path_buf());
+        let manager = XaiOAuthManager::open_legacy_fixture(data_dir.path().to_path_buf());
         let cached_token = CachedAccessToken {
             token: "cached-access-token".to_string(),
             expires_at_ms: chrono::Utc::now().timestamp_millis() + 3_600_000,
@@ -1534,7 +1541,7 @@ mod tests {
     #[tokio::test]
     async fn refresh_commit_cannot_restore_removed_or_replaced_account() {
         let data_dir = tempfile::tempdir().unwrap();
-        let manager = XaiOAuthManager::new(data_dir.path().to_path_buf());
+        let manager = XaiOAuthManager::open_legacy_fixture(data_dir.path().to_path_buf());
         manager
             .add_account_internal(
                 "account-one".to_string(),
@@ -1614,7 +1621,7 @@ mod tests {
     #[tokio::test]
     async fn cancelled_pending_login_cannot_restore_account_or_cache() {
         let data_dir = tempfile::tempdir().unwrap();
-        let manager = XaiOAuthManager::new(data_dir.path().to_path_buf());
+        let manager = XaiOAuthManager::open_legacy_fixture(data_dir.path().to_path_buf());
         let result = manager
             .add_account_internal(
                 "account-one".to_string(),

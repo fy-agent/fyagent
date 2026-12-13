@@ -82,6 +82,33 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         }
     }
 
+    pub(super) fn acknowledge_empty_slot(&self, provider: Provider) -> Result<(), Error> {
+        let slot = fence::native_slot(&self.secrets, provider.as_str())?;
+        let receipt = slot.disconnected.ok_or(Error::Conflict)?.to_string();
+        let rows = self.repository.list_connections()?;
+        let mut matches = rows.iter().filter(|r| {
+            r.consumer == ManagedAuthConsumer::Opencode && r.provider_slot == provider.as_str()
+        });
+        let row = matches.next().ok_or(Error::Stale)?;
+        if matches.next().is_some()
+            || slot.pending.is_some()
+            || slot.active.is_some()
+            || row.credential_id.is_some()
+            || row.connection_id != opencode::slot_connection_id(provider)
+            || !row.target_id.is_empty()
+            || row.status != ConnectionStatus::PendingRestart
+            || !row.pending_restart
+            || row.desired_revision != receipt
+            || row.observed_revision.as_ref() != Some(&receipt)
+        {
+            return Err(Error::Stale);
+        }
+        self.upsert_opencode_connection(provider, None, &receipt, false)?;
+        let mut next = slot.clone();
+        next.disconnected = None;
+        fence::commit_slot(&self.secrets, provider.as_str(), &slot, &next)
+    }
+
     pub(super) fn stage_slot(&self, provider: Provider, change: SlotChange) -> Result<(), Error> {
         let previous = fence::native_slot(&self.secrets, provider.as_str())?;
         if previous.pending.is_some() {
@@ -139,16 +166,20 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                 if observed.slot_empty(provider) {
                     self.upsert_opencode_connection(provider, None, &receipt.to_string(), restart)?;
                     next.active = None;
+                    next.disconnected = Some(*receipt);
                     true
                 } else {
                     false
                 }
             }
             SlotChange::Connect(proof) => {
-                let mut row = self
-                    .repository
-                    .get_credential(&proof.credential)?
-                    .ok_or(Error::Stale)?;
+                let Some(mut row) = self.repository.get_credential(&proof.credential)? else {
+                    // A removed account must not permanently reserve a native
+                    // slot. Dropping the intent confers no authority to the
+                    // current file and does not touch the native grant.
+                    fence::commit_slot(&self.secrets, provider.as_str(), &slot, &next)?;
+                    return Ok(());
+                };
                 let mut after = row.clone();
                 after.refresh_owner = RefreshOwner::Opencode;
                 if row.status != CredentialStatus::Ready
@@ -212,6 +243,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                         restart,
                     )?;
                     next.active = Some(proof.clone());
+                    next.disconnected = None;
                     exact
                 }
             }
