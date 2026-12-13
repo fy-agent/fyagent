@@ -1,6 +1,25 @@
 use super::*;
 use tokio::io::{duplex, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+#[path = "remote_tests.rs"]
+mod remote;
+
+async fn probe_with<F, Fut, S>(server: &McpServer, approved: Option<&str>, dial: F) -> ProbeReport
+where
+    F: FnOnce(SocketAddr) -> Fut,
+    Fut: Future<Output = io::Result<S>>,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    probe_via(
+        server,
+        approved,
+        |_| async { panic!("unexpected DNS lookup") },
+        |addr| async move { Ok((dial(addr).await?, addr)) },
+        https::roots,
+    )
+    .await
+}
+
 const BASE: &str = "http://127.0.0.1:31456/mcp";
 fn fixture() -> McpServer {
     serde_json::from_value(
@@ -33,55 +52,60 @@ async fn exchange(packets: Vec<String>) -> (ProbeReport, Vec<Value>) {
     let server = fixture();
     let digest = source_digest(&server);
     let (local, peer) = duplex(512);
-    let respond = async move {
-        let mut peer = BufReader::new(peer);
-        let mut requests = vec![];
-        for packet in packets {
-            let mut headers = String::new();
-            loop {
-                let n = peer.read_line(&mut headers).await.unwrap();
-                if n == 0 {
-                    return requests;
-                }
-                if headers.ends_with("\r\n\r\n") {
-                    break;
-                }
-            }
-            let headers = headers.to_ascii_lowercase();
-            assert!(headers.starts_with("post /mcp http/1.1\r\n"));
-            assert!(headers.contains("host: 127.0.0.1:31456\r\n"));
-            assert!(!headers.contains("authorization:") && !headers.contains("cookie:"));
-            if !requests.is_empty() {
-                assert!(headers.contains("mcp-session-id: isolated\r\n"));
-                assert!(headers.contains(&format!("mcp-protocol-version: {VERSION}\r\n")));
-            }
-            let n: usize = headers
-                .lines()
-                .find_map(|s| s.strip_prefix("content-length: "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            let mut body = vec![0; n];
-            peer.read_exact(&mut body).await.unwrap();
-            let msg: Value = serde_json::from_slice(&body).unwrap();
-            assert!(matches!(
-                msg["method"].as_str(),
-                Some("initialize" | "notifications/initialized" | "tools/list")
-            ));
-            requests.push(msg);
-            if peer.write_all(packet.as_bytes()).await.is_err() {
-                return requests;
-            }
-        }
-        let mut tail = vec![];
-        let _ = peer.read_to_end(&mut tail).await;
-        assert!(tail.is_empty(), "unexpected extra request");
-        requests
-    };
     tokio::join!(
         probe_with(&server, Some(&digest), |_| async { Ok(local) }),
-        respond
+        respond(peer, "127.0.0.1:31456", packets)
     )
+}
+
+async fn respond(
+    peer: impl AsyncRead + AsyncWrite + Unpin,
+    host: &str,
+    packets: Vec<String>,
+) -> Vec<Value> {
+    let mut peer = BufReader::new(peer);
+    let mut requests = vec![];
+    for packet in packets {
+        let mut headers = String::new();
+        loop {
+            let n = peer.read_line(&mut headers).await.unwrap();
+            if n == 0 {
+                return requests;
+            }
+            if headers.ends_with("\r\n\r\n") {
+                break;
+            }
+        }
+        let headers = headers.to_ascii_lowercase();
+        assert!(headers.starts_with("post /mcp http/1.1\r\n"));
+        assert!(headers.contains(&format!("host: {host}\r\n")));
+        assert!(!headers.contains("authorization:") && !headers.contains("cookie:"));
+        if !requests.is_empty() {
+            assert!(headers.contains("mcp-session-id: isolated\r\n"));
+            assert!(headers.contains(&format!("mcp-protocol-version: {VERSION}\r\n")));
+        }
+        let n: usize = headers
+            .lines()
+            .find_map(|s| s.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut body = vec![0; n];
+        peer.read_exact(&mut body).await.unwrap();
+        let msg: Value = serde_json::from_slice(&body).unwrap();
+        assert!(matches!(
+            msg["method"].as_str(),
+            Some("initialize" | "notifications/initialized" | "tools/list")
+        ));
+        requests.push(msg);
+        if peer.write_all(packet.as_bytes()).await.is_err() {
+            return requests;
+        }
+    }
+    let mut tail = vec![];
+    let _ = peer.read_to_end(&mut tail).await;
+    assert!(tail.is_empty(), "unexpected extra request");
+    requests
 }
 
 async fn pages(pages: Vec<Value>) -> (ProbeReport, Vec<Value>) {
@@ -580,4 +604,23 @@ async fn smallest_legal_schema_and_partial_results_do_not_collapse_to_zero() {
     .await;
     assert!(failed.tool_names_digest.is_none());
     assert_eq!(failed.verified_cost(), None);
+}
+
+#[test]
+fn explicitly_bound_https_catalogue_is_structurally_supported_without_network() {
+    let mut s = fixture();
+    s.server["url"] = json!("https://github.com/mcp");
+    let digest = source_digest(&s);
+    let preview = preflight(&s, None);
+    assert!(preview.supports_catalog);
+    assert_eq!(preview.unknown_reason, Some(ApprovalRequired));
+    assert_eq!(preflight(&s, Some(&digest)).unknown_reason, None);
+    assert!(!serde_json::to_string(&preview)
+        .unwrap()
+        .contains("github.com"));
+    s.server["url"] = json!("https://other.github.com/mcp");
+    assert_eq!(
+        preflight(&s, Some(&digest)).unknown_reason,
+        Some(ApprovalChanged)
+    );
 }

@@ -16,14 +16,16 @@ const SESSION: &str = "mcp-session-id";
 
 pub(super) struct Channel {
     sender: SendRequest<Full<Bytes>>,
-    addr: SocketAddr,
+    host: String,
+    end: tokio::time::Instant,
     session: Option<HeaderValue>,
     remaining: usize,
 }
 
 pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    addr: SocketAddr,
+    host: String,
     io: S,
+    end: tokio::time::Instant,
 ) -> Result<Catalog> {
     let (sender, driver) = Builder::new()
         .max_buf_size(16 * 1024)
@@ -33,7 +35,8 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .map_err(|_| Unavailable)?;
     let work = collect(Channel {
         sender,
-        addr,
+        host,
+        end,
         session: None,
         remaining: TOTAL_LIMIT,
     });
@@ -61,8 +64,9 @@ impl Channel {
         Ok(())
     }
     async fn send(&mut self, payload: Value, id: Option<u32>) -> Result<Value> {
+        before(self.end)?;
         let mut request = Request::post("/mcp")
-            .header(HOST, self.addr.to_string())
+            .header(HOST, &self.host)
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "application/json, text/event-stream");
         if id != Some(1) {

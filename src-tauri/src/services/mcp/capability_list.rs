@@ -1,5 +1,5 @@
-//! One-shot MCP catalogue. Only an exact, host-approved loopback endpoint is
-//! eligible. No process launch, editor environment, auth headers or tool calls.
+//! One-shot MCP catalogue for host-approved loopback or pinned HTTPS endpoints.
+//! No process launch, editor environment, auth headers or tool calls.
 use crate::app_config::McpServer;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -7,11 +7,13 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     future::Future,
+    io,
     net::SocketAddr,
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
+mod https;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -180,12 +182,18 @@ fn binding(digest: &str, approved: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn endpoint(server: &McpServer, approved: Option<&str>) -> Result<SocketAddr> {
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+enum Route<'a> {
+    Loopback(SocketAddr),
+    Https(rustls::pki_types::DnsName<'a>),
+}
+
+fn endpoint<'a>(server: &'a McpServer, approved: Option<&str>) -> Result<Route<'a>> {
     binding(&source_digest(server), approved)?;
     catalog_route(server)
 }
 
-fn catalog_route(server: &McpServer) -> Result<SocketAddr> {
+fn catalog_route(server: &McpServer) -> Result<Route<'_>> {
     let spec = server.server.as_object().ok_or(UnsupportedSource)?;
     if spec.get("type").and_then(Value::as_str) != Some("http")
         || !spec.iter().all(|(k, v)| match k.as_str() {
@@ -196,12 +204,15 @@ fn catalog_route(server: &McpServer) -> Result<SocketAddr> {
     {
         return Err(UnsupportedSource);
     }
-    // Exact numeric address and canonical route only. Never resolve a hostname,
-    // follow a redirect, consult a proxy or forward a saved credential.
     let raw = spec
         .get("url")
         .and_then(Value::as_str)
         .ok_or(UnsupportedSource)?;
+    // No additional fields, even empty header maps, for an external target.
+    if spec.len() == 2 && raw.starts_with("https://") {
+        return https::host(raw).map(Route::Https);
+    }
+    // Plaintext remains restricted to exact numeric loopback addresses.
     let addr: SocketAddr = raw
         .strip_prefix("http://")
         .and_then(|s| s.strip_suffix("/mcp"))
@@ -216,30 +227,81 @@ fn catalog_route(server: &McpServer) -> Result<SocketAddr> {
     {
         return Err(UnsupportedSource);
     }
-    Ok(addr)
+    Ok(Route::Loopback(addr))
 }
 
 /// The caller checks the explicit probe gesture and policy, fetches the saved row
 /// and supplies its previously approved native binding. Renderer input is never a grant.
 pub(crate) async fn probe_saved(server: &McpServer, approved_digest: Option<&str>) -> ProbeReport {
-    probe_with(server, approved_digest, tokio::net::TcpStream::connect).await
+    probe_via(
+        server,
+        approved_digest,
+        https::lookup,
+        |pinned| async move {
+            // Numeric socket only. No second resolution, proxy, retry or redirect.
+            let stream = tokio::net::TcpStream::connect(pinned).await?;
+            let peer = stream.peer_addr()?;
+            Ok((stream, peer))
+        },
+        https::roots,
+    )
+    .await
 }
 
-async fn probe_with<F, Fut, S>(server: &McpServer, approved: Option<&str>, dial: F) -> ProbeReport
+async fn probe_via<R, Answers, F, Fut, S>(
+    server: &McpServer,
+    approved: Option<&str>,
+    resolve: R,
+    dial: F,
+    roots: fn() -> rustls::RootCertStore,
+) -> ProbeReport
 where
+    R: FnOnce(String) -> Answers,
+    Answers: Future<Output = io::Result<Vec<SocketAddr>>>,
     F: FnOnce(SocketAddr) -> Fut,
-    Fut: Future<Output = std::io::Result<S>>,
+    Fut: Future<Output = io::Result<(S, SocketAddr)>>,
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let end = tokio::time::Instant::now() + DEADLINE;
     let run = async {
-        let addr = endpoint(server, approved)?;
-        let stream = dial(addr).await.map_err(|_| Unavailable)?;
-        wire::run(addr, stream).await
+        let route = endpoint(server, approved)?;
+        before(end)?;
+        let addr = match &route {
+            Route::Loopback(addr) => *addr,
+            Route::Https(name) => {
+                // Absolute DNS name avoids implicit local search domains.
+                let answers = resolve(format!("{}.", name.as_ref()))
+                    .await
+                    .map_err(|_| Unavailable)?;
+                https::pin(&answers)?
+            }
+        };
+        before(end)?;
+        let (stream, peer) = dial(addr).await.map_err(|_| Unavailable)?;
+        if peer != addr {
+            return Err(Unavailable);
+        }
+        before(end)?;
+        match route {
+            Route::Loopback(_) => wire::run(addr.to_string(), stream, end).await,
+            Route::Https(name) => {
+                let host = name.as_ref().to_owned();
+                let tls = https::secure(name, stream, roots()).await?;
+                wire::run(host, tls, end).await
+            }
+        }
     };
-    let result = tokio::time::timeout(DEADLINE, run)
+    let result = tokio::time::timeout_at(end, run)
         .await
         .unwrap_or(Err(Timeout));
-    ProbeReport::from_result(server, result)
+    // An immediately ready future can finish in the same poll as the timer.
+    ProbeReport::from_result(server, before(end).and(result))
+}
+
+fn before(end: tokio::time::Instant) -> Result<()> {
+    (tokio::time::Instant::now() < end)
+        .then_some(())
+        .ok_or(Timeout)
 }
 
 fn text(value: &Value) -> Result<&str> {
