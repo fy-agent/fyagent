@@ -122,7 +122,7 @@ export function assignmentTargetLabel(target: SkillTargetId): string {
   return SKILL_TARGETS.find((entry) => entry.id === target)?.label ?? target;
 }
 
-function createUncommittedBusyError(): Error {
+function createPendingWriteError(): Error {
   return Object.assign(
     new UserFacingError("另一项操作仍在执行，请稍后重新预览。"),
     { code: "uncommitted" as const },
@@ -203,7 +203,7 @@ export function useBulkAssignmentActions({
       onResult: (result: BulkAssignmentResult) => void,
     ) => {
       if (writeLockRef.current || recovery?.blocked) {
-        throw createUncommittedBusyError();
+        throw createPendingWriteError();
       }
       writeLockRef.current = true;
       setBusy(true);
