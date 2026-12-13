@@ -389,6 +389,9 @@ async fn collect(mut channel: wire::Channel) -> Result<Catalog> {
         let mut catalogue = Value::Array(tools.into_values().collect());
         catalogue.sort_all_objects();
         let encoded = catalogue.to_string();
+        if encoded.len() > TOTAL_LIMIT {
+            return Err(LimitExceeded);
+        }
         let mut digest = Sha256::new();
         digest.update(json!([VERSION, name, version]).to_string());
         digest.update(&encoded);
