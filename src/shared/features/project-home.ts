@@ -117,13 +117,22 @@ export interface RemoveProjectIndexRequest {
   revision: string;
 }
 
+export interface ProjectExportReceipt {
+  status?: "exported" | "ok" | typeof PROJECT_HOME_CANCELLED_CODE;
+  exported?: boolean;
+  cancelled?: boolean;
+  projectId?: string;
+}
+
+export type ProjectExportOutcomeKind = "exported" | "cancelled" | "invalid";
+
 export interface ProjectHomePort {
   read(projectId?: string): Promise<ProjectHomeView>;
   create(name: string): Promise<ProjectHomeView>;
   select(projectId: string): Promise<ProjectHomeView>;
   removeIndex(request: RemoveProjectIndexRequest): Promise<ProjectHomeView>;
   openItem(projectId: string, itemId: string): Promise<void>;
-  exportHistory(projectId: string): Promise<void>;
+  exportHistory(projectId: string): Promise<void | ProjectExportReceipt>;
 }
 
 export interface ProjectOutcomeStageMeta {
@@ -260,6 +269,28 @@ export function findLatestCompletedOutcome(
   return latest;
 }
 
+/**
+ * Resolves the last confirmed completed outcome strictly from directly verified
+ * `stage === "completed"` records. AI-inferred resume hints and non-completed
+ * (e.g. `delivered`) items are never promoted to confirmed completion.
+ */
+export function resolveConfirmedCompletedOutcome(
+  project: Pick<ProjectDetail, "items" | "resume">,
+): ProjectOutcomeItem | null {
+  if (
+    project.resume?.source === "native" &&
+    project.resume.lastCompletedItemId
+  ) {
+    const matched = project.items.find(
+      (item) =>
+        item.id === project.resume?.lastCompletedItemId &&
+        isCompletedOutcome(item),
+    );
+    if (matched) return matched;
+  }
+  return findLatestCompletedOutcome(project.items);
+}
+
 export function agentDisplayName(agentId: AgentCatalogId): string {
   const entry: ProductDirectoryEntry = directoryEntry(agentId);
   return entry.displayName;
@@ -308,75 +339,172 @@ export function filterProjectOutcomes(
   });
 }
 
-export function isProjectHomeCancelledError(error: unknown): boolean {
-  if (!error || typeof error !== "object") {
-    return (
-      typeof error === "string" &&
-      /(?:cancel|canceled|cancelled|abort|取消)/iu.test(error)
-    );
+export function hasValidProjectIdentity(
+  detail: ProjectDetail | null | undefined,
+): detail is ProjectDetail {
+  if (!detail || typeof detail !== "object") return false;
+  if (typeof detail.id !== "string" || detail.id.trim().length === 0) {
+    return false;
   }
-  const record = error as {
-    name?: unknown;
-    code?: unknown;
-    cancelled?: unknown;
-    canceled?: unknown;
-    status?: unknown;
-    message?: unknown;
-  };
-  if (record.cancelled === true || record.canceled === true) return true;
-  if (
-    typeof record.name === "string" &&
-    /^(?:AbortError|CancelError|CancelledError)$/iu.test(record.name)
-  ) {
-    return true;
+  if (typeof detail.name !== "string" || detail.name.trim().length === 0) {
+    return false;
   }
   if (
-    typeof record.code === "string" &&
-    /^(?:cancel|canceled|cancelled|aborted|user_cancelled|user_canceled)$/iu.test(
-      record.code,
-    )
+    typeof detail.revision !== "string" ||
+    detail.revision.trim().length === 0
   ) {
-    return true;
+    return false;
   }
-  if (
-    typeof record.status === "string" &&
-    /^(?:cancel|canceled|cancelled)$/iu.test(record.status)
-  ) {
-    return true;
-  }
-  if (
-    typeof record.message === "string" &&
-    /(?:user cancel|cancelled|canceled|aborted|用户取消|已取消)/iu.test(
-      record.message,
-    )
-  ) {
-    return true;
-  }
-  return false;
+  return Array.isArray(detail.seats) && Array.isArray(detail.items);
 }
 
-export function isCancelledExportSentinel(value: unknown): boolean {
-  if (value === false) return true;
-  if (!value || typeof value !== "object") return false;
-  const record = value as {
+export function verifySelectProjectReadback(
+  view: ProjectHomeView,
+  expectedProjectId: string,
+): boolean {
+  if (!expectedProjectId.trim() || !hasValidProjectIdentity(view.current)) {
+    return false;
+  }
+  if (view.current.id !== expectedProjectId) return false;
+  const listed = view.projects.find(
+    (project) => project.id === expectedProjectId,
+  );
+  if (listed && listed.name.trim() !== view.current.name.trim()) {
+    return false;
+  }
+  return true;
+}
+
+export function verifyCreateProjectReadback(
+  view: ProjectHomeView,
+  expectedName: string,
+): boolean {
+  const normalized = expectedName.trim();
+  if (!normalized || !hasValidProjectIdentity(view.current)) return false;
+  if (view.current.name.trim() !== normalized) return false;
+  return view.projects.some(
+    (project) =>
+      project.id === view.current?.id && project.name.trim() === normalized,
+  );
+}
+
+/**
+ * Only structured `cancelled` errors represent deliberate user cancellation.
+ * Transport aborts (e.g. `connection aborted`, `AbortError`, `code: "aborted"`)
+ * and plain text strings are treated as real failures.
+ */
+export function isProjectHomeCancelledError(error: unknown): boolean {
+  if (!error || typeof error !== "object" || Array.isArray(error)) {
+    return false;
+  }
+  const record = error as {
+    code?: unknown;
     cancelled?: unknown;
-    canceled?: unknown;
-    exported?: unknown;
     status?: unknown;
   };
   return (
     record.cancelled === true ||
-    record.canceled === true ||
-    record.exported === false ||
-    record.status === "cancelled" ||
-    record.status === "canceled"
+    record.code === PROJECT_HOME_CANCELLED_CODE ||
+    record.status === PROJECT_HOME_CANCELLED_CODE
+  );
+}
+
+export function parseExportHistoryReceipt(
+  outcome: unknown,
+  expectedProjectId: string,
+): ProjectExportOutcomeKind {
+  if (outcome === undefined) return "exported";
+  if (!outcome || typeof outcome !== "object" || Array.isArray(outcome)) {
+    return "invalid";
+  }
+  const record = outcome as Record<string, unknown>;
+  if (record.projectId !== undefined) {
+    if (
+      typeof record.projectId !== "string" ||
+      record.projectId !== expectedProjectId
+    ) {
+      return "invalid";
+    }
+  }
+  if (record.error !== undefined || record.canceled !== undefined) {
+    return "invalid";
+  }
+  if (record.cancelled !== undefined && typeof record.cancelled !== "boolean") {
+    return "invalid";
+  }
+  if (record.exported !== undefined && typeof record.exported !== "boolean") {
+    return "invalid";
+  }
+  if (
+    record.status !== undefined &&
+    record.status !== "exported" &&
+    record.status !== "ok" &&
+    record.status !== PROJECT_HOME_CANCELLED_CODE
+  ) {
+    return "invalid";
+  }
+
+  const isCancelled =
+    record.cancelled === true || record.status === PROJECT_HOME_CANCELLED_CODE;
+  const isExported =
+    record.exported === true ||
+    record.status === "exported" ||
+    record.status === "ok";
+
+  if (isCancelled && isExported) return "invalid";
+  if (isCancelled) {
+    if (record.exported === true) return "invalid";
+    return "cancelled";
+  }
+  if (isExported) {
+    if (record.exported === false || record.cancelled === true) {
+      return "invalid";
+    }
+    return "exported";
+  }
+  return "invalid";
+}
+
+export function isCancelledExportSentinel(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    record.error !== undefined ||
+    record.canceled !== undefined ||
+    record.exported === true
+  ) {
+    return false;
+  }
+  if (
+    record.status !== undefined &&
+    record.status !== PROJECT_HOME_CANCELLED_CODE
+  ) {
+    return false;
+  }
+  return (
+    record.cancelled === true || record.status === PROJECT_HOME_CANCELLED_CODE
   );
 }
 
 export function verifyRemoveIndexReadback(
   view: ProjectHomeView,
-  request: Pick<RemoveProjectIndexRequest, "projectId" | "itemId">,
+  request: RemoveProjectIndexRequest,
 ): boolean {
-  if (!view.current || view.current.id !== request.projectId) return false;
+  if (!hasValidProjectIdentity(view.current)) return false;
+  if (
+    !request.projectId.trim() ||
+    !request.itemId.trim() ||
+    !request.revision.trim()
+  ) {
+    return false;
+  }
+  if (view.current.id !== request.projectId) return false;
+  if (view.current.revision === request.revision) return false;
+  const listed = view.projects.find(
+    (project) => project.id === request.projectId,
+  );
+  if (listed && listed.name.trim() !== view.current.name.trim()) return false;
   return !view.current.items.some((item) => item.id === request.itemId);
 }

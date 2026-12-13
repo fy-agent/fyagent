@@ -6,6 +6,7 @@ import { ProjectHome } from "../../../../src/pages/agents/project-home";
 import {
   collectCompletedLocalDays,
   countCompletedOutcomes,
+  PROJECT_HOME_CANCELLED_CODE,
   type ProjectDetail,
   type ProjectHomePort,
   type ProjectHomeView,
@@ -240,11 +241,16 @@ describe("ProjectHome (AC-6A / AC-6C / AC-6D)", () => {
     ).toBeVisible();
 
     await user.click(
-      within(resumeRegion).getByRole("button", { name: "直达原成果" }),
+      within(resumeRegion).getByRole("button", {
+        name: "直达原成果：首页信息架构定稿",
+      }),
     );
     expect(openItem).toHaveBeenCalledWith("proj-a", "item-done");
 
-    const seatButton = screen.getByRole("button", { name: /Codex/ });
+    const seatRegion = screen.getByRole("region", { name: "绑定软件席位" });
+    const seatButton = within(seatRegion).getByRole("button", {
+      name: /Codex/,
+    });
     await user.click(seatButton);
 
     const drawer = await screen.findByRole("dialog", { name: /Codex/ });
@@ -254,7 +260,7 @@ describe("ProjectHome (AC-6A / AC-6C / AC-6D)", () => {
     expect(within(drawer).getByText("代码改动")).toBeVisible();
 
     await user.click(
-      within(drawer).getByRole("button", { name: "调整席位设置" }),
+      within(drawer).getByRole("button", { name: "打开通用软件设置" }),
     );
     expect(onSeatSettings).toHaveBeenCalledWith("codex");
 
@@ -343,7 +349,7 @@ describe("ProjectHome (AC-6A / AC-6C / AC-6D)", () => {
         within(outcomeList)
           .getByText("席位契约草案")
           .closest("li") as HTMLElement,
-      ).getByRole("button", { name: "打开原成果" }),
+      ).getByRole("button", { name: "打开原成果：席位契约草案" }),
     );
     expect(screen.getByTestId("project-completed-count")).toHaveTextContent(
       "1",
@@ -454,7 +460,9 @@ describe("ProjectHome (AC-6A / AC-6C / AC-6D)", () => {
       .closest("li") as HTMLElement;
     expect(within(missingRow).getByText("原文件已缺失")).toBeVisible();
     expect(
-      within(missingRow).getByRole("button", { name: "打开原成果" }),
+      within(missingRow).getByRole("button", {
+        name: "打开原成果：旧版原型截图包",
+      }),
     ).toBeDisabled();
 
     // Filter by keyword, software, date, task, and stage.
@@ -477,7 +485,9 @@ describe("ProjectHome (AC-6A / AC-6C / AC-6D)", () => {
 
     // Attempt index removal -> confirm dialog must clarify original disk file is untouched.
     await user.click(
-      within(missingRow).getByRole("button", { name: "删除索引" }),
+      within(missingRow).getByRole("button", {
+        name: "删除索引：旧版原型截图包",
+      }),
     );
     const confirmDialog = await screen.findByRole("dialog", {
       name: "确认删除这条索引？",
@@ -504,7 +514,9 @@ describe("ProjectHome (AC-6A / AC-6C / AC-6D)", () => {
       .getByText("旧版原型截图包")
       .closest("li") as HTMLElement;
     await user.click(
-      within(rowAfterRetry).getByRole("button", { name: "删除索引" }),
+      within(rowAfterRetry).getByRole("button", {
+        name: "删除索引：旧版原型截图包",
+      }),
     );
     const retryDialog = await screen.findByRole("dialog", {
       name: "确认删除这条索引？",
@@ -528,8 +540,9 @@ describe("ProjectHome (AC-6A / AC-6C / AC-6D)", () => {
       ],
       current: buildProjectA(),
     });
-    const cancelError = new Error("User cancelled");
-    cancelError.name = "AbortError";
+    const cancelError = Object.assign(new Error("User cancelled"), {
+      code: PROJECT_HOME_CANCELLED_CODE,
+    });
     exportHistory
       .mockRejectedValueOnce(cancelError)
       .mockImplementationOnce(() => exportDeferred.promise);
@@ -614,7 +627,9 @@ describe("ProjectHome (AC-6A / AC-6C / AC-6D)", () => {
 
     // Direct open failure must never leak private path or raw error message.
     await user.click(
-      within(resumeRegion).getByRole("button", { name: "直达原成果" }),
+      within(resumeRegion).getByRole("button", {
+        name: "直达原成果：首页信息架构定稿",
+      }),
     );
     expect(
       await screen.findByText("未能打开该原成果，请确认原文件位置后重试。"),
@@ -623,7 +638,9 @@ describe("ProjectHome (AC-6A / AC-6C / AC-6D)", () => {
 
     // Pending item links directly to its seat drawer in-place.
     await user.click(
-      within(resumeRegion).getByRole("button", { name: "查看席位" }),
+      within(resumeRegion).getByRole("button", {
+        name: "查看席位：待确认 Codex 席位记忆范围",
+      }),
     );
     expect(await screen.findByRole("dialog", { name: /Codex/ })).toBeVisible();
   });

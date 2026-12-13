@@ -16,22 +16,27 @@ import {
   countCompletedOutcomes,
   countUnknownOutcomes,
   filterProjectOutcomes,
-  findLatestCompletedOutcome,
   formatLocalDateTime,
-  isCancelledExportSentinel,
+  hasValidProjectIdentity,
   isProjectHomeCancelledError,
   localCalendarDayKey,
+  parseExportHistoryReceipt,
   PROJECT_ITEM_KIND_LABELS,
   PROJECT_OUTCOME_STAGE_META,
   PROJECT_OUTCOME_STAGES,
   PROJECT_SEAT_STATUS_META,
+  resolveConfirmedCompletedOutcome,
+  verifyCreateProjectReadback,
   verifyRemoveIndexReadback,
+  verifySelectProjectReadback,
+  type ProjectDetail,
   type ProjectHomePort,
   type ProjectHomeView,
   type ProjectOutcomeItem,
   type ProjectOutcomeStage,
   type ProjectPendingItem,
   type ProjectSeat,
+  type RemoveProjectIndexRequest,
 } from "../../../shared/features/project-home";
 import { Button, PressableButton } from "../../../shared/ui/Button";
 import { BrandIconFrame } from "../../../shared/ui/catalog";
@@ -68,6 +73,42 @@ interface SummaryCorrection {
   nextStep: string;
 }
 
+interface CorrectionEditorState {
+  projectId: string;
+  revision: string;
+  draft: string;
+}
+
+interface PendingRemoveTarget {
+  projectId: string;
+  revision: string;
+  item: ProjectOutcomeItem;
+}
+
+interface SelectedSeatTarget {
+  projectId: string;
+  seatId: string;
+}
+
+type PendingResolution =
+  | { kind: "seat"; seat: ProjectSeat }
+  | { kind: "open_item"; item: ProjectOutcomeItem }
+  | { kind: "locate_item"; item: ProjectOutcomeItem }
+  | { kind: "unreachable"; label: string; tone: "warning" | "neutral" };
+
+let nextPortKey = 1;
+const portKeys = new WeakMap<ProjectHomePort, number>();
+
+function getPortKey(port: ProjectHomePort): number {
+  let key = portKeys.get(port);
+  if (key === undefined) {
+    key = nextPortKey;
+    nextPortKey += 1;
+    portKeys.set(port, key);
+  }
+  return key;
+}
+
 function isEditableOrDialogContext(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   if (
@@ -88,7 +129,55 @@ function safeActionError(error: unknown, fallback: string): string {
   return fallback;
 }
 
-export function ProjectHome({
+function resolvePendingTarget(
+  pending: ProjectPendingItem,
+  current: ProjectDetail,
+): PendingResolution {
+  if (pending.seatId) {
+    const seat = current.seats.find((entry) => entry.id === pending.seatId);
+    if (seat) {
+      return { kind: "seat", seat };
+    }
+  }
+  if (pending.itemId) {
+    const item = current.items.find((entry) => entry.id === pending.itemId);
+    if (item) {
+      const canOpen = item.fileState !== "missing" && item.openable !== false;
+      return canOpen
+        ? { kind: "open_item", item }
+        : { kind: "locate_item", item };
+    }
+  }
+  if (pending.seatId && pending.itemId) {
+    return { kind: "unreachable", label: "关联目标不可达", tone: "warning" };
+  }
+  if (pending.seatId) {
+    return { kind: "unreachable", label: "关联席位不可达", tone: "warning" };
+  }
+  if (pending.itemId) {
+    return { kind: "unreachable", label: "关联记录不可达", tone: "warning" };
+  }
+  return { kind: "unreachable", label: "未关联可跳转目标", tone: "neutral" };
+}
+
+function buildEntryHint(
+  title: string,
+  atMs: number,
+  duplicateCount: number,
+): string {
+  if (duplicateCount > 1) {
+    return `${title}（${formatLocalDateTime(atMs)}）`;
+  }
+  return title;
+}
+
+export function ProjectHome(props: ProjectHomeProps) {
+  // Keying by port identity tears down the entire old workspace scope atomically
+  // whenever the host port changes, preventing any cross-port residue or late writes.
+  return <ProjectHomeWorkspace key={getPortKey(props.port)} {...props} />;
+}
+
+function ProjectHomeWorkspace({
   port,
   active = true,
   onSeatSettings,
@@ -103,15 +192,36 @@ export function ProjectHome({
   const removeOriginRef = useRef<HTMLElement | null>(null) as DialogOriginRef;
 
   const mountedRef = useRef(true);
-  const loadedPortRef = useRef<ProjectHomePort | null>(null);
-  const requestSeqRef = useRef(0);
-  const actionEpochRef = useRef(0);
+  const hasLoadedRef = useRef(false);
+  const wasActiveRef = useRef(false);
+
+  // Independent concurrency & scope tokens so no operation's finally can unlock another.
+  const viewRequestIdRef = useRef(0);
+  const scopeEpochRef = useRef(0);
+  const createTokenRef = useRef(0);
+  const removeTokenRef = useRef(0);
+  const exportTokenRef = useRef(0);
+  const openTokenRef = useRef(0);
+
+  const switchingProjectIdRef = useRef<string | null>(null);
+  const isRefreshingRef = useRef(false);
+  const isCreatingRef = useRef(false);
+  const isRemovingRef = useRef(false);
+  const isExportingRef = useRef(false);
+  const activeProjectIdRef = useRef<string | null>(null);
+  const currentRevisionRef = useRef<string | null>(null);
+  const removeTargetRef = useRef<PendingRemoveTarget | null>(null);
+  const correctionEditorRef = useRef<CorrectionEditorState | null>(null);
 
   const [view, setView] = useState<ProjectHomeView | null>(null);
   const [loading, setLoading] = useState(true);
-  const [busyAction, setBusyAction] = useState<
-    "idle" | "select" | "create" | "remove" | "export" | "refresh"
-  >("idle");
+  const [switchingProjectId, setSwitchingProjectId] = useState<string | null>(
+    null,
+  );
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isCreating, setIsCreating] = useState(false);
+  const [isRemoving, setIsRemoving] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
   const [openingItemId, setOpeningItemId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
 
@@ -119,10 +229,12 @@ export function ProjectHome({
   const [newProjectName, setNewProjectName] = useState("");
   const [createError, setCreateError] = useState<string | null>(null);
 
-  const [selectedSeatId, setSelectedSeatId] = useState<string | null>(null);
-  const [removeTarget, setRemoveTarget] = useState<ProjectOutcomeItem | null>(
+  const [selectedSeatTarget, setSelectedSeatTarget] =
+    useState<SelectedSeatTarget | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<PendingRemoveTarget | null>(
     null,
   );
+  const [locatedItemId, setLocatedItemId] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [agentFilter, setAgentFilter] = useState<AgentCatalogId | "all">("all");
@@ -132,8 +244,8 @@ export function ProjectHome({
     "all",
   );
 
-  const [editingCorrection, setEditingCorrection] = useState(false);
-  const [correctionDraft, setCorrectionDraft] = useState("");
+  const [correctionEditor, setCorrectionEditor] =
+    useState<CorrectionEditorState | null>(null);
   const [summaryCorrection, setSummaryCorrection] =
     useState<SummaryCorrection | null>(null);
 
@@ -144,46 +256,195 @@ export function ProjectHome({
     };
   }, []);
 
+  const updateRemoveTarget = useCallback((next: PendingRemoveTarget | null) => {
+    removeTargetRef.current = next;
+    setRemoveTarget(next);
+  }, []);
+
+  const updateCorrectionEditor = useCallback(
+    (next: CorrectionEditorState | null) => {
+      correctionEditorRef.current = next;
+      setCorrectionEditor(next);
+    },
+    [],
+  );
+
   const resetProjectScopedUi = useCallback(() => {
-    setSelectedSeatId(null);
-    setRemoveTarget(null);
+    setSelectedSeatTarget(null);
+    updateRemoveTarget(null);
+    setLocatedItemId(null);
     setSearchQuery("");
     setAgentFilter("all");
     setDayFilter("");
     setTaskFilter("");
     setStageFilter("all");
-    setEditingCorrection(false);
-    setCorrectionDraft("");
+    updateCorrectionEditor(null);
     setSummaryCorrection(null);
     setCreateError(null);
-  }, []);
+  }, [updateCorrectionEditor, updateRemoveTarget]);
 
-  const applyView = useCallback((nextView: ProjectHomeView) => {
-    setView(nextView);
-    setLoading(false);
-  }, []);
+  const applyView = useCallback(
+    (nextView: ProjectHomeView) => {
+      const prevProjectId = activeProjectIdRef.current;
+      const prevRevision = currentRevisionRef.current;
+      const nextCurrent = nextView.current;
+      const nextProjectId = nextCurrent?.id ?? null;
+      const nextRevision = nextCurrent?.revision ?? null;
+      const projectChanged = nextProjectId !== prevProjectId;
+      const revisionChanged =
+        !projectChanged &&
+        prevRevision !== null &&
+        nextRevision !== prevRevision;
 
-  const loadInitialOrRefresh = useCallback(
-    async (projectId?: string, isRefresh = false) => {
-      const seq = ++requestSeqRef.current;
-      if (isRefresh) {
-        setBusyAction("refresh");
+      activeProjectIdRef.current = nextProjectId;
+      currentRevisionRef.current = nextRevision;
+
+      if (projectChanged) {
+        scopeEpochRef.current += 1;
+        exportTokenRef.current += 1;
+        openTokenRef.current += 1;
+        isExportingRef.current = false;
+        setIsExporting(false);
+        setOpeningItemId(null);
+        resetProjectScopedUi();
+      } else if (nextCurrent) {
+        const validAgents = new Set<AgentCatalogId>();
+        for (const seat of nextCurrent.seats) validAgents.add(seat.agentId);
+        const validDays = new Set<string>();
+        const validTasks = new Set<string>();
+        for (const item of nextCurrent.items) {
+          if (item.agentId) validAgents.add(item.agentId);
+          const dayKey = localCalendarDayKey(item.atMs);
+          if (dayKey) validDays.add(dayKey);
+          if (item.taskLabel?.trim()) validTasks.add(item.taskLabel);
+        }
+
+        setAgentFilter((prev) =>
+          prev !== "all" && !validAgents.has(prev) ? "all" : prev,
+        );
+        setDayFilter((prev) => (prev && !validDays.has(prev) ? "" : prev));
+        setTaskFilter((prev) => (prev && !validTasks.has(prev) ? "" : prev));
+
+        const boundRemove = removeTargetRef.current;
+        if (
+          boundRemove &&
+          (boundRemove.projectId !== nextCurrent.id ||
+            boundRemove.revision !== nextCurrent.revision ||
+            !nextCurrent.items.some((item) => item.id === boundRemove.item.id))
+        ) {
+          updateRemoveTarget(null);
+          if (revisionChanged && !isRemovingRef.current) {
+            setFeedback({
+              tone: "warning",
+              text: "当前项目已更新到新版本，原删除确认已失效，请核对后重新操作。",
+            });
+          }
+        }
+
+        const boundCorrection = correctionEditorRef.current;
+        if (
+          boundCorrection &&
+          (boundCorrection.projectId !== nextCurrent.id ||
+            boundCorrection.revision !== nextCurrent.revision)
+        ) {
+          updateCorrectionEditor(null);
+        }
+
+        setSummaryCorrection((prev) =>
+          prev &&
+          (prev.projectId !== nextCurrent.id ||
+            prev.revision !== nextCurrent.revision)
+            ? null
+            : prev,
+        );
+
+        setSelectedSeatTarget((prev) =>
+          prev &&
+          (prev.projectId !== nextCurrent.id ||
+            !nextCurrent.seats.some((seat) => seat.id === prev.seatId))
+            ? null
+            : prev,
+        );
+
+        setLocatedItemId((prev) =>
+          prev && !nextCurrent.items.some((item) => item.id === prev)
+            ? null
+            : prev,
+        );
+      }
+
+      setView(nextView);
+      setLoading(false);
+    },
+    [resetProjectScopedUi, updateCorrectionEditor, updateRemoveTarget],
+  );
+
+  const loadView = useCallback(
+    async (
+      projectId: string | undefined,
+      kind: "initial" | "refresh" | "reverify",
+    ) => {
+      if (
+        kind !== "initial" &&
+        (isCreatingRef.current ||
+          isRemovingRef.current ||
+          isExportingRef.current ||
+          switchingProjectIdRef.current !== null)
+      ) {
+        return;
+      }
+      const reqId = ++viewRequestIdRef.current;
+      if (kind !== "initial") {
+        isRefreshingRef.current = true;
+        setIsRefreshing(true);
+      }
+      if (kind === "refresh") {
         setFeedback(null);
       }
       try {
         const nextView = await port.read(projectId);
-        if (!mountedRef.current || seq !== requestSeqRef.current) return;
+        if (!mountedRef.current || reqId !== viewRequestIdRef.current) return;
+        if (nextView.current && !hasValidProjectIdentity(nextView.current)) {
+          setLoading(false);
+          setFeedback({
+            tone: "warning",
+            text: "读取到的项目数据结构不完整，已保留当前界面，请稍后重试。",
+          });
+          return;
+        }
+        if (
+          projectId &&
+          nextView.current?.id !== projectId &&
+          nextView.projects.some((project) => project.id === projectId)
+        ) {
+          setLoading(false);
+          setFeedback({
+            tone: "warning",
+            text: "读取结果与当前项目不一致，已保留当前界面，请稍后重试。",
+          });
+          return;
+        }
         applyView(nextView);
       } catch (error) {
-        if (!mountedRef.current || seq !== requestSeqRef.current) return;
+        if (!mountedRef.current || reqId !== viewRequestIdRef.current) return;
         setLoading(false);
         setFeedback({
           tone: "error",
-          text: safeActionError(error, "未能读取本地项目数据，请稍后重试。"),
+          text: safeActionError(
+            error,
+            kind === "reverify"
+              ? "未能重新核对本地项目数据，请稍后重试。"
+              : "未能读取本地项目数据，请稍后重试。",
+          ),
         });
       } finally {
-        if (mountedRef.current && seq === requestSeqRef.current && isRefresh) {
-          setBusyAction("idle");
+        if (
+          mountedRef.current &&
+          reqId === viewRequestIdRef.current &&
+          kind !== "initial"
+        ) {
+          isRefreshingRef.current = false;
+          setIsRefreshing(false);
         }
       }
     },
@@ -191,23 +452,86 @@ export function ProjectHome({
   );
 
   useEffect(() => {
-    if (!active || loadedPortRef.current === port) return;
-    loadedPortRef.current = port;
-    void loadInitialOrRefresh();
-  }, [active, loadInitialOrRefresh, port]);
+    const prevActive = wasActiveRef.current;
+    wasActiveRef.current = active;
+    if (!active) return;
+
+    if (!hasLoadedRef.current) {
+      hasLoadedRef.current = true;
+      void loadView(undefined, "initial");
+      return;
+    }
+
+    if (
+      !prevActive &&
+      !isCreatingRef.current &&
+      !isRemovingRef.current &&
+      !isExportingRef.current &&
+      switchingProjectIdRef.current === null
+    ) {
+      void loadView(activeProjectIdRef.current ?? undefined, "reverify");
+    }
+  }, [active, loadView]);
+
+  useEffect(() => {
+    if (!locatedItemId || !rootRef.current) return;
+    const rows = rootRef.current.querySelectorAll<HTMLLIElement>(
+      "li[data-outcome-item-id]",
+    );
+    for (const row of rows) {
+      if (row.dataset.outcomeItemId === locatedItemId) {
+        row.scrollIntoView?.({ block: "nearest" });
+        row.focus({ preventScroll: true });
+        break;
+      }
+    }
+  }, [locatedItemId]);
 
   const current = view?.current ?? null;
   const projects = view?.projects ?? [];
 
-  const selectedSeat: ProjectSeat | null = useMemo(() => {
-    if (!current || !selectedSeatId) return null;
-    return current.seats.find((seat) => seat.id === selectedSeatId) ?? null;
-  }, [current, selectedSeatId]);
+  const isSwitching = switchingProjectId !== null;
+  const isWorkspaceLocked = isSwitching || isCreating || isRemoving;
+  const isMutationLocked = isWorkspaceLocked || isExporting || isRefreshing;
 
-  const hasOpenDialog = selectedSeat !== null || removeTarget !== null;
+  const selectedSeat: ProjectSeat | null = useMemo(() => {
+    if (!current || !selectedSeatTarget || isWorkspaceLocked) return null;
+    if (selectedSeatTarget.projectId !== current.id) return null;
+    return (
+      current.seats.find((seat) => seat.id === selectedSeatTarget.seatId) ??
+      null
+    );
+  }, [current, isWorkspaceLocked, selectedSeatTarget]);
+
+  const activeRemoveTarget = useMemo(() => {
+    if (!current || !removeTarget || isSwitching) return null;
+    if (
+      removeTarget.projectId !== current.id ||
+      removeTarget.revision !== current.revision
+    ) {
+      return null;
+    }
+    if (!current.items.some((item) => item.id === removeTarget.item.id)) {
+      return null;
+    }
+    return removeTarget;
+  }, [current, isSwitching, removeTarget]);
+
+  const activeCorrectionEditor = useMemo(() => {
+    if (!current || !correctionEditor || isWorkspaceLocked) return null;
+    if (
+      correctionEditor.projectId !== current.id ||
+      correctionEditor.revision !== current.revision
+    ) {
+      return null;
+    }
+    return correctionEditor;
+  }, [correctionEditor, current, isWorkspaceLocked]);
+
+  const hasOpenDialog = selectedSeat !== null || activeRemoveTarget !== null;
 
   useEffect(() => {
-    if (!active || hasOpenDialog) return;
+    if (!active || hasOpenDialog || isSwitching) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (
         event.defaultPrevented ||
@@ -252,19 +576,30 @@ export function ProjectHome({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [active, hasOpenDialog, searchInputId]);
+  }, [active, hasOpenDialog, isSwitching, searchInputId]);
 
   const handleSelectProject = async (projectId: string) => {
-    const seq = ++requestSeqRef.current;
-    actionEpochRef.current += 1;
-    resetProjectScopedUi();
+    if (isCreatingRef.current || isRemovingRef.current) return;
+    const reqId = ++viewRequestIdRef.current;
+    scopeEpochRef.current += 1;
+    exportTokenRef.current += 1;
+    openTokenRef.current += 1;
+
+    switchingProjectIdRef.current = projectId;
+    setSwitchingProjectId(projectId);
+    isRefreshingRef.current = false;
+    setIsRefreshing(false);
+    isExportingRef.current = false;
+    setIsExporting(false);
     setOpeningItemId(null);
+    setShowCreateForm(false);
     setFeedback(null);
-    setBusyAction("select");
+    resetProjectScopedUi();
+
     try {
       const nextView = await port.select(projectId);
-      if (!mountedRef.current || seq !== requestSeqRef.current) return;
-      if (nextView.current && nextView.current.id !== projectId) {
+      if (!mountedRef.current || reqId !== viewRequestIdRef.current) return;
+      if (!verifySelectProjectReadback(nextView, projectId)) {
         setFeedback({
           tone: "warning",
           text: "切换结果与目标项目不一致，已保留当前界面，请重试。",
@@ -273,59 +608,95 @@ export function ProjectHome({
       }
       applyView(nextView);
     } catch (error) {
-      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      if (!mountedRef.current || reqId !== viewRequestIdRef.current) return;
       setFeedback({
         tone: "error",
         text: safeActionError(error, "未能切换项目，请稍后重试。"),
       });
     } finally {
-      if (mountedRef.current && seq === requestSeqRef.current) {
-        setBusyAction("idle");
+      if (mountedRef.current && reqId === viewRequestIdRef.current) {
+        switchingProjectIdRef.current = null;
+        setSwitchingProjectId(null);
       }
     }
   };
 
   const handleCreateSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (
+      isCreatingRef.current ||
+      isRemovingRef.current ||
+      isExportingRef.current ||
+      isRefreshingRef.current ||
+      switchingProjectIdRef.current !== null
+    ) {
+      return;
+    }
     const trimmed = newProjectName.trim();
     if (!trimmed) {
       setCreateError("请输入项目名称。");
       return;
     }
-    const seq = ++requestSeqRef.current;
-    actionEpochRef.current += 1;
+
+    const createToken = ++createTokenRef.current;
+    viewRequestIdRef.current += 1;
+    scopeEpochRef.current += 1;
+    isCreatingRef.current = true;
+    setIsCreating(true);
     setCreateError(null);
     setFeedback(null);
-    setBusyAction("create");
+
     try {
       const nextView = await port.create(trimmed);
-      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      if (!mountedRef.current || createToken !== createTokenRef.current) return;
+      if (!verifyCreateProjectReadback(nextView, trimmed)) {
+        setCreateError("创建回读结果与新建项目不一致，请刷新核对后再试。");
+        return;
+      }
       resetProjectScopedUi();
       setNewProjectName("");
       setShowCreateForm(false);
       applyView(nextView);
     } catch (error) {
-      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      if (!mountedRef.current || createToken !== createTokenRef.current) return;
       setCreateError(safeActionError(error, "未能创建项目，请稍后重试。"));
     } finally {
-      if (mountedRef.current && seq === requestSeqRef.current) {
-        setBusyAction("idle");
+      if (mountedRef.current && createToken === createTokenRef.current) {
+        isCreatingRef.current = false;
+        setIsCreating(false);
       }
     }
   };
 
   const handleOpenItem = async (item: ProjectOutcomeItem) => {
-    if (!current || item.fileState === "missing" || item.openable === false) {
+    if (
+      !current ||
+      isCreatingRef.current ||
+      isRemovingRef.current ||
+      switchingProjectIdRef.current !== null ||
+      item.fileState === "missing" ||
+      item.openable === false
+    ) {
+      return;
+    }
+    if (!current.items.some((entry) => entry.id === item.id)) {
       return;
     }
     const actionProjectId = current.id;
-    const actionEpoch = actionEpochRef.current;
+    const scopeEpoch = scopeEpochRef.current;
+    const openToken = ++openTokenRef.current;
     setOpeningItemId(item.id);
     setFeedback(null);
     try {
       await port.openItem(actionProjectId, item.id);
     } catch (error) {
-      if (!mountedRef.current || actionEpoch !== actionEpochRef.current) {
+      if (
+        !mountedRef.current ||
+        openToken !== openTokenRef.current ||
+        scopeEpoch !== scopeEpochRef.current ||
+        activeProjectIdRef.current !== actionProjectId ||
+        switchingProjectIdRef.current !== null
+      ) {
         return;
       }
       setFeedback({
@@ -336,73 +707,260 @@ export function ProjectHome({
         ),
       });
     } finally {
-      if (mountedRef.current && actionEpoch === actionEpochRef.current) {
+      if (mountedRef.current && openToken === openTokenRef.current) {
         setOpeningItemId(null);
       }
     }
   };
 
-  const handleConfirmRemoveIndex = async () => {
-    if (!current || !removeTarget) return;
-    const request = {
+  const verifyRemovedViaReadback = async (
+    request: RemoveProjectIndexRequest,
+    removeToken: number,
+    scopeEpoch: number,
+    reason: "dropped_receipt" | "mismatch",
+  ) => {
+    try {
+      const readback = await port.read(request.projectId);
+      if (
+        !mountedRef.current ||
+        removeToken !== removeTokenRef.current ||
+        scopeEpoch !== scopeEpochRef.current
+      ) {
+        return;
+      }
+      if (verifyRemoveIndexReadback(readback, request)) {
+        applyView(readback);
+        setFeedback({
+          tone: "info",
+          text:
+            reason === "dropped_receipt"
+              ? "删除回执丢失，已重新读取当前项目并确认该条索引已移除，磁盘原文件未受影响。"
+              : "返回结果异常，已重新读取当前项目并确认该条索引已移除，磁盘原文件未受影响。",
+        });
+        return;
+      }
+      if (
+        hasValidProjectIdentity(readback.current) &&
+        readback.current.id === request.projectId &&
+        readback.current.items.some((entry) => entry.id === request.itemId)
+      ) {
+        applyView(readback);
+        setFeedback({
+          tone: "warning",
+          text:
+            reason === "dropped_receipt"
+              ? "删除回执丢失；重新读取当前项目后该条索引仍在记录中，请核对后重试。"
+              : "索引删除结果未确认，请核对当前记录后重试。",
+        });
+        return;
+      }
+      setFeedback({
+        tone: "warning",
+        text: "索引删除回读未能核验同项目新版本，无法确认本地索引是否已改动，请刷新核对。",
+      });
+    } catch {
+      if (
+        !mountedRef.current ||
+        removeToken !== removeTokenRef.current ||
+        scopeEpoch !== scopeEpochRef.current
+      ) {
+        return;
+      }
+      setFeedback({
+        tone: "error",
+        text: "删除回执丢失且未能重新读取当前项目，无法确认本地索引是否已改动，请刷新核对后再试。",
+      });
+    }
+  };
+
+  const handleRequestRemoveIndex = (item: ProjectOutcomeItem) => {
+    if (
+      !current ||
+      isCreatingRef.current ||
+      isRemovingRef.current ||
+      isExportingRef.current ||
+      isRefreshingRef.current ||
+      switchingProjectIdRef.current !== null
+    ) {
+      return;
+    }
+    updateRemoveTarget({
       projectId: current.id,
-      itemId: removeTarget.id,
       revision: current.revision,
+      item,
+    });
+  };
+
+  const handleConfirmRemoveIndex = async () => {
+    const target = removeTargetRef.current;
+    if (
+      !current ||
+      !target ||
+      isCreatingRef.current ||
+      isRemovingRef.current ||
+      isExportingRef.current ||
+      switchingProjectIdRef.current !== null
+    ) {
+      return;
+    }
+    if (isRefreshingRef.current) {
+      setFeedback({
+        tone: "warning",
+        text: "正在重新核对当前项目版本，请稍后再确认。",
+      });
+      return;
+    }
+    if (
+      current.id !== target.projectId ||
+      current.revision !== target.revision ||
+      !current.items.some((entry) => entry.id === target.item.id)
+    ) {
+      updateRemoveTarget(null);
+      setFeedback({
+        tone: "warning",
+        text: "当前项目已更新，原删除确认已失效，请核对后重新操作。",
+      });
+      return;
+    }
+
+    const request: RemoveProjectIndexRequest = {
+      projectId: target.projectId,
+      itemId: target.item.id,
+      revision: target.revision,
     };
-    const seq = ++requestSeqRef.current;
-    setBusyAction("remove");
+    const removeToken = ++removeTokenRef.current;
+    const scopeEpoch = scopeEpochRef.current;
+    isRemovingRef.current = true;
+    setIsRemoving(true);
     setFeedback(null);
+
     try {
       const nextView = await port.removeIndex(request);
-      if (!mountedRef.current || seq !== requestSeqRef.current) return;
-      applyView(nextView);
-      setRemoveTarget(null);
+      if (
+        !mountedRef.current ||
+        removeToken !== removeTokenRef.current ||
+        scopeEpoch !== scopeEpochRef.current
+      ) {
+        return;
+      }
+      updateRemoveTarget(null);
+
+      // Verify same project and new revision BEFORE applyView!
       if (verifyRemoveIndexReadback(nextView, request)) {
+        applyView(nextView);
         setFeedback({
           tone: "info",
           text: "已删除该条索引，磁盘原文件未受影响。",
         });
-      } else {
+        return;
+      }
+
+      const isSameValidProject =
+        hasValidProjectIdentity(nextView.current) &&
+        nextView.current.id === request.projectId;
+      const itemStillPresent = Boolean(
+        isSameValidProject &&
+          nextView.current?.items.some((entry) => entry.id === request.itemId),
+      );
+      if (isSameValidProject && itemStillPresent && nextView.current) {
+        if (nextView.current.revision !== request.revision) {
+          applyView(nextView);
+        }
         setFeedback({
           tone: "warning",
           text: "索引删除结果未确认，请核对当前记录后重试。",
         });
+        return;
       }
+
+      // Wrong project (e.g. Project B), invalid identity, or same-revision missing row:
+      // NEVER applyView the unverified response; read back the original project.
+      await verifyRemovedViaReadback(
+        request,
+        removeToken,
+        scopeEpoch,
+        "mismatch",
+      );
     } catch (error) {
-      if (!mountedRef.current || seq !== requestSeqRef.current) return;
-      setRemoveTarget(null);
-      setFeedback({
-        tone: "error",
-        text: safeActionError(
-          error,
-          "未能删除索引，本地记录和磁盘原文件均未改动，请稍后重试。",
-        ),
-      });
+      if (
+        !mountedRef.current ||
+        removeToken !== removeTokenRef.current ||
+        scopeEpoch !== scopeEpochRef.current
+      ) {
+        return;
+      }
+      updateRemoveTarget(null);
+      if (isNativeOnlyError(error)) {
+        setFeedback({
+          tone: "error",
+          text: "此功能仅在 FyAgent 桌面应用中可用。",
+        });
+        return;
+      }
+      await verifyRemovedViaReadback(
+        request,
+        removeToken,
+        scopeEpoch,
+        "dropped_receipt",
+      );
     } finally {
-      if (mountedRef.current && seq === requestSeqRef.current) {
-        setBusyAction("idle");
+      if (mountedRef.current && removeToken === removeTokenRef.current) {
+        isRemovingRef.current = false;
+        setIsRemoving(false);
       }
     }
   };
 
   const handleExportHistory = async () => {
-    if (!current) return;
+    if (
+      !current ||
+      isExportingRef.current ||
+      isCreatingRef.current ||
+      isRemovingRef.current ||
+      isRefreshingRef.current ||
+      switchingProjectIdRef.current !== null
+    ) {
+      return;
+    }
     const actionProjectId = current.id;
-    const actionEpoch = actionEpochRef.current;
-    setBusyAction("export");
+    const scopeEpoch = scopeEpochRef.current;
+    const exportToken = ++exportTokenRef.current;
+    isExportingRef.current = true;
+    setIsExporting(true);
     setFeedback(null);
+
     try {
       const outcome: unknown = await port.exportHistory(actionProjectId);
-      if (!mountedRef.current || actionEpoch !== actionEpochRef.current) {
+      if (
+        !mountedRef.current ||
+        exportToken !== exportTokenRef.current ||
+        scopeEpoch !== scopeEpochRef.current ||
+        activeProjectIdRef.current !== actionProjectId ||
+        switchingProjectIdRef.current !== null
+      ) {
         return;
       }
-      if (isCancelledExportSentinel(outcome)) {
+      const receiptKind = parseExportHistoryReceipt(outcome, actionProjectId);
+      if (receiptKind === "cancelled") {
         setFeedback({ tone: "info", text: "已取消导出。" });
+        return;
+      }
+      if (receiptKind === "invalid") {
+        setFeedback({
+          tone: "error",
+          text: "导出回执无效，无法确认本地历史是否已导出，请核对目标目录后重试。",
+        });
         return;
       }
       setFeedback({ tone: "info", text: "本地历史已导出。" });
     } catch (error) {
-      if (!mountedRef.current || actionEpoch !== actionEpochRef.current) {
+      if (
+        !mountedRef.current ||
+        exportToken !== exportTokenRef.current ||
+        scopeEpoch !== scopeEpochRef.current ||
+        activeProjectIdRef.current !== actionProjectId ||
+        switchingProjectIdRef.current !== null
+      ) {
         return;
       }
       if (isProjectHomeCancelledError(error)) {
@@ -414,8 +972,9 @@ export function ProjectHome({
         text: safeActionError(error, "未能导出本地历史，请稍后重试。"),
       });
     } finally {
-      if (mountedRef.current && actionEpoch === actionEpochRef.current) {
-        setBusyAction("idle");
+      if (mountedRef.current && exportToken === exportTokenRef.current) {
+        isExportingRef.current = false;
+        setIsExporting(false);
       }
     }
   };
@@ -481,6 +1040,23 @@ export function ProjectHome({
     });
   }, [agentFilter, current, dayFilter, searchQuery, stageFilter, taskFilter]);
 
+  const outcomeTitleCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of filteredItems) {
+      counts.set(item.title, (counts.get(item.title) ?? 0) + 1);
+    }
+    return counts;
+  }, [filteredItems]);
+
+  const pendingTitleCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (!current?.pendingItems) return counts;
+    for (const pending of current.pendingItems) {
+      counts.set(pending.title, (counts.get(pending.title) ?? 0) + 1);
+    }
+    return counts;
+  }, [current]);
+
   const hasActiveFilter = Boolean(
     searchQuery.trim() ||
       agentFilter !== "all" ||
@@ -497,30 +1073,11 @@ export function ProjectHome({
     setStageFilter("all");
   };
 
-  const resumeCompletedItem = useMemo(() => {
-    if (!current) return null;
-    if (current.resume?.lastCompletedItemId) {
-      const matched = current.items.find(
-        (item) =>
-          item.id === current.resume?.lastCompletedItemId &&
-          item.stage === "completed",
-      );
-      if (matched) return matched;
-    }
-    return findLatestCompletedOutcome(current.items);
-  }, [current]);
-
-  const resumeCompletedTitle = useMemo(() => {
-    if (!current) return null;
-    if (resumeCompletedItem) return resumeCompletedItem.title;
-    if (
-      current.resume?.lastCompletedTitle &&
-      !current.resume.lastCompletedItemId
-    ) {
-      return current.resume.lastCompletedTitle;
-    }
-    return null;
-  }, [current, resumeCompletedItem]);
+  const resumeCompletedItem = useMemo(
+    () => (current ? resolveConfirmedCompletedOutcome(current) : null),
+    [current],
+  );
+  const resumeCompletedTitle = resumeCompletedItem?.title ?? null;
 
   const activeCorrection =
     current &&
@@ -534,20 +1091,104 @@ export function ProjectHome({
     activeCorrection ?? current?.resume?.nextStep ?? null;
 
   const handlePendingAction = (pending: ProjectPendingItem) => {
-    if (!current) return;
-    if (pending.seatId) {
-      const seat = current.seats.find((entry) => entry.id === pending.seatId);
-      if (seat) {
-        setSelectedSeatId(seat.id);
-        return;
-      }
+    if (
+      !current ||
+      isCreatingRef.current ||
+      isRemovingRef.current ||
+      switchingProjectIdRef.current !== null
+    ) {
+      return;
     }
-    if (pending.itemId) {
-      const item = current.items.find((entry) => entry.id === pending.itemId);
-      if (item) {
-        void handleOpenItem(item);
-      }
+    const resolution = resolvePendingTarget(pending, current);
+    if (resolution.kind === "seat") {
+      setSelectedSeatTarget({
+        projectId: current.id,
+        seatId: resolution.seat.id,
+      });
+      return;
     }
+    if (resolution.kind === "open_item") {
+      void handleOpenItem(resolution.item);
+      return;
+    }
+    if (resolution.kind === "locate_item") {
+      if (!filteredItems.some((entry) => entry.id === resolution.item.id)) {
+        resetFilters();
+      }
+      setLocatedItemId(resolution.item.id);
+      setFeedback({
+        tone: "info",
+        text: `已在本地成果列表中定位「${resolution.item.title}」，该条原文件当前不可直接打开。`,
+      });
+      return;
+    }
+    setFeedback({
+      tone: "warning",
+      text: "该待处理事项关联的目标当前不可达，请刷新核对。",
+    });
+  };
+
+  const handleOpenSeatDrawer = (seat: ProjectSeat) => {
+    if (
+      !current ||
+      isCreatingRef.current ||
+      isRemovingRef.current ||
+      switchingProjectIdRef.current !== null
+    ) {
+      return;
+    }
+    setSelectedSeatTarget({ projectId: current.id, seatId: seat.id });
+  };
+
+  const handleStartCorrection = () => {
+    if (
+      !current ||
+      isCreatingRef.current ||
+      isRemovingRef.current ||
+      isRefreshingRef.current ||
+      switchingProjectIdRef.current !== null
+    ) {
+      return;
+    }
+    updateCorrectionEditor({
+      projectId: current.id,
+      revision: current.revision,
+      draft: displayedNextStep ?? "",
+    });
+  };
+
+  const handleSubmitCorrection = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const editor = correctionEditorRef.current;
+    if (
+      !current ||
+      !editor ||
+      isCreatingRef.current ||
+      isRemovingRef.current ||
+      isRefreshingRef.current ||
+      switchingProjectIdRef.current !== null
+    ) {
+      return;
+    }
+    if (
+      editor.projectId !== current.id ||
+      editor.revision !== current.revision
+    ) {
+      updateCorrectionEditor(null);
+      setFeedback({
+        tone: "warning",
+        text: "当前项目已更新，原摘要更正草稿已失效，请重新核对。",
+      });
+      return;
+    }
+    const nextText = editor.draft.trim();
+    if (!nextText) return;
+    setSummaryCorrection({
+      projectId: editor.projectId,
+      revision: editor.revision,
+      nextStep: nextText,
+    });
+    updateCorrectionEditor(null);
   };
 
   const renderCreateForm = (inline: boolean) => (
@@ -561,7 +1202,7 @@ export function ProjectHome({
         <Input
           id={createInputId}
           value={newProjectName}
-          disabled={busyAction === "create"}
+          disabled={isMutationLocked}
           placeholder="例如：首页重构"
           aria-invalid={createError ? "true" : undefined}
           onChange={(event) => {
@@ -573,13 +1214,13 @@ export function ProjectHome({
       <Button
         type="submit"
         className="fy-control-button-primary"
-        disabled={busyAction === "create"}
+        disabled={isMutationLocked}
       >
-        {busyAction === "create" ? "创建中…" : "创建项目"}
+        {isCreating ? "创建中…" : "创建项目"}
       </Button>
       {!inline ? (
         <Button
-          disabled={busyAction === "create"}
+          disabled={isCreating}
           onClick={() => {
             setShowCreateForm(false);
             setCreateError(null);
@@ -616,7 +1257,8 @@ export function ProjectHome({
             description="本地记录尚未加载完成，你可以重新读取。"
             actions={
               <Button
-                onClick={() => void loadInitialOrRefresh(undefined, true)}
+                disabled={isRefreshing}
+                onClick={() => void loadView(undefined, "refresh")}
               >
                 重新读取
               </Button>
@@ -644,7 +1286,7 @@ export function ProjectHome({
                       key={project.id}
                       className="fy-project-home-project-btn"
                       aria-current={isCurrent ? "true" : undefined}
-                      disabled={busyAction === "create"}
+                      disabled={isCreating || isRemoving}
                       onClick={() => void handleSelectProject(project.id)}
                     >
                       {project.name}
@@ -652,6 +1294,7 @@ export function ProjectHome({
                   );
                 })}
                 <Button
+                  disabled={isMutationLocked}
                   onClick={() => {
                     setShowCreateForm((open) => !open);
                     setCreateError(null);
@@ -663,14 +1306,14 @@ export function ProjectHome({
 
               <div className="fy-project-home-top-actions">
                 <Button
-                  disabled={!current || busyAction === "export"}
+                  disabled={!current || isMutationLocked}
                   onClick={() => void handleExportHistory()}
                 >
-                  {busyAction === "export" ? "导出中…" : "导出本地历史"}
+                  {isExporting ? "导出中…" : "导出本地历史"}
                 </Button>
                 <Button
-                  disabled={busyAction === "refresh"}
-                  onClick={() => void loadInitialOrRefresh(current?.id, true)}
+                  disabled={isMutationLocked}
+                  onClick={() => void loadView(current?.id, "refresh")}
                 >
                   刷新
                 </Button>
@@ -773,7 +1416,10 @@ export function ProjectHome({
                       {resumeCompletedItem ? (
                         <div>
                           <Button
+                            aria-label={`直达原成果：${resumeCompletedItem.title}`}
+                            title={`直达原成果：${resumeCompletedItem.title}`}
                             disabled={
+                              isWorkspaceLocked ||
                               resumeCompletedItem.fileState === "missing" ||
                               resumeCompletedItem.openable === false ||
                               openingItemId === resumeCompletedItem.id
@@ -790,20 +1436,10 @@ export function ProjectHome({
 
                     <div className="fy-project-home-resume-block">
                       <h3>下一步</h3>
-                      {editingCorrection ? (
+                      {activeCorrectionEditor ? (
                         <form
                           className="fy-project-home-correction-form"
-                          onSubmit={(event) => {
-                            event.preventDefault();
-                            const nextText = correctionDraft.trim();
-                            if (!nextText) return;
-                            setSummaryCorrection({
-                              projectId: current.id,
-                              revision: current.revision,
-                              nextStep: nextText,
-                            });
-                            setEditingCorrection(false);
-                          }}
+                          onSubmit={handleSubmitCorrection}
                         >
                           <label
                             htmlFor={correctionInputId}
@@ -813,19 +1449,27 @@ export function ProjectHome({
                           </label>
                           <Input
                             id={correctionInputId}
-                            value={correctionDraft}
-                            onChange={(event) =>
-                              setCorrectionDraft(event.target.value)
-                            }
+                            value={activeCorrectionEditor.draft}
+                            disabled={isWorkspaceLocked || isRefreshing}
+                            onChange={(event) => {
+                              const nextDraft = event.target.value;
+                              updateCorrectionEditor({
+                                ...activeCorrectionEditor,
+                                draft: nextDraft,
+                              });
+                            }}
                           />
                           <div className="fy-project-home-chips">
                             <Button
                               type="submit"
                               className="fy-control-button-primary"
+                              disabled={isWorkspaceLocked || isRefreshing}
                             >
                               应用更正
                             </Button>
-                            <Button onClick={() => setEditingCorrection(false)}>
+                            <Button
+                              onClick={() => updateCorrectionEditor(null)}
+                            >
                               取消
                             </Button>
                           </div>
@@ -838,10 +1482,8 @@ export function ProjectHome({
                           {current.resume?.source === "ai_inferred" ? (
                             <div>
                               <Button
-                                onClick={() => {
-                                  setCorrectionDraft(displayedNextStep ?? "");
-                                  setEditingCorrection(true);
-                                }}
+                                disabled={isWorkspaceLocked || isRefreshing}
+                                onClick={handleStartCorrection}
                               >
                                 纠正摘要
                               </Button>
@@ -856,31 +1498,71 @@ export function ProjectHome({
                       {current.pendingItems &&
                       current.pendingItems.length > 0 ? (
                         <ul className="fy-project-home-pending-list">
-                          {current.pendingItems.map((pending) => (
-                            <li
-                              key={pending.id}
-                              className="fy-project-home-pending-item"
-                            >
-                              <div>
-                                <div className="fy-project-home-resume-value">
-                                  {pending.title}
+                          {current.pendingItems.map((pending) => {
+                            const resolution = resolvePendingTarget(
+                              pending,
+                              current,
+                            );
+                            const pendingHint = buildEntryHint(
+                              pending.title,
+                              pending.atMs,
+                              pendingTitleCounts.get(pending.title) ?? 1,
+                            );
+                            return (
+                              <li
+                                key={pending.id}
+                                className="fy-project-home-pending-item"
+                              >
+                                <div>
+                                  <div className="fy-project-home-resume-value">
+                                    {pending.title}
+                                  </div>
+                                  <span className="fy-project-home-muted">
+                                    {formatLocalDateTime(pending.atMs)}
+                                  </span>
                                 </div>
-                                <span className="fy-project-home-muted">
-                                  {formatLocalDateTime(pending.atMs)}
-                                </span>
-                              </div>
-                              {pending.seatId || pending.itemId ? (
-                                <Button
-                                  dialogOriginRef={
-                                    pending.seatId ? seatOriginRef : undefined
-                                  }
-                                  onClick={() => handlePendingAction(pending)}
-                                >
-                                  {pending.seatId ? "查看席位" : "查看记录"}
-                                </Button>
-                              ) : null}
-                            </li>
-                          ))}
+                                {resolution.kind === "unreachable" ? (
+                                  <Badge tone={resolution.tone}>
+                                    {resolution.label}
+                                  </Badge>
+                                ) : (
+                                  <Button
+                                    aria-label={
+                                      resolution.kind === "seat"
+                                        ? `查看席位：${pendingHint}`
+                                        : resolution.kind === "open_item"
+                                          ? `查看记录：${pendingHint}`
+                                          : `定位本地记录：${pendingHint}`
+                                    }
+                                    title={
+                                      resolution.kind === "seat"
+                                        ? `查看席位：${pendingHint}`
+                                        : resolution.kind === "open_item"
+                                          ? `查看记录：${pendingHint}`
+                                          : `定位本地记录：${pendingHint}`
+                                    }
+                                    dialogOriginRef={
+                                      resolution.kind === "seat"
+                                        ? seatOriginRef
+                                        : undefined
+                                    }
+                                    disabled={
+                                      isWorkspaceLocked ||
+                                      (resolution.kind === "open_item" &&
+                                        openingItemId === resolution.item.id)
+                                    }
+                                    onClick={() => handlePendingAction(pending)}
+                                  >
+                                    {resolution.kind === "seat"
+                                      ? "查看席位"
+                                      : resolution.kind === "open_item"
+                                        ? "查看记录"
+                                        : "定位本地记录"}
+                                  </Button>
+                                )}
+                              </li>
+                            );
+                          })}
                         </ul>
                       ) : (
                         <p className="fy-project-home-muted">
@@ -900,7 +1582,7 @@ export function ProjectHome({
                   <div className="fy-project-home-section-head">
                     <h2>绑定软件席位</h2>
                     <span className="fy-project-home-muted">
-                      点击任意席位在当前页滑出状态与设置抽屉
+                      点击任意席位在当前页滑出状态抽屉
                     </span>
                   </div>
 
@@ -916,14 +1598,15 @@ export function ProjectHome({
                         const statusMeta =
                           PROJECT_SEAT_STATUS_META[seat.status];
                         const seatPending = seat.pendingCount ?? 0;
-                        const isOpen = selectedSeatId === seat.id;
+                        const isOpen = selectedSeat?.id === seat.id;
                         return (
                           <PressableButton
                             key={seat.id}
                             className="fy-project-home-seat-card"
                             aria-expanded={isOpen}
                             dialogOriginRef={seatOriginRef}
-                            onClick={() => setSelectedSeatId(seat.id)}
+                            disabled={isWorkspaceLocked}
+                            onClick={() => handleOpenSeatDrawer(seat)}
                           >
                             <div className="fy-project-home-seat-head">
                               <BrandIconFrame
@@ -984,6 +1667,7 @@ export function ProjectHome({
                     <FeatureSearch
                       id={searchInputId}
                       value={searchQuery}
+                      disabled={isSwitching}
                       onValueChange={setSearchQuery}
                       placeholder="按标题、任务、软件或日期检索（按 / 聚焦）"
                       ariaLabel="检索本地成果"
@@ -992,6 +1676,7 @@ export function ProjectHome({
                       className="fy-control-select"
                       aria-label="按软件筛选"
                       value={agentFilter}
+                      disabled={isSwitching}
                       onChange={(event) =>
                         setAgentFilter(
                           event.target.value as AgentCatalogId | "all",
@@ -1009,6 +1694,7 @@ export function ProjectHome({
                       className="fy-control-select"
                       aria-label="按日期筛选"
                       value={dayFilter}
+                      disabled={isSwitching}
                       onChange={(event) => setDayFilter(event.target.value)}
                     >
                       <option value="">全部日期</option>
@@ -1022,6 +1708,7 @@ export function ProjectHome({
                       className="fy-control-select"
                       aria-label="按任务筛选"
                       value={taskFilter}
+                      disabled={isSwitching}
                       onChange={(event) => setTaskFilter(event.target.value)}
                     >
                       <option value="">全部任务</option>
@@ -1035,6 +1722,7 @@ export function ProjectHome({
                       className="fy-control-select"
                       aria-label="按状态筛选"
                       value={stageFilter}
+                      disabled={isSwitching}
                       onChange={(event) =>
                         setStageFilter(
                           event.target.value as ProjectOutcomeStage | "all",
@@ -1049,7 +1737,9 @@ export function ProjectHome({
                       ))}
                     </select>
                     {hasActiveFilter ? (
-                      <Button onClick={resetFilters}>重置筛选</Button>
+                      <Button disabled={isSwitching} onClick={resetFilters}>
+                        重置筛选
+                      </Button>
                     ) : null}
                   </div>
 
@@ -1061,7 +1751,11 @@ export function ProjectHome({
                     <EmptyState
                       title="没有匹配的成果记录"
                       description="尝试放宽关键词或筛选条件。"
-                      actions={<Button onClick={resetFilters}>重置筛选</Button>}
+                      actions={
+                        <Button disabled={isSwitching} onClick={resetFilters}>
+                          重置筛选
+                        </Button>
+                      }
                     />
                   ) : (
                     <ul
@@ -1073,9 +1767,18 @@ export function ProjectHome({
                           PROJECT_OUTCOME_STAGE_META[item.stage];
                         const isMissing = item.fileState === "missing";
                         const canOpen = !isMissing && item.openable !== false;
+                        const itemHint = buildEntryHint(
+                          item.title,
+                          item.atMs,
+                          outcomeTitleCounts.get(item.title) ?? 1,
+                        );
+                        const isLocated = locatedItemId === item.id;
                         return (
                           <li
                             key={item.id}
+                            data-outcome-item-id={item.id}
+                            data-located={isLocated ? "true" : undefined}
+                            tabIndex={isLocated ? -1 : undefined}
                             className="fy-project-home-outcome-item"
                           >
                             <div className="fy-project-home-outcome-main">
@@ -1122,16 +1825,24 @@ export function ProjectHome({
 
                             <div className="fy-project-home-outcome-actions">
                               <Button
-                                disabled={!canOpen || openingItemId === item.id}
+                                aria-label={`打开原成果：${itemHint}`}
+                                title={`打开原成果：${itemHint}`}
+                                disabled={
+                                  !canOpen ||
+                                  isWorkspaceLocked ||
+                                  openingItemId === item.id
+                                }
                                 onClick={() => void handleOpenItem(item)}
                               >
                                 打开原成果
                               </Button>
                               <Button
                                 className="fy-control-button-danger"
+                                aria-label={`删除索引：${itemHint}`}
+                                title={`删除索引：${itemHint}`}
                                 dialogOriginRef={removeOriginRef}
-                                disabled={busyAction === "remove"}
-                                onClick={() => setRemoveTarget(item)}
+                                disabled={isMutationLocked}
+                                onClick={() => handleRequestRemoveIndex(item)}
                               >
                                 删除索引
                               </Button>
@@ -1151,23 +1862,26 @@ export function ProjectHome({
           projectId={current?.id ?? null}
           seat={selectedSeat}
           originRef={seatOriginRef}
-          onClose={() => setSelectedSeatId(null)}
+          disabled={isWorkspaceLocked}
+          onClose={() => setSelectedSeatTarget(null)}
           onSeatSettings={onSeatSettings}
           onHandoff={onHandoff}
         />
 
         <ConfirmDialog
-          open={removeTarget !== null}
+          open={activeRemoveTarget !== null}
           title="确认删除这条索引？"
           description={
-            removeTarget
-              ? `仅移除「${removeTarget.title}」的本地索引记录，不会删除磁盘上的原文件。`
+            activeRemoveTarget
+              ? `仅移除「${activeRemoveTarget.item.title}」的本地索引记录，不会删除磁盘上的原文件。`
               : "仅移除本地索引记录，不会删除磁盘上的原文件。"
           }
           confirmLabel="确认删除索引"
-          pending={busyAction === "remove"}
+          pending={isRemoving}
           originRef={removeOriginRef}
-          onCancel={() => setRemoveTarget(null)}
+          onCancel={() => {
+            if (!isRemovingRef.current) updateRemoveTarget(null);
+          }}
           onConfirm={() => void handleConfirmRemoveIndex()}
         />
       </div>

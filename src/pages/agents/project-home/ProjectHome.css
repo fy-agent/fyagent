@@ -327,6 +327,11 @@
   min-width: 0;
 }
 
+.fy-project-home-outcome-item[data-located="true"] {
+  border-color: var(--fy-selected-border);
+  background: var(--fy-selected-bg);
+}
+
 .fy-project-home-outcome-main {
   display: grid;
   gap: 6px;

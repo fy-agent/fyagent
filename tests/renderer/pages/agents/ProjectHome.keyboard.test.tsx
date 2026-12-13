@@ -174,8 +174,12 @@ describe("ProjectHome keyboard, visibility, blur, and project switch isolation",
     window.dispatchEvent(hiddenSlash);
     expect(hiddenSlash.defaultPrevented).toBe(false);
 
-    // Returning preserves the selected project and search query.
+    // Returning re-verifies the same project via read("proj-a") and preserves search query.
     rerender(<ProjectHome port={port} active={true} />);
+    await waitFor(() => {
+      expect(read).toHaveBeenCalledTimes(2);
+    });
+    expect(read).toHaveBeenLastCalledWith("proj-a");
     expect(screen.getByRole("searchbox", { name: "检索本地成果" })).toHaveValue(
       "纪要",
     );
@@ -248,5 +252,109 @@ describe("ProjectHome keyboard, visibility, blur, and project switch isolation",
       ),
     ).toBeVisible();
     expect(screen.queryByText("甲项目纪要")).toBeNull();
+  });
+
+  it("supports real keyboard Tab traversal, date/task filtering, Enter confirmation open, and Escape dismissal", async () => {
+    const user = userEvent.setup();
+    const day1 = new Date(2026, 3, 18, 11, 0, 0).getTime();
+    const day2 = new Date(2026, 3, 19, 15, 0, 0).getTime();
+    const multiView: ProjectHomeView = {
+      projects: [{ id: "proj-a", name: "项目甲" }],
+      current: {
+        id: "proj-a",
+        name: "项目甲",
+        revision: "rev-a-1",
+        seats: VIEW_A.current!.seats,
+        items: [
+          {
+            id: "item-day1",
+            title: "昨日架构纪要",
+            stage: "completed",
+            atMs: day1,
+            taskLabel: "架构评审",
+            agentId: "codex",
+            fileState: "present",
+          },
+          {
+            id: "item-day2",
+            title: "今日联调报告",
+            stage: "saved",
+            atMs: day2,
+            taskLabel: "联调验收",
+            agentId: "claude-code",
+            fileState: "present",
+          },
+        ],
+      },
+    };
+    const { port, read, removeIndex } = makePort();
+    read.mockResolvedValue(multiView);
+
+    render(<ProjectHome port={port} active={true} />);
+    await screen.findByRole("heading", { name: "项目甲" });
+
+    // Real Tab traversal reaches search, date filter, and task filter.
+    const searchInput = screen.getByRole("searchbox", { name: "检索本地成果" });
+    const dateSelect = screen.getByRole("combobox", { name: "按日期筛选" });
+    const taskSelect = screen.getByRole("combobox", { name: "按任务筛选" });
+
+    let reachedSearch = false;
+    let reachedDate = false;
+    let reachedTask = false;
+    for (let step = 0; step < 30; step += 1) {
+      await user.tab();
+      if (document.activeElement === searchInput) reachedSearch = true;
+      if (document.activeElement === dateSelect) reachedDate = true;
+      if (document.activeElement === taskSelect) reachedTask = true;
+      if (reachedSearch && reachedDate && reachedTask) break;
+    }
+    expect(reachedSearch).toBe(true);
+    expect(reachedDate).toBe(true);
+    expect(reachedTask).toBe(true);
+
+    // Filter by date, then by task, and verify outcome list reflects both filters.
+    await user.selectOptions(dateSelect, "2026-04-18");
+    const outcomeList = screen.getByRole("list", { name: "成果列表" });
+    expect(within(outcomeList).getByText("昨日架构纪要")).toBeVisible();
+    expect(within(outcomeList).queryByText("今日联调报告")).toBeNull();
+
+    await user.selectOptions(dateSelect, "");
+    await user.selectOptions(taskSelect, "联调验收");
+    expect(within(outcomeList).getByText("今日联调报告")).toBeVisible();
+    expect(within(outcomeList).queryByText("昨日架构纪要")).toBeNull();
+
+    // Tab forward to the item's distinguishable delete button, press Enter to open confirm dialog, then Escape to cancel.
+    const deleteBtn = screen.getByRole("button", {
+      name: "删除索引：今日联调报告",
+    });
+    let reachedDelete = false;
+    for (let step = 0; step < 15; step += 1) {
+      await user.tab();
+      if (document.activeElement === deleteBtn) {
+        reachedDelete = true;
+        break;
+      }
+    }
+    expect(reachedDelete).toBe(true);
+
+    await user.keyboard("{Enter}");
+    expect(
+      await screen.findByRole("dialog", { name: "确认删除这条索引？" }),
+    ).toBeVisible();
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "确认删除这条索引？" }),
+      ).toBeNull();
+    });
+    expect(removeIndex).not.toHaveBeenCalled();
+
+    // Typing into search then pressing Escape clears the search query.
+    searchInput.focus();
+    await user.type(searchInput, "联调");
+    expect(searchInput).toHaveValue("联调");
+    await user.keyboard("{Escape}");
+    expect(searchInput).toHaveValue("");
   });
 });

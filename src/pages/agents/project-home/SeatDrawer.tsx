@@ -16,6 +16,7 @@ export interface SeatDrawerProps {
   projectId: string | null;
   seat: ProjectSeat | null;
   originRef: DialogOriginRef | undefined;
+  disabled?: boolean;
   onClose: () => void;
   onSeatSettings?: (agentId: AgentCatalogId) => void;
   onHandoff?: (projectId: string, seatId: string) => void;
@@ -25,13 +26,13 @@ export function SeatDrawer({
   projectId,
   seat,
   originRef,
+  disabled = false,
   onClose,
   onSeatSettings,
   onHandoff,
 }: SeatDrawerProps) {
-  const displayName = seat
-    ? seat.label?.trim() || agentDisplayName(seat.agentId)
-    : "";
+  const softwareName = seat ? agentDisplayName(seat.agentId) : "";
+  const displayName = seat ? seat.label?.trim() || softwareName : "";
   const statusMeta = seat ? PROJECT_SEAT_STATUS_META[seat.status] : null;
   const pendingCount = seat?.pendingCount ?? 0;
 
@@ -51,14 +52,15 @@ export function SeatDrawer({
         seat && projectId ? (
           <div className="fy-project-home-drawer-actions">
             <Button
-              disabled={!onSeatSettings}
+              disabled={disabled || !onSeatSettings}
+              title={`进入 ${softwareName} 通用软件设置`}
               onClick={() => onSeatSettings?.(seat.agentId)}
             >
-              调整席位设置
+              打开通用软件设置
             </Button>
             <Button
               className="fy-control-button-primary"
-              disabled={!onHandoff}
+              disabled={disabled || !onHandoff}
               onClick={() => onHandoff?.(projectId, seat.id)}
             >
               检查会话交接
@@ -118,7 +120,8 @@ export function SeatDrawer({
           </div>
 
           <InlineNotice tone="info">
-            点击“检查会话交接”仅发起交接前检查，本页不会直接发送内容，也不会标记为已送达或已完成。
+            “打开通用软件设置”仅进入 {softwareName}{" "}
+            通用软件设置，不单独修改本项目席位；“检查会话交接”仅发起交接前检查，不会直接发送内容或标记为已完成。
           </InlineNotice>
         </div>
       ) : null}
