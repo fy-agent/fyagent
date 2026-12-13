@@ -865,3 +865,31 @@ fn diff508_unfinished_stage_is_not_evidence_that_an_existing_file_changed() {
     assert!(listed[0].get("fileChanges").is_none());
     assert_eq!(fs::read(file).unwrap(), b"same");
 }
+
+#[test]
+#[serial_test::parallel]
+fn diff508_metadata_follows_retention_and_old_readers_need_no_schema_write() {
+    let (_temp, root, history) = fixture();
+    let saved = save(&history, &[(root.join("file"), b"new")]);
+    let lease = storage::lease(&history).unwrap();
+    let db = storage::writer(&lease).unwrap();
+    let count = || {
+        db.query_row("SELECT count(*) FROM snapshot_file_changes", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(), 1);
+    db.execute("DELETE FROM history WHERE id=?", [&saved.snapshot_id])
+        .unwrap();
+    assert_eq!(count(), 0);
+    db.execute_batch("ROLLBACK; DROP TABLE snapshot_file_changes")
+        .unwrap();
+    drop(db);
+    drop(lease);
+    let listed = list_at(&history, None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].file_changes.is_empty());
+    let db = storage::reader(&history).unwrap().unwrap();
+    assert!(file_changes::reader(&db).unwrap().is_none());
+}

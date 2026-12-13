@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 pub(crate) mod byok;
 pub(crate) mod config_write;
+mod file_changes;
 mod legacy_cleanup;
 mod legacy_inspection;
 mod operation_journal;
@@ -159,6 +160,8 @@ pub struct ChangeSnapshotSummary {
     pub summary: String,
     pub apps: Vec<String>,
     pub affected_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    file_changes: Vec<file_changes::FileChange>,
     pub can_undo: bool,
     pub undone_at: Option<String>,
 }
@@ -201,6 +204,7 @@ impl SnapshotDraft {
                 summary: summary.into(),
                 apps,
                 affected_paths: vec![],
+                file_changes: vec![],
                 can_undo: true,
                 undone_at: None,
             };
@@ -501,6 +505,15 @@ impl SnapshotDraft {
                 if updated != 1 {
                     return Err(error("snapshot_stage_missing"));
                 }
+                // A recovery checkpoint can describe an unchanged target. Record
+                // the net effect only when committing verified postimages.
+                file_changes::record(
+                    &db,
+                    &self.info.snapshot_id,
+                    written.iter().map(|(path, hash)| {
+                        (path.as_path(), self.before[path].is_some(), hash.is_some())
+                    }),
+                )?;
                 if let Some((operation_id, changes)) = operation {
                     if !self.info.can_undo {
                         return Err(error("snapshot_receipt_unavailable"));
@@ -648,10 +661,17 @@ fn list_at(dir: &Path, limit: Option<usize>) -> Result<Vec<ChangeSnapshotSummary
         storage::COLUMNS
     );
     let mut stmt = db.prepare(&sql)?;
+    let mut files = file_changes::reader(&db)?;
     let rows = stmt.query_map([limit.unwrap_or(30).min(30) as i64], |row| {
         let mut item = storage::summary(row)?;
         let published = row.get::<_, i64>(7)?;
-        item.can_undo &= published == 1 && private_image::available(&row.get::<_, String>(8)?);
+        let available = published == 1 && private_image::available(&row.get::<_, String>(8)?);
+        item.can_undo &= available;
+        if published == 1 {
+            if let Some(files) = files.as_mut() {
+                item.file_changes = file_changes::list(files, &item)?;
+            }
+        }
         if matches!(published, -4 | -5) {
             item.summary = "旧版变更已隔离，不能直接撤销".to_owned();
             item.affected_paths.clear();
