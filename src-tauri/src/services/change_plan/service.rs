@@ -1,3 +1,4 @@
+pub(crate) mod palette;
 use super::workbuddy_merge::Draft as WorkBuddyDraft;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -282,6 +283,19 @@ impl ChangePlanService {
         }
 
         let _provider_guard = ProviderService::lock_provider_mutation(state, &AppType::Codex);
+        let plan = Self::codex_switch_locked(state, target_provider_id, now)?;
+        state
+            .db
+            .insert_change_plan(&plan)
+            .map_err(|_| ChangePlanErrorCode::Internal)?;
+        Ok(plan.public)
+    }
+
+    fn codex_switch_locked(
+        state: &AppState,
+        target_provider_id: &str,
+        now: i64,
+    ) -> Result<StoredChangePlan, ChangePlanErrorCode> {
         if let Some(provider) = state
             .db
             .get_provider_by_id(target_provider_id, "codex")
@@ -331,17 +345,14 @@ impl ChangePlanService {
             risks: plan_fields.risks,
             evidence_note: plan_fields.evidence_note,
         };
-        state
-            .db
-            .insert_change_plan(&StoredChangePlan {
-                public: public.clone(),
-                target_definition_digest: inspection.target_definition_digest,
-                live_baseline_digest: inspection.live_projection_digest,
-                target_projection_digest: inspection.target_projection_digest,
-                contract_digest: CHANGE_PLAN_CONTRACT_VERSION.to_string(),
-            })
-            .map_err(|_| ChangePlanErrorCode::Internal)?;
-        Ok(public)
+        let plan = StoredChangePlan {
+            public,
+            target_definition_digest: inspection.target_definition_digest,
+            live_baseline_digest: inspection.live_projection_digest,
+            target_projection_digest: inspection.target_projection_digest,
+            contract_digest: CHANGE_PLAN_CONTRACT_VERSION.to_string(),
+        };
+        Ok(plan)
     }
 
     /// Create a zero-write plan for Codex Quick Setup save + set-current.
@@ -432,6 +443,20 @@ impl ChangePlanService {
         }
 
         let _provider_guard = ProviderService::lock_provider_mutation(state, &AppType::Codex);
+        let (plan, provider) = Self::codex_upsert_locked(state, provider, now)?;
+        state
+            .db
+            .insert_change_plan(&plan)
+            .map_err(|_| ChangePlanErrorCode::Internal)?;
+        store_upsert_draft(plan.public.plan_id.clone(), provider)?;
+        Ok(plan.public)
+    }
+
+    fn codex_upsert_locked(
+        state: &AppState,
+        provider: Provider,
+        now: i64,
+    ) -> Result<(StoredChangePlan, Provider), ChangePlanErrorCode> {
         let existing_reserved_row = state
             .db
             .get_provider_by_id(&provider.id, AppType::Codex.as_str())
@@ -491,18 +516,14 @@ impl ChangePlanService {
             risks: plan_fields.risks,
             evidence_note: plan_fields.evidence_note,
         };
-        state
-            .db
-            .insert_change_plan(&StoredChangePlan {
-                public: public.clone(),
-                target_definition_digest: inspection.target_definition_digest,
-                live_baseline_digest: inspection.live_projection_digest,
-                target_projection_digest: inspection.target_projection_digest,
-                contract_digest: CHANGE_PLAN_CONTRACT_VERSION.to_string(),
-            })
-            .map_err(|_| ChangePlanErrorCode::Internal)?;
-        store_upsert_draft(public.plan_id.clone(), provider)?;
-        Ok(public)
+        let plan = StoredChangePlan {
+            public,
+            target_definition_digest: inspection.target_definition_digest,
+            live_baseline_digest: inspection.live_projection_digest,
+            target_projection_digest: inspection.target_projection_digest,
+            contract_digest: CHANGE_PLAN_CONTRACT_VERSION.to_string(),
+        };
+        Ok((plan, provider))
     }
 
     pub fn plan_workbuddy_save(
@@ -744,7 +765,8 @@ impl ChangePlanService {
         if stored.public.status != ChangePlanStatus::Consumed {
             return Ok(None);
         }
-        if stored.contract_digest != CHANGE_PLAN_CONTRACT_VERSION
+        if (stored.contract_digest != CHANGE_PLAN_CONTRACT_VERSION
+            && !palette::is_order(&stored.contract_digest))
             || stored.public.adapter != descriptor_for_operation(stored.public.operation)
         {
             return Ok(Some(ApplyChangePlanOutcome::rejected(
@@ -785,7 +807,7 @@ impl ChangePlanService {
         let CodexApplyIdentity {
             plan_id,
             plan_digest,
-            now,
+            ..
         } = identity;
         if let Some(existing) = Self::idempotent_replay_if_consumed(state, plan_id, plan_digest)? {
             return Ok(existing);
@@ -793,6 +815,36 @@ impl ChangePlanService {
         let _transaction = crate::services::change_snapshot::transaction_lock()
             .map_err(|_| ChangePlanErrorCode::Internal)?;
         let _provider_guard = ProviderService::lock_provider_mutation(state, &AppType::Codex);
+        Self::apply_registered_locked(
+            state,
+            identity,
+            None,
+            switch_writer,
+            upsert_writer,
+            observer,
+            injected_fault,
+        )
+    }
+
+    fn apply_registered_locked<FS, FU, O>(
+        state: &AppState,
+        identity: CodexApplyIdentity<'_>,
+        mut approved: Option<palette::Approval<'_>>,
+        switch_writer: FS,
+        upsert_writer: FU,
+        observer: O,
+        injected_fault: Option<ChangeFaultPoint>,
+    ) -> Result<ApplyChangePlanOutcome, ChangePlanErrorCode>
+    where
+        FS: FnOnce(&str) -> Result<WriterReceipt, ()>,
+        FU: FnOnce(Provider) -> Result<WriterReceipt, ()>,
+        O: Fn(ChangeJobEventHint),
+    {
+        let CodexApplyIdentity {
+            plan_id,
+            plan_digest,
+            now,
+        } = identity;
         if let Some(existing) = Self::idempotent_replay_if_consumed(state, plan_id, plan_digest)? {
             return Ok(existing);
         }
@@ -810,7 +862,10 @@ impl ChangePlanService {
                 ChangePlanErrorCode::SecretDependencyUnavailable,
             ));
         }
-        if stored.contract_digest != CHANGE_PLAN_CONTRACT_VERSION {
+        let contract = approved
+            .as_ref()
+            .map_or(CHANGE_PLAN_CONTRACT_VERSION, |a| a.contract);
+        if stored.contract_digest != contract {
             return Ok(ApplyChangePlanOutcome::rejected(ChangePlanErrorCode::Stale));
         }
         if stored.public.adapter != descriptor_for_operation(stored.public.operation) {
@@ -831,7 +886,11 @@ impl ChangePlanService {
             }
             ChangeOperation::CodexProviderUpsertAndSwitch => {
                 drop(switch_writer);
-                let Some(provider) = clone_upsert_draft(&stored.public.plan_id)? else {
+                let draft = match approved.as_mut().and_then(|a| a.provider.take()) {
+                    Some(provider) => Some(provider),
+                    None => clone_upsert_draft(&stored.public.plan_id)?,
+                };
+                let Some(provider) = draft else {
                     return Ok(ApplyChangePlanOutcome::rejected(ChangePlanErrorCode::Stale));
                 };
                 let existing_reserved_row = state
@@ -1036,7 +1095,12 @@ impl ChangePlanService {
             &observer,
         )?;
 
-        let readback = adapter.verify();
+        let readback = adapter.verify().and_then(|checked| {
+            if approved.as_ref().is_some_and(|a| !(a.verified)()) {
+                return Err(ChangePlanErrorCode::Stale);
+            }
+            Ok(checked)
+        });
         classify_job(&stored, &mut job, writer_result, readback, now);
         let terminal_reason = job
             .diagnostic_code
@@ -1770,7 +1834,13 @@ impl ChangePlanService {
             }
             ChangeOperation::CodexProviderSwitch
             | ChangeOperation::CodexProviderUpsertAndSwitch => {
-                let readback = inspect_codex_switch(state, &stored.public.target_provider_id);
+                // A restarted palette job no longer has its reviewed secret.
+                // A routing-only match cannot attest credential readback.
+                let readback = if palette::is_order(&stored.contract_digest) {
+                    Err(ChangePlanErrorCode::Stale)
+                } else {
+                    inspect_codex_switch(state, &stored.public.target_provider_id)
+                };
                 classify_job(&stored, &mut job, Err(()), readback, now);
             }
         }
@@ -2982,6 +3052,243 @@ mod tests {
         write_live_with_common_config(db.as_ref(), &AppType::Codex, &current).unwrap();
         let state = Arc::new(AppState::new(db.clone()));
         (home, home_guard, db, state, current, target)
+    }
+
+    fn palette_contract() -> String {
+        let id = uuid::Uuid::nil();
+        palette::contract(id, id, id)
+    }
+
+    #[test]
+    #[serial]
+    fn palette515_reuses_a_distinct_saved_route_without_replacing_user_settings() {
+        let (_home, _guard, db, state, _, _) = setup_switch_state();
+        let mut saved = crate::commands::ProviderQuickSetupRequest::from_palette(
+            "gpt-5",
+            "sk-synthetic-palette-fixture",
+        )
+        .unwrap();
+        saved.id = "existing-exact-match".into();
+        saved.name = "Reviewed earlier".into();
+        saved.settings_config["config"] = Value::String(
+            saved.settings_config["config"]
+                .as_str()
+                .unwrap()
+                .replace("fyagent_openai", "earlier"),
+        );
+        db.save_provider("codex", &saved).unwrap();
+        let path = crate::codex_config::get_codex_config_path();
+        let now = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!("review_model = 'keep-review'\n{now}\n[profiles.work]\nmodel='keep-model'\n"),
+        )
+        .unwrap();
+        let text=zeroize::Zeroizing::new("OPENAI_BASE_URL=https://api.openai.com/v1\nOPENAI_MODEL=gpt-5\nOPENAI_API_KEY=sk-synthetic-palette-fixture".to_owned());
+        let intent = palette::Intent::review(&state, text).unwrap();
+        assert!(matches!(
+            intent.display().unwrap().1,
+            palette::Disposition::Reuse
+        ));
+        let result = palette::apply(
+            &state,
+            uuid::Uuid::new_v4(),
+            &palette_contract(),
+            || Some(intent),
+            || true,
+            |_, _| panic!("unexpected new source"),
+            |_| {},
+        )
+        .unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("keep-review"));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("keep-model"));
+        assert_eq!(result.job.unwrap().status, ChangeJobStatus::Succeeded);
+        assert_eq!(db.get_current_provider("codex").unwrap(), Some(saved.id));
+        assert!(db
+            .get_provider_by_id(QUICK_SETUP_CODEX_PROVIDER_ID, "codex")
+            .unwrap()
+            .is_none());
+        let receipts = db.palette_receipts(&palette_contract()).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert!(db.palette_receipts("unrelated").unwrap().is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn palette515_prevents_unrelated_drift_while_admitting_the_plan() {
+        let (_home, _guard, db, state, _, _) = setup_switch_state();
+        let text=zeroize::Zeroizing::new("OPENAI_BASE_URL=https://api.openai.com/v1\nOPENAI_MODEL=gpt-5\nOPENAI_API_KEY=sk-synthetic-palette-fixture".to_owned());
+        let intent = palette::Intent::review(&state, text).unwrap();
+        let path = crate::codex_config::get_codex_config_path();
+        let mut edited = std::fs::read_to_string(&path).unwrap();
+        edited.push_str("\n# changed during admission\n");
+        let first = std::cell::Cell::new(true);
+        let _result = palette::apply(
+            &state,
+            uuid::Uuid::new_v4(),
+            &palette_contract(),
+            || Some(intent),
+            || true,
+            |m, k| crate::commands::ProviderQuickSetupRequest::from_palette(m, k).ok(),
+            |_| {
+                if first.replace(false) {
+                    std::fs::write(&path, &edited).unwrap();
+                }
+            },
+        );
+        assert!(db
+            .get_provider_by_id(QUICK_SETUP_CODEX_PROVIDER_ID, "codex")
+            .unwrap()
+            .is_none());
+        assert!(std::fs::read_to_string(&path).unwrap() == edited);
+    }
+
+    #[test]
+    #[serial]
+    fn palette515_wrong_credential_during_readback_cannot_report_success() {
+        let (_home, _guard, db, state, _, _) = setup_switch_state();
+        let text=zeroize::Zeroizing::new("OPENAI_BASE_URL=https://api.openai.com/v1\nOPENAI_MODEL=gpt-5\nOPENAI_API_KEY=sk-synthetic-palette-fixture".to_owned());
+        let intent = palette::Intent::review(&state, text).unwrap();
+        let path = crate::codex_config::get_codex_config_path();
+        let changed = std::cell::Cell::new(false);
+        let order = uuid::Uuid::new_v4();
+        let result = palette::apply(
+            &state,
+            order,
+            &palette_contract(),
+            || Some(intent),
+            || true,
+            |m, k| crate::commands::ProviderQuickSetupRequest::from_palette(m, k).ok(),
+            |event| {
+                let job = db.get_change_job(&event.job_id).unwrap().unwrap();
+                if job.steps.iter().any(|s| {
+                    s.kind == ChangeStepKind::Readback && s.status == ChangeStepStatus::Running
+                }) && !changed.replace(true)
+                {
+                    let config = std::fs::read_to_string(&path).unwrap();
+                    assert!(config.contains("sk-synthetic-palette-fixture"));
+                    std::fs::write(
+                        &path,
+                        config
+                            .replace("sk-synthetic-palette-fixture", "sk-another-palette-fixture"),
+                    )
+                    .unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(changed.get());
+        let job = result.job.unwrap();
+        assert_ne!(job.status, ChangeJobStatus::Succeeded);
+        assert_ne!(
+            ChangePlanService::get_job(&state, &job.job_id)
+                .unwrap()
+                .status,
+            ChangeJobStatus::Succeeded
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn palette515_detached_create_drift_and_idempotent_receipt() {
+        use palette::{Disposition, Intent};
+        use zeroize::Zeroizing;
+        let (_home, _guard, db, state, _, _) = setup_switch_state();
+        let text = || {
+            Zeroizing::new("OPENAI_BASE_URL=https://api.openai.com/v1\nOPENAI_MODEL=gpt-5\nOPENAI_API_KEY=sk-synthetic-palette-fixture".to_owned())
+        };
+        let build = |model: &str, key: &str| {
+            crate::commands::ProviderQuickSetupRequest::from_palette(model, key).ok()
+        };
+        let intent = Intent::review(&state, text()).unwrap();
+        assert!(matches!(intent.display().unwrap().1, Disposition::Create));
+        let order = uuid::Uuid::new_v4();
+        let id = order.to_string();
+        assert!(db.get_stored_change_plan(&id).unwrap().is_none());
+        assert!(clone_upsert_draft(&id).unwrap().is_none());
+        let path = crate::codex_config::get_codex_config_path();
+        let mut drift = std::fs::read_to_string(&path).unwrap();
+        drift.push_str("\n# user edit after review\n");
+        std::fs::write(&path, &drift).unwrap();
+        assert!(matches!(
+            palette::apply(
+                &state,
+                order,
+                &palette_contract(),
+                || Some(intent),
+                || true,
+                build,
+                |_| {}
+            ),
+            Err(ChangePlanErrorCode::Stale)
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), drift);
+        assert!(db.get_stored_change_plan(&id).unwrap().is_none());
+        let intent = Intent::review(&state, text()).unwrap();
+        let result = palette::apply(
+            &state,
+            order,
+            &palette_contract(),
+            || Some(intent),
+            || true,
+            build,
+            |_| {},
+        )
+        .unwrap();
+        let job = result.job.unwrap();
+        assert_eq!(job.status, ChangeJobStatus::Succeeded);
+        assert!(clone_upsert_draft(&id).unwrap().is_none());
+        let plan = db.get_stored_change_plan(&id).unwrap().unwrap();
+        assert!(!serde_json::to_string(&plan.public)
+            .unwrap()
+            .contains("synthetic-palette"));
+        let replay =
+            ChangePlanService::idempotent_replay_if_consumed(&state, &id, &plan.public.plan_digest)
+                .unwrap()
+                .unwrap();
+        assert_eq!(replay.job.unwrap().job_id, job.job_id);
+        let persisted = db
+            .get_provider_by_id(QUICK_SETUP_CODEX_PROVIDER_ID, "codex")
+            .unwrap()
+            .unwrap();
+        assert!(
+            palette::plain_endpoint(&persisted, "gpt-5"),
+            "stored routing changed"
+        );
+        let resolved =
+            crate::services::provider::ProviderCredentials::resolve(&state.db, "codex", &persisted)
+                .unwrap();
+        assert!(
+            palette::plain_endpoint(&resolved, "gpt-5"),
+            "resolved routing changed"
+        );
+        assert!(
+            resolved
+                .settings_config
+                .pointer("/auth/OPENAI_API_KEY")
+                .and_then(Value::as_str)
+                == Some("sk-synthetic-palette-fixture"),
+            "stored credential does not match"
+        );
+        assert!(
+            !state
+                .proxy_service
+                .detect_takeover_in_live_config_for_app(&AppType::Codex),
+            "proxy takeover"
+        );
+        palette::check_live_key("sk-synthetic-palette-fixture").unwrap();
+        assert!(palette::check_live_key("sk-other-palette-fixture").is_err());
+        let again = Intent::review(&state, text()).unwrap();
+        assert!(matches!(again.display().unwrap().1, Disposition::Unchanged));
+        assert!(Intent::review(
+            &state,
+            Zeroizing::new(text().replace("fixture", "otherkey"))
+        )
+        .is_err());
     }
 
     #[test]

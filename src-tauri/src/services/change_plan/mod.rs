@@ -6,6 +6,7 @@ mod sanitize;
 mod workbuddy_merge;
 pub(crate) use sanitize::{is_safe_opaque_id, sanitize_display_name};
 mod service;
+pub(crate) use service::palette;
 
 #[allow(unused_imports)]
 pub use domain::{

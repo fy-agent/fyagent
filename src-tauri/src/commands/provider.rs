@@ -346,6 +346,41 @@ impl std::fmt::Debug for ProviderQuickSetupRequest {
 }
 
 impl ProviderQuickSetupRequest {
+    pub(crate) fn from_palette(
+        model: &str,
+        key: &str,
+    ) -> Result<Provider, ProviderQuickSetupCommandError> {
+        let mut provider = Self {
+            name: "OpenAI API".into(),
+            base_url: crate::services::change_plan::palette::BASE_URL.into(),
+            api_key: key.into(),
+            model_id: model.into(),
+            protocol: Some(ApiProtocol::Responses),
+            codex_features: Some(CodexProviderFeatureIntent {
+                image_extension: Some(false),
+                websockets: Some(false),
+            }),
+        }
+        .into_provider(&AppType::Codex)?;
+        let route = crate::services::change_plan::palette::ROUTE;
+        let config = provider.settings_config["config"].as_str().ok_or_else(|| {
+            ProviderQuickSetupCommandError::new(QuickSetupApplyFailureCode::ApplyFailedRolledBack)
+        })?;
+        provider.settings_config["config"] = serde_json::Value::String(
+            config
+                .replacen(
+                    "model_provider = \"custom\"",
+                    &format!("model_provider = \"{route}\""),
+                    1,
+                )
+                .replacen(
+                    "[model_providers.custom]",
+                    &format!("[model_providers.{route}]"),
+                    1,
+                ),
+        );
+        Ok(provider)
+    }
     pub(crate) fn into_provider(
         self,
         app_type: &AppType,

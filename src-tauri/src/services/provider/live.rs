@@ -638,7 +638,7 @@ pub(super) fn build_claude_quick_setup_live_projection(
     Ok(current)
 }
 
-fn write_quick_setup_codex_live(provider: &Provider) -> Result<(), AppError> {
+pub(super) fn write_quick_setup_codex_live(provider: &Provider) -> Result<(), AppError> {
     let config_path = crate::codex_config::get_codex_config_path();
     let current_config = if config_path.exists() {
         std::fs::read_to_string(&config_path).map_err(|error| AppError::io(&config_path, error))?

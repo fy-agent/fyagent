@@ -513,3 +513,83 @@ pub(crate) async fn prepare_workbench_handoff(
     .await
     .map_err(|_| handoff::Gap::Stale)?
 }
+
+// The palette is available outside the workbench page, without renderer project
+// data. Bind the currently selected project under the native project gate.
+async fn in_palette<T: Send + 'static>(
+    window: Window,
+    operation: impl FnOnce(&Window, &AppState, Workspace) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    if window.label() != "main" {
+        return Err(UnsafeInput);
+    }
+    let epoch = current_epoch();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = window.try_state::<AppState>().ok_or(Unavailable)?;
+        let host = window.try_state::<Host>().ok_or(Unavailable)?;
+        let _gate = host
+            .project_gate
+            .try_read()
+            .map_err(|_| RewriteError::Stale)?;
+        let ctx = Workspace::open(state.db.clone())?;
+        focus(&window, false)?;
+        if epoch != current_epoch() {
+            return Err(RewriteError::Stale);
+        }
+        operation(&window, &state, ctx)
+    })
+    .await
+    .map_err(|_| Storage)?
+}
+#[tauri::command]
+pub(crate) async fn begin_palette_import(window: Window) -> Result<uuid::Uuid> {
+    in_palette(window, |w, _, ctx| ctx.begin_import(focus(w, true)?)).await
+}
+#[tauri::command]
+pub(crate) async fn preview_palette_import(
+    window: Window,
+    ticket: uuid::Uuid,
+) -> Result<palette::Preview> {
+    in_palette(window, move |_, state, ctx| {
+        ctx.preview_import(state, ticket, || {
+            arboard::Clipboard::new()
+                .and_then(|mut c| c.get_text())
+                .map(zeroize::Zeroizing::new)
+                .map_err(|_| UnsafeInput)
+        })
+    })
+    .await
+}
+#[tauri::command]
+pub(crate) fn cancel_palette_import(window: Window, ticket: uuid::Uuid) -> Result<()> {
+    if window.label() != "main" {
+        return Err(UnsafeInput);
+    }
+    palette::cancel(ticket);
+    Ok(())
+}
+#[tauri::command]
+pub(crate) async fn apply_palette_import(
+    window: Window,
+    ticket: uuid::Uuid,
+    order_id: uuid::Uuid,
+) -> Result<palette::Receipt> {
+    use tauri::Emitter;
+    in_palette(window, move |w, state, ctx| {
+        ctx.apply_import(
+            state,
+            ticket,
+            order_id,
+            |model, key| super::provider::ProviderQuickSetupRequest::from_palette(model, key).ok(),
+            |hint| {
+                let _ = w.app_handle().emit("change-job://updated", hint);
+            },
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn get_palette_receipt(window: Window) -> Result<Vec<palette::History>> {
+    in_palette(window, |_, _, ctx| ctx.import_receipt()).await
+}

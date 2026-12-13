@@ -7,6 +7,7 @@ mod delivery;
 mod draft;
 pub(crate) mod memory;
 pub(crate) mod methods;
+pub(crate) mod palette;
 mod privacy;
 pub(crate) mod projects;
 mod source;
@@ -46,6 +47,7 @@ pub(crate) struct Lookup {
 
 pub(crate) fn focus_changed() {
     EPOCH.fetch_add(1, Ordering::SeqCst);
+    palette::clear();
 }
 
 #[cfg(target_os = "macos")]

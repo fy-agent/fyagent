@@ -6127,6 +6127,12 @@ wire_api = "responses"
     }
 }
 
+pub(crate) struct PaletteWrite<'a> {
+    pub reuse: bool,
+    pub expected: Option<String>,
+    pub valid: &'a dyn Fn() -> bool,
+}
+
 impl ProviderService {
     #[cfg(test)]
     pub(crate) fn managed_codex_oauth_account_id(provider: &Provider) -> Option<String> {
@@ -6814,11 +6820,32 @@ impl ProviderService {
     fn apply_provider_activation_with_claude_projection_locked(
         state: &AppState,
         app_type: AppType,
-        mut provider: Provider,
+        provider: Provider,
         claude_projection: Option<&claude_write_projection::ClaudeWriteProjection>,
     ) -> Result<ProviderMutationResult<SwitchResult>, QuickSetupApplyError> {
-        provider = ProviderCredentials::merge_edit(&state.db, app_type.as_str(), &provider)
-            .map_err(QuickSetupApplyError::before_write)?;
+        Self::apply_activation_locked(state, app_type, provider, claude_projection, None)
+    }
+
+    pub(crate) fn activate_reviewed_codex(
+        state: &AppState,
+        provider: Provider,
+        review: &PaletteWrite<'_>,
+    ) -> Result<ProviderMutationResult<SwitchResult>, QuickSetupApplyError> {
+        Self::apply_activation_locked(state, AppType::Codex, provider, None, Some(review))
+    }
+
+    fn apply_activation_locked(
+        state: &AppState,
+        app_type: AppType,
+        mut provider: Provider,
+        claude_projection: Option<&claude_write_projection::ClaudeWriteProjection>,
+        palette: Option<&PaletteWrite<'_>>,
+    ) -> Result<ProviderMutationResult<SwitchResult>, QuickSetupApplyError> {
+        let reuse = palette.is_some_and(|p| p.reuse);
+        if !reuse {
+            provider = ProviderCredentials::merge_edit(&state.db, app_type.as_str(), &provider)
+                .map_err(QuickSetupApplyError::before_write)?;
+        }
         let _file_scope = crate::config::file_mutation_scope();
         let existing_provider = state
             .db
@@ -6843,26 +6870,31 @@ impl ProviderService {
             futures::executor::block_on(state.db.get_live_backup(app_type.as_str()))
                 .map_err(QuickSetupApplyError::before_write)?;
 
-        Self::normalize_provider_if_claude(&app_type, &mut provider);
-        Self::validate_provider_settings(&app_type, &provider)
-            .map_err(QuickSetupApplyError::before_write)?;
-        if matches!(app_type, AppType::Codex) {
-            crate::codex_config::prepare_codex_provider_features_for_save(
+        if !reuse {
+            Self::normalize_provider_if_claude(&app_type, &mut provider);
+            Self::validate_provider_settings(&app_type, &provider)
+                .map_err(QuickSetupApplyError::before_write)?;
+            if matches!(app_type, AppType::Codex) {
+                crate::codex_config::prepare_codex_provider_features_for_save(
+                    &mut provider,
+                    existing_provider.is_none(),
+                )
+                .map_err(QuickSetupApplyError::before_write)?;
+            }
+            normalize_provider_common_config_for_storage(
+                state.db.as_ref(),
+                &app_type,
                 &mut provider,
-                existing_provider.is_none(),
             )
             .map_err(QuickSetupApplyError::before_write)?;
+            Self::normalize_usage_script_credential_overrides(&app_type, &mut provider);
+            if let Some(existing) = &existing_provider {
+                // The provider DAO intentionally preserves this queue bit on an
+                // update. Make that persistence rule part of the normalized value
+                // verified below instead of treating it as trigger interference.
+                provider.in_failover_queue = existing.in_failover_queue;
+            }
         }
-        normalize_provider_common_config_for_storage(state.db.as_ref(), &app_type, &mut provider)
-            .map_err(QuickSetupApplyError::before_write)?;
-        Self::normalize_usage_script_credential_overrides(&app_type, &mut provider);
-        if let Some(existing) = &existing_provider {
-            // The provider DAO intentionally preserves this queue bit on an
-            // update. Make that persistence rule part of the normalized value
-            // verified below instead of treating it as trigger interference.
-            provider.in_failover_queue = existing.in_failover_queue;
-        }
-
         let managed_subscription = provider.uses_subscription_proxy();
         if managed_subscription
             && (!Self::managed_proxy_account_is_ready(state, &provider)
@@ -6903,6 +6935,17 @@ impl ProviderService {
             );
         }
 
+        if let Some(review) = palette {
+            if review.reuse != existing_provider.is_some()
+                || managed_subscription
+                || should_prepare_takeover
+                || crate::mode::current::is_proxy(&app_type)
+                || !(review.valid)()
+            {
+                return Err(QuickSetupApplyError::invalid_input());
+            }
+            headers::guard_direct(&provider).map_err(|_| QuickSetupApplyError::invalid_input())?;
+        }
         let mut header_commit = if app_type == AppType::Codex {
             if let Some(plan) = provider
                 .meta
@@ -6933,7 +6976,19 @@ impl ProviderService {
         };
         let mut stage = Stage::Write;
         let mutation = (|| -> Result<(SwitchResult, Option<Vec<u8>>), AppError> {
-            if managed_subscription {
+            if let Some(review) = palette {
+                // Selection must patch the exact reviewed route. A full direct
+                // switch also owns unrelated user model and catalog settings.
+                let projected = ProviderCredentials::resolve(&state.db, "codex", &provider)?;
+                let _scope = crate::config::file_restore_scope(vec![(
+                    crate::codex_config::get_codex_config_path(),
+                    review.expected.clone(),
+                )])?;
+                if !(review.valid)() {
+                    return Err(AppError::Conflict("config_external_change".into()));
+                }
+                live::write_quick_setup_codex_live(&projected)?;
+            } else if managed_subscription {
                 futures::executor::block_on(
                     state
                         .proxy_service
@@ -6992,14 +7047,18 @@ impl ProviderService {
 
             // Commit the exact normalized request provider only after every
             // fallible live/backup preparation and observation has succeeded.
-            state.db.save_provider(app_type.as_str(), &provider)?;
+            if !reuse {
+                state.db.save_provider(app_type.as_str(), &provider)?;
+            }
             crate::settings::set_current_provider(&app_type, Some(&provider.id))?;
             state
                 .db
                 .set_current_provider(app_type.as_str(), &provider.id)?;
 
             let mut result = SwitchResult::default();
-            if !should_prepare_takeover && !managed_subscription {
+            // Palette changes are a targeted patch. Reprojecting a separate
+            // tool inventory would exceed the approved change.
+            if palette.is_none() && !should_prepare_takeover && !managed_subscription {
                 let mcp_result = match claude_projection {
                     Some(projection) => projection.write_root(),
                     None => McpService::sync_enabled_for_app_inner(state, &app_type),
@@ -7082,6 +7141,7 @@ impl ProviderService {
                     );
                 }
                 let restore_provider = match &existing_provider {
+                    _ if reuse => Ok(()),
                     Some(previous) => state.db.save_provider_record(app_type.as_str(), previous),
                     None => state.db.delete_provider(app_type.as_str(), &provider.id),
                 };

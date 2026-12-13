@@ -29,6 +29,7 @@ function validPreview(overrides: Record<string, unknown> = {}) {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.resetAllMocks();
 });
 
@@ -164,6 +165,8 @@ describe("Tauri paletteImport port protocol and strict zod boundaries", () => {
       });
     }
 
+    // Keep the one-millisecond boundary stable across asynchronous IPC.
+    vi.useFakeTimers({ toFake: ["Date"] });
     for (const expiredPreview of [
       validPreview({ expiresAt: Date.now() - 1 }),
       validPreview({ expiresAt: Date.now() + PALETTE_IMPORT_TTL_MS + 1 }),

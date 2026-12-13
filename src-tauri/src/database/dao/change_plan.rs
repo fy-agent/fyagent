@@ -240,6 +240,34 @@ impl Database {
         Self::get_change_job_on_conn(&conn, job_id)
     }
 
+    /// Query only admitted orders from the native project scope. A failed
+    /// preflight cannot hide an earlier receipt. This path never runs a writer.
+    pub(crate) fn palette_receipts(
+        &self,
+        contract: &str,
+    ) -> Result<Vec<ChangeJobSnapshot>, AppError> {
+        let conn = lock_conn!(self.conn);
+        let mut select = conn
+            .prepare(
+                "SELECT j.job_id FROM change_jobs j
+            JOIN change_plans p ON p.plan_id=j.plan_id WHERE p.contract_digest=?1
+            ORDER BY j.created_at DESC, j.rowid DESC LIMIT 10",
+            )
+            .map_err(|_| AppError::Database("palette_receipt_read_failed".into()))?;
+        let mut jobs = Vec::new();
+        for row in select
+            .query_map([contract], |row| row.get::<_, String>(0))
+            .map_err(|_| AppError::Database("palette_receipt_read_failed".into()))?
+        {
+            let id = row.map_err(|_| AppError::Database("palette_receipt_read_failed".into()))?;
+            jobs.push(
+                Self::get_change_job_on_conn(&conn, &id)?
+                    .ok_or_else(|| AppError::Database("palette_receipt_read_failed".into()))?,
+            );
+        }
+        Ok(jobs)
+    }
+
     pub(crate) fn get_change_job_by_plan_id(
         &self,
         plan_id: &str,
