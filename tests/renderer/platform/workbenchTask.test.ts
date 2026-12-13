@@ -11,6 +11,7 @@ import {
   type Snapshot,
   type UndoRequest,
   type WorkbenchRealTaskConfirmedMetricRequest,
+  type WorkbenchReview,
   type WorkbenchSourceSummary,
   type WorkbenchTaskCompletedResult,
   type WorkbenchTaskSubmitRequest,
@@ -51,6 +52,23 @@ const validCompleted: WorkbenchTaskCompletedResult = {
   deliveredAtMs: 1_700_000_005_000,
 };
 
+const validPendingReview: WorkbenchReview = {
+  requestId: validRequestId,
+  interactiveAtMs: 1_700_000_000_500,
+  environment: "ready",
+  agentId: "codex",
+  modelLabel: "gpt-5.4",
+  billingSource: "personal_api_key",
+  billingDisclosure: validSource.billingDisclosure,
+  completed: null,
+};
+
+const validCompletedReview: WorkbenchReview = {
+  ...validPendingReview,
+  billingSource: "custom_gateway",
+  completed: validCompleted,
+};
+
 const validDraft: FirstUseDraftSnapshot = {
   content: "本地保存的任务草稿",
   preferredAgentId: "codex",
@@ -87,7 +105,11 @@ describe("workbenchTask browser native-only rejection", () => {
   it("rejects every workbenchTask, selectionRewrite, and forProject-bound method in browser fallback", async () => {
     const { workbenchTask } = createBrowserFeaturePorts();
 
-    const assertAllRejected = async (port: typeof workbenchTask) => {
+    const assertAllRejected = async (
+      port: typeof workbenchTask,
+      expectedBound: boolean,
+    ) => {
+      expect(port.isProjectBound).toBe(expectedBound);
       await expect(port.getSource()).rejects.toThrow(NATIVE_ONLY_ERROR);
       await expect(
         port.submitTask({
@@ -95,9 +117,15 @@ describe("workbenchTask browser native-only rejection", () => {
           promptText: "你好",
           sourceRevision: "rev-1",
           explicitUserDispatch: true,
+          interactiveAtMs: 1_000,
+          environment: "ready",
         }),
       ).rejects.toThrow(NATIVE_ONLY_ERROR);
       await expect(port.lookupResult(validRequestId)).rejects.toThrow(
+        NATIVE_ONLY_ERROR,
+      );
+      await expect(port.readReview()).rejects.toThrow(NATIVE_ONLY_ERROR);
+      await expect(port.acknowledgeReview(validRequestId)).rejects.toThrow(
         NATIVE_ONLY_ERROR,
       );
       await expect(port.getDraft()).rejects.toThrow(NATIVE_ONLY_ERROR);
@@ -162,8 +190,8 @@ describe("workbenchTask browser native-only rejection", () => {
       ).rejects.toThrow(NATIVE_ONLY_ERROR);
     };
 
-    await assertAllRejected(workbenchTask);
-    await assertAllRejected(workbenchTask.forProject(validProjectScope));
+    await assertAllRejected(workbenchTask, false);
+    await assertAllRejected(workbenchTask.forProject(validProjectScope), true);
     expect(() => workbenchTask.forProject("")).toThrow("unsafe_input");
     expect(() => workbenchTask.forProject("not-a-uuid")).toThrow(
       "unsafe_input",
@@ -179,10 +207,11 @@ describe("workbenchTask native Tauri port contract", () => {
   it("wires workbenchTask into createTauriFeaturePorts() including forProject scoping", async () => {
     invoke.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
     const ports = createTauriFeaturePorts();
+    expect(ports.workbenchTask.isProjectBound).toBe(false);
+    const scoped = ports.workbenchTask.forProject(validProjectScope);
+    expect(scoped.isProjectBound).toBe(true);
     await expect(ports.workbenchTask.getSource()).resolves.toBeNull();
-    await expect(
-      ports.workbenchTask.forProject(validProjectScope).getSource(),
-    ).resolves.toBeNull();
+    await expect(scoped.getSource()).resolves.toBeNull();
     expect(invoke.mock.calls).toEqual([
       ["get_workbench_source"],
       ["get_workbench_source", { scope: validProjectScope }],
@@ -257,7 +286,7 @@ describe("workbenchTask native Tauri port contract", () => {
   });
 
   describe("submit_workbench_task", () => {
-    it("invokes submit_workbench_task with { request } and parses completed result", async () => {
+    it("invokes submit_workbench_task with { request } including interactiveAtMs and environment and parses completed result", async () => {
       invoke.mockResolvedValueOnce(validCompleted);
       const port = createWorkbenchTaskPort();
       const request: WorkbenchTaskSubmitRequest = {
@@ -265,6 +294,8 @@ describe("workbenchTask native Tauri port contract", () => {
         promptText: "请总结三条重点",
         sourceRevision: "src-rev-1",
         explicitUserDispatch: true,
+        interactiveAtMs: 1_700_000_000_500,
+        environment: "ready",
       };
       const result = await port.submitTask(request);
       expect(result).toEqual(validCompleted);
@@ -274,39 +305,70 @@ describe("workbenchTask native Tauri port contract", () => {
       ]);
     });
 
-    it("rejects invalid request shapes before calling invoke", async () => {
+    it("rejects invalid request shapes including interactiveAtMs and environment before calling invoke", async () => {
       const port = createWorkbenchTaskPort();
+      const baseRequest: WorkbenchTaskSubmitRequest = {
+        requestId: validRequestId,
+        promptText: "你好",
+        sourceRevision: "src-rev-1",
+        explicitUserDispatch: true,
+        interactiveAtMs: 1_000,
+        environment: "ready",
+      };
       await expect(
         port.submitTask({
+          ...baseRequest,
           requestId: "not-a-uuid",
-          promptText: "你好",
-          sourceRevision: "src-rev-1",
-          explicitUserDispatch: true,
         }),
       ).rejects.toBe("unsafe_input");
       await expect(
         port.submitTask({
-          requestId: validRequestId,
+          ...baseRequest,
           promptText: "   ",
-          sourceRevision: "src-rev-1",
-          explicitUserDispatch: true,
         }),
       ).rejects.toBe("unsafe_input");
       await expect(
         port.submitTask({
-          requestId: validRequestId,
-          promptText: "你好",
+          ...baseRequest,
           sourceRevision: "",
-          explicitUserDispatch: true,
         }),
       ).rejects.toBe("stale");
       await expect(
         port.submitTask({
-          requestId: validRequestId,
-          promptText: "你好",
-          sourceRevision: "src-rev-1",
+          ...baseRequest,
           explicitUserDispatch: false as unknown as true,
         }),
+      ).rejects.toBe("unsafe_input");
+      await expect(
+        port.submitTask({
+          ...baseRequest,
+          interactiveAtMs: 0,
+        }),
+      ).rejects.toBe("unsafe_input");
+      await expect(
+        port.submitTask({
+          ...baseRequest,
+          interactiveAtMs: -10,
+        }),
+      ).rejects.toBe("unsafe_input");
+      await expect(
+        port.submitTask({
+          ...baseRequest,
+          interactiveAtMs: 12.5,
+        }),
+      ).rejects.toBe("unsafe_input");
+      await expect(
+        port.submitTask({
+          ...baseRequest,
+          environment:
+            "missing_account" as unknown as WorkbenchTaskSubmitRequest["environment"],
+        }),
+      ).rejects.toBe("unsafe_input");
+      await expect(
+        port.submitTask({
+          ...baseRequest,
+          extraField: "untrusted",
+        } as unknown as WorkbenchTaskSubmitRequest),
       ).rejects.toBe("unsafe_input");
       expect(invoke).not.toHaveBeenCalled();
     });
@@ -322,6 +384,8 @@ describe("workbenchTask native Tauri port contract", () => {
             promptText: "整理会议纪要",
             sourceRevision: "src-rev-1",
             explicitUserDispatch: true,
+            interactiveAtMs: 1_000,
+            environment: "offline",
           }),
         ).rejects.toBe(code);
       },
@@ -334,6 +398,8 @@ describe("workbenchTask native Tauri port contract", () => {
         promptText: "整理会议纪要",
         sourceRevision: "src-rev-1",
         explicitUserDispatch: true,
+        interactiveAtMs: 1_000,
+        environment: "ready",
       };
 
       invoke.mockRejectedValueOnce("failed: /Users/alice/secret/key");
@@ -402,6 +468,150 @@ describe("workbenchTask native Tauri port contract", () => {
       });
       await expect(port.lookupResult(validRequestId)).rejects.toBe(
         "invalid_result",
+      );
+    });
+  });
+
+  describe("read_workbench_review", () => {
+    it("invokes read_workbench_review with no request and parses null, pending, and completed reviews", async () => {
+      const port = createWorkbenchTaskPort();
+      invoke
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(validPendingReview)
+        .mockResolvedValueOnce(validCompletedReview);
+
+      await expect(port.readReview()).resolves.toBeNull();
+      const pending = await port.readReview();
+      expect(pending).toEqual(validPendingReview);
+      expect(pending).not.toBe(validPendingReview);
+
+      const completed = await port.readReview();
+      expect(completed).toEqual(validCompletedReview);
+      expect(completed).not.toBe(validCompletedReview);
+      expect(completed?.completed).not.toBe(validCompleted);
+
+      expect(invoke.mock.calls).toEqual([
+        ["read_workbench_review"],
+        ["read_workbench_review"],
+        ["read_workbench_review"],
+      ]);
+      expect(invoke.mock.calls[0]).toHaveLength(1);
+    });
+
+    it.each([
+      undefined,
+      "not-an-object",
+      [],
+      { ...validPendingReview, requestId: "not-a-uuid" },
+      { ...validPendingReview, interactiveAtMs: 0 },
+      { ...validPendingReview, interactiveAtMs: -1 },
+      { ...validPendingReview, interactiveAtMs: 10.5 },
+      { ...validPendingReview, environment: "missing_account" },
+      { ...validPendingReview, agentId: "claude-code" },
+      { ...validPendingReview, modelLabel: "   " },
+      { ...validPendingReview, billingSource: "local_model" },
+      { ...validPendingReview, billingSource: "official_account" },
+      { ...validPendingReview, billingDisclosure: "" },
+      {
+        ...validPendingReview,
+        completed: { ...validCompleted, status: "pending" },
+      },
+      { ...validPendingReview, extraField: "untrusted" },
+    ])(
+      "rejects malformed read_workbench_review wire payload %j",
+      async (wire) => {
+        invoke.mockResolvedValueOnce(wire);
+        const port = createWorkbenchTaskPort();
+        await expect(port.readReview()).rejects.toBe("invalid_result");
+      },
+    );
+
+    it("passes through allowlisted error codes and sanitizes unknown native errors", async () => {
+      const port = createWorkbenchTaskPort();
+      invoke.mockRejectedValueOnce("storage");
+      await expect(port.readReview()).rejects.toBe("storage");
+
+      invoke.mockRejectedValueOnce(
+        new Error("SQLITE_CORRUPT /Users/alice/private.db"),
+      );
+      await expect(port.readReview()).rejects.toBe("storage");
+    });
+  });
+
+  describe("acknowledge_workbench_review", () => {
+    it("invokes acknowledge_workbench_review with explicitUserReview:true and verifies matching requestId & acknowledged:true", async () => {
+      const port = createWorkbenchTaskPort();
+      invoke.mockResolvedValueOnce({
+        requestId: validRequestId,
+        acknowledged: true,
+      });
+
+      await expect(
+        port.acknowledgeReview(validRequestId),
+      ).resolves.toBeUndefined();
+      expect(invoke.mock.calls).toEqual([
+        [
+          "acknowledge_workbench_review",
+          {
+            request: {
+              requestId: validRequestId,
+              explicitUserReview: true,
+            },
+          },
+        ],
+      ]);
+    });
+
+    it("rejects invalid requestId before invoke, rejects mismatched/unacknowledged replies, and never fakes pass", async () => {
+      const port = createWorkbenchTaskPort();
+      await expect(port.acknowledgeReview("")).rejects.toBe("unsafe_input");
+      await expect(port.acknowledgeReview("not-a-uuid")).rejects.toBe(
+        "unsafe_input",
+      );
+      expect(invoke).not.toHaveBeenCalled();
+
+      // Mismatched requestId MUST fail
+      invoke.mockResolvedValueOnce({
+        requestId: "99999999-9999-4999-8999-999999999999",
+        acknowledged: true,
+      });
+      await expect(port.acknowledgeReview(validRequestId)).rejects.toBe(
+        "invalid_result",
+      );
+
+      // acknowledged: false MUST fail
+      invoke.mockResolvedValueOnce({
+        requestId: validRequestId,
+        acknowledged: false,
+      });
+      await expect(port.acknowledgeReview(validRequestId)).rejects.toBe(
+        "invalid_result",
+      );
+
+      // Extra fields or null/undefined MUST fail
+      invoke.mockResolvedValueOnce({
+        requestId: validRequestId,
+        acknowledged: true,
+        extra: 1,
+      });
+      await expect(port.acknowledgeReview(validRequestId)).rejects.toBe(
+        "invalid_result",
+      );
+
+      invoke.mockResolvedValueOnce(null);
+      await expect(port.acknowledgeReview(validRequestId)).rejects.toBe(
+        "invalid_result",
+      );
+
+      // Passes through stale and sanitizes raw errors
+      invoke.mockRejectedValueOnce("stale");
+      await expect(port.acknowledgeReview(validRequestId)).rejects.toBe(
+        "stale",
+      );
+
+      invoke.mockRejectedValueOnce(new Error("raw sqlite path /Users/a"));
+      await expect(port.acknowledgeReview(validRequestId)).rejects.toBe(
+        "storage",
       );
     });
   });
@@ -723,16 +933,21 @@ describe("workbenchTask native Tauri port contract", () => {
   });
 
   describe("project-scoped port binding (#511)", () => {
-    it("binds top-level scope across all 13 invokes via createWorkbenchTaskPort(scope) and forProject(scope) while keeping unscoped calls untouched", async () => {
+    it("binds top-level scope across all 15 invokes via createWorkbenchTaskPort(scope) and forProject(scope) while keeping unscoped calls untouched", async () => {
       const unscoped = createWorkbenchTaskPort();
       const scoped = unscoped.forProject(validProjectScope);
       const scopedDirect = createWorkbenchTaskPort(validProjectScopeB);
+      expect(unscoped.isProjectBound).toBe(false);
+      expect(scoped.isProjectBound).toBe(true);
+      expect(scopedDirect.isProjectBound).toBe(true);
 
       const submitReq: WorkbenchTaskSubmitRequest = {
         requestId: validRequestId,
         promptText: "项目任务",
         sourceRevision: "src-rev-1",
         explicitUserDispatch: true,
+        interactiveAtMs: 1_000,
+        environment: "ready",
       };
       const saveDraftReq = {
         expectedRevision: null,
@@ -777,6 +992,11 @@ describe("workbenchTask native Tauri port contract", () => {
         .mockResolvedValueOnce(validSource)
         .mockResolvedValueOnce(validCompleted)
         .mockResolvedValueOnce(validCompleted)
+        .mockResolvedValueOnce(validPendingReview)
+        .mockResolvedValueOnce({
+          requestId: validRequestId,
+          acknowledged: true,
+        })
         .mockResolvedValueOnce({ draft: validDraft, revision: validDraftRev1 })
         .mockResolvedValueOnce({ draft: validDraft, revision: validDraftRev1 })
         .mockResolvedValueOnce({ draft: null, revision: validDraftRev2 })
@@ -791,6 +1011,8 @@ describe("workbenchTask native Tauri port contract", () => {
       await scoped.getSource();
       await scoped.submitTask(submitReq);
       await scoped.lookupResult(validRequestId);
+      await scoped.readReview();
+      await scoped.acknowledgeReview(validRequestId);
       await scoped.getDraft();
       await scoped.saveDraft(saveDraftReq);
       await scoped.clearDraft(clearDraftReq);
@@ -813,6 +1035,17 @@ describe("workbenchTask native Tauri port contract", () => {
           {
             scope: validProjectScope,
             request: { requestId: validRequestId },
+          },
+        ],
+        ["read_workbench_review", { scope: validProjectScope }],
+        [
+          "acknowledge_workbench_review",
+          {
+            scope: validProjectScope,
+            request: {
+              requestId: validRequestId,
+              explicitUserReview: true,
+            },
           },
         ],
         ["get_workbench_draft", { scope: validProjectScope }],
@@ -856,18 +1089,37 @@ describe("workbenchTask native Tauri port contract", () => {
       invoke
         .mockResolvedValueOnce(null)
         .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          requestId: validRequestId,
+          acknowledged: true,
+        })
         .mockResolvedValueOnce(validSource);
       await unscoped.getSource();
       await unscoped.lookupResult(validRequestId);
+      await unscoped.readReview();
+      await unscoped.acknowledgeReview(validRequestId);
       await scopedDirect.getSource();
 
       expect(invoke.mock.calls).toEqual([
         ["get_workbench_source"],
         ["get_workbench_result", { request: { requestId: validRequestId } }],
+        ["read_workbench_review"],
+        [
+          "acknowledge_workbench_review",
+          {
+            request: {
+              requestId: validRequestId,
+              explicitUserReview: true,
+            },
+          },
+        ],
         ["get_workbench_source", { scope: validProjectScopeB }],
       ]);
       expect(invoke.mock.calls[0]).toHaveLength(1);
+      expect(invoke.mock.calls[2]).toHaveLength(1);
       expect("scope" in (invoke.mock.calls[1]?.[1] as object)).toBe(false);
+      expect("scope" in (invoke.mock.calls[3]?.[1] as object)).toBe(false);
     });
 
     it("rejects empty or non-UUID project scopes without calling invoke and allows rebinding via forProject", async () => {

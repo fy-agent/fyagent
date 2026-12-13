@@ -22,9 +22,12 @@ import type {
 import {
   extractRewriteErrorCode,
   isValidUuid,
+  parseWorkbenchReviewResult,
   type RewriteError,
   type WorkbenchDraftRecord,
   type WorkbenchSourceSummary,
+  type WorkbenchTaskEnvironment,
+  type WorkbenchTaskPort,
 } from "../../shared/features/workbench-task";
 import { useFrontendReady } from "../../shared/platform/useFrontendReady";
 import { Button } from "../../shared/ui/Button";
@@ -117,6 +120,7 @@ export interface FirstUseGuideProps {
 
 type DismissalState = "idle" | "pending" | "error";
 type NativeDraftReadState = "loading" | "loaded" | "failed";
+type NativeReviewReadState = "loading" | "loaded" | "failed";
 
 interface ClearDraftSnapshot {
   readonly expectedRevision: string | null;
@@ -148,6 +152,7 @@ interface PendingVerificationState {
   readonly interactiveAtMs: number;
   readonly lookupStatus: "idle" | "checking" | "not_found" | "error";
   readonly lookupMessage?: string;
+  readonly fromNativePort: boolean;
 }
 
 interface RealTaskOutputState {
@@ -270,6 +275,9 @@ export function FirstUseGuide({
   const { setSearchParams } = usePersistentSearchParams();
   useFrontendReady();
 
+  const requiresNativeReview =
+    !taskDelivery && ports.workbenchTask.isProjectBound === true;
+
   const guideId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
   const sendOriginRef = useRef<HTMLButtonElement>(null);
@@ -289,8 +297,19 @@ export function FirstUseGuide({
   const draftRevisionRef = useRef<string | null>(null);
   const draftLoadSeqRef = useRef(0);
   const clearDraftSnapshotRef = useRef<ClearDraftSnapshot | null>(null);
+  const workbenchTaskRef = useRef(ports.workbenchTask);
+  const workbenchPortEpochRef = useRef(0);
+  const reviewReadSeqRef = useRef(0);
+  const taskMutationSeqRef = useRef(0);
+  const lastReviewedPortRef = useRef<WorkbenchTaskPort | null>(null);
+  const reviewWasVisibleRef = useRef(visible);
+  const reviewReadStateRef = useRef<NativeReviewReadState>(
+    requiresNativeReview ? "loading" : "loaded",
+  );
   const pendingVerificationRef = useRef<PendingVerificationState | null>(null);
+  const realResultRef = useRef<RealTaskOutputState | null>(null);
   const checkingPendingResultRef = useRef(false);
+  const acknowledgingPendingRef = useRef(false);
   const confirmingResultRef = useRef(false);
   const probeEpochRef = useRef(0);
   const interactiveAtRef = useRef<number | null>(null);
@@ -345,9 +364,14 @@ export function FirstUseGuide({
   const [preparingSend, setPreparingSend] = useState(false);
   const [pendingConfirmation, setPendingConfirmation] =
     useState<PendingSendConfirmation | null>(null);
+  const [reviewReadState, setReviewReadState] = useState<NativeReviewReadState>(
+    () => (requiresNativeReview ? "loading" : "loaded"),
+  );
+  const [reviewNotice, setReviewNotice] = useState<string | null>(null);
   const [pendingVerification, setPendingVerification] =
     useState<PendingVerificationState | null>(null);
   const [checkingPendingResult, setCheckingPendingResult] = useState(false);
+  const [acknowledgingPending, setAcknowledgingPending] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [confirmingResult, setConfirmingResult] = useState(false);
   const [deliveryNotice, setDeliveryNotice] = useState<{
@@ -378,6 +402,13 @@ export function FirstUseGuide({
     }
   }, []);
 
+  const updateReviewReadState = useCallback((next: NativeReviewReadState) => {
+    reviewReadStateRef.current = next;
+    if (mountedRef.current) {
+      setReviewReadState(next);
+    }
+  }, []);
+
   const updateClearDraftSnapshot = useCallback(
     (next: ClearDraftSnapshot | null) => {
       clearDraftSnapshotRef.current = next;
@@ -393,6 +424,23 @@ export function FirstUseGuide({
       pendingVerificationRef.current = next;
       if (mountedRef.current) {
         setPendingVerification(next);
+      }
+    },
+    [],
+  );
+
+  const updateRealResult = useCallback(
+    (
+      next:
+        | RealTaskOutputState
+        | null
+        | ((current: RealTaskOutputState | null) => RealTaskOutputState | null),
+    ) => {
+      const resolved =
+        typeof next === "function" ? next(realResultRef.current) : next;
+      realResultRef.current = resolved;
+      if (mountedRef.current) {
+        setRealResult(resolved);
       }
     },
     [],
@@ -479,11 +527,150 @@ export function FirstUseGuide({
     [metricsSink],
   );
 
+  const loadNativeReview = useCallback(
+    async (options?: { force?: boolean }) => {
+      if (!mountedRef.current) return;
+      const activePort = ports.workbenchTask;
+      const needsReview = !taskDelivery && activePort.isProjectBound === true;
+      if (!needsReview) {
+        reviewReadSeqRef.current += 1;
+        updateReviewReadState("loaded");
+        if (mountedRef.current) setReviewNotice(null);
+        return;
+      }
+      if (
+        !options?.force &&
+        (submittingRef.current ||
+          acknowledgingPendingRef.current ||
+          confirmingResultRef.current ||
+          checkingPendingResultRef.current)
+      ) {
+        return;
+      }
+
+      const portEpoch = workbenchPortEpochRef.current;
+      const seq = ++reviewReadSeqRef.current;
+      const startMutationSeq = taskMutationSeqRef.current;
+      updateReviewReadState("loading");
+      if (mountedRef.current) setReviewNotice(null);
+
+      try {
+        const rawReview = await activePort.readReview();
+        if (
+          !mountedRef.current ||
+          portEpoch !== workbenchPortEpochRef.current ||
+          seq !== reviewReadSeqRef.current ||
+          taskMutationSeqRef.current !== startMutationSeq ||
+          submittingRef.current ||
+          acknowledgingPendingRef.current ||
+          confirmingResultRef.current ||
+          checkingPendingResultRef.current
+        ) {
+          return;
+        }
+        const parsed = parseWorkbenchReviewResult(rawReview);
+        if (!parsed.ok) {
+          throw parsed.error;
+        }
+        const review = parsed.value;
+        updateReviewReadState("loaded");
+        setReviewNotice(null);
+
+        if (review === null) {
+          updatePendingVerification(null);
+          if (
+            realResultRef.current !== null &&
+            realResultRef.current.fromNativePort &&
+            !realResultRef.current.confirmed
+          ) {
+            updateRealResult(null);
+          }
+          return;
+        }
+
+        updatePendingConfirmation(null);
+        if (review.completed === null) {
+          if (
+            realResultRef.current !== null &&
+            realResultRef.current.fromNativePort &&
+            !realResultRef.current.confirmed
+          ) {
+            updateRealResult(null);
+          }
+          const existing = pendingVerificationRef.current;
+          updatePendingVerification({
+            requestId: review.requestId,
+            modelLabel: review.modelLabel,
+            billingDisclosure: review.billingDisclosure,
+            agentId: review.agentId,
+            billingSource: review.billingSource,
+            environment: review.environment,
+            interactiveAtMs: review.interactiveAtMs,
+            lookupStatus:
+              existing?.requestId === review.requestId
+                ? existing.lookupStatus === "checking"
+                  ? "idle"
+                  : existing.lookupStatus
+                : "idle",
+            lookupMessage:
+              existing?.requestId === review.requestId
+                ? existing.lookupMessage
+                : undefined,
+            fromNativePort: true,
+          });
+          return;
+        }
+
+        updatePendingVerification(null);
+        updateRealResult({
+          requestId: review.requestId,
+          outputText: review.completed.outputText,
+          modelUsed: review.completed.modelUsed,
+          billingDisclosure: review.completed.billingDisclosure,
+          agentId: review.agentId,
+          billingSource: review.billingSource,
+          environment: review.environment,
+          interactiveAtMs: review.interactiveAtMs,
+          confirmed: false,
+          fromNativePort: true,
+        });
+      } catch (error: unknown) {
+        if (
+          !mountedRef.current ||
+          portEpoch !== workbenchPortEpochRef.current ||
+          seq !== reviewReadSeqRef.current ||
+          taskMutationSeqRef.current !== startMutationSeq ||
+          submittingRef.current ||
+          acknowledgingPendingRef.current ||
+          confirmingResultRef.current ||
+          checkingPendingResultRef.current
+        ) {
+          return;
+        }
+        updateReviewReadState("failed");
+        if (!isBrowserPreviewRejection(error)) {
+          setReviewNotice(
+            "暂时无法核对上次任务状态，为避免重复计费暂不能发送，请重新检查。",
+          );
+        }
+      }
+    },
+    [
+      ports.workbenchTask,
+      taskDelivery,
+      updatePendingConfirmation,
+      updatePendingVerification,
+      updateRealResult,
+      updateReviewReadState,
+    ],
+  );
+
   const runReadOnlyProbe = useCallback(
     async (onlineOverride?: boolean) => {
       if (!mountedRef.current) return;
       const effectiveOnline = onlineOverride ?? networkMonitor.isOnline();
       const epoch = ++probeEpochRef.current;
+      const portEpoch = workbenchPortEpochRef.current;
       updatePendingConfirmation(null);
       if (mountedRef.current) setIsProbing(true);
       try {
@@ -494,14 +681,24 @@ export function FirstUseGuide({
           }),
           ports.workbenchTask.getSource().catch(() => null),
         ]);
-        if (!mountedRef.current || epoch !== probeEpochRef.current) return;
+        if (
+          !mountedRef.current ||
+          epoch !== probeEpochRef.current ||
+          portEpoch !== workbenchPortEpochRef.current
+        ) {
+          return;
+        }
         setProbeSnapshot(snapshot);
         updateNativeSource(source);
         if (snapshot.phase === "ready" || source !== null) {
           setAwaitingInstallReturn(false);
         }
       } finally {
-        if (epoch === probeEpochRef.current && mountedRef.current) {
+        if (
+          epoch === probeEpochRef.current &&
+          portEpoch === workbenchPortEpochRef.current &&
+          mountedRef.current
+        ) {
           setIsProbing(false);
         }
       }
@@ -520,8 +717,88 @@ export function FirstUseGuide({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      lastReviewedPortRef.current = null;
     };
   }, []);
+
+  // Isolate task/review/draft state when switching to a different project-scoped workbenchTask port
+  useEffect(() => {
+    if (workbenchTaskRef.current === ports.workbenchTask) {
+      return;
+    }
+    workbenchTaskRef.current = ports.workbenchTask;
+    workbenchPortEpochRef.current += 1;
+    reviewReadSeqRef.current += 1;
+    taskMutationSeqRef.current += 1;
+    probeEpochRef.current += 1;
+    draftLoadSeqRef.current += 1;
+    lastReviewedPortRef.current = null;
+
+    submittingRef.current = false;
+    preparingSendRef.current = false;
+    checkingPendingResultRef.current = false;
+    acknowledgingPendingRef.current = false;
+    confirmingResultRef.current = false;
+    draftBusyRef.current = false;
+    draftRevisionRef.current = null;
+    draftDirtyRef.current = false;
+    draftRef.current = "";
+
+    setSubmitting(false);
+    setPreparingSend(false);
+    setCheckingPendingResult(false);
+    setAcknowledgingPending(false);
+    setConfirmingResult(false);
+    setDraftBusy(false);
+    setDraft("");
+    setSavedText("");
+    setHasSavedDraft(false);
+    setDraftNeedsReload(false);
+    setDraftNotice(null);
+    setSelection(null);
+    updateClearDraftSnapshot(null);
+    updatePendingConfirmation(null);
+    updatePendingVerification(null);
+    updateRealResult(null);
+    setDeliveryNotice(null);
+    setReviewNotice(null);
+    updateReviewReadState(requiresNativeReview ? "loading" : "loaded");
+  }, [
+    ports.workbenchTask,
+    requiresNativeReview,
+    updateClearDraftSnapshot,
+    updatePendingConfirmation,
+    updatePendingVerification,
+    updateRealResult,
+    updateReviewReadState,
+  ]);
+
+  // Read persisted task review on initial visible mount, scope switch, and return from hidden
+  useEffect(() => {
+    const returnedToVisible = !reviewWasVisibleRef.current && visible;
+    reviewWasVisibleRef.current = visible;
+
+    if (!requiresNativeReview) {
+      lastReviewedPortRef.current = null;
+      reviewReadStateRef.current = "loaded";
+      return;
+    }
+    if (!visible) {
+      return;
+    }
+    const isInitialForPort =
+      lastReviewedPortRef.current !== ports.workbenchTask;
+    if (isInitialForPort || returnedToVisible) {
+      lastReviewedPortRef.current = ports.workbenchTask;
+      void loadNativeReview();
+    }
+  }, [
+    loadNativeReview,
+    ports.workbenchTask,
+    requiresNativeReview,
+    updateReviewReadState,
+    visible,
+  ]);
 
   useEffect(() => {
     draftRef.current = draft;
@@ -872,6 +1149,7 @@ export function FirstUseGuide({
     if (draftBusyRef.current || !mountedRef.current || !visibleRef.current) {
       return;
     }
+    const portEpoch = workbenchPortEpochRef.current;
     draftBusyRef.current = true;
     setDraftBusy(true);
     updateClearDraftSnapshot(null);
@@ -890,7 +1168,13 @@ export function FirstUseGuide({
         snapshot = record.draft;
         nextRevision = record.revision;
       }
-      if (!mountedRef.current || seq !== draftLoadSeqRef.current) return;
+      if (
+        !mountedRef.current ||
+        seq !== draftLoadSeqRef.current ||
+        portEpoch !== workbenchPortEpochRef.current
+      ) {
+        return;
+      }
       draftRevisionRef.current = nextRevision;
       updateDraftReadState("loaded");
       setDraftNeedsReload(false);
@@ -919,15 +1203,19 @@ export function FirstUseGuide({
         });
       }
     } catch {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || portEpoch !== workbenchPortEpochRef.current) {
+        return;
+      }
       setDraftNeedsReload(true);
       setDraftNotice({
         tone: "warning",
         text: "暂时无法读取本机草稿，当前内容已保留，请稍后重试。",
       });
     } finally {
-      draftBusyRef.current = false;
-      if (mountedRef.current) setDraftBusy(false);
+      if (portEpoch === workbenchPortEpochRef.current) {
+        draftBusyRef.current = false;
+        if (mountedRef.current) setDraftBusy(false);
+      }
     }
   };
 
@@ -950,6 +1238,7 @@ export function FirstUseGuide({
       });
       return;
     }
+    const portEpoch = workbenchPortEpochRef.current;
     draftBusyRef.current = true;
     setDraftBusy(true);
     const expectedRevision = draftRevisionRef.current;
@@ -962,7 +1251,12 @@ export function FirstUseGuide({
       if (draftStorage) {
         await draftStorage.saveDraft(payload);
         const readback = await draftStorage.loadDraft();
-        if (!mountedRef.current) return;
+        if (
+          !mountedRef.current ||
+          portEpoch !== workbenchPortEpochRef.current
+        ) {
+          return;
+        }
         if (
           !readback ||
           readback.content !== payload.content ||
@@ -988,7 +1282,9 @@ export function FirstUseGuide({
         expectedRevision,
         draft: payload,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || portEpoch !== workbenchPortEpochRef.current) {
+        return;
+      }
       if (
         !isValidDraftRecord(saved) ||
         saved.draft === null ||
@@ -1011,7 +1307,9 @@ export function FirstUseGuide({
         text: "草稿已保存到本机，不写入浏览器缓存或云端。",
       });
     } catch (error: unknown) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || portEpoch !== workbenchPortEpochRef.current) {
+        return;
+      }
       if (extractRewriteErrorCode(error) === "stale") {
         setDraftNeedsReload(true);
         setDraftNotice({
@@ -1025,8 +1323,10 @@ export function FirstUseGuide({
         text: "未能确认草稿已保存，当前输入已保留，请重试。",
       });
     } finally {
-      draftBusyRef.current = false;
-      if (mountedRef.current) setDraftBusy(false);
+      if (portEpoch === workbenchPortEpochRef.current) {
+        draftBusyRef.current = false;
+        if (mountedRef.current) setDraftBusy(false);
+      }
     }
   };
 
@@ -1077,13 +1377,19 @@ export function FirstUseGuide({
       });
       return;
     }
+    const portEpoch = workbenchPortEpochRef.current;
     draftBusyRef.current = true;
     setDraftBusy(true);
     try {
       if (draftStorage) {
         await draftStorage.clearDraft();
         const readback = await draftStorage.loadDraft();
-        if (!mountedRef.current) return;
+        if (
+          !mountedRef.current ||
+          portEpoch !== workbenchPortEpochRef.current
+        ) {
+          return;
+        }
         if (readback !== null) {
           updateClearDraftSnapshot(null);
           setDraftNotice({
@@ -1113,7 +1419,9 @@ export function FirstUseGuide({
       const cleared = await ports.workbenchTask.clearDraft({
         expectedRevision: target.expectedRevision,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || portEpoch !== workbenchPortEpochRef.current) {
+        return;
+      }
       if (
         !isValidDraftRecord(cleared) ||
         cleared.draft !== null ||
@@ -1143,7 +1451,9 @@ export function FirstUseGuide({
         text: "已清空本机草稿。",
       });
     } catch (error: unknown) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || portEpoch !== workbenchPortEpochRef.current) {
+        return;
+      }
       updateClearDraftSnapshot(null);
       if (extractRewriteErrorCode(error) === "stale") {
         setDraftNeedsReload(true);
@@ -1158,19 +1468,43 @@ export function FirstUseGuide({
         text: "未能确认清空本地草稿，当前编辑内容已保留，请重试。",
       });
     } finally {
-      draftBusyRef.current = false;
-      if (mountedRef.current) setDraftBusy(false);
+      if (portEpoch === workbenchPortEpochRef.current) {
+        draftBusyRef.current = false;
+        if (mountedRef.current) setDraftBusy(false);
+      }
     }
+  };
+
+  const handleRetryReadReview = async () => {
+    if (
+      reviewReadStateRef.current === "loading" ||
+      submittingRef.current ||
+      acknowledgingPendingRef.current ||
+      confirmingResultRef.current ||
+      checkingPendingResultRef.current ||
+      !mountedRef.current ||
+      !visibleRef.current
+    ) {
+      return;
+    }
+    await loadNativeReview();
   };
 
   const handlePrepareSubmitTask = async () => {
     if (
       submittingRef.current ||
       preparingSendRef.current ||
+      confirmingResultRef.current ||
+      acknowledgingPendingRef.current ||
+      checkingPendingResultRef.current ||
+      workbenchTaskRef.current !== ports.workbenchTask ||
       !mountedRef.current ||
       !visibleRef.current ||
       isProbing
     ) {
+      return;
+    }
+    if (requiresNativeReview && reviewReadStateRef.current !== "loaded") {
       return;
     }
     if (
@@ -1184,7 +1518,7 @@ export function FirstUseGuide({
       });
       return;
     }
-    if (pendingVerification !== null) {
+    if (pendingVerificationRef.current !== null) {
       setDeliveryNotice({
         tone: "warning",
         text: "请先核对上一笔待确认请求，再发起新的发送。",
@@ -1212,6 +1546,7 @@ export function FirstUseGuide({
     preparingSendRef.current = true;
     setPreparingSend(true);
     setDeliveryNotice(null);
+    const portEpoch = workbenchPortEpochRef.current;
     const startEpoch = probeEpochRef.current;
     const snapshotOnline = isOnlineRef.current;
 
@@ -1221,10 +1556,21 @@ export function FirstUseGuide({
         .catch(() => null);
       if (
         !mountedRef.current ||
+        portEpoch !== workbenchPortEpochRef.current ||
         !visibleRef.current ||
         !windowFocusedRef.current ||
         (typeof document !== "undefined" &&
           document.visibilityState !== "visible")
+      ) {
+        return;
+      }
+      if (
+        (requiresNativeReview && reviewReadStateRef.current !== "loaded") ||
+        pendingVerificationRef.current !== null ||
+        submittingRef.current ||
+        confirmingResultRef.current ||
+        acknowledgingPendingRef.current ||
+        checkingPendingResultRef.current
       ) {
         return;
       }
@@ -1269,8 +1615,10 @@ export function FirstUseGuide({
         });
       }
     } finally {
-      preparingSendRef.current = false;
-      if (mountedRef.current) setPreparingSend(false);
+      if (portEpoch === workbenchPortEpochRef.current) {
+        preparingSendRef.current = false;
+        if (mountedRef.current) setPreparingSend(false);
+      }
     }
   };
 
@@ -1280,8 +1628,16 @@ export function FirstUseGuide({
       !confirmation ||
       submittingRef.current ||
       preparingSendRef.current ||
-      pendingVerification !== null
+      confirmingResultRef.current ||
+      acknowledgingPendingRef.current ||
+      checkingPendingResultRef.current ||
+      pendingVerificationRef.current !== null ||
+      workbenchTaskRef.current !== ports.workbenchTask
     ) {
+      return;
+    }
+    if (requiresNativeReview && reviewReadStateRef.current !== "loaded") {
+      updatePendingConfirmation(null);
       return;
     }
     if (
@@ -1340,7 +1696,11 @@ export function FirstUseGuide({
       return;
     }
 
+    const portEpoch = workbenchPortEpochRef.current;
+    const activePort = ports.workbenchTask;
     updatePendingConfirmation(null);
+    taskMutationSeqRef.current += 1;
+    reviewReadSeqRef.current += 1;
     submittingRef.current = true;
     setSubmitting(true);
     setDeliveryNotice({
@@ -1350,9 +1710,10 @@ export function FirstUseGuide({
 
     const requestId = crypto.randomUUID();
     const interactiveAtMs = interactiveAtRef.current ?? clock.now();
-    const dispatchEnvironment: FirstUseEnvironmentState = !confirmation.online
+    const dispatchEnvironment: WorkbenchTaskEnvironment = !confirmation.online
       ? "offline"
       : "ready";
+    let shouldRefreshReviewOnStale = false;
 
     try {
       if (taskDelivery) {
@@ -1363,9 +1724,15 @@ export function FirstUseGuide({
           explicitUserDispatch: true,
           offlineMode: !confirmation.online,
         });
-        if (!mountedRef.current) return;
+        if (
+          !mountedRef.current ||
+          portEpoch !== workbenchPortEpochRef.current
+        ) {
+          return;
+        }
+        taskMutationSeqRef.current += 1;
         if (outcome.status === "completed") {
-          setRealResult({
+          updateRealResult({
             requestId,
             outputText: outcome.outputText,
             modelUsed: outcome.modelUsed,
@@ -1387,14 +1754,19 @@ export function FirstUseGuide({
         return;
       }
 
-      const completed = await ports.workbenchTask.submitTask({
+      const completed = await activePort.submitTask({
         requestId,
         promptText: confirmation.promptText,
         sourceRevision: confirmation.source.revision,
         explicitUserDispatch: true,
+        interactiveAtMs,
+        environment: dispatchEnvironment,
       });
-      if (!mountedRef.current) return;
-      setRealResult({
+      if (!mountedRef.current || portEpoch !== workbenchPortEpochRef.current) {
+        return;
+      }
+      taskMutationSeqRef.current += 1;
+      updateRealResult({
         requestId,
         outputText: completed.outputText,
         modelUsed: completed.modelUsed,
@@ -1408,9 +1780,15 @@ export function FirstUseGuide({
       });
       setDeliveryNotice(null);
     } catch (error: unknown) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || portEpoch !== workbenchPortEpochRef.current) {
+        return;
+      }
+      taskMutationSeqRef.current += 1;
       const code = extractRewriteErrorCode(error);
       if (code === "pending_verification" || code === null) {
+        if (realResultRef.current && !realResultRef.current.confirmed) {
+          updateRealResult(null);
+        }
         updatePendingVerification({
           requestId,
           modelLabel:
@@ -1421,11 +1799,24 @@ export function FirstUseGuide({
           environment: dispatchEnvironment,
           interactiveAtMs,
           lookupStatus: "idle",
+          fromNativePort: !taskDelivery,
         });
         setDeliveryNotice(null);
         return;
       }
-      if (code === "source_changed" || code === "stale") {
+      if (code === "stale") {
+        if (requiresNativeReview) {
+          updateReviewReadState("loading");
+          shouldRefreshReviewOnStale = true;
+        }
+        setDeliveryNotice({
+          tone: "warning",
+          text: WORKBENCH_ERROR_COPY[code],
+        });
+        void runReadOnlyProbe(networkMonitor.isOnline());
+        return;
+      }
+      if (code === "source_changed") {
         setDeliveryNotice({
           tone: "warning",
           text: WORKBENCH_ERROR_COPY[code],
@@ -1445,8 +1836,13 @@ export function FirstUseGuide({
         text: WORKBENCH_ERROR_COPY[code],
       });
     } finally {
-      submittingRef.current = false;
-      if (mountedRef.current) setSubmitting(false);
+      if (portEpoch === workbenchPortEpochRef.current) {
+        submittingRef.current = false;
+        if (mountedRef.current) setSubmitting(false);
+        if (shouldRefreshReviewOnStale && mountedRef.current) {
+          void loadNativeReview({ force: true });
+        }
+      }
     }
   };
 
@@ -1455,12 +1851,20 @@ export function FirstUseGuide({
     if (
       !target ||
       checkingPendingResultRef.current ||
+      acknowledgingPendingRef.current ||
       submittingRef.current ||
+      confirmingResultRef.current ||
+      (requiresNativeReview && reviewReadStateRef.current !== "loaded") ||
+      workbenchTaskRef.current !== ports.workbenchTask ||
       !mountedRef.current ||
       !visibleRef.current
     ) {
       return;
     }
+    const portEpoch = workbenchPortEpochRef.current;
+    const activePort = ports.workbenchTask;
+    taskMutationSeqRef.current += 1;
+    reviewReadSeqRef.current += 1;
     checkingPendingResultRef.current = true;
     setCheckingPendingResult(true);
     updatePendingVerification({
@@ -1468,12 +1872,16 @@ export function FirstUseGuide({
       lookupStatus: "checking",
       lookupMessage: undefined,
     });
+    let shouldRefreshReviewOnStale = false;
     try {
-      const found = await ports.workbenchTask.lookupResult(target.requestId);
-      if (!mountedRef.current) return;
+      const found = await activePort.lookupResult(target.requestId);
+      if (!mountedRef.current || portEpoch !== workbenchPortEpochRef.current) {
+        return;
+      }
       if (pendingVerificationRef.current?.requestId !== target.requestId) {
         return;
       }
+      taskMutationSeqRef.current += 1;
       if (found === null) {
         updatePendingVerification({
           ...target,
@@ -1484,7 +1892,7 @@ export function FirstUseGuide({
         return;
       }
       updatePendingVerification(null);
-      setRealResult({
+      updateRealResult({
         requestId: target.requestId,
         outputText: found.outputText,
         modelUsed: found.modelUsed,
@@ -1497,9 +1905,17 @@ export function FirstUseGuide({
         fromNativePort: true,
       });
       setDeliveryNotice(null);
-    } catch {
-      if (!mountedRef.current) return;
+    } catch (error: unknown) {
+      if (!mountedRef.current || portEpoch !== workbenchPortEpochRef.current) {
+        return;
+      }
       if (pendingVerificationRef.current?.requestId !== target.requestId) {
+        return;
+      }
+      taskMutationSeqRef.current += 1;
+      if (extractRewriteErrorCode(error) === "stale" && requiresNativeReview) {
+        updateReviewReadState("loading");
+        shouldRefreshReviewOnStale = true;
         return;
       }
       updatePendingVerification({
@@ -1509,68 +1925,200 @@ export function FirstUseGuide({
           "暂时无法查询本机结果，请稍后重试，或核对服务记录后再解锁。",
       });
     } finally {
-      checkingPendingResultRef.current = false;
-      if (mountedRef.current) setCheckingPendingResult(false);
+      if (portEpoch === workbenchPortEpochRef.current) {
+        checkingPendingResultRef.current = false;
+        if (mountedRef.current) setCheckingPendingResult(false);
+        if (shouldRefreshReviewOnStale && mountedRef.current) {
+          void loadNativeReview({ force: true });
+        }
+      }
+    }
+  };
+
+  const handleAcknowledgePendingVerification = async () => {
+    const target = pendingVerificationRef.current;
+    if (
+      !target ||
+      acknowledgingPendingRef.current ||
+      checkingPendingResultRef.current ||
+      submittingRef.current ||
+      confirmingResultRef.current ||
+      (requiresNativeReview && reviewReadStateRef.current !== "loaded") ||
+      workbenchTaskRef.current !== ports.workbenchTask ||
+      !mountedRef.current ||
+      !visibleRef.current
+    ) {
+      return;
+    }
+    if (!target.fromNativePort) {
+      updatePendingVerification(null);
+      return;
+    }
+
+    const portEpoch = workbenchPortEpochRef.current;
+    const activePort = ports.workbenchTask;
+    taskMutationSeqRef.current += 1;
+    reviewReadSeqRef.current += 1;
+    acknowledgingPendingRef.current = true;
+    setAcknowledgingPending(true);
+    let shouldRefreshReviewOnStale = false;
+
+    try {
+      await activePort.acknowledgeReview(target.requestId);
+      if (!mountedRef.current || portEpoch !== workbenchPortEpochRef.current) {
+        return;
+      }
+      if (pendingVerificationRef.current?.requestId !== target.requestId) {
+        return;
+      }
+      taskMutationSeqRef.current += 1;
+      updatePendingVerification(null);
+      setDeliveryNotice(null);
+    } catch (error: unknown) {
+      if (!mountedRef.current || portEpoch !== workbenchPortEpochRef.current) {
+        return;
+      }
+      if (pendingVerificationRef.current?.requestId !== target.requestId) {
+        return;
+      }
+      taskMutationSeqRef.current += 1;
+      if (extractRewriteErrorCode(error) === "stale") {
+        if (requiresNativeReview) {
+          updateReviewReadState("loading");
+          shouldRefreshReviewOnStale = true;
+          return;
+        }
+        updatePendingVerification({
+          ...target,
+          lookupStatus: "error",
+          lookupMessage:
+            "本机请求状态已更新，请先查询本机结果或重新核对后再继续。",
+        });
+        return;
+      }
+      updatePendingVerification({
+        ...target,
+        lookupStatus: "error",
+        lookupMessage:
+          "暂时无法确认核对状态，为避免重复计费暂不解锁，请稍后重试。",
+      });
+    } finally {
+      if (portEpoch === workbenchPortEpochRef.current) {
+        acknowledgingPendingRef.current = false;
+        if (mountedRef.current) setAcknowledgingPending(false);
+        if (shouldRefreshReviewOnStale && mountedRef.current) {
+          void loadNativeReview({ force: true });
+        }
+      }
     }
   };
 
   const handleConfirmRealResult = async () => {
-    if (!realResult || realResult.confirmed || confirmingResultRef.current) {
+    const target = realResultRef.current;
+    if (
+      !target ||
+      target.confirmed ||
+      confirmingResultRef.current ||
+      submittingRef.current ||
+      acknowledgingPendingRef.current ||
+      checkingPendingResultRef.current ||
+      (requiresNativeReview && reviewReadStateRef.current !== "loaded") ||
+      workbenchTaskRef.current !== ports.workbenchTask ||
+      !mountedRef.current ||
+      !visibleRef.current
+    ) {
       return;
     }
-    const confirmedAtMs = clock.now();
-    const interactiveAtMs = Math.min(realResult.interactiveAtMs, confirmedAtMs);
+    const interactiveAtMs = target.interactiveAtMs;
+    const confirmedAtMs = Math.max(clock.now(), interactiveAtMs);
 
-    if (realResult.fromNativePort) {
+    if (target.fromNativePort) {
+      const portEpoch = workbenchPortEpochRef.current;
+      const activePort = ports.workbenchTask;
+      taskMutationSeqRef.current += 1;
+      reviewReadSeqRef.current += 1;
       confirmingResultRef.current = true;
       setConfirmingResult(true);
+      let shouldRefreshReviewOnStale = false;
       try {
-        await ports.workbenchTask.recordMetric({
+        await activePort.recordMetric({
           type: "real_task_confirmed",
-          requestId: realResult.requestId,
-          environment: realResult.environment,
+          requestId: target.requestId,
+          environment: target.environment,
           interactiveAtMs,
           confirmedAtMs,
         });
-        if (!mountedRef.current) return;
-        setRealResult((current) =>
-          current && current.requestId === realResult.requestId
+        if (
+          !mountedRef.current ||
+          portEpoch !== workbenchPortEpochRef.current
+        ) {
+          return;
+        }
+        if (realResultRef.current?.requestId !== target.requestId) {
+          return;
+        }
+        taskMutationSeqRef.current += 1;
+        updateRealResult((current) =>
+          current && current.requestId === target.requestId
             ? { ...current, confirmed: true }
             : current,
         );
         emitMetric({
           type: "real_task_confirmed",
           kind: "real",
-          environment: realResult.environment,
+          environment: target.environment,
           interactiveAtMs,
           confirmedAtMs,
           elapsedMs: Math.max(0, confirmedAtMs - interactiveAtMs),
-          agentId: realResult.agentId,
-          billingSource: realResult.billingSource,
+          agentId: target.agentId,
+          billingSource: target.billingSource,
         });
-      } catch {
-        if (!mountedRef.current) return;
+      } catch (error: unknown) {
+        if (
+          !mountedRef.current ||
+          portEpoch !== workbenchPortEpochRef.current
+        ) {
+          return;
+        }
+        taskMutationSeqRef.current += 1;
+        if (
+          extractRewriteErrorCode(error) === "stale" &&
+          requiresNativeReview
+        ) {
+          updateReviewReadState("loading");
+          shouldRefreshReviewOnStale = true;
+          setDeliveryNotice({
+            tone: "warning",
+            text: "本机任务状态已更新，正在重新确认最新记录。",
+          });
+          return;
+        }
         setDeliveryNotice({
           tone: "warning",
           text: "暂时无法记录本次确认结果，你可以稍后重试。",
         });
       } finally {
-        confirmingResultRef.current = false;
-        if (mountedRef.current) setConfirmingResult(false);
+        if (portEpoch === workbenchPortEpochRef.current) {
+          confirmingResultRef.current = false;
+          if (mountedRef.current) setConfirmingResult(false);
+          if (shouldRefreshReviewOnStale && mountedRef.current) {
+            void loadNativeReview({ force: true });
+          }
+        }
       }
       return;
     }
 
-    setRealResult({ ...realResult, confirmed: true });
+    updateRealResult({ ...target, confirmed: true });
     emitMetric({
       type: "real_task_confirmed",
       kind: "real",
-      environment: realResult.environment,
+      environment: target.environment,
       interactiveAtMs,
       confirmedAtMs,
       elapsedMs: Math.max(0, confirmedAtMs - interactiveAtMs),
-      agentId: realResult.agentId,
-      billingSource: realResult.billingSource,
+      agentId: target.agentId,
+      billingSource: target.billingSource,
     });
   };
 
@@ -1611,7 +2159,7 @@ export function FirstUseGuide({
         );
         setPendingConfirmation(null);
       } else if (range.surface === "real_result") {
-        setRealResult((current) =>
+        updateRealResult((current) =>
           current
             ? {
                 ...current,
@@ -1627,7 +2175,7 @@ export function FirstUseGuide({
       }
       setSelection(null);
     },
-    [],
+    [updateRealResult],
   );
 
   useEffect(() => {
@@ -1651,11 +2199,17 @@ export function FirstUseGuide({
 
   const badgeMeta = PHASE_BADGE_MAP[phase];
   const canWriteDraft = draftReadState === "loaded";
+  const reviewLoading = requiresNativeReview && reviewReadState === "loading";
+  const reviewReady = !requiresNativeReview || reviewReadState === "loaded";
   const canPrepareDispatch =
     !isPending &&
     !submitting &&
     !preparingSend &&
+    !confirmingResult &&
+    !acknowledgingPending &&
+    !checkingPendingResult &&
     !isProbing &&
+    reviewReady &&
     visible &&
     phase !== "probing" &&
     directDispatchSource !== null &&
@@ -1679,7 +2233,10 @@ export function FirstUseGuide({
         submitting ||
         preparingSend ||
         draftBusy ||
-        checkingPendingResult
+        checkingPendingResult ||
+        acknowledgingPending ||
+        confirmingResult ||
+        reviewLoading
       }
     >
       <header className="fy-first-use-header">
@@ -2012,7 +2569,13 @@ export function FirstUseGuide({
             </span>{" "}
             <Button
               disabled={
-                isPending || submitting || checkingPendingResult || !visible
+                isPending ||
+                submitting ||
+                checkingPendingResult ||
+                acknowledgingPending ||
+                confirmingResult ||
+                !reviewReady ||
+                !visible
               }
               onClick={() => void handleLookupPendingResult()}
             >
@@ -2020,11 +2583,38 @@ export function FirstUseGuide({
             </Button>{" "}
             <Button
               disabled={
-                isPending || submitting || checkingPendingResult || !visible
+                isPending ||
+                submitting ||
+                checkingPendingResult ||
+                acknowledgingPending ||
+                confirmingResult ||
+                !reviewReady ||
+                !visible
               }
-              onClick={() => updatePendingVerification(null)}
+              onClick={() => void handleAcknowledgePendingVerification()}
             >
-              我已核对本次请求
+              {acknowledgingPending ? "正在核对…" : "我已核对本次请求"}
+            </Button>
+          </InlineNotice>
+        ) : null}
+        {requiresNativeReview &&
+        reviewNotice &&
+        reviewReadState !== "loaded" ? (
+          <InlineNotice tone="warning">
+            <span>{reviewNotice}</span>{" "}
+            <Button
+              disabled={
+                isPending ||
+                submitting ||
+                acknowledgingPending ||
+                confirmingResult ||
+                checkingPendingResult ||
+                reviewLoading ||
+                !visible
+              }
+              onClick={() => void handleRetryReadReview()}
+            >
+              {reviewLoading ? "正在检查…" : "重新检查任务状态"}
             </Button>
           </InlineNotice>
         ) : null}
@@ -2095,7 +2685,16 @@ export function FirstUseGuide({
             </Button>
             <Button
               className="fy-control-button-primary"
-              disabled={isPending || submitting || isProbing || !visible}
+              disabled={
+                isPending ||
+                submitting ||
+                confirmingResult ||
+                acknowledgingPending ||
+                checkingPendingResult ||
+                isProbing ||
+                !reviewReady ||
+                !visible
+              }
               onClick={() => void handleConfirmSubmitTask()}
             >
               确认发送
@@ -2140,7 +2739,16 @@ export function FirstUseGuide({
                 </span>
                 <Button
                   className="fy-control-button-primary"
-                  disabled={isPending || confirmingResult || !visible}
+                  disabled={
+                    isPending ||
+                    confirmingResult ||
+                    submitting ||
+                    preparingSend ||
+                    acknowledgingPending ||
+                    checkingPendingResult ||
+                    !reviewReady ||
+                    !visible
+                  }
                   onClick={() => void handleConfirmRealResult()}
                 >
                   {confirmingResult ? "正在确认…" : "确认结果有效"}

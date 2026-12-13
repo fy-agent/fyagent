@@ -2895,4 +2895,88 @@ describe("V3 Agent directory and configuration shell", () => {
       }),
     );
   });
+
+  it("reads persisted project-scoped review on AgentsPage mount and requires verified acknowledgeReview before sending", async () => {
+    const user = userEvent.setup();
+    const projectScope = "77777777-7777-4777-8777-777777777779";
+    const pendingId = "cccc1111-1111-4111-8111-111111111111";
+    const ports = configuredPorts();
+    ports.settings.getFirstUseGuideState = vi.fn(
+      async () => "pending" as const,
+    );
+    ports.projectHome.read = vi.fn(async () => ({
+      scope: projectScope,
+      projects: [
+        {
+          id: projectScope,
+          name: "测试项目",
+          updatedAtMs: 1_000,
+        },
+      ],
+      current: {
+        id: projectScope,
+        name: "测试项目",
+        revision: "project-rev-1",
+        seats: [],
+        items: [],
+      },
+    }));
+
+    const readReview = vi.fn(async () => ({
+      requestId: pendingId,
+      interactiveAtMs: 12_345,
+      environment: "ready" as const,
+      agentId: "codex" as const,
+      modelLabel: "gpt-5.4",
+      billingSource: "personal_api_key" as const,
+      billingDisclosure: "计费源：使用你自己的个人 API Key 结算",
+      completed: null,
+    }));
+    const acknowledgeReview = vi.fn(async () => undefined);
+    const submitTask = vi.fn();
+
+    const rawForProject = ports.workbenchTask.forProject;
+    ports.workbenchTask.forProject = vi.fn((scope: string) => {
+      const bound = rawForProject(scope);
+      return {
+        ...bound,
+        getSource: vi.fn(async () => ({
+          agentId: "codex" as const,
+          displayName: "Codex",
+          modelId: "gpt-5.4",
+          baseUrl: "https://api.openai.com/v1",
+          summary: "个人 API Key · gpt-5.4",
+          billingSource: "personal_api_key" as const,
+          billingDisclosure: "计费源：使用你自己的个人 API Key 结算",
+          isLocalModel: false,
+          revision: "page-bound-rev-1",
+        })),
+        getDraft: vi.fn(async () => ({ draft: null, revision: null })),
+        readReview,
+        acknowledgeReview,
+        submitTask,
+      };
+    });
+
+    renderPage(ports, "/agents");
+
+    expect(
+      await screen.findByRole("heading", { name: "直接开始你的第一件任务" }),
+    ).toBeVisible();
+    expect(await screen.findByText(new RegExp(pendingId))).toBeVisible();
+    expect(readReview).toHaveBeenCalledTimes(1);
+
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "等待核对原编号",
+    );
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+    expect(submitTask).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "我已核对本次请求" }));
+    await waitFor(() =>
+      expect(acknowledgeReview).toHaveBeenCalledWith(pendingId),
+    );
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeEnabled();
+  });
 });

@@ -9,6 +9,8 @@ import {
   parseWorkbenchDraftClearResult,
   parseWorkbenchDraftRecordResult,
   parseWorkbenchDraftSaveResult,
+  parseWorkbenchReviewAcknowledgeResult,
+  parseWorkbenchReviewResult,
   parseWorkbenchSourceResult,
   parseWorkbenchTaskCompletedResult,
   sanitizeSelectionConfirmRequest,
@@ -19,6 +21,7 @@ import {
   sanitizeWorkbenchDraftClearRequest,
   sanitizeWorkbenchDraftSaveRequest,
   sanitizeWorkbenchMetricRequest,
+  sanitizeWorkbenchReviewAcknowledgeRequest,
   sanitizeWorkbenchTaskLookupRequest,
   sanitizeWorkbenchTaskSubmitRequest,
   type ConfirmRequest,
@@ -57,6 +60,8 @@ export function createWorkbenchTaskPort(scope?: string): WorkbenchTaskPort {
     scope === undefined ? undefined : normalizeProjectScope(scope);
 
   return {
+    isProjectBound: boundScope !== undefined,
+
     getSource: async () => {
       let raw: unknown;
       try {
@@ -108,6 +113,44 @@ export function createWorkbenchTaskPort(scope?: string): WorkbenchTaskPort {
       }
       const parsed = parseNullableWorkbenchTaskCompletedResult(raw);
       return parsed.ok ? parsed.value : rejectCode(parsed.error);
+    },
+
+    readReview: async () => {
+      let raw: unknown;
+      try {
+        raw = boundScope
+          ? await invoke<unknown>("read_workbench_review", {
+              scope: boundScope,
+            })
+          : await invoke<unknown>("read_workbench_review");
+      } catch (error) {
+        return rejectSafeError(error, "storage");
+      }
+      const parsed = parseWorkbenchReviewResult(raw);
+      return parsed.ok ? parsed.value : rejectCode(parsed.error);
+    },
+
+    acknowledgeReview: async (requestId: string) => {
+      const sanitized = sanitizeWorkbenchReviewAcknowledgeRequest(requestId);
+      if (!sanitized.ok) {
+        return rejectCode(sanitized.error);
+      }
+      let raw: unknown;
+      try {
+        raw = await invoke<unknown>(
+          "acknowledge_workbench_review",
+          boundScope
+            ? { scope: boundScope, request: sanitized.value }
+            : { request: sanitized.value },
+        );
+      } catch (error) {
+        return rejectSafeError(error, "storage");
+      }
+      const parsed = parseWorkbenchReviewAcknowledgeResult(
+        raw,
+        sanitized.value.requestId,
+      );
+      return parsed.ok ? undefined : rejectCode(parsed.error);
     },
 
     getDraft: async () => {

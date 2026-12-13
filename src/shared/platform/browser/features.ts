@@ -250,11 +250,16 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
   };
 }
 
-function createBrowserWorkbenchTaskPort(): WorkbenchTaskPort {
+function createBrowserWorkbenchTaskPort(
+  isProjectBound = false,
+): WorkbenchTaskPort {
   return {
+    isProjectBound,
     getSource: rejectNativeOnly,
     submitTask: rejectNativeOnly,
     lookupResult: rejectNativeOnly,
+    readReview: rejectNativeOnly,
+    acknowledgeReview: rejectNativeOnly,
     getDraft: rejectNativeOnly,
     saveDraft: rejectNativeOnly,
     clearDraft: rejectNativeOnly,
@@ -271,7 +276,7 @@ function createBrowserWorkbenchTaskPort(): WorkbenchTaskPort {
       if (!isValidUuid(scope)) {
         throw new Error("unsafe_input");
       }
-      return createBrowserWorkbenchTaskPort();
+      return createBrowserWorkbenchTaskPort(true);
     },
   };
 }

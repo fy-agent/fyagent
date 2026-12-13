@@ -33,6 +33,19 @@ export const WORKBENCH_SOURCE_BILLING_SOURCES = [
 export type WorkbenchSourceBillingSource =
   (typeof WORKBENCH_SOURCE_BILLING_SOURCES)[number];
 
+export const WORKBENCH_TASK_ENVIRONMENTS = ["ready", "offline"] as const;
+
+export type WorkbenchTaskEnvironment =
+  (typeof WORKBENCH_TASK_ENVIRONMENTS)[number];
+
+export const WORKBENCH_REVIEW_BILLING_SOURCES = [
+  "personal_api_key",
+  "custom_gateway",
+] as const;
+
+export type WorkbenchReviewBillingSource =
+  (typeof WORKBENCH_REVIEW_BILLING_SOURCES)[number];
+
 export interface FirstUseModelEndpointSummary {
   readonly agentId: AgentCatalogId;
   readonly displayName: string;
@@ -61,6 +74,8 @@ export interface WorkbenchTaskSubmitRequest {
   readonly promptText: string;
   readonly sourceRevision: string;
   readonly explicitUserDispatch: true;
+  readonly interactiveAtMs: number;
+  readonly environment: WorkbenchTaskEnvironment;
 }
 
 export interface WorkbenchTaskCompletedResult {
@@ -69,6 +84,27 @@ export interface WorkbenchTaskCompletedResult {
   readonly modelUsed: string;
   readonly billingDisclosure: string;
   readonly deliveredAtMs: number;
+}
+
+export interface WorkbenchReview {
+  readonly requestId: string;
+  readonly interactiveAtMs: number;
+  readonly environment: WorkbenchTaskEnvironment;
+  readonly agentId: "codex";
+  readonly modelLabel: string;
+  readonly billingSource: WorkbenchReviewBillingSource;
+  readonly billingDisclosure: string;
+  readonly completed: WorkbenchTaskCompletedResult | null;
+}
+
+export interface WorkbenchReviewAcknowledgeRequest {
+  readonly requestId: string;
+  readonly explicitUserReview: true;
+}
+
+export interface WorkbenchReviewAcknowledgeResult {
+  readonly requestId: string;
+  readonly acknowledged: true;
 }
 
 export interface FirstUseTaskDeliveryRequest {
@@ -313,11 +349,14 @@ export interface SelectionRewritePort extends NativeSelectionRewritePort {
 }
 
 export interface WorkbenchTaskPort {
+  readonly isProjectBound?: boolean;
   getSource(): Promise<WorkbenchSourceSummary | null>;
   submitTask(
     request: WorkbenchTaskSubmitRequest,
   ): Promise<WorkbenchTaskCompletedResult>;
   lookupResult(requestId: string): Promise<WorkbenchTaskCompletedResult | null>;
+  readReview(): Promise<WorkbenchReview | null>;
+  acknowledgeReview(requestId: string): Promise<void>;
   getDraft(): Promise<WorkbenchDraftRecord>;
   saveDraft(
     request: WorkbenchDraftSaveRequest,
@@ -358,6 +397,10 @@ function hasExactOwnKeys(
 
 function isNonNegativeSafeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 function isNonEmptyTrimmedString(value: unknown): value is string {
@@ -455,6 +498,8 @@ const WORKBENCH_SUBMIT_REQUEST_KEYS = [
   "promptText",
   "sourceRevision",
   "explicitUserDispatch",
+  "interactiveAtMs",
+  "environment",
 ] as const;
 
 export function sanitizeWorkbenchTaskSubmitRequest(
@@ -470,7 +515,9 @@ export function sanitizeWorkbenchTaskSubmitRequest(
     !isValidUuid(request.requestId) ||
     typeof request.promptText !== "string" ||
     request.promptText.trim().length === 0 ||
-    request.explicitUserDispatch !== true
+    request.explicitUserDispatch !== true ||
+    !isPositiveSafeInt(request.interactiveAtMs) ||
+    !isOneOf(request.environment, WORKBENCH_TASK_ENVIRONMENTS)
   ) {
     return { ok: false, error: "unsafe_input" };
   }
@@ -484,6 +531,8 @@ export function sanitizeWorkbenchTaskSubmitRequest(
       promptText: request.promptText,
       sourceRevision: request.sourceRevision,
       explicitUserDispatch: true,
+      interactiveAtMs: request.interactiveAtMs,
+      environment: request.environment,
     },
   };
 }
@@ -543,6 +592,100 @@ export function sanitizeWorkbenchTaskLookupRequest(
     return { ok: false, error: "unsafe_input" };
   }
   return { ok: true, value: { requestId } };
+}
+
+const WORKBENCH_REVIEW_KEYS = [
+  "requestId",
+  "interactiveAtMs",
+  "environment",
+  "agentId",
+  "modelLabel",
+  "billingSource",
+  "billingDisclosure",
+  "completed",
+] as const;
+
+export function parseWorkbenchReviewResult(
+  value: unknown,
+): ParseOutcome<WorkbenchReview | null, "invalid_result"> {
+  if (value === null) {
+    return { ok: true, value: null };
+  }
+  if (!isPlainRecord(value) || !hasExactOwnKeys(value, WORKBENCH_REVIEW_KEYS)) {
+    return { ok: false, error: "invalid_result" };
+  }
+  if (
+    !isValidUuid(value.requestId) ||
+    !isPositiveSafeInt(value.interactiveAtMs) ||
+    !isOneOf(value.environment, WORKBENCH_TASK_ENVIRONMENTS) ||
+    value.agentId !== "codex" ||
+    !isNonEmptyTrimmedString(value.modelLabel) ||
+    !isOneOf(value.billingSource, WORKBENCH_REVIEW_BILLING_SOURCES) ||
+    !isNonEmptyTrimmedString(value.billingDisclosure)
+  ) {
+    return { ok: false, error: "invalid_result" };
+  }
+  const parsedCompleted = parseNullableWorkbenchTaskCompletedResult(
+    value.completed,
+  );
+  if (!parsedCompleted.ok) {
+    return parsedCompleted;
+  }
+  return {
+    ok: true,
+    value: {
+      requestId: value.requestId,
+      interactiveAtMs: value.interactiveAtMs,
+      environment: value.environment,
+      agentId: "codex",
+      modelLabel: value.modelLabel,
+      billingSource: value.billingSource,
+      billingDisclosure: value.billingDisclosure,
+      completed: parsedCompleted.value,
+    },
+  };
+}
+
+export function sanitizeWorkbenchReviewAcknowledgeRequest(
+  requestId: string,
+): ParseOutcome<WorkbenchReviewAcknowledgeRequest, "unsafe_input"> {
+  if (!isValidUuid(requestId)) {
+    return { ok: false, error: "unsafe_input" };
+  }
+  return {
+    ok: true,
+    value: {
+      requestId,
+      explicitUserReview: true,
+    },
+  };
+}
+
+const WORKBENCH_REVIEW_ACKNOWLEDGE_RESULT_KEYS = [
+  "requestId",
+  "acknowledged",
+] as const;
+
+export function parseWorkbenchReviewAcknowledgeResult(
+  value: unknown,
+  expectedRequestId: string,
+): ParseOutcome<WorkbenchReviewAcknowledgeResult, "invalid_result"> {
+  if (
+    !isPlainRecord(value) ||
+    !hasExactOwnKeys(value, WORKBENCH_REVIEW_ACKNOWLEDGE_RESULT_KEYS) ||
+    !isValidUuid(value.requestId) ||
+    value.requestId !== expectedRequestId ||
+    value.acknowledged !== true
+  ) {
+    return { ok: false, error: "invalid_result" };
+  }
+  return {
+    ok: true,
+    value: {
+      requestId: value.requestId,
+      acknowledged: true,
+    },
+  };
 }
 
 const WORKBENCH_DRAFT_KEYS = [

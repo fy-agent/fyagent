@@ -36,7 +36,9 @@ import type {
 import type {
   Review,
   Snapshot,
+  WorkbenchReview,
   WorkbenchSourceSummary,
+  WorkbenchTaskPort,
 } from "@/shared/features/workbench-task";
 
 const configuredLive: ProviderLiveSummary = {
@@ -79,6 +81,10 @@ const UUID_REGEX =
 const DRAFT_REV_1 = "aaaa1111-1111-4111-8111-111111111111";
 const DRAFT_REV_2 = "aaaa2222-2222-4222-8222-222222222222";
 const DRAFT_REV_3 = "aaaa3333-3333-4333-8333-333333333333";
+const PROJECT_SCOPE_A = "77777777-7777-4777-8777-777777777771";
+const PROJECT_SCOPE_B = "77777777-7777-4777-8777-777777777772";
+const RECOVERED_REQ_ID_A = "bbbb1111-1111-4111-8111-111111111111";
+const RECOVERED_REQ_ID_B = "bbbb2222-2222-4222-8222-222222222222";
 
 function makeReadiness(
   agentId: AgentCatalogEntry["id"],
@@ -1106,6 +1112,8 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
       promptText: "请整理本季度风险项",
       sourceRevision: "codex-rev-1",
       explicitUserDispatch: true,
+      interactiveAtMs: 20_000,
+      environment: "ready",
     });
     // Sent draft must NOT be auto-cleared
     expect(textarea).toHaveValue("请整理本季度风险项");
@@ -1276,7 +1284,15 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
         billingDisclosure: verifiedCodexSource.billingDisclosure,
         deliveredAtMs: 60_000,
       });
+    const acknowledgeReview = vi.fn<
+      FeaturePorts["workbenchTask"]["acknowledgeReview"]
+    >(async () => undefined);
+    const recordMetric = vi.fn<FeaturePorts["workbenchTask"]["recordMetric"]>(
+      async () => null,
+    );
     ports.workbenchTask.submitTask = submitTask;
+    ports.workbenchTask.acknowledgeReview = acknowledgeReview;
+    ports.workbenchTask.recordMetric = recordMetric;
 
     renderGuide();
     expect(await screen.findByText("已就绪")).toBeVisible();
@@ -1299,6 +1315,10 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
 
     await user.click(screen.getByRole("button", { name: "我已核对本次请求" }));
+    await waitFor(() =>
+      expect(acknowledgeReview).toHaveBeenCalledWith(firstId),
+    );
+    expect(recordMetric).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "发送任务" })).toBeEnabled();
 
     await user.click(screen.getByRole("button", { name: "发送任务" }));
@@ -2003,5 +2023,605 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     expect(await screen.findByText(/模型或计费来源已变化/)).toBeVisible();
     expect(textarea).toHaveValue("测试过时探测与来源变更保护");
     expect(await screen.findByText(/轮换后的个人 API Key 结算/)).toBeVisible();
+  });
+
+  function createProjectBoundTaskPort(
+    scope: string,
+    overrides: Partial<WorkbenchTaskPort> = {},
+  ): WorkbenchTaskPort {
+    const base = ports.workbenchTask.forProject(scope);
+    return {
+      ...base,
+      getSource: vi.fn(async () => verifiedCodexSource),
+      getDraft: vi.fn(async () => ({ draft: null, revision: null })),
+      readReview: vi.fn(async () => null),
+      acknowledgeReview: vi.fn(async () => undefined),
+      lookupResult: vi.fn(async () => null),
+      recordMetric: vi.fn(async () => null),
+      submitTask: vi.fn(async () => ({
+        status: "completed" as const,
+        outputText: "项目绑定发送结果",
+        modelUsed: "file-model",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        deliveredAtMs: 90_000,
+      })),
+      ...overrides,
+    };
+  }
+
+  it("blocks sending before initial and hidden-resume readReview settle, requires manual retry on native read failure, and leaves browser preview clean", async () => {
+    const user = userEvent.setup();
+    const initialReviewGate = deferred<WorkbenchReview | null>();
+    const resumeReviewGate = deferred<WorkbenchReview | null>();
+    const readReview = vi
+      .fn<WorkbenchTaskPort["readReview"]>()
+      .mockImplementationOnce(() => initialReviewGate.promise)
+      .mockRejectedValueOnce("storage")
+      .mockResolvedValueOnce(null)
+      .mockImplementationOnce(() => resumeReviewGate.promise);
+    const submitTask = vi.fn<WorkbenchTaskPort["submitTask"]>();
+    ports.workbenchTask = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      readReview,
+      submitTask,
+    });
+
+    const view = (active: boolean) => (
+      <MemoryRouter initialEntries={["/agents"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <PersistentSurface active={active}>
+              <FirstUseGuide entries={mockCatalogEntries} />
+            </PersistentSurface>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+
+    const rendered = render(view(true));
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "等待复核读清后再发送",
+    );
+
+    // Must remain disabled before initial readReview settles
+    expect(readReview).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+    expect(submitTask).not.toHaveBeenCalled();
+
+    // Fail initial readReview -> must stay blocked until manual retry (focus must NOT auto-clear)
+    await act(async () => {
+      initialReviewGate.reject(new Error("SQLITE_BUSY /private/secret.db"));
+    });
+    expect(await screen.findByText(/暂时无法核对上次任务状态/)).toBeVisible();
+    expect(
+      screen.queryByText(/SQLITE_BUSY|\/private\/secret/),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(readReview).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+
+    // Manual retry fails once -> still blocked
+    await user.click(screen.getByRole("button", { name: "重新检查任务状态" }));
+    await waitFor(() => expect(readReview).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+
+    // Second manual retry returns null -> now unlocked
+    await user.click(screen.getByRole("button", { name: "重新检查任务状态" }));
+    await waitFor(() => expect(readReview).toHaveBeenCalledTimes(3));
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeEnabled();
+
+    // Hide & resume -> re-runs readReview and blocks send until settled
+    rendered.rerender(view(false));
+    rendered.rerender(view(true));
+    await waitFor(() => expect(readReview).toHaveBeenCalledTimes(4));
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+
+    await act(async () => {
+      resumeReviewGate.resolve(null);
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "发送任务" })).toBeEnabled(),
+    );
+
+    // Pure browser preview (forProject without native overrides) stays clean with no scary error notice
+    rendered.unmount();
+    ports = createBrowserFeaturePorts();
+    ports.workbenchTask = ports.workbenchTask.forProject(PROJECT_SCOPE_A);
+    renderGuide();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled(),
+    );
+    expect(
+      screen.queryByText(/暂时无法核对上次任务状态/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("restores unknown pending review after restart, supports lookupResult, and requires verified acknowledgeReview before unlocking without counting real success", async () => {
+    const user = userEvent.setup();
+    let nowMs = 50_000;
+    const clock: FirstUseClock = { now: () => nowMs };
+    const recorded: FirstUseMetricEvent[] = [];
+    const pendingReview: WorkbenchReview = {
+      requestId: RECOVERED_REQ_ID_A,
+      interactiveAtMs: 12_000,
+      environment: "ready",
+      agentId: "codex",
+      modelLabel: "file-model",
+      billingSource: "personal_api_key",
+      billingDisclosure: verifiedCodexSource.billingDisclosure,
+      completed: null,
+    };
+    const lookupResult = vi
+      .fn<WorkbenchTaskPort["lookupResult"]>()
+      .mockResolvedValueOnce(null);
+    const acknowledgeReview = vi
+      .fn<WorkbenchTaskPort["acknowledgeReview"]>()
+      .mockRejectedValueOnce("storage")
+      .mockResolvedValueOnce(undefined);
+    const submitTask = vi.fn<WorkbenchTaskPort["submitTask"]>();
+    const recordMetric = vi.fn<WorkbenchTaskPort["recordMetric"]>(
+      async () => null,
+    );
+
+    ports.workbenchTask = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      readReview: vi.fn(async () => pendingReview),
+      lookupResult,
+      acknowledgeReview,
+      submitTask,
+      recordMetric,
+    });
+
+    const firstRender = renderGuide({
+      clock,
+      metricsSink: {
+        record: (event) => {
+          recorded.push(event);
+        },
+      },
+    });
+
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    expect(
+      await screen.findByText(new RegExp(RECOVERED_REQ_ID_A)),
+    ).toBeVisible();
+    expect(submitTask).not.toHaveBeenCalled();
+
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "重启后不可直接新号重发",
+    );
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+
+    // lookupResult uses original requestId
+    await user.click(screen.getByRole("button", { name: "查询本机结果" }));
+    expect(lookupResult).toHaveBeenCalledWith(RECOVERED_REQ_ID_A);
+    expect(await screen.findByText(/不代表上次请求未发出/)).toBeVisible();
+    expect(submitTask).not.toHaveBeenCalled();
+
+    // Failed acknowledgeReview MUST NOT unlock
+    await user.click(screen.getByRole("button", { name: "我已核对本次请求" }));
+    await waitFor(() =>
+      expect(acknowledgeReview).toHaveBeenCalledWith(RECOVERED_REQ_ID_A),
+    );
+    expect(await screen.findByText(/暂时无法确认核对状态/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+
+    // Verified acknowledgeReview unlocks gate without counting real success
+    await user.click(screen.getByRole("button", { name: "我已核对本次请求" }));
+    await waitFor(() => expect(acknowledgeReview).toHaveBeenCalledTimes(2));
+    expect(
+      screen.queryByText(new RegExp(RECOVERED_REQ_ID_A)),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeEnabled();
+    expect(recordMetric).not.toHaveBeenCalled();
+    expect(recorded.some((event) => event.type === "real_task_confirmed")).toBe(
+      false,
+    );
+    firstRender.unmount();
+
+    // Restart where lookupResult DOES find the completed reply -> confirm MUST use original timing
+    const lookupFound = vi
+      .fn<WorkbenchTaskPort["lookupResult"]>()
+      .mockResolvedValueOnce({
+        status: "completed" as const,
+        outputText: "重启后查回的原请求答复",
+        modelUsed: "file-model",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        deliveredAtMs: 18_000,
+      });
+    const recordMetricAfterLookup = vi.fn<WorkbenchTaskPort["recordMetric"]>(
+      async () => null,
+    );
+    ports.workbenchTask = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      readReview: vi.fn(async () => pendingReview),
+      lookupResult: lookupFound,
+      recordMetric: recordMetricAfterLookup,
+    });
+
+    renderGuide({ clock });
+    expect(
+      await screen.findByText(new RegExp(RECOVERED_REQ_ID_A)),
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "查询本机结果" }));
+    expect(await screen.findByText("重启后查回的原请求答复")).toBeVisible();
+    expect(recordMetricAfterLookup).not.toHaveBeenCalled();
+
+    nowMs = 62_000;
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+    await waitFor(() =>
+      expect(recordMetricAfterLookup).toHaveBeenCalledWith({
+        type: "real_task_confirmed",
+        requestId: RECOVERED_REQ_ID_A,
+        environment: "ready",
+        interactiveAtMs: 12_000,
+        confirmedAtMs: 62_000,
+      }),
+    );
+  });
+
+  it("restores completed-unconfirmed reply after restart and records confirmation metric with original timing and no sensitive text", async () => {
+    const user = userEvent.setup();
+    let nowMs = 80_000;
+    const clock: FirstUseClock = { now: () => nowMs };
+    const recorded: FirstUseMetricEvent[] = [];
+    const completedReview: WorkbenchReview = {
+      requestId: RECOVERED_REQ_ID_B,
+      interactiveAtMs: 15_000,
+      environment: "ready",
+      agentId: "codex",
+      modelLabel: "gateway-model",
+      billingSource: "custom_gateway",
+      billingDisclosure: "计费源：自定义网关结算",
+      completed: {
+        status: "completed",
+        outputText: "重启前已落盘但未确认的机密回复正文",
+        modelUsed: "gateway-model",
+        billingDisclosure: "计费源：自定义网关结算",
+        deliveredAtMs: 22_000,
+      },
+    };
+    const submitTask = vi.fn<WorkbenchTaskPort["submitTask"]>();
+    const lookupResult = vi.fn<WorkbenchTaskPort["lookupResult"]>();
+    const recordMetric = vi.fn<WorkbenchTaskPort["recordMetric"]>(
+      async () => null,
+    );
+
+    ports.workbenchTask = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      getSource: vi.fn(async () => null),
+      readReview: vi.fn(async () => completedReview),
+      submitTask,
+      lookupResult,
+      recordMetric,
+    });
+
+    renderGuide({
+      clock,
+      metricsSink: {
+        record: (event) => {
+          recorded.push(event);
+        },
+      },
+    });
+
+    expect(
+      await screen.findByText("重启前已落盘但未确认的机密回复正文"),
+    ).toBeVisible();
+    expect(submitTask).not.toHaveBeenCalled();
+    expect(lookupResult).not.toHaveBeenCalled();
+    expect(recordMetric).not.toHaveBeenCalled();
+
+    nowMs = 85_500;
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+    await waitFor(() => expect(recordMetric).toHaveBeenCalledTimes(1));
+    expect(recordMetric).toHaveBeenCalledWith({
+      type: "real_task_confirmed",
+      requestId: RECOVERED_REQ_ID_B,
+      environment: "ready",
+      interactiveAtMs: 15_000,
+      confirmedAtMs: 85_500,
+    });
+    expect(JSON.stringify(recordMetric.mock.calls)).not.toContain(
+      "机密回复正文",
+    );
+    expect(JSON.stringify(recorded)).not.toContain("机密回复正文");
+    expect(recorded).toContainEqual({
+      type: "real_task_confirmed",
+      kind: "real",
+      environment: "ready",
+      interactiveAtMs: 15_000,
+      confirmedAtMs: 85_500,
+      elapsedMs: 70_500,
+      agentId: "codex",
+      billingSource: "custom_gateway",
+    });
+  });
+
+  it("re-checks readReview without resending when submitTask, acknowledgeReview, or recordMetric returns stale", async () => {
+    const user = userEvent.setup();
+    const otherWindowReview: WorkbenchReview = {
+      requestId: RECOVERED_REQ_ID_A,
+      interactiveAtMs: 30_000,
+      environment: "ready",
+      agentId: "codex",
+      modelLabel: "file-model",
+      billingSource: "personal_api_key",
+      billingDisclosure: verifiedCodexSource.billingDisclosure,
+      completed: null,
+    };
+    const updatedCompletedReview: WorkbenchReview = {
+      ...otherWindowReview,
+      completed: {
+        status: "completed",
+        outputText: "另一窗口已落盘的回复",
+        modelUsed: "file-model",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        deliveredAtMs: 36_000,
+      },
+    };
+    const readReview = vi
+      .fn<WorkbenchTaskPort["readReview"]>()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(otherWindowReview)
+      .mockResolvedValueOnce(updatedCompletedReview)
+      .mockResolvedValueOnce(null);
+    const submitTask = vi
+      .fn<WorkbenchTaskPort["submitTask"]>()
+      .mockRejectedValueOnce("stale");
+    const acknowledgeReview = vi
+      .fn<WorkbenchTaskPort["acknowledgeReview"]>()
+      .mockRejectedValueOnce("stale");
+    const recordMetric = vi
+      .fn<WorkbenchTaskPort["recordMetric"]>()
+      .mockRejectedValueOnce("stale");
+
+    ports.workbenchTask = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      readReview,
+      submitTask,
+      acknowledgeReview,
+      recordMetric,
+    });
+
+    renderGuide();
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "触发 stale 重查",
+    );
+
+    // 1. submitTask returns stale -> MUST NOT resend with new requestId, MUST call readReview and restore otherWindowReview
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmRegion = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    await user.click(
+      within(confirmRegion).getByRole("button", { name: "确认发送" }),
+    );
+    expect(
+      await screen.findByText(new RegExp(RECOVERED_REQ_ID_A)),
+    ).toBeVisible();
+    expect(submitTask).toHaveBeenCalledTimes(1);
+    expect(readReview).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+
+    // 2. acknowledgeReview returns stale -> MUST re-check readReview instead of blindly unlocking
+    await user.click(screen.getByRole("button", { name: "我已核对本次请求" }));
+    expect(await screen.findByText("另一窗口已落盘的回复")).toBeVisible();
+    expect(readReview).toHaveBeenCalledTimes(3);
+
+    // 3. recordMetric returns stale -> MUST NOT fake confirmed, MUST re-check readReview
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+    await waitFor(() => expect(readReview).toHaveBeenCalledTimes(4));
+    expect(
+      screen.queryByText(/已确认首件真实任务有效完成/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("prevents stale scope switches, late readReview replies, and in-flight submit/confirm races from overwriting newer state", async () => {
+    const user = userEvent.setup();
+    const slowReviewA = deferred<WorkbenchReview | null>();
+    const fastReviewB = deferred<WorkbenchReview | null>();
+    const portA = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      readReview: vi.fn(() => slowReviewA.promise),
+    });
+    const portB = createProjectBoundTaskPort(PROJECT_SCOPE_B, {
+      readReview: vi.fn(() => fastReviewB.promise),
+    });
+
+    let currentPorts: FeaturePorts = { ...ports, workbenchTask: portA };
+    const makeView = (active: boolean) => (
+      <MemoryRouter initialEntries={["/agents"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={currentPorts}>
+            <PersistentSurface active={active}>
+              <FirstUseGuide entries={mockCatalogEntries} />
+            </PersistentSurface>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+
+    const rendered = render(makeView(true));
+    expect(await screen.findByText("已就绪")).toBeVisible();
+
+    // Switch to scope B while scope A's readReview is still pending
+    currentPorts = { ...ports, workbenchTask: portB };
+    rendered.rerender(makeView(true));
+    await act(async () => {
+      fastReviewB.resolve(null);
+    });
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "项目 B 新草稿",
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "发送任务" })).toBeEnabled(),
+    );
+
+    // Late readReview from scope A arrives with pending review -> MUST NOT overwrite scope B!
+    await act(async () => {
+      slowReviewA.resolve({
+        requestId: RECOVERED_REQ_ID_A,
+        interactiveAtMs: 1_000,
+        environment: "ready",
+        agentId: "codex",
+        modelLabel: "file-model",
+        billingSource: "personal_api_key",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        completed: null,
+      });
+    });
+    expect(
+      screen.queryByText(new RegExp(RECOVERED_REQ_ID_A)),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeEnabled();
+
+    // Out-of-order readReview on same scope: slow #1 from resume must not overwrite faster #2
+    const slowResume1 = deferred<WorkbenchReview | null>();
+    const fastResume2 = deferred<WorkbenchReview | null>();
+    const readReviewB = vi
+      .fn<WorkbenchTaskPort["readReview"]>()
+      .mockImplementationOnce(() => slowResume1.promise)
+      .mockImplementationOnce(() => fastResume2.promise);
+    portB.readReview = readReviewB;
+    rendered.rerender(makeView(false));
+    rendered.rerender(makeView(true));
+    rendered.rerender(makeView(false));
+    rendered.rerender(makeView(true));
+    expect(readReviewB).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      fastResume2.resolve(null);
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "发送任务" })).toBeEnabled(),
+    );
+    await act(async () => {
+      slowResume1.resolve({
+        requestId: RECOVERED_REQ_ID_A,
+        interactiveAtMs: 2_000,
+        environment: "ready",
+        agentId: "codex",
+        modelLabel: "file-model",
+        billingSource: "personal_api_key",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        completed: null,
+      });
+    });
+    expect(
+      screen.queryByText(new RegExp(RECOVERED_REQ_ID_A)),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeEnabled();
+
+    // Late in-flight submitTask from scope B must not leak into scope C after scope switch
+    const lateSubmitB = deferred<{
+      status: "completed";
+      outputText: string;
+      modelUsed: string;
+      billingDisclosure: string;
+      deliveredAtMs: number;
+    }>();
+    portB.submitTask = vi.fn(() => lateSubmitB.promise);
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmB = await screen.findByRole("region", { name: "发送前确认" });
+    await user.click(
+      within(confirmB).getByRole("button", { name: "确认发送" }),
+    );
+    expect(portB.submitTask).toHaveBeenCalledTimes(1);
+
+    // Now test in-flight submit vs hidden-resume AND confirm vs submit race on scope C
+    const confirmGate = deferred<null>();
+    const submitGate = deferred<{
+      status: "completed";
+      outputText: string;
+      modelUsed: string;
+      billingDisclosure: string;
+      deliveredAtMs: number;
+    }>();
+    const readReviewC = vi
+      .fn<WorkbenchTaskPort["readReview"]>()
+      .mockResolvedValueOnce({
+        requestId: RECOVERED_REQ_ID_B,
+        interactiveAtMs: 10_000,
+        environment: "ready",
+        agentId: "codex",
+        modelLabel: "file-model",
+        billingSource: "personal_api_key",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        completed: {
+          status: "completed",
+          outputText: "待确认的旧答复",
+          modelUsed: "file-model",
+          billingDisclosure: verifiedCodexSource.billingDisclosure,
+          deliveredAtMs: 12_000,
+        },
+      })
+      .mockResolvedValue(null);
+    const portC = createProjectBoundTaskPort(
+      "77777777-7777-4777-8777-777777777773",
+      {
+        readReview: readReviewC,
+        recordMetric: vi.fn(() => confirmGate.promise),
+        submitTask: vi.fn(() => submitGate.promise),
+      },
+    );
+    currentPorts = { ...ports, workbenchTask: portC };
+    rendered.rerender(makeView(true));
+    expect(await screen.findByText("待确认的旧答复")).toBeVisible();
+
+    // Resolve late submit from old scope B -> MUST NOT overwrite scope C's recovered result
+    await act(async () => {
+      lateSubmitB.resolve({
+        status: "completed",
+        outputText: "来自旧项目 B 的迟到回复",
+        modelUsed: "file-model",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        deliveredAtMs: 55_000,
+      });
+    });
+    expect(
+      screen.queryByText("来自旧项目 B 的迟到回复"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("待确认的旧答复")).toBeVisible();
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "竞争测试正文",
+    );
+
+    // While confirming result is in flight, send button MUST be disabled
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+    await act(async () => {
+      confirmGate.resolve(null);
+    });
+    expect(await screen.findByText(/已确认首件真实任务有效完成/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeEnabled();
+
+    // Start submitTask -> while in flight, hide & return MUST NOT clobber in-flight submit
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmRegion = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    await user.click(
+      within(confirmRegion).getByRole("button", { name: "确认发送" }),
+    );
+    const callsBeforeHide = readReviewC.mock.calls.length;
+    rendered.rerender(makeView(false));
+    rendered.rerender(makeView(true));
+    expect(readReviewC).toHaveBeenCalledTimes(callsBeforeHide);
+
+    await act(async () => {
+      submitGate.resolve({
+        status: "completed",
+        outputText: "提交中返回后的真实新回复",
+        modelUsed: "file-model",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        deliveredAtMs: 99_000,
+      });
+    });
+    expect(await screen.findByText("提交中返回后的真实新回复")).toBeVisible();
   });
 });
