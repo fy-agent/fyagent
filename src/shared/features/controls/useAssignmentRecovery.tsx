@@ -451,12 +451,15 @@ export function useAssignmentRecovery<
       const current = () =>
         activePage.current && generation === revision.current;
       const settled = new Map<string, PendingAssignment>();
+      if (local && isValidPendingAssignment(local, expectedKind)) {
+        // The first inbox read may itself fail, stay pending or outlive this
+        // mount. Save the returned snapshot and submitted order before it.
+        if (local.matrixResponse) awaiting.set(local.operationId, local);
+        tracked.current.set(local.operationId, local);
+      }
       if (!current()) return settled;
       setChecking(true);
       setReport(null);
-      if (local && isValidPendingAssignment(local, expectedKind)) {
-        tracked.current.set(local.operationId, local);
-      }
       try {
         const records = await port.pendingAssignments(expectedKind);
         if (!current()) return settled;
@@ -473,6 +476,13 @@ export function useAssignmentRecovery<
         }
         setUnavailable(false);
         setAckFailed(false);
+        // A returned write absent from the inbox is acknowledged directly
+        // by settleMatrix. Do not consume its receipt twice on this scan.
+        if (local && received && !seenIds.has(local.operationId)) {
+          if (awaiting.get(local.operationId) === local)
+            awaiting.delete(local.operationId);
+          tracked.current.delete(local.operationId);
+        }
         const detached = new Set<string>();
         const candidates = [...records];
         for (const [id, record] of awaiting) {
@@ -483,16 +493,6 @@ export function useAssignmentRecovery<
         }
         if (submitted && seenIds.has(submitted.operationId)) {
           tracked.current.set(submitted.operationId, submitted);
-        }
-        // A returned write and a readable mismatch can be reviewed again if
-        // the native list has no outstanding operation. Lost replies stay locked.
-        if (
-          local &&
-          received &&
-          !seenIds.has(local.operationId) &&
-          !detached.has(local.operationId)
-        ) {
-          tracked.current.delete(local.operationId);
         }
         let conflicts = 0;
         const observed = candidates.filter((record) => {
@@ -538,7 +538,7 @@ export function useAssignmentRecovery<
         for (const record of observed) {
           const { operationId, state } = record;
           const prior = priors.get(operationId);
-          const reference = prior ?? record;
+          const reference: Submission = prior ?? record;
           const reappeared = hasReappearedPendingCells(prior, record);
           if (operationId === defer || !fresh) continue;
           if (
@@ -551,11 +551,29 @@ export function useAssignmentRecovery<
             continue;
           // Register before IPC: the page can unmount after native commit.
           awaiting.set(operationId, reference);
+          const allowUnrecorded =
+            detached.has(operationId) &&
+            reference.targetId === "mcp.bulk" &&
+            !!reference.matrixResponse &&
+            !reference.matrixResponse.changedIndices &&
+            matches(kind, reference, fresh);
           const ackResult = await ack(operationId, reference, {
             deferDelivery: true,
+            allowUnrecorded,
           });
           if (!current()) return settled;
-          if (!ackResult.ok || !ackResult.record) continue;
+          if (!ackResult.ok) continue;
+          if (!ackResult.record) {
+            // The browser port can explicitly report that there is no ledger
+            // row. A native error never reaches here. No success or undo.
+            if (allowUnrecorded) {
+              releaseOperationLocks(kind, operationId, [reference]);
+              tracked.current.delete(operationId);
+              awaiting.delete(operationId);
+              conflicts++;
+            }
+            continue;
+          }
           if (
             !isConsistentPendingAssignment(record, ackResult.record) &&
             !hasReappearedPendingCells(record, ackResult.record)

@@ -128,7 +128,8 @@ export async function settleMatrix<TTargetId extends "mcp.bulk" | "skill.bulk">(
       operationId,
       { ...expected, matrixResponse: response },
       {
-        trackOnFailure: Boolean(response?.changedIndices),
+        trackOnFailure:
+          targetId === "mcp.bulk" || Boolean(response?.changedIndices),
         allowUnrecorded: !response?.changedIndices,
       },
     );
