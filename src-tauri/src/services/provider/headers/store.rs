@@ -161,21 +161,60 @@ pub(super) struct Store {
     pub ledger: Ledger,
     _lease: PrivateLease,
 }
+enum OpenMode {
+    Read,
+    Create,
+    ExistingWrite,
+    Observe,
+}
 impl Store {
     pub fn open(write: bool) -> Result<Option<Self>, HeaderError> {
-        Self::open_inner(write, write)
+        Self::open_inner(if write {
+            OpenMode::Create
+        } else {
+            OpenMode::Read
+        })
     }
     pub(super) fn open_existing_write() -> Result<Option<Self>, HeaderError> {
-        Self::open_inner(true, false)
+        Self::open_inner(OpenMode::ExistingWrite)
     }
-    fn open_inner(write: bool, create: bool) -> Result<Option<Self>, HeaderError> {
+    pub(super) fn observe() -> Result<Option<Self>, HeaderError> {
+        Self::open_inner(OpenMode::Observe)
+    }
+    fn open_inner(mode: OpenMode) -> Result<Option<Self>, HeaderError> {
+        let create = matches!(mode, OpenMode::Create);
+        let write = create || matches!(mode, OpenMode::ExistingWrite);
+        let observe = matches!(mode, OpenMode::Observe);
         let dir = config::resolved_parent(&root()).map_err(|_| HeaderCode::Storage)?;
         let path = dir.join("headers.sqlite3");
         config::validate_user_file_path(&path).map_err(|_| HeaderCode::Storage)?;
+        if observe {
+            for name in [
+                "headers.sqlite3-wal",
+                "headers.sqlite3-shm",
+                "headers.sqlite3-journal",
+            ] {
+                if dir
+                    .join(name)
+                    .try_exists()
+                    .map_err(|_| HeaderCode::Storage)?
+                {
+                    return Err(HeaderCode::Unknown.into());
+                }
+            }
+        }
         if !create && !path.try_exists().map_err(|_| HeaderCode::Storage)? {
             return Ok(None);
         }
-        let lease = private_lease(&dir).map_err(|_| HeaderCode::Storage)?;
+        let lease = if observe {
+            let lease = PrivateLease::existing_lease(&dir).map_err(|_| HeaderCode::Storage)?;
+            lease
+                .require_rollback_format(&path)
+                .map_err(|_| HeaderCode::Storage)?;
+            lease
+        } else {
+            private_lease(&dir).map_err(|_| HeaderCode::Storage)?
+        };
         check(&dir)?;
         if create && !path.try_exists().map_err(|_| HeaderCode::Storage)? {
             initialize_ledger(&path)?;

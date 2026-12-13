@@ -462,6 +462,7 @@ impl HeaderDraft {
 mod tests;
 
 mod codex;
+pub(crate) mod distribution;
 
 mod material;
 impl From<rusqlite::Error> for HeaderError {

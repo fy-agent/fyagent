@@ -85,6 +85,25 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    /// Observers must never create a directory or repair a missing writer lock.
+    pub(crate) fn existing_lease(directory: &Path) -> Result<Self, AppError> {
+        lease_at(directory, "writer.lock", false)
+    }
+
+    /// SQLite can create a WAL index even for SQLITE_OPEN_READ_ONLY. An
+    /// observer must establish rollback-journal format before SQLite opens.
+    pub(crate) fn require_rollback_format(&self, path: &Path) -> Result<(), AppError> {
+        self.parent
+            .verify(path.parent().ok_or_else(|| error("snapshot_store_path"))?)?;
+        check_file(path)?;
+        if !read_sqlite_header(path)?
+            .is_some_and(|h| &h[..16] == b"SQLite format 3\0" && h[18..20] == [1, 1])
+        {
+            return Err(error("snapshot_unrecognized_store"));
+        }
+        Ok(())
+    }
+
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn duplicate_for_test(&self) -> std::io::Result<fs::File> {
         self._file.try_clone()
@@ -113,25 +132,29 @@ pub(super) fn lease_busy(source: &std::io::Error) -> bool {
 }
 
 pub(crate) fn lease(directory: &Path) -> Result<Lease, AppError> {
-    lease_at(directory, "writer.lock")
+    lease_at(directory, "writer.lock", true)
 }
 
 // Cover the interval between the journal reservation and final publication,
 // including the gaps between individual snapshot writer transactions.
 pub(crate) fn assignment_lease() -> Result<Lease, AppError> {
-    super::as_user(|| lease_at(&directory(), "assignment.lock"))
+    super::as_user(|| lease_at(&directory(), "assignment.lock", true))
 }
 
-fn lease_at(directory: &Path, name: &str) -> Result<Lease, AppError> {
+fn lease_at(directory: &Path, name: &str, create: bool) -> Result<Lease, AppError> {
     let original = directory;
     let directory = &config::resolved_parent(directory)?;
-    prepare_directory(directory, true)?;
+    prepare_directory(directory, create)?;
     let parent = config::Parent::open(original, false)?;
     parent.verify(directory)?;
     let path = directory.join(name);
     check_file(&path)?;
     let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
+    options
+        .create(create)
+        .truncate(false)
+        .read(true)
+        .write(create);
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -272,7 +295,7 @@ fn map_sqlite_open_error(directory: &Path, create: bool, err: rusqlite::Error) -
     OpenError::App(AppError::from(err))
 }
 
-fn has_fyagent_sqlite_header(path: &Path) -> Result<bool, AppError> {
+fn read_sqlite_header(path: &Path) -> Result<Option<[u8; 100]>, AppError> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(target_os = "macos")]
@@ -289,9 +312,16 @@ fn has_fyagent_sqlite_header(path: &Path) -> Result<bool, AppError> {
     let mut header = [0u8; 100];
     match file.read_exact(&mut header) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(AppError::io(path, e)),
     }
+    Ok(Some(header))
+}
+
+fn has_fyagent_sqlite_header(path: &Path) -> Result<bool, AppError> {
+    let Some(header) = read_sqlite_header(path)? else {
+        return Ok(false);
+    };
     let user_version = i32::from_be_bytes([header[60], header[61], header[62], header[63]]);
     let app_id = i32::from_be_bytes([header[68], header[69], header[70], header[71]]);
     Ok(&header[..16] == b"SQLite format 3\0".as_slice()

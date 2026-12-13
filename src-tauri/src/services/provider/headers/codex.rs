@@ -53,7 +53,7 @@ pub(super) fn endpoint(text: &str) -> Result<(String, String), HeaderError> {
     Ok((id.to_owned(), url.to_owned()))
 }
 
-fn values(provider: &dyn TableLike) -> Result<BTreeMap<String, Managed>, HeaderError> {
+pub(super) fn values(provider: &dyn TableLike) -> Result<BTreeMap<String, Managed>, HeaderError> {
     let mut live = BTreeMap::new();
     for kind in [DIRECT, ENV] {
         let Some(table) = provider.get(kind) else {
