@@ -1,0 +1,58 @@
+.fy-workbench-handoff,
+.fy-workbench-handoff > label:not([hidden]),
+.fy-handoff-fields,
+.fy-handoff-fields label,
+.fy-workbench-handoff fieldset {
+  display: grid;
+  min-width: 0;
+  gap: var(--fy-space-sm);
+  overflow-wrap: anywhere;
+}
+
+.fy-workbench-handoff p {
+  margin: 0;
+}
+
+.fy-handoff-fields {
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+}
+
+.fy-handoff-fields label:last-child {
+  grid-column: 1 / -1;
+}
+
+.fy-workbench-handoff .fy-control-textarea,
+.fy-workbench-handoff .fy-control-select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.fy-workbench-handoff .fy-control-textarea {
+  resize: vertical;
+  min-height: 4em;
+}
+
+.fy-workbench-handoff fieldset {
+  margin: 0;
+  padding: var(--fy-space-md);
+  border: 1px solid var(--fy-border-control);
+  border-radius: var(--fy-radius-panel);
+  background: var(--fy-surface-inset);
+}
+
+.fy-workbench-handoff fieldset label,
+.fy-handoff-actions {
+  display: flex;
+  gap: var(--fy-space-sm);
+  align-items: flex-start;
+}
+
+.fy-workbench-handoff fieldset span {
+  min-width: 0;
+  white-space: pre-wrap;
+}
+
+.fy-handoff-actions {
+  flex-wrap: wrap;
+}
