@@ -380,8 +380,9 @@ async fn team514_expired_revoked_or_wire_banned_policy_invalidates_outstanding_c
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     tokio::spawn(async move {
-        while listener.accept().await.is_ok() {
+        while let Ok((stream, _)) = listener.accept().await {
             counter.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
         }
     });
     let server: McpServer = serde_json::from_value(

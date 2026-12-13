@@ -275,6 +275,36 @@ fn drain_readonly_probe_exchange(rx: &mut tokio::sync::mpsc::UnboundedReceiver<S
     assert!(rx.try_recv().is_err());
 }
 
+fn save_http_server(w: &Workspace, id: &str, url: &str) {
+    let server: McpServer = serde_json::from_value(
+        json!({"id": id, "name": id, "server": {"type": "http", "url": url}, "apps": {}}),
+    )
+    .unwrap();
+    w.db.save_mcp_server(&server).unwrap();
+}
+
+fn ticket_of(view: &Value) -> Uuid {
+    Uuid::parse_str(view["token"].as_str().unwrap()).unwrap()
+}
+
+fn probe_on(
+    ctx: &Workspace,
+    host: &Host,
+    server_id: &str,
+    token: Uuid,
+    explicit_consent: bool,
+) -> Result<Value> {
+    ctx.probe_catalog(
+        host,
+        main_focus(),
+        Probe {
+            server_id: server_id.into(),
+            token,
+            explicit_consent,
+        },
+    )
+}
+
 fn live_at<'a>(
     current: &'a policy::Snapshot,
     now: i64,
@@ -301,191 +331,164 @@ async fn catalog514_team_bans_invalidate_prior_tickets_without_probe_or_side_eff
         loopback_catalog_fixture().await;
     let (peer_url, _peer_origin, peer_hits, mut peer_rx) = loopback_catalog_fixture().await;
     for (id, url) in [("fixture", &fixture_url), ("peer", &peer_url)] {
-        let server: McpServer = serde_json::from_value(
-            json!({"id": id, "name": id, "server": {"type": "http", "url": url}, "apps": {}}),
-        )
-        .unwrap();
-        w.db.save_mcp_server(&server).unwrap();
+        save_http_server(&w, id, url);
     }
-    let ticket_of = |view: &Value| Uuid::parse_str(view["token"].as_str().unwrap()).unwrap();
-    let probe_on = |ctx: &Workspace, server_id: &str, token: Uuid, explicit_consent: bool| {
-        ctx.probe_catalog(
-            &host,
-            main_focus(),
-            Probe {
-                server_id: server_id.into(),
-                token,
-                explicit_consent,
-            },
-        )
-    };
-    let assert_no_side_effects = |expected_stamp: Option<Uuid>, expected_entries: usize| {
-        let stored = w.catalog_storage().unwrap();
-        assert_eq!(stored.stamp, expected_stamp);
-        assert_eq!(stored.value.entries.len(), expected_entries);
-        for id in ["fixture", "peer"] {
-            assert!(w
-                .db
-                .get_mcp_server(id)
-                .unwrap()
-                .unwrap()
-                .apps
-                .enabled_targets()
-                .is_empty());
-        }
-        assert!(!root.path().join(".claude.json").exists());
-        assert!(!root.path().join(".codex/config.toml").exists());
-    };
+    let ticket = |ctx: &Workspace, id: &str| ticket_of(&ctx.catalog(&host, id).unwrap());
+    let assert_no_side_effects =
+        |expected_stamp: Option<Uuid>,
+         expected_entries: usize,
+         expected_fixture_hits: usize,
+         expected_peer_hits: usize,
+         fixture_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+         peer_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>| {
+            assert_eq!(fixture_hits.load(Ordering::SeqCst), expected_fixture_hits);
+            assert_eq!(peer_hits.load(Ordering::SeqCst), expected_peer_hits);
+            assert!(fixture_rx.try_recv().is_err());
+            assert!(peer_rx.try_recv().is_err());
+            let stored = w.catalog_storage().unwrap();
+            assert_eq!(stored.stamp, expected_stamp);
+            assert_eq!(stored.value.entries.len(), expected_entries);
+            for id in ["fixture", "peer"] {
+                assert!(w
+                    .db
+                    .get_mcp_server(id)
+                    .unwrap()
+                    .unwrap()
+                    .apps
+                    .enabled_targets()
+                    .is_empty());
+            }
+            assert!(!root.path().join(".claude.json").exists());
+            assert!(!root.path().join(".codex/config.toml").exists());
+        };
 
     let org = Uuid::new_v4();
     let expires = now() + 300_000;
+    let install = |ctx: &Workspace, name: &str, generation: u64, revoked: bool, bans: Value| {
+        install_team_package(
+            ctx,
+            &host,
+            root.path(),
+            name,
+            &signed_team_package(4, org, generation, expires, revoked, bans),
+        )
+    };
 
     // 1. Source ban invalidates a pre-policy ticket even with explicit re-confirmation,
     //    blocks new tickets for the banned source, and leaves unrelated sources working.
-    let pre_source_ticket = ticket_of(&w.catalog(&host, "fixture").unwrap());
-    let gen1 = install_team_package(
+    let pre_source_ticket = ticket(&w, "fixture");
+    let gen1 = install(
         &w,
-        &host,
-        root.path(),
         "gen1-source-ban",
-        &signed_team_package(
-            4,
-            org,
-            1,
-            expires,
-            false,
-            json!([{"kind": "source", "target": "fixture", "tool": null}]),
-        ),
+        1,
+        false,
+        json!([{"kind": "source", "target": "fixture", "tool": null}]),
     );
     assert_eq!(gen1["state"], "active");
     assert_eq!(gen1["generation"], 1);
     assert!(matches!(
-        probe_on(&w, "fixture", pre_source_ticket, true),
+        probe_on(&w, &host, "fixture", pre_source_ticket, true),
         Err(Stale)
     ));
     assert!(matches!(
-        probe_on(&w, "fixture", pre_source_ticket, true),
+        probe_on(&w, &host, "fixture", pre_source_ticket, true),
         Err(Stale)
     ));
     assert!(matches!(w.catalog(&host, "fixture"), Err(Unavailable)));
-    assert_eq!(fixture_hits.load(Ordering::SeqCst), 0);
-    assert!(fixture_rx.try_recv().is_err());
-    assert_no_side_effects(None, 0);
+    assert_no_side_effects(None, 0, 0, 0, &mut fixture_rx, &mut peer_rx);
 
-    let peer_token = ticket_of(&w.catalog(&host, "peer").unwrap());
-    let peer_verified = probe_on(&w, "peer", peer_token, true).unwrap();
+    let peer_token = ticket(&w, "peer");
+    let peer_verified = probe_on(&w, &host, "peer", peer_token, true).unwrap();
     assert_eq!(peer_verified["state"], "verified");
-    assert_eq!(peer_hits.load(Ordering::SeqCst), 4);
     drain_readonly_probe_exchange(&mut peer_rx);
     let stamp_after_peer = w.catalog_storage().unwrap().stamp;
     assert!(stamp_after_peer.is_some());
-    assert_no_side_effects(stamp_after_peer, 1);
+    assert_no_side_effects(stamp_after_peer, 1, 0, 4, &mut fixture_rx, &mut peer_rx);
 
     // 2. Application ban ("fyagent") invalidates an outstanding ticket issued under gen 1.
-    let pre_app_ban_ticket = ticket_of(&w.catalog(&host, "peer").unwrap());
-    let gen2 = install_team_package(
+    let pre_app_ban_ticket = ticket(&w, "peer");
+    let gen2 = install(
         &w,
-        &host,
-        root.path(),
         "gen2-app-ban",
-        &signed_team_package(
-            4,
-            org,
-            2,
-            expires,
-            false,
-            json!([{"kind": "app", "target": "fyagent", "tool": null}]),
-        ),
+        2,
+        false,
+        json!([{"kind": "app", "target": "fyagent", "tool": null}]),
     );
     assert_eq!(gen2["generation"], 2);
     assert!(matches!(
-        probe_on(&w, "peer", pre_app_ban_ticket, true),
+        probe_on(&w, &host, "peer", pre_app_ban_ticket, true),
         Err(Stale)
     ));
     assert!(matches!(w.catalog(&host, "fixture"), Err(Unavailable)));
     assert!(matches!(w.catalog(&host, "peer"), Err(Unavailable)));
-    assert_eq!(fixture_hits.load(Ordering::SeqCst), 0);
-    assert_eq!(peer_hits.load(Ordering::SeqCst), 4);
-    assert!(peer_rx.try_recv().is_err());
-    assert_no_side_effects(stamp_after_peer, 1);
+    assert_no_side_effects(stamp_after_peer, 1, 0, 4, &mut fixture_rx, &mut peer_rx);
 
     // 3. Unrelated bans (other app, other source, other external origin, other source's tool)
     //    block the targeted app ("codex") while permitting a fresh read-only catalog probe.
-    let gen3 = install_team_package(
+    let gen3 = install(
         &w,
-        &host,
-        root.path(),
         "gen3-unrelated-bans",
-        &signed_team_package(
-            4,
-            org,
-            3,
-            expires,
-            false,
-            json!([
-                {"kind": "app", "target": "codex", "tool": null},
-                {"kind": "source", "target": "unrelated-source", "tool": null},
-                {"kind": "external", "target": "https://blocked.invalid", "tool": null},
-                {"kind": "tool", "target": "unrelated-source", "tool": "first"}
-            ]),
-        ),
+        3,
+        false,
+        json!([
+            {"kind": "app", "target": "codex", "tool": null},
+            {"kind": "source", "target": "unrelated-source", "tool": null},
+            {"kind": "external", "target": "https://blocked.invalid", "tool": null},
+            {"kind": "tool", "target": "unrelated-source", "tool": "first"}
+        ]),
     );
     assert_eq!(gen3["generation"], 3);
     assert!(w.source().unwrap().is_none());
-    let fixture_token = ticket_of(&w.catalog(&host, "fixture").unwrap());
-    let fixture_verified = probe_on(&w, "fixture", fixture_token, true).unwrap();
+    let fixture_token = ticket(&w, "fixture");
+    let fixture_verified = probe_on(&w, &host, "fixture", fixture_token, true).unwrap();
     assert_eq!(fixture_verified["state"], "verified");
-    assert_eq!(fixture_hits.load(Ordering::SeqCst), 4);
     drain_readonly_probe_exchange(&mut fixture_rx);
     let stamp_after_fixture = w.catalog_storage().unwrap().stamp;
     assert_ne!(stamp_after_fixture, stamp_after_peer);
-    assert_no_side_effects(stamp_after_fixture, 2);
+    assert_no_side_effects(stamp_after_fixture, 2, 4, 4, &mut fixture_rx, &mut peer_rx);
 
     // 4. Targeted external origin ban invalidates pre-update tickets for both servers,
     //    denies new tickets for the banned origin, and still allows a fresh ticket on peer.
-    let pre_ext_fixture = ticket_of(&w.catalog(&host, "fixture").unwrap());
-    let pre_ext_peer = ticket_of(&w.catalog(&host, "peer").unwrap());
-    let gen4 = install_team_package(
+    let pre_ext_fixture = ticket(&w, "fixture");
+    let pre_ext_peer = ticket(&w, "peer");
+    let gen4 = install(
         &w,
-        &host,
-        root.path(),
         "gen4-targeted-external-ban",
-        &signed_team_package(
-            4,
-            org,
-            4,
-            expires,
-            false,
-            json!([{"kind": "external", "target": fixture_origin, "tool": null}]),
-        ),
+        4,
+        false,
+        json!([{"kind": "external", "target": fixture_origin, "tool": null}]),
     );
     assert_eq!(gen4["generation"], 4);
     assert!(matches!(
-        probe_on(&w, "fixture", pre_ext_fixture, true),
+        probe_on(&w, &host, "fixture", pre_ext_fixture, true),
         Err(Stale)
     ));
     assert!(matches!(
-        probe_on(&w, "peer", pre_ext_peer, true),
+        probe_on(&w, &host, "peer", pre_ext_peer, true),
         Err(Stale)
     ));
-    assert_eq!(fixture_hits.load(Ordering::SeqCst), 4);
-    assert_eq!(peer_hits.load(Ordering::SeqCst), 4);
-    assert_no_side_effects(stamp_after_fixture, 2);
+    assert_no_side_effects(stamp_after_fixture, 2, 4, 4, &mut fixture_rx, &mut peer_rx);
     assert!(matches!(w.catalog(&host, "fixture"), Err(Unavailable)));
 
-    let fresh_peer = ticket_of(&w.catalog(&host, "peer").unwrap());
+    let fresh_peer = ticket(&w, "peer");
     assert_eq!(
-        probe_on(&w, "peer", fresh_peer, true).unwrap()["state"],
+        probe_on(&w, &host, "peer", fresh_peer, true).unwrap()["state"],
         "verified"
     );
-    assert_eq!(peer_hits.load(Ordering::SeqCst), 8);
     drain_readonly_probe_exchange(&mut peer_rx);
     let stamp_after_peer_reprobe = w.catalog_storage().unwrap().stamp;
-    assert_no_side_effects(stamp_after_peer_reprobe, 2);
+    assert_no_side_effects(
+        stamp_after_peer_reprobe,
+        2,
+        4,
+        8,
+        &mut fixture_rx,
+        &mut peer_rx,
+    );
 
     // 5. Project switch rotates scope against old tickets; blanket external and global "all"
-    //    bans invalidate outstanding tickets across projects without touching loopback endpoints.
-    let pre_switch_peer = ticket_of(&w.catalog(&host, "peer").unwrap());
+    //    bans each invalidate live pre-update tickets across projects without probe side effects.
+    let pre_switch_peer = ticket(&w, "peer");
     let proj_view = w
         .project(projects::Read {
             project_id: Some(w.id),
@@ -505,29 +508,29 @@ async fn catalog514_team_bans_invalidate_prior_tickets_without_probe_or_side_eff
     let project_b = Workspace::open(w.db.clone()).unwrap();
     assert_ne!(project_b.id, w.id);
     assert!(matches!(
-        probe_on(&project_b, "peer", pre_switch_peer, true),
+        probe_on(&project_b, &host, "peer", pre_switch_peer, true),
         Err(Stale)
     ));
-    assert_eq!(peer_hits.load(Ordering::SeqCst), 8);
+    assert_no_side_effects(
+        stamp_after_peer_reprobe,
+        2,
+        4,
+        8,
+        &mut fixture_rx,
+        &mut peer_rx,
+    );
 
-    let b_pre_blanket = ticket_of(&project_b.catalog(&host, "peer").unwrap());
-    let gen5 = install_team_package(
+    let b_pre_blanket = ticket(&project_b, "peer");
+    let gen5 = install(
         &project_b,
-        &host,
-        root.path(),
         "gen5-blanket-external-ban",
-        &signed_team_package(
-            4,
-            org,
-            5,
-            expires,
-            false,
-            json!([{"kind": "external", "target": null, "tool": null}]),
-        ),
+        5,
+        false,
+        json!([{"kind": "external", "target": null, "tool": null}]),
     );
     assert_eq!(gen5["generation"], 5);
     assert!(matches!(
-        probe_on(&project_b, "peer", b_pre_blanket, true),
+        probe_on(&project_b, &host, "peer", b_pre_blanket, true),
         Err(Stale)
     ));
     assert!(matches!(
@@ -535,32 +538,104 @@ async fn catalog514_team_bans_invalidate_prior_tickets_without_probe_or_side_eff
         Err(Unavailable)
     ));
     assert!(matches!(project_b.catalog(&host, "peer"), Err(Unavailable)));
-
-    let gen6 = install_team_package(
-        &project_b,
-        &host,
-        root.path(),
-        "gen6-all-ban",
-        &signed_team_package(
-            4,
-            org,
-            6,
-            expires,
-            false,
-            json!([{"kind": "all", "target": null, "tool": null}]),
-        ),
+    assert_no_side_effects(
+        stamp_after_peer_reprobe,
+        2,
+        4,
+        8,
+        &mut fixture_rx,
+        &mut peer_rx,
     );
+
+    let gen6 = install(&project_b, "gen6-clear-before-all", 6, false, json!([]));
+    assert_eq!(gen6["state"], "active");
     assert_eq!(gen6["generation"], 6);
+    let b_peer_before_all =
+        probe_on(&project_b, &host, "peer", ticket(&project_b, "peer"), true).unwrap();
+    assert_eq!(b_peer_before_all["state"], "verified");
+    drain_readonly_probe_exchange(&mut peer_rx);
+    let stamp_after_b_peer = w.catalog_storage().unwrap().stamp;
+    assert_ne!(stamp_after_b_peer, stamp_after_peer_reprobe);
+    assert_no_side_effects(stamp_after_b_peer, 3, 4, 12, &mut fixture_rx, &mut peer_rx);
+    let b_pre_all_peer = ticket_of(&b_peer_before_all);
+    let b_pre_all_fixture = ticket(&project_b, "fixture");
+
+    let gen7 = install(
+        &project_b,
+        "gen7-all-ban",
+        7,
+        false,
+        json!([{"kind": "all", "target": null, "tool": null}]),
+    );
+    assert_eq!(gen7["state"], "active");
+    assert_eq!(gen7["generation"], 7);
+    assert!(matches!(
+        probe_on(&project_b, &host, "fixture", b_pre_all_fixture, true),
+        Err(Stale)
+    ));
+    assert!(matches!(
+        probe_on(&project_b, &host, "peer", b_pre_all_peer, true),
+        Err(Stale)
+    ));
     assert!(matches!(
         project_b.catalog(&host, "fixture"),
         Err(Unavailable)
     ));
     assert!(matches!(project_b.catalog(&host, "peer"), Err(Unavailable)));
-    assert_eq!(fixture_hits.load(Ordering::SeqCst), 4);
-    assert_eq!(peer_hits.load(Ordering::SeqCst), 8);
-    assert!(fixture_rx.try_recv().is_err());
-    assert!(peer_rx.try_recv().is_err());
-    assert_no_side_effects(stamp_after_peer_reprobe, 2);
+    assert_no_side_effects(stamp_after_b_peer, 3, 4, 12, &mut fixture_rx, &mut peer_rx);
+
+    // 6. Signed revocation invalidates live pre-update tickets without probe or business
+    //    side effects, while retiring the team lease.
+    let gen8 = install(&project_b, "gen8-clear-before-revoke", 8, false, json!([]));
+    assert_eq!(gen8["state"], "active");
+    assert_eq!(gen8["generation"], 8);
+    let b_fixture_before_revoke = probe_on(
+        &project_b,
+        &host,
+        "fixture",
+        ticket(&project_b, "fixture"),
+        true,
+    )
+    .unwrap();
+    assert_eq!(b_fixture_before_revoke["state"], "verified");
+    drain_readonly_probe_exchange(&mut fixture_rx);
+    let stamp_after_b_fixture = w.catalog_storage().unwrap().stamp;
+    assert_ne!(stamp_after_b_fixture, stamp_after_b_peer);
+    assert_no_side_effects(
+        stamp_after_b_fixture,
+        4,
+        8,
+        12,
+        &mut fixture_rx,
+        &mut peer_rx,
+    );
+    let b_pre_revoke_fixture = ticket_of(&b_fixture_before_revoke);
+    let b_pre_revoke_peer = ticket(&project_b, "peer");
+
+    let gen9 = install(&project_b, "gen9-signed-revoke", 9, true, json!([]));
+    assert_eq!(gen9["state"], "revoked");
+    assert_eq!(gen9["generation"], 9);
+    assert_eq!(gen9["rules"], json!([]));
+    assert_eq!(gen9["bans"], json!([]));
+    assert_eq!(project_b.read_team().unwrap()["state"], "revoked");
+    assert!(project_b.team_policy().unwrap().lease().is_none());
+    assert!(matches!(
+        probe_on(&project_b, &host, "fixture", b_pre_revoke_fixture, true),
+        Err(Stale)
+    ));
+    assert!(matches!(
+        probe_on(&project_b, &host, "peer", b_pre_revoke_peer, true),
+        Err(Stale)
+    ));
+    assert!(project_b.catalog(&host, "peer").unwrap()["token"].is_string());
+    assert_no_side_effects(
+        stamp_after_b_fixture,
+        4,
+        8,
+        12,
+        &mut fixture_rx,
+        &mut peer_rx,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -571,57 +646,33 @@ async fn catalog514_tool_only_ban_allows_readonly_connect_without_granting_tool_
     let w = workspace("https://primary.invalid");
     let host = Host::default();
     let (url, origin, hits, mut rx) = loopback_catalog_fixture().await;
-    let server: McpServer = serde_json::from_value(
-        json!({"id": "fixture", "name": "fixture", "server": {"type": "http", "url": url}, "apps": {}}),
-    )
-    .unwrap();
-    w.db.save_mcp_server(&server).unwrap();
+    save_http_server(&w, "fixture", &url);
 
     let org = Uuid::new_v4();
     let expires = now() + 300_000;
-    let applied = install_team_package(
-        &w,
-        &host,
-        root.path(),
+    let install = |name: &str, generation: u64, bans: Value| {
+        install_team_package(
+            &w,
+            &host,
+            root.path(),
+            name,
+            &signed_team_package(8, org, generation, expires, false, bans),
+        )
+    };
+    let applied = install(
         "tool-only-ban-gen1",
-        &signed_team_package(
-            8,
-            org,
-            1,
-            expires,
-            false,
-            json!([{"kind": "tool", "target": "fixture", "tool": "first"}]),
-        ),
+        1,
+        json!([{"kind": "tool", "target": "fixture", "tool": "first"}]),
     );
     assert_eq!(applied["state"], "active");
 
     let view = w.catalog(&host, "fixture").unwrap();
     assert_eq!(view["state"], "unverified");
-    let token = Uuid::parse_str(view["token"].as_str().unwrap()).unwrap();
-    assert!(w
-        .probe_catalog(
-            &host,
-            main_focus(),
-            Probe {
-                server_id: "fixture".into(),
-                token,
-                explicit_consent: false,
-            },
-        )
-        .is_err());
+    let token = ticket_of(&view);
+    assert!(probe_on(&w, &host, "fixture", token, false).is_err());
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-    let verified = w
-        .probe_catalog(
-            &host,
-            main_focus(),
-            Probe {
-                server_id: "fixture".into(),
-                token,
-                explicit_consent: true,
-            },
-        )
-        .unwrap();
+    let verified = probe_on(&w, &host, "fixture", token, true).unwrap();
     assert_eq!(verified["state"], "verified");
     assert_eq!(verified["report"]["toolCount"], 2);
     assert_eq!(
@@ -632,15 +683,7 @@ async fn catalog514_tool_only_ban_allows_readonly_connect_without_granting_tool_
     assert_eq!(hits.load(Ordering::SeqCst), 4);
     drain_readonly_probe_exchange(&mut rx);
     assert!(matches!(
-        w.probe_catalog(
-            &host,
-            main_focus(),
-            Probe {
-                server_id: "fixture".into(),
-                token,
-                explicit_consent: true,
-            },
-        ),
+        probe_on(&w, &host, "fixture", token, true),
         Err(Stale)
     ));
     assert_eq!(hits.load(Ordering::SeqCst), 4);
@@ -766,60 +809,23 @@ async fn catalog514_tool_only_ban_allows_readonly_connect_without_granting_tool_
         Ok(())
     );
 
-    let pre_gen2_ticket = Uuid::parse_str(
-        w.catalog(&host, "fixture").unwrap()["token"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    install_team_package(
-        &w,
-        &host,
-        root.path(),
+    let pre_gen2_ticket = ticket_of(&w.catalog(&host, "fixture").unwrap());
+    install(
         "tool-only-ban-gen2",
-        &signed_team_package(
-            8,
-            org,
-            2,
-            expires,
-            false,
-            json!([
-                {"kind": "tool", "target": "fixture", "tool": "first"},
-                {"kind": "tool", "target": "fixture", "tool": "second"}
-            ]),
-        ),
+        2,
+        json!([
+            {"kind": "tool", "target": "fixture", "tool": "first"},
+            {"kind": "tool", "target": "fixture", "tool": "second"}
+        ]),
     );
     assert!(matches!(
-        w.probe_catalog(
-            &host,
-            main_focus(),
-            Probe {
-                server_id: "fixture".into(),
-                token: pre_gen2_ticket,
-                explicit_consent: true,
-            },
-        ),
+        probe_on(&w, &host, "fixture", pre_gen2_ticket, true),
         Err(Stale)
     ));
     assert_eq!(hits.load(Ordering::SeqCst), 4);
 
-    let gen2_ticket = Uuid::parse_str(
-        w.catalog(&host, "fixture").unwrap()["token"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    let refreshed = w
-        .probe_catalog(
-            &host,
-            main_focus(),
-            Probe {
-                server_id: "fixture".into(),
-                token: gen2_ticket,
-                explicit_consent: true,
-            },
-        )
-        .unwrap();
+    let gen2_ticket = ticket_of(&w.catalog(&host, "fixture").unwrap());
+    let refreshed = probe_on(&w, &host, "fixture", gen2_ticket, true).unwrap();
     assert_eq!(refreshed["state"], "verified");
     assert_eq!(hits.load(Ordering::SeqCst), 8);
     drain_readonly_probe_exchange(&mut rx);
