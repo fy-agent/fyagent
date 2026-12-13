@@ -384,6 +384,34 @@ pub struct ImportSkillSelection {
     pub apps: SkillApps,
 }
 
+/// The signature is only useful to the installing renderer during this
+/// process. Never store it on the persistent installation row.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillInstallReceipt {
+    #[serde(flatten)]
+    pub skill: InstalledSkill,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_revision: Option<String>,
+}
+
+impl SkillInstallReceipt {
+    fn capture(skill: &InstalledSkill) -> Option<String> {
+        let root = SkillService::get_ssot_dir().ok()?;
+        let mut observed = skill.clone();
+        observed.path = SkillService::resolve_install_path(&skill.directory, Some(&root));
+        SkillService::assignment_source_revision(&observed).ok()
+    }
+
+    fn verified(skill: InstalledSkill, before: Option<String>) -> Self {
+        let source_revision = before.filter(|value| Self::capture(&skill).as_ref() == Some(value));
+        Self {
+            skill,
+            source_revision,
+        }
+    }
+}
+
 // ========== SkillService ==========
 
 pub struct SkillService {
@@ -739,7 +767,7 @@ impl SkillService {
         skill: &DiscoverableSkill,
         install_name: &str,
         current_app: &SkillTargetId,
-    ) -> Result<Option<InstalledSkill>> {
+    ) -> Result<Option<SkillInstallReceipt>> {
         let existing_skills = db.get_all_installed_skills()?;
         for existing in existing_skills.values() {
             if !existing.directory.eq_ignore_ascii_case(install_name) {
@@ -760,6 +788,7 @@ impl SkillService {
                 Self::require_writable_skill_path(
                     &Self::get_ssot_dir()?.join(&existing.directory),
                 )?;
+                let before = SkillInstallReceipt::capture(existing);
                 let previously_enabled = existing.apps.is_enabled_for_target(current_app);
                 Self::sync_skill_projection(&existing.directory, current_app, previously_enabled)?;
                 let mut updated = existing.clone();
@@ -770,7 +799,7 @@ impl SkillService {
                     updated.name,
                     current_app
                 );
-                return Ok(Some(updated));
+                return Ok(Some(SkillInstallReceipt::verified(updated, before)));
             }
 
             return Err(anyhow!(format_skill_error(
@@ -808,7 +837,7 @@ impl SkillService {
         db: &Arc<Database>,
         skill: &DiscoverableSkill,
         current_app: &SkillTargetId,
-    ) -> Result<InstalledSkill> {
+    ) -> Result<SkillInstallReceipt> {
         let ssot_dir = Self::get_ssot_dir()?;
 
         // 允许多级目录（如 a/b/c），但必须是安全的相对路径。
@@ -983,6 +1012,7 @@ impl SkillService {
         };
 
         // 保存到数据库
+        let before = SkillInstallReceipt::capture(&installed_skill);
         db.save_skill(&installed_skill)?;
 
         // 同步到当前应用目录
@@ -1000,7 +1030,7 @@ impl SkillService {
             current_app
         );
 
-        Ok(installed_skill)
+        Ok(SkillInstallReceipt::verified(installed_skill, before))
     }
 
     /// 卸载 Skill
@@ -4125,7 +4155,7 @@ impl SkillService {
         db: &Arc<Database>,
         zip_path: &Path,
         current_app: &SkillTargetId,
-    ) -> Result<Vec<InstalledSkill>> {
+    ) -> Result<Vec<SkillInstallReceipt>> {
         Self::install_from_zip_with_provenance(db, zip_path, current_app, None)
     }
 
@@ -4134,7 +4164,7 @@ impl SkillService {
         zip_path: &Path,
         current_app: &SkillTargetId,
         provenance: Option<&ZipInstallProvenance>,
-    ) -> Result<Vec<InstalledSkill>> {
+    ) -> Result<Vec<SkillInstallReceipt>> {
         Self::require_writable_skill_path(&Self::get_ssot_dir()?)?;
         Self::require_writable_skill_path(&Self::get_target_skills_dir(current_app)?)?;
         // 解压到临时目录
@@ -4264,6 +4294,7 @@ impl SkillService {
             };
 
             // 保存到数据库
+            let before = SkillInstallReceipt::capture(&skill);
             db.save_skill(&skill)?;
 
             // 同步到当前应用目录
@@ -4278,7 +4309,7 @@ impl SkillService {
                 skill.name,
                 current_app
             );
-            installed.push(skill);
+            installed.push(SkillInstallReceipt::verified(skill, before));
         }
 
         Ok(installed)
@@ -4490,7 +4521,7 @@ impl SkillService {
         db: &Arc<Database>,
         slug: &str,
         current_app: &SkillTargetId,
-    ) -> Result<Vec<InstalledSkill>> {
+    ) -> Result<Vec<SkillInstallReceipt>> {
         marketplace::install_skillhub(db, slug, current_app).await
     }
 }
@@ -4955,8 +4986,8 @@ mod tests {
 
         confirm_skill_preference(&state, &pending);
         let reused = service.install(&db, &source, &target).await.unwrap();
-        assert_eq!(reused.id, installed.id);
-        assert!(reused.apps.workbuddy);
+        assert_eq!(reused.skill.id, installed.id);
+        assert!(reused.skill.apps.workbuddy);
         assert_eq!(fs::read(projection.join("SKILL.md")).unwrap(), bytes);
     }
 
@@ -5021,8 +5052,8 @@ mod tests {
                     &SkillTargetId::WorkBuddy,
                 ))
                 .unwrap();
-            assert_eq!(reused.id, "original-id");
-            assert!(reused.apps.workbuddy);
+            assert_eq!(reused.skill.id, "original-id");
+            assert!(reused.skill.apps.workbuddy);
         });
         assert_eq!(db.get_all_installed_skills().unwrap().len(), 1);
         assert!(

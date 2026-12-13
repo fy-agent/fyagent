@@ -10,9 +10,9 @@ use crate::services::batch_toggle::{self, BatchToggleOperation};
 use crate::services::skill::{
     self, CuratedSkillScene, DiscoverAvailablePageRequest, DiscoverableSkill,
     DiscoverableSkillsPage, ImportSkillSelection, MigrationResult, PreviewSkillRequest, Skill,
-    SkillBackupEntry, SkillDiscoveryStatus, SkillHubSearchResult, SkillPreview, SkillRepo,
-    SkillService, SkillStorageLocation, SkillUninstallResult, SkillUpdateInfo,
-    SkillsShSearchResult,
+    SkillBackupEntry, SkillDiscoveryStatus, SkillHubSearchResult, SkillInstallReceipt,
+    SkillPreview, SkillRepo, SkillService, SkillStorageLocation, SkillUninstallResult,
+    SkillUpdateInfo, SkillsShSearchResult,
 };
 use crate::store::AppState;
 use std::str::FromStr;
@@ -112,7 +112,7 @@ pub async fn install_skill_unified(
     current_app: String,
     service: State<'_, SkillServiceState>,
     app_state: State<'_, AppState>,
-) -> Result<InstalledSkill, String> {
+) -> Result<SkillInstallReceipt, String> {
     let app_type = parse_skill_target(&current_app)?;
 
     service
@@ -332,7 +332,7 @@ pub async fn install_skillhub(
     slug: String,
     current_app: String,
     app_state: State<'_, AppState>,
-) -> Result<Vec<InstalledSkill>, String> {
+) -> Result<Vec<SkillInstallReceipt>, String> {
     let app_type = parse_skill_target(&current_app)?;
     SkillService::install_skillhub(&app_state.db, &slug, &app_type)
         .await
@@ -500,7 +500,7 @@ pub fn install_skills_from_zip(
     file_path: String,
     current_app: String,
     app_state: State<'_, AppState>,
-) -> Result<Vec<InstalledSkill>, String> {
+) -> Result<Vec<SkillInstallReceipt>, String> {
     let app_type = parse_skill_target(&current_app)?;
     let path = std::path::Path::new(&file_path);
 

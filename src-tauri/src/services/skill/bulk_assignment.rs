@@ -194,7 +194,7 @@ fn content_at(path: &std::path::Path) -> Result<String> {
 }
 
 impl SkillService {
-    /// Only called on rows resolved by the native Skills list.
+    /// Only called on paths resolved by the native installer or Skills list.
     pub(crate) fn assignment_source_revision(skill: &InstalledSkill) -> Result<String> {
         let path = std::path::Path::new(
             skill
