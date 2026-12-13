@@ -11,6 +11,7 @@ import {
 } from "../../../features/write-receipts";
 import {
   lookupRecorded,
+  recoverAssignment,
   parseWritePreview,
   submitRecorded,
 } from "./configWrites";
@@ -18,11 +19,13 @@ import {
 interface Binding {
   ids: string[];
   write: WriteRequest;
+  preconfigureOnly: boolean;
 }
 type Result = Awaited<ReturnType<typeof submitRecorded>>;
 function project(
   ids: string[],
   result: Result,
+  preconfigureOnly = false,
 ): BackendOperationReconciliationReceipt {
   const {
     operationId,
@@ -44,6 +47,14 @@ function project(
     items: result.items.map(({ index, state, committed }) => ({
       id: ids[index],
       status: state,
+      ...(result.targetId === "skill.bulk" &&
+      state === "confirmed" &&
+      committed &&
+      result.snapshotId &&
+      !preconfigureOnly &&
+      result.items[index].snapshotId === result.snapshotId
+        ? { verifiedProjection: true }
+        : {}),
       ...(state === "pending_verification"
         ? {
             verificationReason: committed
@@ -75,7 +86,7 @@ async function submit(
       outcome: "uncommitted",
     });
   }
-  remember?.({ ids, write });
+  remember?.({ ids, write, preconfigureOnly });
   return submitRecorded(write, ids.length, () =>
     invoke<unknown>("apply_assignment_write", { request, write }),
   );
@@ -88,12 +99,29 @@ export function createAssignmentWrites(): Pick<
   const records = new Map<string, Binding>();
   return {
     async assign(targetId, args) {
-      const operations = args.ids.map((id) => ({
-        id,
-        target: args.target,
-        enabled: args.enabled,
-        expectedIdentity: args.expectedIdentities?.[id],
-      }));
+      const operations = args.ids.map((id) => {
+        const identity = args.expectedIdentities?.[id];
+        const version =
+          targetId === "skill.bulk" ? args.expectedVersions?.[id] : undefined;
+        if (
+          version !== undefined &&
+          (!/^[0-9a-f]{64}$/u.test(version) ||
+            (identity?.sourceRevision !== undefined &&
+              version !== identity.sourceRevision))
+        ) {
+          throw Object.assign(new Error("技能已发生变化，请刷新后重试"), {
+            outcome: "uncommitted",
+          });
+        }
+        return {
+          id,
+          target: args.target,
+          enabled: args.enabled,
+          expectedIdentity: version
+            ? { ...identity, sourceRevision: version }
+            : identity,
+        };
+      });
       const result = await submit(
         targetId,
         operations,
@@ -109,14 +137,21 @@ export function createAssignmentWrites(): Pick<
           }
         },
       );
-      return { contractVersion: 1, ...project(args.ids, result) };
+      return {
+        contractVersion: 1,
+        ...project(args.ids, result, args.preconfigureOnly),
+      };
     },
     async lookupAssignment(operationId) {
       const binding = records.get(operationId);
-      if (!binding) throw new Error("无法核对这次分配，请先刷新检查当前配置");
+      if (!binding) {
+        const saved = await recoverAssignment(operationId);
+        return project(saved.ids, saved.receipt, saved.preconfigureOnly);
+      }
       return project(
         binding.ids,
         await lookupRecorded(binding.write, binding.ids.length),
+        binding.preconfigureOnly,
       );
     },
   };

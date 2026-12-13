@@ -81,6 +81,7 @@ export interface BulkAssignmentItem {
   readOnly?: boolean;
   readOnlyTargets?: readonly string[];
   preconfiguredTargets?: readonly string[];
+  verifyLiveState?: boolean;
   /** Optional display source label (e.g. "本地" / "远程"). */
   sourceLabel?: string;
   /** Optional resource kind label override for row context. */
@@ -123,6 +124,7 @@ export interface BulkAssignmentInFlightLock {
   readonly preconfigureOnly?: boolean;
   /** Non-secret baseline target booleans only (never secrets, config bodies, or names). */
   readonly baselineApps: Readonly<Partial<Record<SkillTargetId, boolean>>>;
+  readonly baselinePreferences?: readonly SkillTargetId[];
   readonly baselineReadOnly?: boolean;
   readonly baselineReadOnlyTargets?: readonly SkillTargetId[];
   readonly allowAdoption?: boolean;
@@ -143,6 +145,7 @@ export interface BulkAssignmentPendingLock {
   readonly reason: PendingVerificationReason;
   /** Non-secret baseline target booleans only (never secrets, config bodies, or names). */
   readonly baselineApps: Readonly<Partial<Record<SkillTargetId, boolean>>>;
+  readonly baselinePreferences?: readonly SkillTargetId[];
   readonly baselineReadOnly?: boolean;
   readonly baselineReadOnlyTargets?: readonly SkillTargetId[];
   readonly allowAdoption?: boolean;
@@ -532,6 +535,13 @@ function createLockBaseFields(
     enabled: plan.enabled,
     ...(plan.preconfigureOnly ? { preconfigureOnly: true } : {}),
     baselineApps,
+    ...(plan.preconfigureOnly
+      ? {
+          baselinePreferences: SKILL_TARGET_IDS.filter((t) =>
+            item.preconfiguredTargets?.includes(t),
+          ),
+        }
+      : {}),
     ...(item.readOnly !== undefined ? { baselineReadOnly: item.readOnly } : {}),
     ...(baselineReadOnlyTargets !== undefined
       ? { baselineReadOnlyTargets }
@@ -581,6 +591,7 @@ function sameLockBase(
     a.identityDigest === b.identityDigest &&
     a.readbackIdentityDigest === b.readbackIdentityDigest &&
     a.versionDigest === b.versionDigest &&
+    sameStringSet(a.baselinePreferences, b.baselinePreferences) &&
     sameStringSet(a.baselineReadOnlyTargets, b.baselineReadOnlyTargets) &&
     sameAssignmentApps(
       a.baselineApps as Record<string, boolean | undefined>,
@@ -954,6 +965,9 @@ export function reconstructBulkAssignmentVerificationPlans(
         name: resolvedName,
         identity: resolvedIdentity,
         apps: reconstructedApps,
+        ...(lock.baselinePreferences
+          ? { preconfiguredTargets: lock.baselinePreferences }
+          : {}),
         ...(resolvedVersion !== undefined ? { version: resolvedVersion } : {}),
         ...(lock.allowAdoption ? { allowAdoption: true } : {}),
         ...(readbackIdentityMatchesLock &&
@@ -1842,6 +1856,20 @@ export async function executeBatchAssignmentWithSnapshot(
     } else if (current.apps[plan.target] === plan.enabled) {
       preStatuses.set(item.id, "unchanged");
     } else {
+      currentById.set(item.id, current);
+      toMutate.push(item);
+    }
+  }
+
+  // A matching catalogue flag does not establish that the target file still agrees.
+  // Include unchanged cells in the native transaction for inspection only.
+  if (toMutate.length > 0) {
+    for (const item of plannedItems) {
+      if (!item.verifyLiveState || preStatuses.get(item.id) !== "unchanged")
+        continue;
+      const current = freshResolved.unambiguousById.get(item.id);
+      if (!current) continue;
+      preStatuses.delete(item.id);
       currentById.set(item.id, current);
       toMutate.push(item);
     }

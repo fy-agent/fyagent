@@ -139,3 +139,71 @@ it("reads only fixed local runtime flags and rejects an incomplete probe", async
     ["probe_mcp_runtimes"],
   ]);
 });
+it("recovers the ordered assignment after the port was rebuilt, without resubmitting", async () => {
+  invoke.mockResolvedValueOnce({
+    receipt,
+    ids: ["b", "a"],
+    preconfigureOnly: true,
+  });
+  const result =
+    await createChangeSnapshotsPort().lookupAssignment(operationId);
+  expect(result.items).toEqual([
+    { id: "b", status: "unchanged" },
+    { id: "a", status: "confirmed" },
+  ]);
+  expect(invoke.mock.calls).toEqual([
+    ["get_write_operation_receipt", { operationId, resolveAssignment: true }],
+  ]);
+});
+it.each([
+  { receipt: { ...receipt, operationId: snapshotId }, ids: ["b", "a"] },
+  { receipt, ids: ["a", "a"] },
+  { receipt, ids: ["a"] },
+  { receipt: { ...receipt, targetId: "prompt.enable" }, ids: ["a", "b"] },
+])("does not promote a malformed journal response", async (reply) => {
+  invoke.mockResolvedValueOnce({ ...reply, preconfigureOnly: false });
+  await expect(
+    createChangeSnapshotsPort().lookupAssignment(operationId),
+  ).rejects.toThrow();
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
+it("binds the Skill source digest and distinguishes verified links from preference-only receipts", async () => {
+  const port = createChangeSnapshotsPort();
+  const targetId = "skill.bulk";
+  const rev = "f".repeat(64);
+  invoke
+    .mockResolvedValueOnce({ ...preview, targetId })
+    .mockResolvedValueOnce({ ...receipt, targetId });
+  const out = await port.assign(targetId, {
+    ...args,
+    preconfigureOnly: false,
+    expectedVersions: { a: rev },
+  });
+  expect(
+    invoke.mock.calls[0][1].request.operations[1].expectedIdentity,
+  ).toEqual({ sourceRevision: rev });
+  expect(out.items?.[1]).toEqual({
+    id: "a",
+    status: "confirmed",
+    verifiedProjection: true,
+  });
+  invoke.mockResolvedValueOnce({
+    receipt: { ...receipt, targetId },
+    ids: ["b", "a"],
+    preconfigureOnly: true,
+  });
+  const saved = await createChangeSnapshotsPort().lookupAssignment(operationId);
+  expect(saved.items[1]).toEqual({ id: "a", status: "confirmed" });
+});
+it("rejects bad or inconsistent skill digests before preview", async () => {
+  for (const value of ["raw", "a".repeat(64)]) {
+    await expect(
+      createChangeSnapshotsPort().assign("skill.bulk", {
+        ...args,
+        expectedVersions: { a: value },
+        expectedIdentities: { a: { sourceRevision: "b".repeat(64) } },
+      }),
+    ).rejects.toMatchObject({ outcome: "uncommitted" });
+  }
+  expect(invoke).not.toHaveBeenCalled();
+});

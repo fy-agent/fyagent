@@ -72,7 +72,10 @@ export function parseWritePreview(
 
 function verifiedReceipt(
   raw: unknown,
-  write: WriteRequest,
+  write: Pick<
+    WriteRequest,
+    "operationId" | "targetId" | "requestDigest" | "previewId"
+  >,
   count: number,
 ): Receipt | undefined {
   const parsed = receiptSchema.safeParse(raw);
@@ -110,6 +113,38 @@ function verifiedReceipt(
   )
     return;
   return r;
+}
+
+const recoveredAssignment = z.strictObject({
+  receipt: receiptSchema,
+  ids: z
+    .array(z.string().check(z.minLength(1), z.maxLength(1024)))
+    .check(z.minLength(1), z.maxLength(512)),
+  preconfigureOnly: z.boolean(),
+});
+
+export async function recoverAssignment(operationId: string) {
+  const invalid = () => new Error("无法核对这次分配，请先刷新检查当前配置");
+  if (!isChangeSnapshotId(operationId)) throw invalid();
+  const parsed = recoveredAssignment.safeParse(
+    await invoke<unknown>("get_write_operation_receipt", {
+      operationId,
+      resolveAssignment: true,
+    }),
+  );
+  if (!parsed.success) throw invalid();
+  const { receipt, ids } = parsed.data;
+  if (
+    receipt.operationId !== operationId ||
+    !isChangeSnapshotId(receipt.previewId) ||
+    !digest.test(receipt.requestDigest) ||
+    !["mcp.bulk", "skill.bulk", "mcp.toggle"].includes(receipt.targetId) ||
+    new Set(ids).size !== ids.length ||
+    ids.some((id) => !id.trim()) ||
+    !verifiedReceipt(receipt, receipt, ids.length)
+  )
+    throw invalid();
+  return parsed.data;
 }
 
 export async function lookupRecorded(
