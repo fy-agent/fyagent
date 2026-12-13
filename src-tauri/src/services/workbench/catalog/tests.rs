@@ -1233,3 +1233,95 @@ async fn catalog514_selection_invalidates_across_project_ttl_change_and_supersed
         Err(Stale)
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn catalog514_model_function_call_reply_is_rejected_without_tool_execution_or_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let model_hits = Arc::new(AtomicUsize::new(0));
+    let counter = model_hits.clone();
+    let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/v1/responses",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let (tx, counter) = (tx.clone(), counter.clone());
+            async move {
+                assert_eq!(headers["authorization"], "Bearer fixture-only-plain-primary");
+                counter.fetch_add(1, Ordering::SeqCst);
+                tx.send(body).unwrap();
+                Json(json!({
+                    "object": "response", "id": "fixture", "model": "text-model", "status": "completed",
+                    "output": [
+                        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "先查一下"}]},
+                        {"type": "function_call", "call_id": "call_1", "name": "first", "arguments": "{}"}
+                    ]
+                }))
+                .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ctx = workspace(&model_url);
+    let source = ctx.source().unwrap().unwrap().selection().revision;
+    let host = Host::default();
+    let focus = main_focus();
+    let (mcp_url, _, mcp_hits, mut mcp_rx) = loopback_catalog_fixture().await;
+    save_http_server(&ctx, "fixture", &mcp_url);
+    let ticket = ticket_of(&ctx.catalog(&host, "fixture").unwrap());
+    assert_eq!(probe_on(&ctx, &host, "fixture", ticket, true).unwrap()["state"], "verified");
+    drain_readonly_probe_exchange(&mut mcp_rx);
+    let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut take_only_post = |expected_posts: usize| -> Value {
+        let body = seen.try_recv().unwrap();
+        assert!(seen.try_recv().is_err());
+        assert_eq!(model_hits.load(Ordering::SeqCst), expected_posts);
+        assert_eq!(mcp_hits.load(Ordering::SeqCst), 4);
+        assert!(mcp_rx.try_recv().is_err());
+        for field in [
+            "instructions", "tools", "tool_choice", "parallel_tool_calls", "functions", "function_call",
+        ] {
+            assert!(body.get(field).is_none());
+        }
+        body
+    };
+    assert!(matches!(
+        ctx.call(&focus, &source, "列出字段", false, None, deadline()).await,
+        Err(InvalidResult)
+    ));
+    let body = take_only_post(1);
+    assert_eq!(body["input"], "列出字段");
+    assert!(!body.to_string().contains("private-fixture-marker"));
+    let inspect = |ids: Value| {
+        ctx.inspect_context(
+            serde_json::from_value(json!({
+                "promptText": "列出字段", "sourceRevision": source,
+                "excludedIds": [], "preferProject": [], "toolIds": ids
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let plain = inspect(json!([]));
+    assert_eq!(plain["availableTools"][0]["toolName"], "first");
+    let first = &plain["availableTools"][0]["id"];
+    let picked = inspect(json!([first]));
+    let schema = picked["availableTools"][0]["schema"].as_str().unwrap();
+    let approval = serde_json::from_value(json!({
+        "digest": picked["digest"], "toolIds": [first], "excludedIds": [], "preferProject": []
+    }))
+    .unwrap();
+    assert!(matches!(
+        ctx.call(&focus, &source, "列出字段", false, Some(&approval), deadline()).await,
+        Err(InvalidResult)
+    ));
+    let body = take_only_post(2);
+    assert_eq!(body["input"][0]["role"], "user");
+    let content = &body["input"][0]["content"];
+    assert_eq!(content[0]["type"], "input_text");
+    assert!(content[0]["text"].as_str().unwrap().contains(schema));
+    assert_eq!(content[1], json!({"type": "input_text", "text": "列出字段"}));
+    assert!(!body.to_string().contains("second") && !body.to_string().contains(&mcp_url));
+}
