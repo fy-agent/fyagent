@@ -10,7 +10,37 @@ use crate::services::managed_auth::{
     ConnectionStatus, CredentialPurpose, CredentialStatus, ManagedAuthConsumer,
 };
 use crate::store::AppState;
+use hmac::{Hmac, Mac};
 use serde::Serialize;
+use sha2::Sha256;
+
+// The renderer can compare two observations in this process only. Never
+// expose a reusable, unkeyed hash of a local file or a credential handle.
+struct Revision(Hmac<Sha256>);
+impl Revision {
+    fn start() -> Self {
+        static KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
+            let mut key = [0; 32];
+            for chunk in key.chunks_mut(16) {
+                chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+            }
+            key
+        });
+        Self(Hmac::<Sha256>::new_from_slice(&*KEY).expect("fixed diagnostic key"))
+    }
+    fn append(&mut self, bytes: &[u8]) {
+        self.0.update(&(bytes.len() as u64).to_be_bytes());
+        self.0.update(bytes);
+    }
+    fn bind<T: Serialize>(&mut self, value: &T) {
+        let bytes =
+            zeroize::Zeroizing::new(serde_json::to_vec(value).expect("fixed diagnostic fields"));
+        self.append(&bytes);
+    }
+    fn finish(self) -> String {
+        format!("{:x}", self.0.finalize().into_bytes())
+    }
+}
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -59,9 +89,11 @@ pub(crate) struct DiagnosticLayer {
     pub checked_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StateDiagnostics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_revision: Option<String>,
     pub agent_id: AgentCatalogId,
     pub database: DiagnosticLayer,
     pub configuration: DiagnosticLayer,
@@ -132,6 +164,7 @@ fn inspect(
         _ => {
             let unknown = Evidence::UnsupportedTarget.layer(now);
             return StateDiagnostics {
+                evidence_revision: None,
                 agent_id,
                 database: unknown,
                 configuration: unknown,
@@ -141,13 +174,23 @@ fn inspect(
         }
     };
     let before = sources(db, agent_id, &current);
-    let (mut credentials, adoption) = account_evidence(db, consumer, &before, now);
+    let mut revision = Revision::start();
+    revision.bind(&agent_id);
+    if let Ok(rows) = &before {
+        for source in rows {
+            revision.bind(&(&source.id, &source.fields, &source.credential));
+        }
+    }
+    let (mut credentials, adoption) = account_evidence(db, consumer, &before, now, &mut revision);
     let file = read().map(|bytes| bytes.map(zeroize::Zeroizing::new));
     let mut database = match &before {
         Ok(rows) if rows.is_empty() => Evidence::NoManagedSource,
         Ok(_) => Evidence::SourcePresent,
         Err(evidence) => *evidence,
     };
+    if let Ok(Some(bytes)) = &file {
+        revision.append(bytes);
+    }
     let mut configuration = match file {
         Err(()) => Evidence::ReadFailed,
         Ok(None) => Evidence::FileMissing,
@@ -173,7 +216,15 @@ fn inspect(
     {
         configuration.status = Status::Drift;
     }
+    revision.bind(&(
+        database,
+        configuration.status,
+        configuration.evidence,
+        credentials,
+        adoption,
+    ));
     StateDiagnostics {
+        evidence_revision: Some(revision.finish()),
         agent_id,
         database: database.layer(now),
         configuration,
@@ -397,6 +448,7 @@ fn account_evidence(
     consumer: ManagedAuthConsumer,
     sources: &Sources,
     now: i64,
+    revision: &mut Revision,
 ) -> (Evidence, Evidence) {
     let mut findings = Vec::new();
     if let Ok(rows) = sources {
@@ -405,13 +457,16 @@ fn account_evidence(
                 let evidence = match db.provider_credential(id, &source.id) {
                     Ok(None) => Evidence::CredentialMissing,
                     Err(_) => Evidence::ReadFailed,
-                    Ok(Some(row)) => match row.status.as_str() {
-                        "deleted" | "revoked" => Evidence::CredentialRevoked,
-                        "ready" if matches!(row.storage, Some(CredentialStorage::Local(_))) => {
-                            local_evidence(db.credential_stores.local.diagnostic_locked())
+                    Ok(Some(row)) => {
+                        revision.bind(&(&row.id, &row.handle, &row.storage, &row.status));
+                        match row.status.as_str() {
+                            "deleted" | "revoked" => Evidence::CredentialRevoked,
+                            "ready" if matches!(row.storage, Some(CredentialStorage::Local(_))) => {
+                                local_evidence(db.credential_stores.local.diagnostic_locked())
+                            }
+                            _ => Evidence::MetadataUnavailable,
                         }
-                        _ => Evidence::MetadataUnavailable,
-                    },
+                    }
                 };
                 findings.push(evidence);
             } else if source.fields.is_none() {
@@ -433,6 +488,16 @@ fn account_evidence(
                 .into_iter()
                 .filter(|r| r.consumer == consumer && r.status != ConnectionStatus::Disconnected)
             {
+                revision.bind(&(
+                    &link.connection_id,
+                    &link.target_id,
+                    &link.credential_id,
+                    &link.desired_revision,
+                    &link.observed_revision,
+                    link.status.as_str(),
+                    link.pending_restart,
+                    link.updated_at,
+                ));
                 if adoption_evidence(link.status, link.pending_restart) == Evidence::PendingReload {
                     adoption = Evidence::PendingReload;
                 }
@@ -454,6 +519,13 @@ fn account_evidence(
                                     )
                             ) =>
                     {
+                        revision.bind(&(
+                            &row.credential_id,
+                            &row.identity_id,
+                            row.generation,
+                            row.access_expires_at,
+                            row.status.as_str(),
+                        ));
                         auth_evidence(row.status, row.access_expires_at, now)
                     }
                     Ok(Some(_)) => Evidence::BindingMissing,

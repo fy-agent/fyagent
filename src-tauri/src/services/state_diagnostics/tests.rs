@@ -348,3 +348,26 @@ fn opencode_v2_alias_requires_the_same_actual_model_and_enabled_state() {
         );
     }
 }
+
+#[test]
+fn diagnostic515_revision_binds_the_file_and_source_even_when_all_four_statuses_match() {
+    let db = db_with_provider("codex", json!({"config":TOML}));
+    let inspect_at = |now, body: &str| {
+        serde_json::to_value(inspect(
+            &db,
+            AgentCatalogId::Codex,
+            now,
+            || Ok(None),
+            || Ok(Some(body.as_bytes().to_vec())),
+        ))
+        .unwrap()
+    };
+    let a = inspect_at(NOW, TOML);
+    let b = inspect_at(NOW + 1200, TOML);
+    let c = inspect_at(NOW + 1200, &format!("{TOML}\n# local-only-fixture"));
+    assert_eq!(a["configuration"]["status"], c["configuration"]["status"]);
+    assert_eq!(a["evidenceRevision"].as_str().map(str::len), Some(64));
+    assert_eq!(a["evidenceRevision"], b["evidenceRevision"]);
+    assert_ne!(b["evidenceRevision"], c["evidenceRevision"]);
+    assert!(!c.to_string().contains("local-only-fixture"));
+}
