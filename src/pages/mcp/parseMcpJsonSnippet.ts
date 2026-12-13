@@ -12,23 +12,27 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+function isScalar(value: unknown) {
+  return (
+    (typeof value === "string" && !value.includes("\0")) ||
+    Number.isFinite(value) ||
+    typeof value === "boolean"
+  );
+}
+
 function toStringRecord(
   value: unknown,
   fieldName: string,
 ): Record<string, string> | undefined {
-  if (value === undefined || value === null) return undefined;
+  if (value === undefined) return undefined;
   if (!isPlainObject(value)) {
     throw new UserFacingError(`${fieldName} 必须是键值对对象。`);
   }
   const entries: Array<readonly [string, string]> = [];
   for (const [key, item] of Object.entries(value)) {
-    if (
-      typeof item !== "string" &&
-      typeof item !== "number" &&
-      typeof item !== "boolean"
-    ) {
+    if (!key.trim() || key.includes("\0") || !isScalar(item)) {
       throw new UserFacingError(
-        `${fieldName} 中「${key}」的值格式无效，仅支持字符串、数字或布尔值。`,
+        `${fieldName} 中第 ${entries.length + 1} 项的值格式无效，仅支持字符串、数字或布尔值。`,
       );
     }
     entries.push([key, String(item)] as const);
@@ -40,17 +44,13 @@ function toStringArray(
   value: unknown,
   fieldName: string,
 ): string[] | undefined {
-  if (value === undefined || value === null) return undefined;
+  if (value === undefined) return undefined;
   if (!Array.isArray(value)) {
     throw new UserFacingError(`${fieldName} 必须是数组格式。`);
   }
   const items: string[] = [];
   for (const [index, item] of value.entries()) {
-    if (
-      typeof item !== "string" &&
-      typeof item !== "number" &&
-      typeof item !== "boolean"
-    ) {
+    if (!isScalar(item)) {
       throw new UserFacingError(
         `${fieldName} 第 ${index + 1} 项格式无效，仅支持字符串、数字或布尔值。`,
       );
@@ -84,17 +84,25 @@ function normalizeTransport(
   hasUrl: boolean,
   hasCommand: boolean,
 ): "stdio" | "http" | "sse" {
-  const explicit =
-    parseExplicitTransport(rawType) ?? parseExplicitTransport(rawTransport);
-  if (explicit) return explicit;
+  const type = parseExplicitTransport(rawType);
+  const transport = parseExplicitTransport(rawTransport);
+  const remote =
+    typeof rawType === "string" && rawType.trim().toLowerCase() === "remote";
   if (
-    typeof rawType === "string" &&
-    rawType.trim().toLowerCase() === "remote"
+    (rawType !== undefined && !type && !remote) ||
+    (rawTransport !== undefined && !transport) ||
+    (type && transport && type !== transport) ||
+    (remote && transport === "stdio")
   ) {
-    return "http";
+    throw new UserFacingError("传输类型无效，请检查 type 和 transport。");
   }
-  if (hasUrl && !hasCommand) return "http";
-  return "stdio";
+  const result = type ?? transport ?? (remote || hasUrl ? "http" : "stdio");
+  if ((result === "stdio" && hasUrl) || (result !== "stdio" && hasCommand)) {
+    throw new UserFacingError(
+      "请为每个服务只填写启动命令或远程地址，并检查传输类型。",
+    );
+  }
+  return result;
 }
 
 export function assertHttpOrHttpsUrl(
@@ -144,7 +152,7 @@ function slugifyId(name: string): string {
 }
 
 function readOptionalUrlCandidate(value: unknown): string | undefined {
-  if (value === undefined || value === null) return undefined;
+  if (value === undefined) return undefined;
   if (typeof value !== "string") {
     throw new UserFacingError("JSON 中的连接地址（url）必须是字符串。");
   }
@@ -153,15 +161,18 @@ function readOptionalUrlCandidate(value: unknown): string | undefined {
 }
 
 function normalizeServerSpec(raw: Record<string, unknown>): McpServerSpec {
-  const rawUrl =
-    readOptionalUrlCandidate(raw.url) ??
-    readOptionalUrlCandidate(raw.serverUrl) ??
-    readOptionalUrlCandidate(raw.httpUrl) ??
-    "";
+  const urls = [raw.url, raw.serverUrl, raw.httpUrl]
+    .map(readOptionalUrlCandidate)
+    .filter(Boolean);
+  if (new Set(urls).size > 1)
+    throw new UserFacingError("同一服务有多个不同的连接地址，请只保留一个。");
+  const rawUrl = urls[0] ?? "";
 
   let rawCommand = "";
   let commandTailArgs: string[] | undefined;
   if (Array.isArray(raw.command)) {
+    if (!isCommandArray(raw.command))
+      throw new UserFacingError("请在 command 数组的第一项填写启动命令。");
     const commandTokens = toStringArray(raw.command, "command");
     if (commandTokens && commandTokens.length > 0) {
       rawCommand = commandTokens[0].trim();
@@ -169,7 +180,7 @@ function normalizeServerSpec(raw: Record<string, unknown>): McpServerSpec {
         commandTailArgs = commandTokens.slice(1);
       }
     }
-  } else if (raw.command !== undefined && raw.command !== null) {
+  } else if (raw.command !== undefined) {
     if (typeof raw.command !== "string") {
       throw new UserFacingError(
         "JSON 中的启动命令（command）必须是字符串或字符串数组。",
@@ -178,6 +189,8 @@ function normalizeServerSpec(raw: Record<string, unknown>): McpServerSpec {
     rawCommand = raw.command.trim();
   }
 
+  if (rawCommand.includes("\0") || rawUrl.includes("\0"))
+    throw new UserFacingError("启动命令或连接地址包含无效字符。");
   const transport = normalizeTransport(
     raw.type,
     raw.transport,
@@ -185,6 +198,15 @@ function normalizeServerSpec(raw: Record<string, unknown>): McpServerSpec {
     Boolean(rawCommand),
   );
 
+  const explicitArgs = toStringArray(raw.args, "args");
+  const opencodeEnv = toStringRecord(raw.environment, "environment");
+  const directEnv = toStringRecord(raw.env, "env");
+  const legacyHeaders = toStringRecord(raw.headers, "headers");
+  const httpHeaders = toStringRecord(raw.http_headers, "http_headers");
+  if (transport !== "stdio" && explicitArgs)
+    throw new UserFacingError("远程服务不支持启动参数，请检查 args。");
+  if (raw.cwd !== undefined && typeof raw.cwd !== "string")
+    throw new UserFacingError("cwd 必须是字符串。");
   const spec: McpServerSpec = { ...raw, type: transport };
   delete spec.serverUrl;
   delete spec.httpUrl;
@@ -197,7 +219,6 @@ function normalizeServerSpec(raw: Record<string, unknown>): McpServerSpec {
       throw new UserFacingError("未在 JSON 中找到启动命令（command）。");
     }
     spec.command = rawCommand;
-    const explicitArgs = toStringArray(raw.args, "args");
     const args = commandTailArgs
       ? explicitArgs
         ? [...commandTailArgs, ...explicitArgs]
@@ -205,17 +226,8 @@ function normalizeServerSpec(raw: Record<string, unknown>): McpServerSpec {
       : explicitArgs;
     if (args) spec.args = args;
     else delete spec.args;
-    if (raw.cwd !== undefined && raw.cwd !== null) {
-      if (typeof raw.cwd !== "string") {
-        throw new UserFacingError("cwd 必须是字符串。");
-      }
-      if (raw.cwd.trim()) spec.cwd = raw.cwd.trim();
-      else delete spec.cwd;
-    } else {
-      delete spec.cwd;
-    }
-    const opencodeEnv = toStringRecord(raw.environment, "environment");
-    const directEnv = toStringRecord(raw.env, "env");
+    if (raw.cwd?.trim()) spec.cwd = raw.cwd.trim();
+    else delete spec.cwd;
     const env =
       directEnv && opencodeEnv
         ? { ...opencodeEnv, ...directEnv }
@@ -232,8 +244,6 @@ function normalizeServerSpec(raw: Record<string, unknown>): McpServerSpec {
   }
   assertHttpOrHttpsUrl(rawUrl, "JSON 中的连接地址");
   spec.url = rawUrl;
-  const legacyHeaders = toStringRecord(raw.headers, "headers");
-  const httpHeaders = toStringRecord(raw.http_headers, "http_headers");
   const headers =
     httpHeaders && legacyHeaders
       ? { ...legacyHeaders, ...httpHeaders }
@@ -300,6 +310,23 @@ function stripTrailingCommas(json: string): string {
   return out;
 }
 
+// JSON.parse keeps only the last repeated key. Inspect the already-valid JSON
+// tokens as well, so escaped equivalents and nested objects are checked by scope.
+function rejectDuplicateKeys(json: string) {
+  const scopes: Set<string>[] = [];
+  for (const [token, key] of json.matchAll(/("(?:[^"\\]|\\.)*")\s*:?|[{}]/g)) {
+    if (token === "{") scopes.push(new Set());
+    else if (token === "}") scopes.pop();
+    else if (token.endsWith(":")) {
+      const name: string = JSON.parse(key);
+      const scope = scopes[scopes.length - 1];
+      if (scope.has(name))
+        throw new UserFacingError("有重名的服务或字段，请检查后重试。");
+      scope.add(name);
+    }
+  }
+}
+
 function parseJsonOrFragment(input: string): unknown {
   const cleaned = stripMarkdownCodeFence(input);
   if (!cleaned) {
@@ -313,85 +340,78 @@ function parseJsonOrFragment(input: string): unknown {
     cleaned,
     withoutInnerTrailingCommas,
     withoutTrailingComma,
+    `{${withoutTrailingComma}}`,
   ])) {
+    let parsed: unknown;
     try {
-      return JSON.parse(candidate);
+      parsed = JSON.parse(candidate);
     } catch {
-      // Try next normalization.
+      continue;
     }
+    rejectDuplicateKeys(candidate);
+    return parsed;
   }
-  try {
-    return JSON.parse(`{${withoutTrailingComma}}`);
-  } catch {
-    throw new UserFacingError("JSON 格式无效，请检查括号与引号后重试。");
-  }
+  throw new UserFacingError("JSON 格式无效，请检查括号与引号后重试。");
 }
 
-export function parseMcpJsonSnippet(input: string): ParsedMcpJsonSnippet {
+function namedServers(entries: [string, unknown][]): ParsedMcpJsonSnippet[] {
+  if (!entries.length) throw new UserFacingError("未找到有效的 MCP 服务配置。");
+  const ids = new Set<string>();
+  return entries.map(([key, value]) => {
+    const id = slugifyId(key);
+    if (!id || !isPlainObject(value) || !looksLikeServerSpec(value)) {
+      throw new UserFacingError("请检查每个服务的名称、启动命令或连接地址。");
+    }
+    if (ids.has(id) || ["__proto__", "constructor", "prototype"].includes(id)) {
+      throw new UserFacingError("服务名称重复或不可用，请更名后重试。");
+    }
+    ids.add(id);
+    return {
+      id,
+      name: key.trim(),
+      spec: normalizeServerSpec(value),
+      totalServers: entries.length,
+    };
+  });
+}
+
+export function parseMcpJsonSnippets(input: string): ParsedMcpJsonSnippet[] {
   const parsed = parseJsonOrFragment(input);
   if (!isPlainObject(parsed)) {
     throw new UserFacingError("请粘贴 JSON 对象格式的服务配置。");
   }
-
-  // Case 1: Standard Claude/Cursor `{ "mcpServers": ... }`, VS Code `{ "servers": ... }`,
-  // or OpenCode `{ "mcp": ... }` wrapper objects.
-  for (const wrapperKey of ["mcpServers", "servers", "mcp"] as const) {
-    if (wrapperKey in parsed) {
-      const servers = parsed[wrapperKey];
-      if (!isPlainObject(servers)) {
-        if (wrapperKey === "mcpServers") {
-          throw new UserFacingError(
-            "mcpServers 必须是包含服务名称的 JSON 对象。",
-          );
-        }
-        continue;
-      }
-      const entries = Object.entries(servers).filter(
-        ([, value]) => isPlainObject(value) && looksLikeServerSpec(value),
-      ) as Array<[string, Record<string, unknown>]>;
-      if (entries.length === 0) {
-        if (wrapperKey === "mcpServers") {
-          throw new UserFacingError("mcpServers 中未找到有效的服务配置。");
-        }
-        // Allow a single named entry literally keyed "servers" or "mcp" to fall through.
-        if (looksLikeServerSpec(servers)) {
-          continue;
-        }
-        throw new UserFacingError(`${wrapperKey} 中未找到有效的服务配置。`);
-      }
-      const [key, rawSpec] = entries[0];
-      return {
-        id: slugifyId(key),
-        name: key.trim(),
-        spec: normalizeServerSpec(rawSpec),
-        totalServers: entries.length,
-      };
-    }
-  }
-
-  // Case 2: Bare single server spec { "command": "...", ... } or { "url": "..." }
   if (looksLikeServerSpec(parsed)) {
-    return {
-      spec: normalizeServerSpec(parsed),
-      totalServers: 1,
-    };
+    if ("mcpServers" in parsed)
+      throw new UserFacingError("请分开粘贴单个服务和服务列表。");
+    return [{ spec: normalizeServerSpec(parsed), totalServers: 1 }];
   }
-
-  // Case 3: Named entry object { "<name>": { "command": ... } }
-  const namedEntries = Object.entries(parsed).filter(
-    ([, value]) => isPlainObject(value) && looksLikeServerSpec(value),
-  ) as Array<[string, Record<string, unknown>]>;
-  if (namedEntries.length > 0) {
-    const [key, rawSpec] = namedEntries[0];
-    return {
-      id: slugifyId(key),
-      name: key.trim(),
-      spec: normalizeServerSpec(rawSpec),
-      totalServers: namedEntries.length,
-    };
-  }
-
-  throw new UserFacingError(
-    "未识别到 MCP 服务字段，请粘贴包含 mcpServers、servers、mcp、command 或 url 的 JSON。",
+  const wrappers = ["mcpServers", "servers", "mcp"].filter(
+    (key) => key in parsed,
   );
+  if (wrappers.length > 1)
+    throw new UserFacingError("请一次粘贴一个服务列表。");
+  if (!wrappers.length) return namedServers(Object.entries(parsed));
+  const wrapper = wrappers[0];
+  const servers = parsed[wrapper];
+  if (!isPlainObject(servers))
+    throw new UserFacingError("请用 JSON 对象填写服务列表。");
+  if (wrapper === "mcpServers") return namedServers(Object.entries(servers));
+  if (looksLikeServerSpec(servers)) return namedServers(Object.entries(parsed));
+  return namedServers(
+    Object.entries(servers).filter(
+      ([key, value]) =>
+        !(
+          (key === "meta" || key === "_meta") &&
+          isPlainObject(value) &&
+          !looksLikeServerSpec(value)
+        ),
+    ),
+  );
+}
+
+export function parseMcpJsonSnippet(input: string): ParsedMcpJsonSnippet {
+  const parsed = parseMcpJsonSnippets(input);
+  if (parsed.length !== 1)
+    throw new UserFacingError("请在粘贴区选择要添加的服务。");
+  return parsed[0];
 }
