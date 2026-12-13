@@ -15,6 +15,7 @@ import {
 } from "../../../shared/features/workbench-methods";
 import type { MethodEditorDraft } from "./draft";
 import {
+  focusDraftControl,
   RESULT_DRAFT_LOADING_LABEL,
   RESULT_DRAFT_TIMEOUT_NOTICE,
   createResultDraftPair,
@@ -181,8 +182,7 @@ export function useResultMethodDraft({
         ? primary
         : fallbackFocusRef.current;
     if (target && target.isConnected && !target.disabled) {
-      target.focus({ preventScroll: true });
-      target.scrollIntoView?.({ block: "nearest" });
+      focusDraftControl(target);
     }
   }, [
     visible,

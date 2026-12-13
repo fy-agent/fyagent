@@ -4,7 +4,7 @@ import { WORKBENCH_METHODS_MAX_ITEMS } from "../../../shared/features/workbench-
 import { Button } from "../../../shared/ui/Button";
 import { Badge, InlineNotice, Input } from "../../../shared/ui/primitives";
 import { inspectDraftPlaceholders, type MethodEditorDraft } from "./draft";
-import { RESULT_DRAFT_EDITOR_NOTICE } from "./resultDraft";
+import { focusDraftControl, RESULT_DRAFT_EDITOR_NOTICE } from "./resultDraft";
 
 export interface MethodEditorFormProps {
   draft: MethodEditorDraft;
@@ -47,8 +47,7 @@ export function MethodEditorForm({
     const input = titleInputRef.current;
     if (input && input.isConnected && !input.disabled) {
       focusedDraftIdRef.current = draft.id;
-      input.focus({ preventScroll: true });
-      input.scrollIntoView?.({ block: "center", inline: "nearest" });
+      focusDraftControl(input);
     }
   }, [draft.id, draft.fromConfirmedResult, disabled]);
 

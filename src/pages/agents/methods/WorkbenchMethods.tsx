@@ -63,7 +63,7 @@ import { ExportReviewDialog } from "./ExportReviewDialog";
 import { MethodEditorForm } from "./MethodEditorForm";
 import { MethodHistoryList } from "./MethodHistoryList";
 import { MethodPreviewPanel } from "./MethodPreviewPanel";
-import { RESULT_DRAFT_BUTTON_LABEL } from "./resultDraft";
+import { focusDraftControl, RESULT_DRAFT_BUTTON_LABEL } from "./resultDraft";
 import { useResultMethodDraft } from "./useResultMethodDraft";
 import "./WorkbenchMethods.css";
 
@@ -636,8 +636,7 @@ export function WorkbenchMethods({
   useEffect(() => {
     if (isVisible && notice?.draftResult) {
       const feedback = resultFeedback.current;
-      feedback?.focus({ preventScroll: true });
-      feedback?.scrollIntoView?.({ block: "center", inline: "nearest" });
+      if (feedback) focusDraftControl(feedback);
     }
   }, [isVisible, notice]);
 

@@ -66,3 +66,25 @@ export function formatResultDraftError(error: unknown): string {
       return "暂时无法从刚确认的成果生成草稿，请稍后重试或手动新建。";
   }
 }
+
+/** scrollIntoView also moves the modal frame and hides the close button. */
+export function focusDraftControl(control: HTMLElement) {
+  control.focus({ preventScroll: true });
+  const body = control.closest<HTMLElement>(".fy-control-dialog-content");
+  if (!body) {
+    control.scrollIntoView?.({ block: "nearest" });
+    return;
+  }
+  const frame = body.closest<HTMLElement>(".fy-dialog-foreground");
+  if (frame?.scrollTop) frame.scrollTop = 0;
+  const box = control.getBoundingClientRect();
+  const view = body.getBoundingClientRect();
+  const bottom = Math.min(
+    view.bottom,
+    frame?.getBoundingClientRect().bottom ?? view.bottom,
+  );
+  if (box.top >= view.top + 4 && box.bottom <= bottom - 4) return;
+  // Leave room above inputs for the label. Larger alerts start at the top.
+  const offset = Math.max(0, (bottom - view.top - box.height) / 2);
+  body.scrollTop += box.top - view.top - offset;
+}
