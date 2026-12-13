@@ -1194,7 +1194,9 @@ it("确认回复丢失并完全重启，使用新端口再次收到同一条记�
     snapshotId,
     changedIndices: [0],
   };
-  const delivered = vi.fn(async (_row: PendingAssignment) => {});
+  const delivered = vi.fn<(row: PendingAssignment) => Promise<void>>(
+    async () => {},
+  );
   first.service.apps.codex = true;
   first.list.mockResolvedValue([record]);
   first.ack.mockRejectedValueOnce(new Error("LOST-ACK"));
