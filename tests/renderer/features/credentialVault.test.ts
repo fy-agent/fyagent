@@ -253,6 +253,7 @@ describe("credential-vault contract parsing and validation", () => {
       { kind: "unlock", passphrase: "any-non-empty-passphrase" },
       { kind: "lock" },
       { kind: "clearSession" },
+      { kind: "clearSession", expectedOperationId: VALID_UUID },
       { kind: "prepareReset" },
       { kind: "setIdle", seconds: 60 },
       { kind: "setIdle", seconds: 3600 },
@@ -271,6 +272,7 @@ describe("credential-vault contract parsing and validation", () => {
       },
       {
         kind: "sessionOnly",
+        operationId: VALID_UUID,
         baseUrl: "https://gateway.example.test/v1",
         apiKey: "session-key-1",
       },
@@ -381,16 +383,32 @@ describe("credential-vault contract parsing and validation", () => {
       },
       {
         kind: "sessionOnly",
+        baseUrl: "https://gateway.example.test/v1",
+        apiKey: "session-key-1",
+      },
+      {
+        kind: "sessionOnly",
+        operationId: VALID_UUID.toUpperCase(),
+        baseUrl: "https://gateway.example.test/v1",
+        apiKey: "session-key-1",
+      },
+      { kind: "clearSession", expectedOperationId: null },
+      { kind: "clearSession", operationId: VALID_UUID },
+      {
+        kind: "sessionOnly",
+        operationId: VALID_UUID,
         baseUrl: "ftp://invalid.example/v1",
         apiKey: "session-key-1",
       },
       {
         kind: "sessionOnly",
+        operationId: VALID_UUID,
         baseUrl: "https://user:pass@gateway.example.test/v1",
         apiKey: "session-key-1",
       },
       {
         kind: "sessionOnly",
+        operationId: VALID_UUID,
         baseUrl: "https://gateway.example.test/v1",
         apiKey: "session-key-1",
         extra: true,

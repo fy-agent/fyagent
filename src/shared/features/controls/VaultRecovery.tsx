@@ -21,8 +21,9 @@ export type VaultRecoveryAction =
   | { kind: "unlock"; revision: number; passphrase: string };
 
 export interface VaultRecoveryProps {
-  native: "unavailable" | "locked" | "denied" | "missing";
+  native: "ready" | "unavailable" | "locked" | "denied" | "missing";
   hasExisting: boolean;
+  localBound?: boolean;
   requiresDisk: boolean;
   vault: {
     state: "absent" | "locked" | "unlocked" | "cooldown";
@@ -61,7 +62,7 @@ const CAPTION_STYLE: CSSProperties = {
   fontSize: "var(--fy-font-caption)",
 };
 const NATIVE_COPY: Record<
-  VaultRecoveryProps["native"],
+  Exclude<VaultRecoveryProps["native"], "ready">,
   readonly [string, string, string]
 > = {
   unavailable: [
@@ -136,6 +137,7 @@ function PassphraseField(props: {
 export function VaultRecovery({
   native,
   hasExisting,
+  localBound = false,
   requiresDisk,
   vault,
   onCancel,
@@ -155,9 +157,10 @@ export function VaultRecovery({
     };
   }, []);
 
-  const canFallback = native === "unavailable" && !hasExisting;
+  const canFallback = (localBound || native === "unavailable") && !hasExisting;
+  const canCreate = canFallback && !localBound && vault.state === "absent";
   const isCooldown = canFallback && vault.state === "cooldown";
-  const contextKey = `${native}:${hasExisting}:${vault.state}:${vault.revision}`;
+  const contextKey = `${native}:${hasExisting}:${localBound}:${vault.state}:${vault.revision}`;
   const [draft, setDraft] = useState<RecoveryDraft>(() =>
     emptyDraft(contextKey),
   );
@@ -178,8 +181,7 @@ export function VaultRecovery({
     active.secret.length > 0 && active.secret === active.confirm;
   const createDisabled =
     busy ||
-    !canFallback ||
-    vault.state !== "absent" ||
+    !canCreate ||
     !secretValid ||
     !secretMatched ||
     !active.riskAcknowledged;
@@ -192,7 +194,7 @@ export function VaultRecovery({
   const submitAction = async (action: VaultRecoveryAction) => {
     if (pendingRef.current || submitting !== null) return;
     if (action.kind !== "retryNative" && !canFallback) return;
-    if (action.kind === "sessionOnly" && requiresDisk) return;
+    if (action.kind === "sessionOnly" && (requiresDisk || localBound)) return;
     if (action.kind === "localVault" && vault.state !== "unlocked") return;
     if (action.kind === "create" && createDisabled) return;
     if (action.kind === "unlock" && unlockDisabled) return;
@@ -228,7 +230,15 @@ export function VaultRecovery({
       revision: vault.revision,
       passphrase: active.secret,
     });
-  const [title, badgeText, detail] = NATIVE_COPY[native];
+  if (native === "ready" && !localBound) return null;
+  const [title, badgeText, detail] =
+    native === "ready" || localBound
+      ? [
+          "此连接已使用本地加密仓",
+          "已有绑定",
+          "更新密钥时，请继续使用本地加密仓。更改保存方式需在加密凭据仓中单独确认。",
+        ]
+      : NATIVE_COPY[native];
   const retrySeconds = Math.max(0, Math.ceil(vault.retryAfterSeconds));
   const [vaultLabel, vaultTone] = VAULT_BADGE[vault.state];
 
@@ -250,7 +260,9 @@ export function VaultRecovery({
           >
             {hasExisting ? "保留已有凭据绑定" : title}
           </h3>
-          <Badge tone="warning">{hasExisting ? "已有绑定" : badgeText}</Badge>
+          <Badge tone={localBound ? "neutral" : "warning"}>
+            {hasExisting ? "已有绑定" : badgeText}
+          </Badge>
           {canFallback ? <Badge tone={vaultTone}>{vaultLabel}</Badge> : null}
         </div>
         <p style={CAPTION_STYLE}>
@@ -258,7 +270,7 @@ export function VaultRecovery({
             ? "这个连接已在系统钥匙串中保存凭据。请恢复访问后重试，原有设置会保留。"
             : detail}
         </p>
-        {canFallback ? (
+        {canFallback && !requiresDisk ? (
           <p style={CAPTION_STYLE}>
             临时试用只可用来获取模型和测试连接。锁屏或退出后，临时密钥会自动清除。
           </p>
@@ -284,14 +296,16 @@ export function VaultRecovery({
       ) : null}
 
       <div className="fy-feature-actions">
-        <Button
-          className={canFallback ? undefined : "fy-control-button-primary"}
-          disabled={busy}
-          onClick={() => void submitAction({ kind: "retryNative" })}
-        >
-          {submitting === "retryNative" ? "重试中…" : "重试系统钥匙串"}
-        </Button>
-        {canFallback && vault.state === "absent" ? (
+        {!localBound ? (
+          <Button
+            className={canFallback ? undefined : "fy-control-button-primary"}
+            disabled={busy}
+            onClick={() => void submitAction({ kind: "retryNative" })}
+          >
+            {submitting === "retryNative" ? "重试中…" : "重试系统钥匙串"}
+          </Button>
+        ) : null}
+        {canCreate ? (
           <Button
             className="fy-control-button-primary"
             disabled={busy}
@@ -325,7 +339,7 @@ export function VaultRecovery({
         ) : null}
         {canFallback ? (
           <Button
-            disabled={busy || requiresDisk}
+            disabled={busy || requiresDisk || localBound}
             onClick={() => void submitAction({ kind: "sessionOnly" })}
           >
             {submitting === "sessionOnly" ? "提交中…" : "仅本次运行试用"}
@@ -336,7 +350,7 @@ export function VaultRecovery({
         </Button>
       </div>
 
-      {canFallback && vault.state === "absent" && active.showCreate ? (
+      {canCreate && active.showCreate ? (
         <div style={{ display: "grid", gap: "var(--fy-space-sm)" }}>
           <PassphraseField
             label="主口令"

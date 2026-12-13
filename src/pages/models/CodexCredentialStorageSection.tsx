@@ -13,7 +13,7 @@ export interface CodexCredentialStorageSectionProps {
   readonly vaultStatus: CredentialVaultStatus | null;
   readonly nativeUnavailable: boolean;
   readonly recoveryDismissed: boolean;
-  readonly recoveryNative: Exclude<CredentialVaultNativeState, "ready">;
+  readonly recoveryNative: CredentialVaultNativeState;
   readonly recoveryHasExisting: boolean;
   readonly recoveryRequiresDisk: boolean;
   readonly isSessionActive: boolean;
@@ -54,7 +54,7 @@ export function CodexCredentialStorageSection({
   onPlaintextConfirmedChange,
   onSaveOnly,
 }: CodexCredentialStorageSectionProps) {
-  if (!nativeUnavailable || !vaultStatus) {
+  if ((!nativeUnavailable && !recoveryRequiresDisk) || !vaultStatus) {
     return null;
   }
 
@@ -141,8 +141,10 @@ export function CodexCredentialStorageSection({
             <span>允许 Codex 在本机配置文件中保存明文密钥</span>
           </label>
           <p className="fy-models-muted" style={{ margin: 0 }}>
-            勾选上方确认后，「保存并设为当前配置」才会生成变更预览，不会自动写入；如不希望写入明文，可点击「仅保存到
-            FyAgent」。
+            勾选上方确认后，「保存并设为当前配置」会先生成变更预览，不会自动写入。
+            {canSaveOnly
+              ? "如不希望写入明文，可点击「仅保存到 FyAgent」。"
+              : null}
           </p>
           {saveOnlyDisabledReason ? (
             <p className="fy-models-muted" style={{ margin: 0 }}>
@@ -191,6 +193,7 @@ export function CodexCredentialStorageSection({
     <div className="fy-models-form-wide">
       <VaultRecovery
         native={recoveryNative}
+        localBound={recoveryRequiresDisk}
         hasExisting={recoveryHasExisting}
         requiresDisk={recoveryRequiresDisk}
         vault={vaultStatus.vault}

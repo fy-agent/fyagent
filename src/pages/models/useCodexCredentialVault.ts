@@ -24,7 +24,6 @@ import {
   classifyCredentialVaultError,
   createCredentialVaultOperationId,
   credentialVaultErrorNotice,
-  type CredentialVaultNativeState,
   type CredentialVaultPort,
   type CredentialVaultStatus,
 } from "../../shared/features/credential-vault";
@@ -38,6 +37,11 @@ import {
   validateQuickSetup,
   type QuickSetupErrors,
 } from "./quickSetup";
+
+type TrialOwner = {
+  readonly operationId: string;
+  readonly port: CredentialVaultPort;
+};
 
 export type CodexVaultChoice =
   | { readonly kind: "localVault"; readonly revision: number }
@@ -160,9 +164,22 @@ export function useCodexCredentialVault({
   const opSeqRef = useRef(0);
   const sessionEpochRef = useRef(0);
   const sessionActiveRef = useRef(false);
-  const sessionInFlightRef = useRef(false);
   const saveOnlyLockRef = useRef(false);
   const providerExistsRef = useRef(providerExists);
+
+  // hasSession describes the whole process. Only this panel's own request
+  // can authorize automatic cleanup, including after a lost or late reply.
+  const sessionOwnerRef = useRef<TrialOwner | null>(null);
+  const releaseTrial = useCallback(async (owner: TrialOwner) => {
+    const status = await owner.port.perform({
+      kind: "clearSession",
+      expectedOperationId: owner.operationId,
+    });
+    if (sessionOwnerRef.current === owner) sessionOwnerRef.current = null;
+    return status;
+  }, []);
+  // A previous visit's permission must not follow a hidden draft.
+  if (!active && plaintextConfirmed) setPlaintextConfirmedState(false);
 
   useEffect(() => {
     activeRef.current = active;
@@ -189,7 +206,7 @@ export function useCodexCredentialVault({
         codexConn?.storage === "wrapped" ||
         (providerExistsRef.current && !localBound);
 
-      if (next.native === "ready") {
+      if (next.native === "ready" && !localBound) {
         setVaultChoice(null);
         setPlaintextConfirmedState(false);
         setRecoveryDismissed(false);
@@ -247,10 +264,7 @@ export function useCodexCredentialVault({
       readonly notify?: Notice | null;
       readonly reopenRecovery?: boolean;
     }) => {
-      const hadSession =
-        sessionActiveRef.current ||
-        sessionInFlightRef.current ||
-        Boolean(vaultStatusRef.current?.hasSession);
+      const owner = sessionOwnerRef.current;
       sessionEpochRef.current += 1;
       if (mountedRef.current) {
         setSessionEpoch(sessionEpochRef.current);
@@ -264,23 +278,32 @@ export function useCodexCredentialVault({
         if (options?.reopenRecovery) {
           setRecoveryDismissed(false);
         }
-        if (options?.notify) {
-          setNotice(options.notify);
-        }
       }
-      if (!hadSession) return;
+      if (!owner) return;
       const seq = ++opSeqRef.current;
-      void portRef.current.perform({ kind: "clearSession" }).then(
+      void releaseTrial(owner).then(
         (next) => {
           if (!mountedRef.current || opSeqRef.current !== seq) return;
           applyVaultStatus(next);
+          if (options?.notify) setNotice(options.notify);
         },
         () => {
-          // Best-effort cleanup; native lock/exit also drops session memory.
+          if (
+            mountedRef.current &&
+            activeRef.current &&
+            opSeqRef.current === seq
+          ) {
+            setNotice({
+              tone: "warning",
+              title: "无法确认临时密钥是否已清除",
+              description:
+                "本页已停止试用。请锁定加密凭据仓或退出 FyAgent，清除内存中的临时密钥。",
+            });
+          }
         },
       );
     },
-    [applyVaultStatus, setNotice],
+    [applyVaultStatus, releaseTrial, setNotice],
   );
 
   // Unmount cleanup: invalidate in-flight reads/writes and drop any active or
@@ -291,19 +314,17 @@ export function useCodexCredentialVault({
       mountedRef.current = false;
       opSeqRef.current += 1;
       sessionEpochRef.current += 1;
-      if (sessionActiveRef.current || sessionInFlightRef.current) {
-        sessionActiveRef.current = false;
-        sessionInFlightRef.current = false;
-        void portRef.current.perform({ kind: "clearSession" }).catch(() => {});
-      }
+      sessionActiveRef.current = false;
+      const owner = sessionOwnerRef.current;
+      if (owner) void releaseTrial(owner).catch(() => {});
     };
-  }, []);
+  }, [releaseTrial]);
 
   // Leaving the persistent route hides the panel without unmounting it:
   // drop any active or in-flight session-only credential immediately.
   useEffect(() => {
     if (!isCodex || active) return;
-    if (sessionActiveRef.current || sessionInFlightRef.current) {
+    if (sessionOwnerRef.current) {
       clearSessionNow();
     }
   }, [active, clearSessionNow, isCodex]);
@@ -364,12 +385,7 @@ export function useCodexCredentialVault({
   const nativeUnavailable =
     isCodex && vaultStatus !== null && vaultStatus.native !== "ready";
 
-  const recoveryNative: Exclude<CredentialVaultNativeState, "ready"> =
-    existingLocalVaultBound
-      ? "unavailable"
-      : vaultStatus && vaultStatus.native !== "ready"
-        ? vaultStatus.native
-        : "unavailable";
+  const recoveryNative = vaultStatus?.native ?? "unavailable";
   const recoveryHasExisting = existingNativeBound;
   const recoveryRequiresDisk = existingLocalVaultBound;
 
@@ -380,7 +396,8 @@ export function useCodexCredentialVault({
     sessionTrial.baseUrl === baseUrl.trim();
 
   const isLocalVaultSelected =
-    nativeUnavailable &&
+    isCodex &&
+    vaultStatus !== null &&
     vaultChoice?.kind === "localVault" &&
     vaultStatus.vault.state === "unlocked" &&
     vaultChoice.revision === vaultStatus.vault.revision &&
@@ -396,7 +413,12 @@ export function useCodexCredentialVault({
         }
       : undefined;
 
-  const saveBlockedByVault = nativeUnavailable && !activeCredentialStorage;
+  // An existing local key stays local when the system keychain recovers.
+  // Keeping an unchanged key does not count as rotating it.
+  const saveBlockedByVault =
+    (nativeUnavailable ||
+      (isCodex && existingLocalVaultBound && apiKey.trim().length > 0)) &&
+    !activeCredentialStorage;
 
   const isNewConnection =
     summaryReady && !providerExists && existingCodexConnection === null;
@@ -435,7 +457,7 @@ export function useCodexCredentialVault({
     (kind: "baseUrl" | "apiKey" | "protocol" | "headers" | "fill") => {
       setPlaintextConfirmedState(false);
       if (kind === "baseUrl" || kind === "apiKey" || kind === "fill") {
-        if (sessionActiveRef.current || sessionInFlightRef.current) {
+        if (sessionOwnerRef.current) {
           clearSessionNow({
             notify:
               kind === "baseUrl"
@@ -455,7 +477,7 @@ export function useCodexCredentialVault({
   );
 
   const handleCancelRecovery = useCallback(() => {
-    if (sessionActiveRef.current || sessionInFlightRef.current) {
+    if (sessionOwnerRef.current) {
       clearSessionNow();
     }
     setVaultChoice(null);
@@ -464,7 +486,7 @@ export function useCodexCredentialVault({
   }, [clearSessionNow]);
 
   const handleReopenRecovery = useCallback(() => {
-    if (sessionActiveRef.current || sessionInFlightRef.current) {
+    if (sessionOwnerRef.current) {
       clearSessionNow();
     }
     setVaultChoice(null);
@@ -583,7 +605,7 @@ export function useCodexCredentialVault({
           await refreshStatusIfObserved();
           throw new CredentialVaultPortError("stale");
         }
-        if (sessionActiveRef.current || sessionInFlightRef.current) {
+        if (sessionOwnerRef.current) {
           clearSessionNow();
         }
         setVaultChoice({ kind: "localVault", revision: action.revision });
@@ -678,14 +700,18 @@ export function useCodexCredentialVault({
       const epoch = ++sessionEpochRef.current;
       setSessionEpoch(epoch);
       const capturedScope = getScopeKey();
-      sessionInFlightRef.current = true;
+      const owner = {
+        operationId: createCredentialVaultOperationId(),
+        port: portRef.current,
+      };
+      sessionOwnerRef.current = owner;
       try {
-        const next = await portRef.current.perform({
+        const next = await owner.port.perform({
           kind: "sessionOnly",
+          operationId: owner.operationId,
           baseUrl: trimmedUrl,
           apiKey: trimmedKey,
         });
-        sessionInFlightRef.current = false;
         const stale =
           !mountedRef.current ||
           !activeRef.current ||
@@ -695,11 +721,7 @@ export function useCodexCredentialVault({
           baseUrlRef.current.trim() !== trimmedUrl ||
           apiKeyRef.current.trim() !== trimmedKey;
         if (stale) {
-          if (next.hasSession) {
-            void portRef.current
-              .perform({ kind: "clearSession" })
-              .catch(() => {});
-          }
+          void releaseTrial(owner).catch(() => {});
           return;
         }
         applyVaultStatus(next);
@@ -713,20 +735,14 @@ export function useCodexCredentialVault({
         setPlaintextConfirmedState(false);
         setRecoveryDismissed(false);
       } catch (cause) {
-        sessionInFlightRef.current = false;
-        if (
-          mountedRef.current &&
-          opSeqRef.current === seq &&
-          classifyCredentialVaultError(cause) !== "native_only"
-        ) {
-          try {
-            const refreshed = await portRef.current.status();
-            if (mountedRef.current && opSeqRef.current === seq) {
-              applyVaultStatus(refreshed);
-            }
-          } catch {
-            // Keep the primary failure visible.
-          }
+        // A rejected IPC response does not tell us whether the trial began.
+        // Clear only this operation. Keep its identity until cleanup succeeds
+        // so leaving the page can retry a failed cleanup.
+        const refreshed = await releaseTrial(owner).catch(() => null);
+        if (!mountedRef.current || opSeqRef.current !== seq) return;
+        if (refreshed) applyVaultStatus(refreshed);
+        else if (classifyCredentialVaultError(cause) !== "native_only") {
+          await refreshStatusIfObserved();
         }
         throw cause;
       }
@@ -743,6 +759,7 @@ export function useCodexCredentialVault({
       protocol,
       providerId,
       refreshStatusIfObserved,
+      releaseTrial,
       restrictedPlan,
       setErrors,
       setNotice,

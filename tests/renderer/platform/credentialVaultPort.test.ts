@@ -52,6 +52,7 @@ describe("CredentialVault native and browser ports", () => {
     const vault = createTauriFeaturePorts().credentialVault;
     const request = {
       kind: "sessionOnly" as const,
+      operationId: VALID_UUID,
       baseUrl: "https://gateway.example.test/v1",
       apiKey: "key-fixture",
     };
@@ -65,6 +66,37 @@ describe("CredentialVault native and browser ports", () => {
       vault.perform({ ...request, refreshToken: "illegal" } as never),
     ).rejects.toThrow();
     expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves the trial identity on cleanup and never downgrades malformed ids to a manual clear", async () => {
+    const { createTauriFeaturePorts } = await import(
+      "@/shared/platform/tauri/features"
+    );
+    const vault = createTauriFeaturePorts().credentialVault;
+    const request = {
+      kind: "clearSession" as const,
+      expectedOperationId: VALID_UUID,
+    };
+    invoke.mockResolvedValue(validStatus());
+    await vault.perform(request);
+    expect(invoke).toHaveBeenLastCalledWith("manage_credential_vault", {
+      request,
+    });
+    for (const expectedOperationId of [
+      null,
+      undefined,
+      "",
+      VALID_UUID.toUpperCase(),
+    ]) {
+      await expect(
+        vault.perform({ ...request, expectedOperationId } as never),
+      ).rejects.toMatchObject({ code: "invalid_input" });
+    }
+    await vault.perform({ kind: "clearSession" });
+    expect(invoke).toHaveBeenLastCalledWith("manage_credential_vault", {
+      request: { kind: "clearSession" },
+    });
+    expect(invoke).toHaveBeenCalledTimes(2);
   });
 
   it("validates saveOnly strictly using assertUpsertRequest and invokes manage_credential_vault", async () => {

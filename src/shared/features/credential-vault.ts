@@ -72,7 +72,12 @@ export type CredentialVaultAction =
       passphrase: string;
       riskAcknowledged: true;
     }
-  | { kind: "sessionOnly"; baseUrl: string; apiKey: string }
+  | {
+      kind: "sessionOnly";
+      operationId: string;
+      baseUrl: string;
+      apiKey: string;
+    }
   | {
       kind: "saveOnly";
       operationId: string;
@@ -80,7 +85,8 @@ export type CredentialVaultAction =
       request: ProviderQuickSetupRequest;
     }
   | { kind: "unlock"; passphrase: string }
-  | { kind: "lock" | "clearSession" | "prepareReset" }
+  | { kind: "lock" | "prepareReset" }
+  | { kind: "clearSession"; expectedOperationId?: string }
   | { kind: "setIdle"; seconds: number }
   | {
       kind: "reset";
@@ -505,7 +511,8 @@ export function assertCredentialVaultAction(
     }
     case "sessionOnly": {
       if (
-        !hasExactOwnKeys(value, ["kind", "baseUrl", "apiKey"]) ||
+        !hasExactOwnKeys(value, ["kind", "operationId", "baseUrl", "apiKey"]) ||
+        !isLowercaseUuidV4(value.operationId) ||
         typeof value.apiKey !== "string" ||
         !value.apiKey.trim() ||
         typeof value.baseUrl !== "string" ||
@@ -515,7 +522,12 @@ export function assertCredentialVaultAction(
       ) {
         throw new CredentialVaultPortError("invalid_input");
       }
-      return { kind: value.kind, baseUrl: value.baseUrl, apiKey: value.apiKey };
+      return {
+        kind: value.kind,
+        operationId: value.operationId,
+        baseUrl: value.baseUrl,
+        apiKey: value.apiKey,
+      };
     }
     case "saveOnly": {
       if (
@@ -569,8 +581,20 @@ export function assertCredentialVaultAction(
         passphrase: value.passphrase,
       };
     }
+    case "clearSession": {
+      if (hasExactOwnKeys(value, ["kind"])) return { kind: "clearSession" };
+      if (
+        !hasExactOwnKeys(value, ["kind", "expectedOperationId"]) ||
+        !isLowercaseUuidV4(value.expectedOperationId)
+      ) {
+        throw new CredentialVaultPortError("invalid_input");
+      }
+      return {
+        kind: "clearSession",
+        expectedOperationId: value.expectedOperationId,
+      };
+    }
     case "lock":
-    case "clearSession":
     case "prepareReset": {
       if (!hasExactOwnKeys(value, ["kind"])) {
         throw new CredentialVaultPortError("invalid_input");

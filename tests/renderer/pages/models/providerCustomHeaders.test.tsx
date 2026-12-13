@@ -8,6 +8,7 @@ import { ModelsPage } from "@/pages/models/Page";
 import { QUICK_SETUP_PROVIDER_IDS } from "@/pages/models/quickSetup";
 import type { ChangeJobSnapshot } from "@/shared/features/change-plans";
 import { resetUndoToastStore } from "@/shared/features/change-snapshots-ui/undoToastStore";
+import { isLowercaseUuidV4 } from "@/shared/features/credential-vault";
 import type { FeaturePorts } from "@/shared/features/ports";
 import type {
   HeaderDraft,
@@ -16,6 +17,7 @@ import type {
 } from "@/shared/features/provider-headers";
 import { FeatureProvider } from "@/shared/features/provider";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
+import { PersistentSurface } from "@/shared/ui/PersistentSurface";
 import { TooltipProvider } from "@/shared/ui/primitives";
 import {
   changeJobWire,
@@ -59,21 +61,30 @@ function renderModels(ports: FeaturePorts, target = "codex") {
     queryClient = useQueryClient();
     return null;
   }
-  const view = render(
+  const page = (active: boolean) => (
     <MemoryRouter initialEntries={[`/models?target=${target}`]}>
       <TooltipProvider delayDuration={0} skipDelayDuration={0}>
         <FeatureProvider ports={ports}>
           <CaptureClient />
           <Routes>
-            <Route path="/models" element={<ModelsPage />} />
+            <Route
+              path="/models"
+              element={
+                <PersistentSurface active={active}>
+                  <ModelsPage />
+                </PersistentSurface>
+              }
+            />
             <Route path="/auth" element={<div>账号与认证</div>} />
           </Routes>
         </FeatureProvider>
       </TooltipProvider>
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+  const view = render(page(true));
   return {
     ...view,
+    setActive: (active: boolean) => view.rerender(page(active)),
     getQueryClient: () => queryClient!,
   };
 }
@@ -937,6 +948,159 @@ describe("#506 temporary trials and local-only copies", () => {
     return { user, ports, view, status };
   }
 
+  it.each([false, true])(
+    "clears a trial after a lost reply without touching another session (replaced=%s)",
+    async (replaced) => {
+      const { user, ports, view, status } = await trial();
+      let owner: string | undefined;
+      ports.credentialVault.perform = vi.fn(async (action) => {
+        if (action.kind === "sessionOnly") {
+          status.hasSession = true;
+          owner = replaced ? SNAPSHOT_ID : action.operationId;
+          throw new Error("synthetic-delivery-loss");
+        }
+        if (
+          action.kind === "clearSession" &&
+          (!action.expectedOperationId || action.expectedOperationId === owner)
+        ) {
+          status.hasSession = false;
+        }
+        return { ...status };
+      });
+      await user.click(
+        await screen.findByRole("button", { name: "仅本次运行试用" }),
+      );
+      await screen.findByText(/未能启用仅本次运行/);
+      expect(screen.getByLabelText("API Key")).toHaveValue("trial-fixture-529");
+      expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+      view.unmount();
+      expect(status.hasSession).toBe(replaced);
+      const calls = vi
+        .mocked(ports.credentialVault.perform)
+        .mock.calls.map(([action]) => action);
+      const start = calls[0]!;
+      if (start.kind !== "sessionOnly") throw new Error("Expected a trial");
+      expect(isLowercaseUuidV4(start.operationId)).toBe(true);
+      expect(calls).toEqual([
+        start,
+        { kind: "clearSession", expectedOperationId: start.operationId },
+      ]);
+    },
+  );
+
+  it("retries failed owner-specific cleanup when the Codex panel becomes inactive", async () => {
+    const { user, ports, status, view } = await trial();
+    let attempts = 0;
+    ports.credentialVault.perform = vi.fn(async (action) => {
+      if (action.kind === "sessionOnly") {
+        status.hasSession = true;
+        throw new Error("synthetic-delivery-loss");
+      }
+      if (action.kind === "clearSession") {
+        if (++attempts === 1) throw new Error("synthetic-cleanup-unavailable");
+        status.hasSession = false;
+      }
+      return { ...status };
+    });
+    await user.click(
+      await screen.findByRole("button", { name: "仅本次运行试用" }),
+    );
+    await screen.findByText(/未能启用仅本次运行/);
+    expect(status.hasSession).toBe(true);
+    expect(attempts).toBe(1);
+    view.setActive(false);
+    await waitFor(() => expect(status.hasSession).toBe(false));
+    const [start] = vi.mocked(ports.credentialVault.perform).mock.calls[0]!;
+    if (start.kind !== "sessionOnly") throw new Error("Expected a trial");
+    expect(
+      vi.mocked(ports.credentialVault.perform).mock.calls.slice(1),
+    ).toEqual([
+      [{ kind: "clearSession", expectedOperationId: start.operationId }],
+      [{ kind: "clearSession", expectedOperationId: start.operationId }],
+    ]);
+  });
+
+  it("keeps the local binding after native recovery and requires renewed consent on key edits", async () => {
+    const user = userEvent.setup();
+    const ports = makeBaseCodexPorts({ version: 0, origin: "", rules: [] });
+    ports.credentialVault.status = vi.fn(async () => ({
+      native: "ready" as const,
+      vault: {
+        state: "unlocked" as const,
+        revision: 9,
+        epoch: 1,
+        entries: 1,
+        retryAfterSeconds: 0,
+        idleSeconds: 900,
+      },
+      wrappingRevision: null,
+      hasSession: false,
+      connections: [
+        {
+          providerId: QUICK_SETUP_PROVIDER_IDS.codex,
+          name: "FyAgent Codex",
+          storage: "localVault" as const,
+          canMigrate: true,
+        },
+      ],
+      reset: null,
+      pendingMigration: null,
+    }));
+    ports.changePlans.createCodexProviderUpsertPlan = vi.fn(
+      async () => changePlanUpsertWire,
+    );
+    ports.changePlans.applyChangePlan = vi.fn();
+    const view = renderModels(ports);
+    await screen.findByTestId("provider-status");
+    await user.type(
+      screen.getByLabelText("服务地址"),
+      "https://gateway.example.com/v1",
+    );
+    await user.type(screen.getByLabelText("模型 ID"), "gpt-5");
+    await user.type(screen.getByLabelText("API Key"), "test-only-67");
+    expect(screen.queryByText("系统凭据不可用")).toBeNull();
+    expect(screen.queryByRole("button", { name: "重试系统钥匙串" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "仅本次运行试用" }),
+    ).toBeDisabled();
+    const save = () =>
+      screen.getByRole("button", { name: "保存并设为当前配置" });
+    expect(save()).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "使用本地加密仓" }));
+    expect(
+      screen.getByRole("button", { name: "仅保存到 FyAgent" }),
+    ).toBeDisabled();
+    const consent = () =>
+      screen.getByRole("checkbox", {
+        name: /允许 Codex 在本机配置文件中保存明文密钥/,
+      });
+    await user.click(consent());
+    expect(save()).toBeEnabled();
+    await user.type(screen.getByLabelText("API Key"), "-edited");
+    expect(consent()).not.toBeChecked();
+    expect(save()).toBeDisabled();
+    await user.click(consent());
+    view.setActive(false);
+    view.setActive(true);
+    await waitFor(() =>
+      expect(ports.credentialVault.status).toHaveBeenCalledTimes(2),
+    );
+    expect(consent()).not.toBeChecked();
+    expect(save()).toBeDisabled();
+    await user.click(consent());
+    await user.click(save());
+    await waitFor(() =>
+      expect(
+        ports.changePlans.createCodexProviderUpsertPlan,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({ apiKey: "test-only-67-edited" }),
+        undefined,
+        { kind: "localVault", revision: 9, plaintextConfirmed: true },
+      ),
+    );
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+  });
+
   it("retains a cancelled draft, then removes the key from the field and cache for a trial", async () => {
     const { user, ports, view } = await trial();
     await user.click(
@@ -1294,6 +1458,7 @@ describe("#506 temporary trials and local-only copies", () => {
     await waitFor(() =>
       expect(ports.credentialVault.perform).toHaveBeenCalledWith({
         kind: "clearSession",
+        expectedOperationId: expect.any(String),
       }),
     );
 
@@ -1532,6 +1697,7 @@ describe("#506 temporary trials and local-only copies", () => {
     await waitFor(() =>
       expect(ports.credentialVault.perform).toHaveBeenCalledWith({
         kind: "clearSession",
+        expectedOperationId: expect.any(String),
       }),
     );
     expect(screen.getByLabelText("API Key")).toHaveValue(
@@ -1697,6 +1863,7 @@ describe("#506 temporary trials and local-only copies", () => {
     await waitFor(() =>
       expect(ports.credentialVault.perform).toHaveBeenCalledWith({
         kind: "clearSession",
+        expectedOperationId: expect.any(String),
       }),
     );
     expect(screen.getByLabelText("API Key")).toHaveValue("sk-replacement");
