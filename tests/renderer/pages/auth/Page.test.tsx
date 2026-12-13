@@ -21,6 +21,7 @@ import {
   XAI_ACCOUNT_ID,
   GROK_CONNECTION_ID,
   OPENCODE_CONNECTION_ID,
+  OPERATION_ID,
   PREVIEW_ID,
   accountQuotaFixture,
   deviceLoginSessionFixture,
@@ -612,7 +613,7 @@ describe("AuthPage", () => {
     const overview = managedAuthOverviewFixture();
     overview.connections[0] = {
       ...overview.connections[0],
-      reasonCodes: ["native_projection_unavailable"],
+      reasonCodes: ["native_projection_unavailable", "observer_unavailable"],
       requestMode: "third_party_api",
       requestProviderLabel: "custom",
     };
@@ -632,10 +633,21 @@ describe("AuthPage", () => {
     ).not.toBeInTheDocument();
     expect(within(detail).getByText("custom")).toBeVisible();
     expect(
+      within(detail).getByText("暂时无法读取最新状态，请稍后重试。"),
+    ).toBeVisible();
+    expect(
+      within(detail).getByText("已保存账号，暂不支持自动同步"),
+    ).toBeVisible();
+    expect(
       within(detail).getByText(
-        "请在对应软件内通过官方入口完成登录；此处保存的账号仅用于记录与切换参考。",
+        "请在 Codex 应用内完成官方登录；当前账号仅保存在 FyAgent 中。",
       ),
     ).toBeVisible();
+    expect(
+      within(detail).queryByText(
+        "请在对应软件内通过官方入口完成登录；此处保存的账号仅用于记录与切换参考。",
+      ),
+    ).not.toBeInTheDocument();
     expect(within(detail).queryByText("已连接")).not.toBeInTheDocument();
   });
 
@@ -1898,6 +1910,63 @@ describe("AuthPage", () => {
     ).toBeVisible();
     expect(applyConnectionAction).not.toHaveBeenCalled();
   });
+
+  it.each(["continue", "reopen"] as const)(
+    "AC-3: recovers the matching login on %s after a lost start reply without focus events",
+    async (action) => {
+      const user = userEvent.setup();
+      const session = deviceLoginSessionFixture();
+      const other = deviceLoginSessionFixture({
+        sessionId: OPERATION_ID,
+        provider: "xai",
+        purpose: "save_only",
+        consumer: null,
+        userCode: "OTHER-CODE",
+        officialHost: "auth.x.ai",
+        verificationUri: "https://auth.x.ai/device",
+      });
+      let created = false;
+      const startLogin = vi.fn(async () => {
+        created = true;
+        throw new Error("private-start-error");
+      });
+      const getOverview = vi.fn(async () =>
+        parseManagedAuthOverview({
+          ...managedAuthOverviewFixture(),
+          activeSessions: created ? [other, session] : [],
+        }),
+      );
+      const getLoginSession = vi.fn(async () => session);
+      renderPage(
+        managedPorts({ startLogin, getOverview, getLoginSession }),
+        "/auth?view=connections&consumer=codex",
+      );
+      const origin = await screen.findByRole("button", { name: "添加账号" });
+      await user.click(origin);
+      let dialog = screen.getByRole("dialog", { name: "添加官方账号" });
+      await user.click(
+        within(dialog).getByRole("radio", { name: "设备码登录" }),
+      );
+      await user.click(within(dialog).getByRole("button", { name: "下一步" }));
+      await user.click(within(dialog).getByRole("button", { name: "继续" }));
+      expect(await within(dialog).findByText("请稍后重试。")).toBeVisible();
+      const reads = getOverview.mock.calls.length;
+      if (action === "continue") {
+        await user.click(within(dialog).getByRole("button", { name: "继续" }));
+      } else {
+        await user.keyboard("{Escape}");
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        await user.click(origin);
+        dialog = await screen.findByRole("dialog", { name: "添加官方账号" });
+      }
+      expect(startLogin).toHaveBeenCalledTimes(1);
+      expect(getOverview).toHaveBeenCalledTimes(reads + 1);
+      expect(await within(dialog).findByText("ABCD-EFGH")).toBeVisible();
+      expect(within(dialog).queryByText("OTHER-CODE")).toBeNull();
+      expect(dialog).not.toHaveTextContent("private-start-error");
+      expect(getLoginSession).not.toHaveBeenCalledWith(other.sessionId);
+    },
+  );
 
   it("AC-3: queries getLoginSession by the same sessionId when collapsing and reopening an active login without calling startLogin again", async () => {
     const user = userEvent.setup();

@@ -3,11 +3,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   parseManagedAuthLoginSession,
+  parseManagedAuthOverview,
   type ManagedAuthPort,
   type StartManagedAuthLoginRequest,
 } from "@/shared/features/managed-auth";
 import { useManagedAuthLoginSession } from "@/pages/auth/useManagedAuthLoginSession";
-import { deviceLoginSessionFixture } from "../../fixtures/managedAuth";
+import {
+  deviceLoginSessionFixture,
+  managedAuthOverviewFixture,
+  OPENAI_ACCOUNT_ID,
+  XAI_ACCOUNT_ID,
+  GROK_CONNECTION_ID,
+  CODEX_CONNECTION_ID,
+  OPERATION_ID,
+} from "../../fixtures/managedAuth";
 
 const deviceLoginRequest: StartManagedAuthLoginRequest = {
   provider: "openai",
@@ -81,11 +90,10 @@ describe("useManagedAuthLoginSession", () => {
         .mockImplementationOnce(async () =>
           parseManagedAuthLoginSession(preparing),
         );
+      const getOverview = vi.fn(async () => managedAuthOverviewFixture());
+      const port = loginPort({ startLogin, getOverview });
       const { result } = renderHook(() =>
-        useManagedAuthLoginSession({
-          port: loginPort({ startLogin }),
-          active: true,
-        }),
+        useManagedAuthLoginSession({ port, active: true }),
       );
 
       await act(async () => {
@@ -99,12 +107,197 @@ describe("useManagedAuthLoginSession", () => {
       await act(async () => {
         await result.current.retry();
       });
+      expect(getOverview).toHaveBeenCalledTimes(1);
       expect(startLogin).toHaveBeenLastCalledWith(deviceLoginRequest);
       expect(startLogin).toHaveBeenCalledTimes(2);
       expect(result.current.snapshot?.stage).toBe("preparing");
       expect(result.current.error).toBeNull();
     },
   );
+
+  it("AC-3: does not start twice when checking the lost reply fails, then resumes on retry", async () => {
+    const session = deviceLoginSessionFixture();
+    const startLogin = vi
+      .fn()
+      .mockRejectedValue(new Error("private-start-error"));
+    const getOverview = vi
+      .fn<ManagedAuthPort["getOverview"]>()
+      .mockRejectedValueOnce(new Error("private-read-error"))
+      .mockResolvedValueOnce({
+        ...managedAuthOverviewFixture(),
+        activeSessions: [session],
+      });
+    const port = loginPort({ startLogin, getOverview });
+    const { result } = renderHook(() =>
+      useManagedAuthLoginSession({ port, active: true }),
+    );
+    await act(async () => {
+      await result.current.start(deviceLoginRequest);
+    });
+    await act(async () => {
+      await result.current.retry();
+    });
+    expect(startLogin).toHaveBeenCalledTimes(1);
+    expect(getOverview).toHaveBeenCalledTimes(1);
+    expect(result.current.error).toBeTruthy();
+    expect(result.current.error).not.toContain("private-");
+    expect(result.current.snapshot).toBeNull();
+    await act(async () => {
+      await result.current.retry();
+    });
+    expect(getOverview).toHaveBeenCalledTimes(2);
+    expect(startLogin).toHaveBeenCalledTimes(1);
+    expect(result.current.snapshot).toEqual(session);
+    expect(result.current.error).toBeNull();
+  });
+
+  it.each([
+    { purpose: "reauthenticate", accountId: XAI_ACCOUNT_ID },
+    { purpose: "save_only", consumer: null, accountId: null },
+    { consumer: "opencode" },
+    {
+      provider: "xai",
+      officialHost: "auth.x.ai",
+      verificationUri: "https://auth.x.ai/device",
+    },
+    { connectionId: GROK_CONNECTION_ID },
+  ] as const)(
+    "AC-3: does not replace the pending reauthentication with another account or slot %o",
+    async (overrides) => {
+      const request = {
+        ...deviceLoginRequest,
+        purpose: "reauthenticate" as const,
+        accountId: OPENAI_ACCOUNT_ID,
+      };
+      const session = deviceLoginSessionFixture({ ...request, ...overrides });
+      const startLogin = vi.fn().mockRejectedValue(new Error("lost"));
+      const getOverview = vi.fn(async () => ({
+        ...managedAuthOverviewFixture(),
+        activeSessions: [session],
+      }));
+      const port = loginPort({ startLogin, getOverview });
+      const { result } = renderHook(() =>
+        useManagedAuthLoginSession({ port, active: true }),
+      );
+      await act(async () => {
+        await result.current.start(request);
+      });
+      await act(async () => {
+        await result.current.retry();
+      });
+      expect(startLogin).toHaveBeenCalledTimes(1);
+      expect(getOverview).toHaveBeenCalledTimes(1);
+      expect(result.current.snapshot).toBeNull();
+      expect(result.current.error).toBeTruthy();
+    },
+  );
+
+  it.each(["closed", "hidden", "unmounted"] as const)(
+    "AC-3: ignores a delayed empty read after the dialog is %s",
+    async (state) => {
+      let finish!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const startLogin = vi.fn().mockRejectedValue(new Error("lost"));
+      const getOverview = vi.fn(async () => {
+        await wait;
+        return managedAuthOverviewFixture();
+      });
+      const port = loginPort({ startLogin, getOverview });
+      const { result, unmount, rerender } = renderHook(
+        (active) => useManagedAuthLoginSession({ port, active }),
+        { initialProps: true },
+      );
+      await act(async () => {
+        await result.current.start(deviceLoginRequest);
+      });
+      let first!: Promise<unknown>;
+      act(() => {
+        first = result.current.retry();
+      });
+      await act(async () => {
+        await result.current.start(deviceLoginRequest);
+      });
+      expect(getOverview).toHaveBeenCalledTimes(1);
+      if (state === "unmounted") unmount();
+      if (state === "hidden") rerender(false);
+      if (state === "closed")
+        act(() => {
+          result.current.reset();
+        });
+      await act(async () => {
+        finish();
+        await first;
+      });
+      expect(startLogin).toHaveBeenCalledTimes(1);
+      expect(result.current.snapshot).toBeNull();
+    },
+  );
+
+  it("AC-3: keeps a closed draft empty offline, rejects ambiguous sessions and recovers one reauthentication slot", async () => {
+    const request = {
+      ...deviceLoginRequest,
+      purpose: "reauthenticate" as const,
+      accountId: OPENAI_ACCOUNT_ID,
+    };
+    const session = deviceLoginSessionFixture({
+      ...request,
+      connectionId: CODEX_CONNECTION_ID,
+    });
+    const overview = managedAuthOverviewFixture();
+    const startLogin = vi.fn().mockRejectedValue(new Error("lost"));
+    const getOverview = vi
+      .fn<ManagedAuthPort["getOverview"]>()
+      .mockRejectedValueOnce({ contractVersion: 1, reasonCode: "native_only" })
+      .mockResolvedValueOnce({
+        ...overview,
+        activeSessions: [session, { ...session, sessionId: OPERATION_ID }],
+      })
+      .mockResolvedValueOnce(
+        parseManagedAuthOverview({
+          ...overview,
+          accounts: [
+            {
+              ...overview.accounts[0],
+              provider: "xai",
+              connectedConsumerCount: 0,
+            },
+          ],
+          connections: [],
+          activeSessions: [{ ...session, connectionId: null }],
+        }),
+      )
+      .mockResolvedValueOnce({ ...overview, activeSessions: [session] });
+    const port = loginPort({ startLogin, getOverview });
+    const { result } = renderHook(() =>
+      useManagedAuthLoginSession({ port, active: true }),
+    );
+    await act(async () => {
+      await result.current.start(request);
+    });
+    act(() => result.current.reset());
+    await act(async () => {
+      await result.current.recoverPendingStart();
+    });
+    expect(result.current.error).toBe("此状态只能在 FyAgent 桌面应用中读取。");
+    expect(result.current.snapshot).toBeNull();
+    await act(async () => {
+      await result.current.recoverPendingStart();
+    });
+    expect(result.current.error).toBe("已有账号操作正在进行，请先完成或取消。");
+    expect(result.current.snapshot).toBeNull();
+    await act(async () => {
+      await result.current.recoverPendingStart();
+    });
+    expect(result.current.snapshot).toBeNull();
+    await act(async () => {
+      await result.current.recoverPendingStart();
+    });
+    expect(result.current.snapshot).toEqual(session);
+    expect(result.current.error).toBeNull();
+    expect(startLogin).toHaveBeenCalledTimes(1);
+  });
 
   it("polls a parsed Preparing session and ignores a late poll after backend cancellation", async () => {
     vi.useFakeTimers();

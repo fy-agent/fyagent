@@ -873,13 +873,12 @@ export function ResourceAssignmentMatrix({
               {hiddenPendingCount > 0 ? (
                 <div className="fy-matrix-draft-hidden-guard">
                   <label className="fy-matrix-hidden-confirm-check">
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={hiddenConfirmed}
                       disabled={locked}
-                      onChange={(event) =>
+                      onCheckedChange={(checked) =>
                         setConfirmedHiddenKey(
-                          event.target.checked ? hiddenPendingSignature : null,
+                          checked ? hiddenPendingSignature : null,
                         )
                       }
                     />

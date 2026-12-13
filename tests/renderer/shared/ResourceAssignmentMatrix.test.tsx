@@ -485,12 +485,25 @@ describe("ResourceAssignmentMatrix", () => {
     });
     expect(confirmHiddenBtn).toBeDisabled();
 
-    await user.click(
-      screen.getByRole("checkbox", {
-        name: "我已核对并确认一并提交这 1 项已筛选隐藏草稿",
-      }),
-    );
+    const hiddenConfirmation = screen.getByRole("checkbox", {
+      name: "我已核对并确认一并提交这 1 项已筛选隐藏草稿",
+    });
+    expect(hiddenConfirmation).toHaveClass("fy-control-checkbox");
+    await user.click(hiddenConfirmation);
     expect(confirmHiddenBtn).toBeEnabled();
+
+    await user.tab({ shift: true });
+    await user.tab();
+    expect(hiddenConfirmation).toHaveFocus();
+    await user.keyboard(" ");
+    expect(hiddenConfirmation).not.toBeChecked();
+    expect(confirmHiddenBtn).toBeDisabled();
+    expect(hiddenConfirmation).toHaveFocus();
+    await user.keyboard(" ");
+    expect(hiddenConfirmation).toBeChecked();
+    expect(confirmHiddenBtn).toBeEnabled();
+    expect(hiddenConfirmation).toHaveFocus();
+    expect(onApplyChanges).not.toHaveBeenCalled();
 
     await user.click(confirmHiddenBtn);
     await waitFor(() => {

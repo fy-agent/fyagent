@@ -312,7 +312,7 @@ function AccountDetail({
           <DefinitionRow label="上次认证">
             {formatAuthenticatedAt(account.lastAuthenticatedAt)}
           </DefinitionRow>
-          <DefinitionRow label="上次核验">
+          <DefinitionRow label="核验时间">
             {formatVerifiedAt(lastVerifiedAt)}
           </DefinitionRow>
           <DefinitionRow label="额度状态">
