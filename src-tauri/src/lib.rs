@@ -146,6 +146,7 @@ pub(crate) fn redact_known_secrets(text: &str, known_secrets: &[String]) -> Stri
 /// Exact-value redaction for user-visible error text. Unlike URL logging, a
 /// short known credential must still be hidden because the result reaches the
 /// UI rather than a diagnostic-only path.
+#[cfg(test)]
 pub(crate) fn redact_known_secrets_strict(text: &str, known_secrets: &[String]) -> String {
     redact_known_secrets_with_min_length(text, known_secrets, 1)
 }

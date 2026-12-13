@@ -224,8 +224,8 @@ impl<B: SecretBackend> SecretService<B> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{MaterialMatches, MemorySecretBackend};
     use super::*;
-    use crate::services::secret::{MaterialMatches, MemorySecretBackend};
 
     fn bytes(value: char, size: usize) -> Zeroizing<Vec<u8>> {
         let mut result = vec![value as u8; size];
@@ -301,7 +301,7 @@ mod tests {
 
 #[test]
 fn legacy_single_slot_grant_survives_upgrade_and_can_shrink() {
-    use crate::services::secret::{MaterialMatches, MemorySecretBackend};
+    use super::{MaterialMatches, MemorySecretBackend};
     let store = SecretService::new(MemorySecretBackend::new());
     let old = br#"{"legacy":true}"#;
     let h = store

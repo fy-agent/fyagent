@@ -379,6 +379,7 @@ impl LocalEncryptedVaultBackend {
         actual.verify(key)?;
         Ok(actual)
     }
+    #[cfg(test)]
     pub(crate) fn create_new(
         &self,
         operation_id: &str,
