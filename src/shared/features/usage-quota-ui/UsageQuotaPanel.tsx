@@ -1361,7 +1361,9 @@ export function UsageQuotaPanel({
                   <div className="fy-uq-kpi-value fy-uq-num">
                     {formatUsdCost(summary.estimatedCostUsd.value)}
                   </div>
-                  <p className="fy-uq-kpi-caption">基于本地记录估算</p>
+                  <p className="fy-uq-kpi-caption">
+                    本地估算，实际费用请核对网关账单
+                  </p>
                 </>
               ) : (
                 <>
@@ -1655,7 +1657,7 @@ export function UsageQuotaPanel({
           <div className="fy-uq-quota-section-title">
             <h3 className="fy-uq-section-title">套餐额度与余额</h3>
             <span className="fy-uq-section-hint">
-              各渠道独立查询，单渠道异常不影响其他读数
+              订阅窗口显示剩余额度，网关账单以服务商为准
             </span>
           </div>
           <Button

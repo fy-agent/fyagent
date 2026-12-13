@@ -302,6 +302,47 @@ describe("managed auth wire contract", () => {
     ).toThrow("账号与认证数据不可用");
   });
 
+  it("accepts only verified plan labels for the matching provider", () => {
+    const fresh = accountQuotaFixture(OPENAI_ACCOUNT_ID);
+    expect(
+      parseManagedAuthAccountQuota(
+        { ...fresh, planSummary: "ChatGPT Plus" },
+        OPENAI_ACCOUNT_ID,
+      ).planSummary,
+    ).toBe("ChatGPT Plus");
+    expect(() =>
+      parseManagedAuthAccountQuota(
+        { ...fresh, planSummary: "raw provider data" },
+        OPENAI_ACCOUNT_ID,
+      ),
+    ).toThrow("账号与认证数据不可用");
+    expect(() =>
+      parseManagedAuthAccountQuota(
+        { ...accountQuotaFixture(XAI_ACCOUNT_ID), planSummary: "ChatGPT Plus" },
+        XAI_ACCOUNT_ID,
+      ),
+    ).toThrow("账号与认证数据不可用");
+  });
+
+  it("accepts stale quota only with previous windows and a temporary failure", () => {
+    const stale = accountQuotaFixture(OPENAI_ACCOUNT_ID, {
+      status: "stale",
+      reasonCode: "observer_unavailable",
+    });
+    expect(parseManagedAuthAccountQuota(stale, OPENAI_ACCOUNT_ID)).toEqual(
+      stale,
+    );
+    for (const patch of [
+      { windows: [] },
+      { reasonCode: "requires_reauth" },
+      { reasonCode: null },
+    ]) {
+      expect(() =>
+        parseManagedAuthAccountQuota({ ...stale, ...patch }, OPENAI_ACCOUNT_ID),
+      ).toThrow("账号与认证数据不可用");
+    }
+  });
+
   it("validates closed mutation requests before native IPC", () => {
     expect(
       assertStartManagedAuthLoginRequest({
