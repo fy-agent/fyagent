@@ -1553,9 +1553,11 @@ export function BulkAssignmentDialog({
           !hasConflictItems &&
           hasFailedItems ? (
             <InlineNotice tone="error">
-              {allFailedUncommitted
-                ? `${executionSummary.failedCount} 项尚未提交任何更改；可重新预览并重试。`
-                : `${executionSummary.failedCount} 项未完成提交；可选择未完成项重新预览后再试。`}
+              {plan.preconfigureOnly && executionSummary.unchangedCount > 0
+                ? `${executionSummary.unchangedCount} 项已是目标状态无需更改，${executionSummary.failedCount} 项未完成。可重新预览未完成项。`
+                : allFailedUncommitted
+                  ? `${executionSummary.failedCount} 项尚未提交任何更改；可重新预览并重试。`
+                  : `${executionSummary.failedCount} 项未完成提交；可选择未完成项重新预览后再试。`}
             </InlineNotice>
           ) : null}
 

@@ -36,6 +36,7 @@ afterEach(() => {
 });
 
 interface SyntheticItemInput {
+  preconfiguredTargets?: string[];
   id: string;
   name?: string;
   identity?: string;
@@ -51,6 +52,7 @@ function makeItem(input: SyntheticItemInput): BulkAssignmentItem {
   const name = input.name ?? input.id;
   return {
     id: input.id,
+    preconfiguredTargets: input.preconfiguredTargets,
     name,
     identity:
       input.identity ??
@@ -177,14 +179,20 @@ describe("BulkAssignment #499 independent review Batch 1", () => {
           async (args) => {
             live = live.map((entry) =>
               args.ids.includes(entry.id)
-                ? { ...entry, apps: { ...entry.apps, [args.target]: args.enabled } }
+                ? {
+                    ...entry,
+                    apps: { ...entry.apps, [args.target]: args.enabled },
+                  }
                 : entry,
             );
             return {
               contractVersion: 2,
               operationId: args.operationId,
               snapshotId: SYNTHETIC_SNAPSHOT_ID,
-              items: args.ids.map((id) => ({ id, status: "confirmed" as const })),
+              items: args.ids.map((id) => ({
+                id,
+                status: "confirmed" as const,
+              })),
             };
           },
           onResult,
@@ -207,16 +215,16 @@ describe("BulkAssignment #499 independent review Batch 1", () => {
       screen.getByRole("combobox", { name: "目标软件" }),
       "codex",
     );
-    await user.click(
-      screen.getByRole("checkbox", { name: "选择 pre-read-a" }),
-    );
+    await user.click(screen.getByRole("checkbox", { name: "选择 pre-read-a" }));
     await user.click(screen.getByRole("button", { name: "预览所选 · 1" }));
     await user.click(screen.getByRole("button", { name: "确认执行 · 1" }));
 
     const card = screen.getByRole("article");
     expect(await within(card).findByText(/未提交/)).toBeInTheDocument();
     expect(screen.queryByText(/待核对/)).not.toBeInTheDocument();
-    expect(Object.keys(getBulkAssignmentPendingLocksSnapshot())).toHaveLength(0);
+    expect(Object.keys(getBulkAssignmentPendingLocksSnapshot())).toHaveLength(
+      0,
+    );
 
     // Retry must be enabled and pre-select the uncommitted row cleanly.
     const retryButton = screen.getByRole("button", {
@@ -422,7 +430,9 @@ describe("BulkAssignment #499 independent review Batch 1", () => {
     expect(capturedOpId).toBeTruthy();
 
     // In-flight must be separated from settled unknown pending locks.
-    expect(Object.keys(getBulkAssignmentPendingLocksSnapshot())).toHaveLength(0);
+    expect(Object.keys(getBulkAssignmentPendingLocksSnapshot())).toHaveLength(
+      0,
+    );
 
     // Unmount old dialog while first read() is still hanging, then mount a fresh dialog window.
     firstView.unmount();
@@ -474,7 +484,9 @@ describe("BulkAssignment #499 independent review Batch 1", () => {
 
     await waitFor(() => expect(remountedBox).toBeEnabled());
     expect(mutateBatch).toHaveBeenCalledTimes(1);
-    expect(Object.keys(getBulkAssignmentPendingLocksSnapshot())).toHaveLength(0);
+    expect(Object.keys(getBulkAssignmentPendingLocksSnapshot())).toHaveLength(
+      0,
+    );
     expect(onExecute).toHaveBeenCalledTimes(1);
   });
 
@@ -629,7 +641,9 @@ describe("BulkAssignment #499 independent review Batch 1", () => {
       expect(outcome.snapshotId).toBeNull();
       expect(outcome.committedSnapshotId).toBeNull();
       expect(outcome.canNotifyUndo).toBe(false);
-      expect(resolveUndoToastForBulkAssignment(plan, outcome, "MCP")).toBeNull();
+      expect(
+        resolveUndoToastForBulkAssignment(plan, outcome, "MCP"),
+      ).toBeNull();
     }
 
     // Legacy/summary-only response without items carrying conflictCount=1 must also never confirm or notify undo.
@@ -766,7 +780,9 @@ describe("BulkAssignment #499 independent review Batch 1", () => {
     expect(conflictCheckbox).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "选择筛选结果" }));
     expect(conflictCheckbox).not.toBeChecked();
-    expect(screen.getByRole("checkbox", { name: "选择 clean-row" })).toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: "选择 clean-row" }),
+    ).toBeChecked();
     expect(screen.getByRole("button", { name: "预览所选 · 1" })).toBeEnabled();
     dialogView.unmount();
 
@@ -776,12 +792,14 @@ describe("BulkAssignment #499 independent review Batch 1", () => {
       dupV2,
       { ...cleanRow, apps: { ...cleanRow.apps, codex: true } },
     ];
-    const mutateBatch = vi.fn(async (args: { ids: string[]; operationId?: string }) => ({
-      contractVersion: 2,
-      operationId: args.operationId,
-      snapshotId: SYNTHETIC_SNAPSHOT_ID,
-      items: args.ids.map((id) => ({ id, status: "confirmed" as const })),
-    }));
+    const mutateBatch = vi.fn(
+      async (args: { ids: string[]; operationId?: string }) => ({
+        contractVersion: 2,
+        operationId: args.operationId,
+        snapshotId: SYNTHETIC_SNAPSHOT_ID,
+        items: args.ids.map((id) => ({ id, status: "confirmed" as const })),
+      }),
+    );
     let batchReads = 0;
     const batchOutcome = await executeBatchAssignmentWithSnapshot(
       makePlan([dupV1, cleanRow], "codex", true, "op-dup-read"),
@@ -916,7 +934,9 @@ describe("BulkAssignment #499 independent review Batch 1", () => {
 
     // Returning to selection after version change drops alpha (whose version changed) while keeping beta.
     await user.click(screen.getByRole("button", { name: "重新选择" }));
-    expect(screen.getByRole("checkbox", { name: "选择 alpha" })).not.toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: "选择 alpha" }),
+    ).not.toBeChecked();
     expect(screen.getByRole("checkbox", { name: "选择 beta" })).toBeChecked();
 
     // 2. Identity change during preview invalidates preview.
@@ -939,7 +959,9 @@ describe("BulkAssignment #499 independent review Batch 1", () => {
     // 3. Read-only change during preview invalidates preview.
     const itemBNew = { ...itemB, identity: "identity-changed" };
     await user.click(screen.getByRole("button", { name: "重新选择" }));
-    expect(screen.getByRole("checkbox", { name: "选择 beta" })).not.toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: "选择 beta" }),
+    ).not.toBeChecked();
     await user.click(screen.getByRole("checkbox", { name: "选择 beta" }));
     await user.click(screen.getByRole("button", { name: "预览所选 · 1" }));
     expect(screen.getByRole("button", { name: "确认执行 · 1" })).toBeEnabled();
@@ -983,11 +1005,15 @@ describe("BulkAssignment #499 independent review Batch 1", () => {
         onExecute={onExecute}
       />,
     );
-    expect(screen.getByRole("checkbox", { name: "选择 beta" })).not.toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: "选择 beta" }),
+    ).not.toBeChecked();
     expect(onExecute).not.toHaveBeenCalled();
 
     // 5. Pure pre-read version drift blocks executeBatchAssignmentWithSnapshot and executeBulkAssignment.
-    const mutateBatch = vi.fn(async () => ({ snapshotId: SYNTHETIC_SNAPSHOT_ID }));
+    const mutateBatch = vi.fn(async () => ({
+      snapshotId: SYNTHETIC_SNAPSHOT_ID,
+    }));
     const driftOutcome = await executeBatchAssignmentWithSnapshot(
       makePlan([itemA], "codex", true, "op-ver-drift"),
       async () => [{ ...itemA, version: "v2" }],
@@ -1293,9 +1319,7 @@ describe("BulkAssignment #499 independent review Batch 2", () => {
     await user.click(screen.getByRole("button", { name: "预览所选 · 6" }));
     await user.click(screen.getByRole("button", { name: "确认执行 · 5" }));
 
-    expect(
-      await screen.findByText(/已确认净变更 1 项/),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/已确认净变更 1 项/)).toBeInTheDocument();
     expect(screen.getByText(/无需更改 1 项/)).toBeInTheDocument();
     expect(screen.getByText(/已提交待核对 1 项/)).toBeInTheDocument();
     expect(screen.getByText(/结果未知 1 项/)).toBeInTheDocument();
@@ -1491,7 +1515,11 @@ describe("BulkAssignment #499 independent review Batch 2", () => {
     const user = userEvent.setup();
     const items = [
       makeItem({ id: "pre-ok", apps: { claude: false } }),
-      makeItem({ id: "pre-same", apps: { claude: true } }),
+      makeItem({
+        id: "pre-same",
+        apps: { claude: false },
+        preconfiguredTargets: ["claude"],
+      }),
       makeItem({ id: "pre-fail", apps: { claude: false } }),
     ];
 
@@ -1616,7 +1644,9 @@ describe("BulkAssignment #499 independent review Batch 2", () => {
     act(() => {
       confirmBtn.click();
     });
-    expect(Object.keys(getBulkAssignmentPendingLocksSnapshot())).toHaveLength(0);
+    expect(Object.keys(getBulkAssignmentPendingLocksSnapshot())).toHaveLength(
+      0,
+    );
     expect(screen.getByRole("button", { name: "确认执行 · 1" })).toBeDisabled();
 
     // Even on uninstalled target with 仅保存预配置 checked, confirm remains disabled when onExecute is omitted.

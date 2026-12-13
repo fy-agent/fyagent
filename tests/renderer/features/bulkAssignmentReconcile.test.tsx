@@ -1,5 +1,11 @@
 import { useState } from "react";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -29,6 +35,7 @@ afterEach(() => {
 });
 
 interface ReproItemInput {
+  preconfiguredTargets?: string[];
   id: string;
   name?: string;
   identity?: string;
@@ -41,6 +48,7 @@ function makeReproItem(input: ReproItemInput): BulkAssignmentItem {
   const name = input.name ?? input.id;
   return {
     id: input.id,
+    preconfiguredTargets: input.preconfiguredTargets,
     name,
     identity:
       input.identity ??
@@ -226,9 +234,8 @@ describe("BulkAssignment #499 independent review round-2 rework regressions", ()
       expect(persisted).not.toContain(itemName);
     }
 
-    const snapshotGetter = (
-      bulkAssignmentApi as Record<string, unknown>
-    ).getBulkAssignmentPendingLocksSnapshot;
+    const snapshotGetter = (bulkAssignmentApi as Record<string, unknown>)
+      .getBulkAssignmentPendingLocksSnapshot;
     if (typeof snapshotGetter === "function") {
       const externalSnapshot = JSON.stringify(
         (snapshotGetter as () => unknown)(),
@@ -692,7 +699,8 @@ describe("BulkAssignment #499 independent review round-2 rework regressions", ()
     const items = [
       makeReproItem({
         id: "preview-truth-item",
-        apps: { codex: true, claude: true, opencode: true },
+        apps: { codex: true, claude: false, opencode: true },
+        preconfiguredTargets: ["claude"],
       }),
     ];
 
@@ -753,12 +761,7 @@ describe("BulkAssignment #499 independent review round-2 rework regressions", ()
     const baseline = [
       makeReproItem({ id: "pending-noreason-a", apps: { codex: false } }),
     ];
-    const plan = makeReproPlan(
-      baseline,
-      "codex",
-      true,
-      "op-pending-no-reason",
-    );
+    const plan = makeReproPlan(baseline, "codex", true, "op-pending-no-reason");
 
     const mutateReturningNoReason = async () => ({
       contractVersion: 2,

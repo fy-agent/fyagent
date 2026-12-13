@@ -15,6 +15,7 @@ import {
 import {
   MCP_IMPORT_SOURCES,
   REMOTE_MCP_PROBE_CATEGORIES,
+  isValidMcpPreconfiguredTargets,
   type McpImportReport,
   type McpImportSourceId,
   type McpServersMap,
@@ -166,6 +167,8 @@ function parseMcpImportReport(
 
 function parseMcpSourceMetadata(value: McpServersMap): McpServersMap {
   for (const server of Object.values(value)) {
+    if (!isValidMcpPreconfiguredTargets(server.preconfiguredTargets))
+      throw new Error("无法核对预配置，请刷新后重试");
     if (
       server.sources !== undefined &&
       (!Array.isArray(server.sources) ||

@@ -1099,7 +1099,7 @@ describe("MCP management", () => {
         within(bulkDialog).getByRole("button", { name: "确认执行 · 0" }),
       ).toBeDisabled();
       expect(
-        within(bulkDialog).getByText("所选条目已是目标状态，无需更改"),
+        within(bulkDialog).getByText("已保存的配置相同，无需更改"),
       ).toBeVisible();
       await user.click(
         within(bulkDialog).getByRole("button", { name: "关闭" }),
@@ -1662,28 +1662,24 @@ describe("Skills management", () => {
   it("keeps cached Skills visible when a write-triggered refresh fails", async () => {
     const user = userEvent.setup();
     const skill = installedSkill("review-skill", "Review Skill");
-    let reads = 0;
-    const getInstalled = vi.fn(async () => {
-      reads += 1;
-      if (reads === 1) return [skill];
+    let written = false;
+    const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { "claude-code": "installed" });
+    ports.skills.getInstalled = vi.fn(async () => {
+      if (!written) return [skill];
       throw new Error("Skills refresh unavailable");
     });
-    const ports = createBrowserFeaturePorts();
-    ports.skills.getInstalled = getInstalled;
-    ports.skills.toggleApp = vi.fn(async () => true);
+    ports.changeSnapshots.assign = vi.fn(async (kind, args) => {
+      expect(kind).toBe("skill.bulk");
+      written = true;
+      return confirmedAssignReceipt(args);
+    });
 
     renderFeature(<SkillsPage />, ports);
     expect(
       await screen.findByRole("heading", { name: "Review Skill" }),
     ).toBeVisible();
-
-    expect(
-      screen
-        .getAllByRole("switch")
-        .map((node) => node.getAttribute("aria-label")),
-    ).toEqual(SKILL_TARGETS.map((app) => `${app.label} Skill 分配`));
-
-    const assignment = screen.getByRole("switch", {
+    const assignment = await screen.findByRole("switch", {
       name: "Claude Code Skill 分配",
     });
     await user.click(assignment);
