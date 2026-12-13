@@ -254,6 +254,37 @@ describe("managed auth wire contract", () => {
     });
   });
 
+  it("accepts only closed billing tags and an explicit proxy readiness flag", () => {
+    const overview = managedAuthOverviewFixture();
+    const account = overview.accounts[0];
+    const billingIdentity = {
+      workspaceLabel: "1ff293a0",
+      memberTag: OPENAI_ACCOUNT_ID.slice(-8),
+    };
+    Object.assign(account, { billingIdentity, proxyReady: false });
+    expect(parseManagedAuthOverview(overview).accounts[0]).toMatchObject({
+      billingIdentity,
+      proxyReady: false,
+    });
+    for (const invalid of [
+      { ...billingIdentity, workspaceId: "private" },
+      { ...billingIdentity, workspaceLabel: "person@example.test" },
+      { ...billingIdentity, memberTag: "private-account" },
+      { ...billingIdentity, memberTag: "12345678" },
+      { workspaceLabel: "1ff293a0" },
+      null,
+    ]) {
+      Object.assign(account, { billingIdentity: invalid });
+      expect(() => parseManagedAuthOverview(overview)).toThrow(
+        "账号与认证数据不可用",
+      );
+    }
+    Object.assign(account, { billingIdentity, proxyReady: "false" });
+    expect(() => parseManagedAuthOverview(overview)).toThrow(
+      "账号与认证数据不可用",
+    );
+  });
+
   it("accepts a separate quota revision without changing the action revision", () => {
     const overview = managedAuthOverviewFixture();
     const quotaRevision = `mr1:${"e".repeat(64)}`;

@@ -208,9 +208,63 @@ pub struct ManagedAuthProviderSummary {
     pub reason_codes: Vec<ManagedAuthReasonCode>,
 }
 
+/// Display-only markers matching the account and workspace shown at login.
+/// They cannot be substituted for the full native identity during admission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedAuthBillingIdentity {
+    pub workspace_label: String,
+    pub member_tag: String,
+}
+
+pub(crate) fn billing_identity(identity: &IdentityRecord) -> Option<ManagedAuthBillingIdentity> {
+    use sha2::{Digest, Sha256};
+    let subject = identity.provider_subject.as_str();
+    let tenant = identity.provider_tenant.as_str();
+    if subject.is_empty()
+        || subject.len() > 512
+        || subject.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    match identity.provider {
+        ManagedAuthProvider::Openai => {
+            let member = tenant.strip_prefix("member-v2:")?;
+            if member.len() != 64 || !member.bytes().all(|c| matches!(c,b'0'..=b'9'|b'a'..=b'f')) {
+                return None;
+            }
+        }
+        ManagedAuthProvider::Xai if tenant.is_empty() => {}
+        _ => return None,
+    }
+    let account = stable_identity_id(identity.provider, subject, tenant);
+    if account != identity.identity_id {
+        return None;
+    }
+    Some(ManagedAuthBillingIdentity {
+        workspace_label: format!("{:x}", Sha256::digest(subject.as_bytes()))[..8].to_owned(),
+        member_tag: account[account.len() - 8..].to_owned(),
+    })
+}
+
+/// Metadata eligibility only. No grant lookup, fallback or secret access.
+pub(crate) fn proxy_credential_ready(credential: &CredentialRecord) -> bool {
+    matches!(
+        credential.provider,
+        ManagedAuthProvider::Openai | ManagedAuthProvider::Xai
+    ) && credential.purpose == CredentialPurpose::ProxyUpstream
+        && credential.consumer == Some(ManagedAuthConsumer::FyagentProxy)
+        && credential.status == CredentialStatus::Ready
+        && credential.refresh_owner == RefreshOwner::Fyagent
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedAuthAccountSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing_identity: Option<ManagedAuthBillingIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_ready: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_revision: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

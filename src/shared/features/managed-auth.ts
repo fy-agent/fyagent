@@ -222,7 +222,14 @@ export interface ManagedAuthProviderSummary {
   reasonCodes: ManagedAuthReasonCode[];
 }
 
+export interface ManagedAuthBillingIdentity {
+  workspaceLabel: string;
+  memberTag: string;
+}
+
 export interface ManagedAuthAccountSummary {
+  billingIdentity?: ManagedAuthBillingIdentity;
+  proxyReady?: boolean;
   quotaRevision?: string;
   reauthConsumers?: ManagedAuthConsumer[];
   accountId: string;
@@ -575,10 +582,37 @@ function parseProviderSummary(value: unknown): ManagedAuthProviderSummary {
   };
 }
 
-function parseAccount(value: unknown): ManagedAuthAccountSummary {
+function parseBillingIdentity(
+  value: unknown,
+  accountId: string,
+): ManagedAuthBillingIdentity {
   if (
     !isRecord(value) ||
+    !hasExactKeys(value, ["workspaceLabel", "memberTag"]) ||
+    typeof value.workspaceLabel !== "string" ||
+    !/^[0-9a-f]{8}$/u.test(value.workspaceLabel) ||
+    value.memberTag !== accountId.slice(-8)
+  ) {
+    dataError();
+  }
+  return { workspaceLabel: value.workspaceLabel, memberTag: value.memberTag };
+}
+
+function parseAccount(value: unknown): ManagedAuthAccountSummary {
+  if (!isRecord(value)) dataError();
+  const hasBilling = Object.prototype.hasOwnProperty.call(
+    value,
+    "billingIdentity",
+  );
+  const hasProxy = Object.prototype.hasOwnProperty.call(value, "proxyReady");
+  if (
+    ((hasBilling || hasProxy) &&
+      value.provider !== "openai" &&
+      value.provider !== "xai") ||
+    (hasProxy && typeof value.proxyReady !== "boolean") ||
     !hasExactKeys(value, [
+      ...(hasBilling ? ["billingIdentity"] : []),
+      ...(hasProxy ? ["proxyReady"] : []),
       ...(Object.prototype.hasOwnProperty.call(value, "quotaRevision")
         ? ["quotaRevision"]
         : []),
@@ -608,7 +642,19 @@ function parseAccount(value: unknown): ManagedAuthAccountSummary {
   ) {
     dataError();
   }
+  const accountId = parseAccountId(value.accountId);
   return {
+    ...(hasBilling
+      ? {
+          billingIdentity: parseBillingIdentity(
+            value.billingIdentity,
+            accountId,
+          ),
+        }
+      : {}),
+    ...(typeof value.proxyReady === "boolean"
+      ? { proxyReady: value.proxyReady }
+      : {}),
     ...(Object.prototype.hasOwnProperty.call(value, "reauthConsumers")
       ? {
           reauthConsumers: parseUniqueEnumList(
@@ -620,7 +666,7 @@ function parseAccount(value: unknown): ManagedAuthAccountSummary {
     ...(Object.prototype.hasOwnProperty.call(value, "quotaRevision")
       ? { quotaRevision: parseRevision(value.quotaRevision) }
       : {}),
-    accountId: parseAccountId(value.accountId),
+    accountId,
     revision: parseRevision(value.revision),
     provider: value.provider,
     login: parseBoundedText(value.login, 160),

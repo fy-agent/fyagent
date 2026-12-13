@@ -1729,6 +1729,9 @@ where
                 else {
                     continue;
                 };
+                if super::proxy_credential_ready(&sibling.credential) {
+                    account.proxy_ready = Some(false);
+                }
                 if !account.reason_codes.contains(&reason) {
                     account.reason_codes.push(reason);
                 }
@@ -2326,14 +2329,58 @@ fn account_summary(
             }
         }
     }
+    let billing_identity = super::billing_identity(&row.identity);
+    let supported = matches!(
+        row.identity.provider,
+        ManagedAuthProvider::Openai | ManagedAuthProvider::Xai
+    );
+    let proxy_ready = supported.then(|| {
+        let mut proxies = siblings
+            .iter()
+            .filter(|item| is_proxy_quota_credential(item));
+        !fail.secret_unavailable
+            && !fail.migration_blocked
+            && proxies.next().is_some_and(|item| {
+                item.credential.identity_id == row.identity.identity_id
+                    && item.credential.provider == row.identity.provider
+                    && super::proxy_credential_ready(&item.credential)
+            })
+            && proxies.next().is_none()
+    });
+    // Providers without a profile can return the subject as the login, or an
+    // older migration's prefix placeholder. Neither is a public display name.
+    let private_label = |text: &str| {
+        if !supported {
+            return false;
+        }
+        let subject = &row.identity.provider_subject;
+        let prefix = subject.chars().take(12).collect::<String>();
+        text == subject
+            || text == format!("ChatGPT ({prefix})")
+            || text == format!("xAI ({prefix})")
+    };
+    let login = if private_label(&row.identity.login) {
+        billing_identity
+            .as_ref()
+            .map(|id| format!("账号 {}", id.member_tag))
+            .unwrap_or_else(|| "账号待核对".into())
+    } else {
+        row.identity.login.clone()
+    };
     ManagedAuthAccountSummary {
+        billing_identity,
+        proxy_ready,
         quota_revision: None,
         reauth_consumers,
         account_id: row.identity.identity_id.clone(),
         revision: account_revision(row),
         provider: row.identity.provider,
-        login: row.identity.login.clone(),
-        display_name: row.identity.display_name.clone(),
+        login,
+        display_name: row
+            .identity
+            .display_name
+            .clone()
+            .filter(|name| !private_label(name)),
         health,
         is_default: siblings.iter().any(|item| item.is_default),
         last_authenticated_at: Some(
