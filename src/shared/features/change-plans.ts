@@ -728,6 +728,12 @@ const ERROR_CODES = [
   "internal",
 ] as const;
 
+export function isChangePlanErrorCode(
+  value: unknown,
+): value is ChangePlanErrorCode {
+  return isOneOf(value, ERROR_CODES);
+}
+
 export function parseApplyChangePlanOutcome(
   value: unknown,
 ): ApplyChangePlanOutcome {
@@ -743,7 +749,7 @@ export function parseApplyChangePlanOutcome(
   }
   if (
     !hasExactKeys(value, ["kind", "errorCode"]) ||
-    !isOneOf(value.errorCode, ERROR_CODES)
+    !isChangePlanErrorCode(value.errorCode)
   )
     throw new Error("Change Plan Apply is unavailable");
   return { kind: "rejected", errorCode: value.errorCode };

@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 import {
+  isChangePlanErrorCode,
   parseChangePlan,
   type ChangePlan,
 } from "../../../features/change-plans";
@@ -73,13 +74,22 @@ function parseSubscriptionBindResult<
 }
 
 function normalizeBindFailure(error: unknown): { code: string } {
-  const legacyCode = xaiBindErrorCode(error);
-  if (legacyCode) return { code: legacyCode };
-  const experimentalCode = experimentalSubscriptionErrorCode(error);
-  if (experimentalCode === "experimental_subscription_policy_blocked") {
-    return { code: experimentalCode };
-  }
-  return { code: "rollback_partial_state_unknown" };
+  return {
+    code:
+      xaiBindErrorCode(error) ??
+      experimentalSubscriptionErrorCode(error) ??
+      "rollback_partial_state_unknown",
+  };
+}
+
+// Keep native plan codes at their original level. Unrecognized IPC failures
+// must not leave the port, even as the cause of a new error.
+function normalizeReadFailure(error: unknown, operation: "models" | "plan") {
+  const code = experimentalSubscriptionErrorCode(error);
+  if (code) return { code };
+  if (operation === "models") return new Error("xAI models are unavailable");
+  if (isChangePlanErrorCode(error)) return error;
+  return new Error("Change Plan is unavailable");
 }
 
 function parseXaiManagedModels(value: unknown): WorkBuddyFetchModelsResult {
@@ -129,9 +139,7 @@ export async function invokeFetchXaiManagedModels(
     );
     return parseXaiManagedModels(raw);
   } catch (error) {
-    const code = experimentalSubscriptionErrorCode(error);
-    if (code) throw { code };
-    throw error;
+    throw normalizeReadFailure(error, "models");
   }
 }
 
@@ -255,9 +263,7 @@ export async function invokeCreateWorkBuddySubscriptionPlan(
       }),
     );
   } catch (error) {
-    const code = experimentalSubscriptionErrorCode(error);
-    if (code) throw { code };
-    throw error;
+    throw normalizeReadFailure(error, "plan");
   }
 }
 

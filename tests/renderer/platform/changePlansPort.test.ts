@@ -201,6 +201,29 @@ describe("WorkBuddy subscription plan port", () => {
       expect(invoke).not.toHaveBeenCalled();
     },
   );
+  it("同一预览入口识别新同意、保留旧错误并屏蔽其他详情", async () => {
+    const port = createChangePlansPort();
+    const submission = {
+      ...request,
+      consentId: "11111111-1111-4111-8111-111111111111",
+    };
+    invoke.mockRejectedValueOnce("risk_version_mismatch");
+    await expect(
+      port.createWorkBuddySubscriptionPlan(submission),
+    ).rejects.toStrictEqual({ code: "risk_version_mismatch" });
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(
+      "create_workbuddy_subscription_plan",
+      { request: submission },
+    );
+    invoke.mockRejectedValueOnce("target_not_found");
+    await expect(port.createWorkBuddySubscriptionPlan(request)).rejects.toBe(
+      "target_not_found",
+    );
+    invoke.mockRejectedValueOnce("PRIVATE");
+    await expect(port.createWorkBuddySubscriptionPlan(request)).rejects.toThrow(
+      /^Change Plan is unavailable$/,
+    );
+  });
   it("rejects an incomplete subscription resource contract", async () => {
     invoke.mockResolvedValue({
       ...changePlanWorkBuddySubscriptionWire,

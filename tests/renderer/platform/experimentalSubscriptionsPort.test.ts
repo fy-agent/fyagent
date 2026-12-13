@@ -290,6 +290,126 @@ describe("Experimental subscriptions transport", () => {
     }
   });
 
+  it.each([
+    "risk_version_mismatch",
+    "experimental_subscription_policy_blocked",
+  ])("模型、绑定与 WorkBuddy 预览仅保留明确的 %s", async (code) => {
+    const ports = await tauriPorts();
+    const selected = {
+      accountId: XAI_ACCOUNT_ID,
+      modelId: "grok-build",
+      consentId: CONSENT_ID,
+    };
+    const commands = [
+      () =>
+        ports.providers.fetchXaiManagedModels(selected.accountId, {
+          target: "claude",
+          consentId: CONSENT_ID,
+        }),
+      () =>
+        ports.providers.bindManagedProxy({
+          ...selected,
+          app: "claude" as const,
+        }),
+      () =>
+        ports.opencodeModels.bindManagedProxy({
+          ...selected,
+          expectedRevision: null,
+        }),
+      () =>
+        ports.changePlans.createWorkBuddySubscriptionPlan({
+          ...selected,
+          expectedBindingVersion: null,
+          expectedRevision: null,
+        }),
+    ];
+    for (const command of commands) {
+      for (const nativeError of [code, { code }]) {
+        invoke.mockRejectedValueOnce(nativeError);
+        await expect(command()).rejects.toStrictEqual({ code });
+      }
+    }
+  });
+
+  it("未知模型读取异常归为不可用，不携带原始响应", async () => {
+    const ports = await tauriPorts();
+    for (const nativeError of [
+      new Error("PRIVATE"),
+      "PRIVATE",
+      { code: "risk_version_mismatch", detail: "PRIVATE" },
+    ]) {
+      invoke.mockRejectedValueOnce(nativeError);
+      const read = ports.providers.fetchXaiManagedModels(XAI_ACCOUNT_ID, {
+        target: "claude",
+        consentId: CONSENT_ID,
+      });
+      await expect(read).rejects.toThrow(/^xAI models are unavailable$/);
+      await expect(read).rejects.not.toHaveProperty("cause");
+    }
+  });
+
+  it("WorkBuddy 预览保留已知配置错误字符串，未知内容不跨过平台边界", async () => {
+    const ports = await tauriPorts();
+    const request = {
+      accountId: OPENAI_ACCOUNT_ID,
+      modelId: "gpt-5",
+      expectedBindingVersion: 1,
+      expectedRevision: "rev-1",
+      consentId: CONSENT_ID,
+    };
+    for (const code of [
+      "stale",
+      "managed_binding_unavailable",
+      "invalid_configuration",
+      "internal",
+    ]) {
+      invoke.mockRejectedValueOnce(code);
+      await expect(
+        ports.changePlans.createWorkBuddySubscriptionPlan(request),
+      ).rejects.toBe(code);
+    }
+    for (const nativeError of [
+      "stale PRIVATE",
+      new Error("PRIVATE"),
+      { code: "account_unavailable", detail: "PRIVATE" },
+    ]) {
+      invoke.mockRejectedValueOnce(nativeError);
+      const preview =
+        ports.changePlans.createWorkBuddySubscriptionPlan(request);
+      await expect(preview).rejects.toThrow(/^Change Plan is unavailable$/);
+      await expect(preview).rejects.not.toHaveProperty("cause");
+    }
+  });
+
+  it("保留旧绑定错误层级，拒绝携带多余字段的响应", async () => {
+    const ports = await tauriPorts();
+    const request = {
+      accountId: XAI_ACCOUNT_ID,
+      modelId: "grok-build",
+      consentId: CONSENT_ID,
+      app: "claude" as const,
+    };
+    for (const code of [
+      "invalid_request",
+      "provider_conflict",
+      "account_unavailable",
+      "apply_failed_rolled_back",
+      "rollback_partial_state_unknown",
+    ]) {
+      invoke.mockRejectedValueOnce({ code });
+      await expect(
+        ports.providers.bindManagedProxy(request),
+      ).rejects.toStrictEqual({ code });
+    }
+    invoke.mockRejectedValueOnce({
+      code: "risk_version_mismatch",
+      detail: "PRIVATE",
+    });
+    await expect(
+      ports.providers.bindManagedProxy(request),
+    ).rejects.toStrictEqual({ code: "rollback_partial_state_unknown" });
+  });
+
   it("passes optional UUID v4 consentId on createWorkBuddySubscriptionPlan through Tauri ports and rejects invalid consentId", async () => {
     const ports = await tauriPorts();
     const requestWithConsent = {
