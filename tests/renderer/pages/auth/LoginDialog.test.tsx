@@ -807,7 +807,7 @@ it.each([true, false])(
     expect(screen.getByText(/p•••@example.org/u)).toBeVisible();
     expect(screen.getByText(/a1b2c3d4/u)).toBeVisible();
     expect(screen.getByText(/4d3c2b1a/u)).toBeVisible();
-    expect(screen.getByText(/费用归属尚未确认/u)).toBeVisible();
+    expect(screen.getByText(/登录成功并不代表已确认费用归属。请在服务商官网核对工作区和付款账号。/u)).toBeVisible();
     expect(
       screen.queryByRole("button", { name: "重新打开官方页面" }),
     ).toBeNull();
