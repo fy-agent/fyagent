@@ -2195,6 +2195,12 @@ export async function installRichTauriFeatureFixture(
               throw new Error("fixture external open rejected");
             }
             return undefined;
+          case "list_pending_assignments":
+            // This fixture starts with no interrupted operations. Reject
+            // invalid domains rather than masking an unrecognised command.
+            if (payload.kind !== "mcp" && payload.kind !== "skill")
+              throw new Error("unexpected assignment domain");
+            return [];
           case "get_installed_skills":
             return structuredClone(
               skills.map((skill) => ({

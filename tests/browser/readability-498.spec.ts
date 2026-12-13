@@ -592,8 +592,10 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
     await expect(sessionsPage.locator("h1:visible")).toHaveText("会话中心");
 
     const sessionsFill = await page.evaluate(() => {
+      // The workspace navigation has its own row. The session surface
+      // must fill the entire remaining stage, with no gap or overlap.
       const viewport = document.querySelector<HTMLElement>(
-        ".fy-content-viewport",
+        ".fy-workspace-stage",
       );
       const sessions = document.querySelector<HTMLElement>(".fy-sessions-page");
       if (!viewport || !sessions) return null;

@@ -938,14 +938,30 @@ test("Models health overview probes configured clients and saves a reusable cust
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/models?target=codex");
 
-  await page.getByRole("button", { name: "全端体检与克隆" }).click();
-  const healthDialog = page.getByRole("dialog", { name: "全端模型健康体检" });
+  if (page.viewportSize()!.width <= 1024) {
+    await page.getByRole("button", { name: "更多 ▾" }).click();
+    await page.getByRole("menuitem", { name: "全端体检与克隆" }).click();
+  } else {
+    await page.getByRole("button", { name: "全端体检与克隆" }).click();
+  }
+  const healthDialog = page.getByRole("dialog", {
+    name: "全端模型体检（只读）",
+  });
   await expect(healthDialog).toBeVisible();
   await expect(healthDialog).toHaveAttribute("data-motion-settled", "true");
   await expect(healthDialog.getByTestId("health-row-codex")).toBeVisible();
   await expect(healthDialog.getByTestId("health-row-omp")).toBeVisible();
 
   await healthDialog.getByRole("button", { name: "一键全端测速 (2)" }).click();
+  await expect(
+    healthDialog.getByText(/可能产生少量模型用量费用/),
+  ).toBeVisible();
+  expect(
+    (await featureFixtureCalls(page)).filter(
+      (call) => call.command === "probe_saved_model",
+    ),
+  ).toHaveLength(0);
+  await healthDialog.getByRole("button", { name: "确认发起测速 (2)" }).click();
   await expect(
     healthDialog.getByTestId("health-row-codex").getByText("接口连通 · 120 ms"),
   ).toBeVisible();
@@ -979,14 +995,15 @@ test("Models health overview probes configured clients and saves a reusable cust
   await expectHealthyPage(page, health);
 });
 
-test("TopBar migration and SSH push dialog previews <=100 MiB projection pack and agentless remote files", async ({
+test("System settings migration and SSH push dialog previews <=100 MiB projection pack and agentless remote files", async ({
   page,
 }) => {
   await installRichTauriFeatureFixture(page);
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/models?target=codex");
 
-  await page.getByRole("button", { name: "环境迁移与远程推送" }).click();
+  await page.getByRole("button", { name: "系统与安全", exact: true }).click();
+  await page.getByRole("button", { name: "迁移与同步", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "环境迁移与远程推送" });
   await expect(dialog).toBeVisible();
   await expect(dialog).toHaveAttribute("data-motion-settled", "true");
