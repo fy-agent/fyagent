@@ -6,6 +6,7 @@ import { createAgentInstallReadinessPort } from "./feature-ports/agentInstallRea
 import { createCredentialVaultPort } from "./feature-ports/credentialVault";
 import { createGrokToolingPort } from "./feature-ports/grokTooling";
 import { createSimpleFeaturePorts } from "./feature-ports/simple";
+import { createWorkbenchTaskPort } from "./feature-ports/workbenchTask";
 
 function memoizePort<T>(load: () => Promise<T>): () => Promise<T> {
   let cached: Promise<T> | null = null;
@@ -485,5 +486,6 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await workspaceTransfer()).applyWslSync(...args),
     },
     tooling: createGrokToolingPort(),
+    workbenchTask: createWorkbenchTaskPort(),
   });
 }

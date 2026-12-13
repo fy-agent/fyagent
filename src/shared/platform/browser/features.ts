@@ -551,6 +551,22 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       installOfficialNpm: rejectNativeOnly,
       installNative: rejectNativeOnly,
     },
+    workbenchTask: {
+      getSource: rejectNativeOnly,
+      submitTask: rejectNativeOnly,
+      getDraft: rejectNativeOnly,
+      saveDraft: rejectNativeOnly,
+      clearDraft: rejectNativeOnly,
+      recordMetric: rejectNativeOnly,
+      selectionRewrite: {
+        read: rejectNativeOnly,
+        save: rejectNativeOnly,
+        prepare: rejectNativeOnly,
+        generate: rejectNativeOnly,
+        replace: rejectNativeOnly,
+        undo: rejectNativeOnly,
+      },
+    },
     sessions: {
       listSessions: rejectNativeOnly,
       getSessionMessages: rejectNativeOnly,

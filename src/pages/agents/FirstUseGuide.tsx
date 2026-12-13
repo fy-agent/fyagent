@@ -16,9 +16,14 @@ import type {
   AgentCatalogEntry,
   AgentCatalogId,
 } from "../../shared/features/types";
+import {
+  extractRewriteErrorCode,
+  type RewriteError,
+  type WorkbenchSourceSummary,
+} from "../../shared/features/workbench-task";
 import { useFrontendReady } from "../../shared/platform/useFrontendReady";
 import { Button } from "../../shared/ui/Button";
-import { Dialog } from "../../shared/ui/Dialog";
+import { ConfirmDialog, Dialog } from "../../shared/ui/Dialog";
 import { Badge, InlineNotice, Spinner } from "../../shared/ui/primitives";
 import { usePersistentVisibility } from "../../shared/ui/PersistentSurface";
 import { usePersistentSearchParams } from "../../shared/ui/usePersistentSearchParams";
@@ -51,6 +56,7 @@ import {
   type FirstUseEnvironmentSnapshot,
 } from "./first-use/probe";
 import { FIRST_USE_SAMPLE_DEMOS } from "./first-use/samples";
+import { SelectionRewriteDrawer } from "./first-use/SelectionRewriteDrawer";
 import "./FirstUseGuide.css";
 
 export type {
@@ -88,13 +94,13 @@ export type FirstUseGuideConfigureHandler = (
 export interface FirstUseGuideProps {
   entries: readonly AgentCatalogEntry[];
   onConfigure?: FirstUseGuideConfigureHandler;
-  /** Narrow real delivery port wired by track A. Unwired refuses to fake success. */
+  /** Optional delivery port override for isolated component tests. */
   taskDelivery?: FirstUseTaskDeliveryPort;
-  /** Narrow native draft storage port wired by track A. Never writes to localStorage. */
+  /** Optional draft storage override for isolated component tests. Never writes to localStorage. */
   draftStorage?: FirstUseDraftStoragePort;
-  /** Metadata-only AC-5E KPI sink. Never receives draft/output text or secrets. */
+  /** Optional metadata-only AC-5E KPI sink. Never receives draft/output text or secrets. */
   metricsSink?: FirstUseMetricsSink;
-  /** Clear React slot boundary for future #510 in-canvas selection rewrite (track C). */
+  /** Clear React slot boundary for isolated in-canvas selection rewrite tests. */
   renderSelectionRewrite?: FirstUseSelectionRewriteSlot;
   /** Injectable network status monitor for deterministic offline verification. */
   networkMonitor?: FirstUseNetworkMonitor;
@@ -111,7 +117,22 @@ interface ExistingConfigState {
   message?: string;
 }
 
+interface PendingSendConfirmation {
+  readonly source: WorkbenchSourceSummary;
+  readonly promptText: string;
+  readonly probeEpoch: number;
+  readonly online: boolean;
+  readonly sourceUpdated: boolean;
+}
+
+interface PendingVerificationState {
+  readonly requestId: string;
+  readonly modelLabel: string;
+  readonly billingDisclosure: string;
+}
+
 interface RealTaskOutputState {
+  readonly requestId: string;
   readonly outputText: string;
   readonly modelUsed: string;
   readonly billingDisclosure: string;
@@ -119,6 +140,7 @@ interface RealTaskOutputState {
   readonly billingSource: FirstUseBillingSource;
   readonly environment: FirstUseEnvironmentState;
   readonly confirmed: boolean;
+  readonly fromNativePort: boolean;
 }
 
 const PHASE_BADGE_MAP: Readonly<
@@ -134,6 +156,42 @@ const PHASE_BADGE_MAP: Readonly<
   offline: { label: "离线模式", tone: "warning" },
   unconfirmed: { label: "状态待确认", tone: "warning" },
 };
+
+const WORKBENCH_ERROR_COPY: Readonly<Record<RewriteError, string>> = {
+  unsafe_input: "当前输入状态不满足安全发送条件，请检查正文内容后再试。",
+  not_focused: "窗口已切换，本次未发送。请回到当前窗口后重新确认发送。",
+  invalid_selection: "未能确认发送范围，请重新核对正文后再试。",
+  too_long: "当前任务内容过长，请精简后再试。",
+  stale: "本机来源状态已过期，已为你刷新最新信息，请核对后重新确认发送。",
+  expired: "本次发送确认已过期，请重新核对模型与计费信息后再发送。",
+  source_changed: "模型或计费来源已变化，已刷新最新来源，请重新确认后再发送。",
+  unavailable: "当前暂无支持工作台直连发送的 Codex 来源，你的草稿已完整保留。",
+  offline: "当前处于离线状态，请使用已核实的本机模型或先保存本地草稿。",
+  needs_auth: "当前来源需要重新验证凭据或账号，你的草稿已保留，请先检查配置。",
+  failed: "本次任务未能完成，你的原文草稿已完整保留，请检查模型连接后再试。",
+  pending_verification:
+    "上次请求尚未确认结果，为避免重复计费不会自动重试，请先核对记录。",
+  storage: "暂时无法确认本机存储状态，当前内容已保留，请稍后重试。",
+  invalid_result:
+    "没有收到有效的模型返回结果，你的原文草稿已保留，请检查模型配置后再试。",
+};
+
+function sourcesDiffer(
+  a: WorkbenchSourceSummary | null,
+  b: WorkbenchSourceSummary | null,
+): boolean {
+  if (a === b) return false;
+  if (!a || !b) return true;
+  return (
+    a.revision !== b.revision ||
+    a.agentId !== b.agentId ||
+    a.billingSource !== b.billingSource ||
+    a.modelId !== b.modelId ||
+    a.baseUrl !== b.baseUrl ||
+    a.isLocalModel !== b.isLocalModel ||
+    a.billingDisclosure !== b.billingDisclosure
+  );
+}
 
 function applyRangeEdit(
   source: string,
@@ -166,19 +224,26 @@ export function FirstUseGuide({
   const guideId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
   const originRef = useRef<HTMLElement | null>(null);
+  const rewriteOriginRef = useRef<HTMLElement | null>(null);
+  const clearDraftOriginRef = useRef<HTMLElement | null>(null);
   const mountedRef = useRef(true);
   const visibleRef = useRef(visible);
+  const windowFocusedRef = useRef(true);
   const dismissalRef = useRef<DismissalState>("idle");
   const selectingRef = useRef(false);
   const submittingRef = useRef(false);
-  const probeInFlightRef = useRef(false);
+  const preparingSendRef = useRef(false);
+  const draftBusyRef = useRef(false);
+  const confirmingResultRef = useRef(false);
   const probeEpochRef = useRef(0);
   const interactiveAtRef = useRef<number | null>(null);
   const interactiveLoggedRef = useRef(false);
   const draftDirtyRef = useRef(false);
+  const draftRef = useRef("");
+  const isOnlineRef = useRef(networkMonitor.isOnline());
+  const nativeSourceRef = useRef<WorkbenchSourceSummary | null>(null);
+  const pendingConfirmationRef = useRef<PendingSendConfirmation | null>(null);
   const wasVisibleRef = useRef(visible);
-  const deliveryAbortRef = useRef<AbortController | null>(null);
-  const requestSeqRef = useRef(0);
 
   const [dismissal, setDismissal] = useState<DismissalState>("idle");
   const [checkingAgentId, setCheckingAgentId] = useState<AgentCatalogId | null>(
@@ -193,9 +258,14 @@ export function FirstUseGuide({
   const [isProbing, setIsProbing] = useState<boolean>(true);
   const [probeSnapshot, setProbeSnapshot] =
     useState<FirstUseEnvironmentSnapshot | null>(null);
+  const [nativeSource, setNativeSource] =
+    useState<WorkbenchSourceSummary | null>(null);
   const [awaitingInstallReturn, setAwaitingInstallReturn] = useState(false);
 
   const [draft, setDraft] = useState("");
+  const [hasSavedDraft, setHasSavedDraft] = useState(false);
+  const [draftBusy, setDraftBusy] = useState(false);
+  const [clearDraftDialogOpen, setClearDraftDialogOpen] = useState(false);
   const [draftNotice, setDraftNotice] = useState<{
     tone: "info" | "warning" | "error";
     text: string;
@@ -204,12 +274,19 @@ export function FirstUseGuide({
     useState<AgentCatalogId | null>(null);
 
   const [connectDrawerOpen, setConnectDrawerOpen] = useState(false);
+  const [rewriteOpen, setRewriteOpen] = useState(false);
   const [showSampleDemo, setShowSampleDemo] = useState(false);
   const [activeSampleId, setActiveSampleId] = useState<string>(
     FIRST_USE_SAMPLE_DEMOS[0]!.id,
   );
 
+  const [preparingSend, setPreparingSend] = useState(false);
+  const [pendingConfirmation, setPendingConfirmation] =
+    useState<PendingSendConfirmation | null>(null);
+  const [pendingVerification, setPendingVerification] =
+    useState<PendingVerificationState | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [confirmingResult, setConfirmingResult] = useState(false);
   const [deliveryNotice, setDeliveryNotice] = useState<{
     tone: "info" | "warning" | "error";
     text: string;
@@ -221,15 +298,53 @@ export function FirstUseGuide({
     null,
   );
 
+  const updatePendingConfirmation = useCallback(
+    (next: PendingSendConfirmation | null) => {
+      pendingConfirmationRef.current = next;
+      if (mountedRef.current) {
+        setPendingConfirmation(next);
+      }
+    },
+    [],
+  );
+
+  const updateNativeSource = useCallback(
+    (next: WorkbenchSourceSummary | null) => {
+      const changed = sourcesDiffer(nativeSourceRef.current, next);
+      nativeSourceRef.current = next;
+      if (mountedRef.current) {
+        setNativeSource(next);
+      }
+      if (changed && pendingConfirmationRef.current !== null) {
+        updatePendingConfirmation(null);
+        if (mountedRef.current) {
+          setDeliveryNotice({
+            tone: "warning",
+            text: "模型或计费来源已变更，请重新核对披露信息并确认后再发送。",
+          });
+        }
+      }
+      return changed;
+    },
+    [updatePendingConfirmation],
+  );
+
   const isPending = dismissal === "pending" || checkingAgentId !== null;
   const phase: FirstUseProbePhase =
     probeSnapshot === null
       ? "probing"
       : !isOnline
         ? "offline"
-        : probeSnapshot.phase;
+        : nativeSource !== null || probeSnapshot.readyEndpoints.length > 0
+          ? "ready"
+          : probeSnapshot.phase;
 
-  const availableEndpoints = useMemo<
+  const directDispatchSource: WorkbenchSourceSummary | null =
+    nativeSource !== null && (isOnline || nativeSource.isLocalModel)
+      ? nativeSource
+      : null;
+
+  const probedReadyEndpoints = useMemo<
     readonly FirstUseModelEndpointSummary[]
   >(() => {
     if (!probeSnapshot) return [];
@@ -237,16 +352,14 @@ export function FirstUseGuide({
     return probeSnapshot.readyEndpoints;
   }, [isOnline, probeSnapshot]);
 
-  const activeEndpoint = useMemo<FirstUseModelEndpointSummary | null>(() => {
-    if (availableEndpoints.length === 0) return null;
-    if (preferredAgentId) {
-      const matched = availableEndpoints.find(
-        (endpoint) => endpoint.agentId === preferredAgentId,
-      );
-      if (matched) return matched;
-    }
-    return availableEndpoints[0] ?? null;
-  }, [availableEndpoints, preferredAgentId]);
+  const otherReadyEndpoints = useMemo<
+    readonly FirstUseModelEndpointSummary[]
+  >(() => {
+    if (directDispatchSource === null) return probedReadyEndpoints;
+    return probedReadyEndpoints.filter(
+      (endpoint) => endpoint.agentId !== directDispatchSource.agentId,
+    );
+  }, [directDispatchSource, probedReadyEndpoints]);
 
   const readyCatalogEntries = useMemo(() => {
     if (!probeSnapshot) return [];
@@ -272,48 +385,95 @@ export function FirstUseGuide({
     [metricsSink],
   );
 
+  const loadPersistedDraft =
+    useCallback((): Promise<FirstUseDraftSnapshot | null> => {
+      return draftStorage
+        ? draftStorage.loadDraft()
+        : ports.workbenchTask.getDraft();
+    }, [draftStorage, ports.workbenchTask]);
+
+  const savePersistedDraft = useCallback(
+    async (snapshot: FirstUseDraftSnapshot): Promise<void> => {
+      if (draftStorage) {
+        await draftStorage.saveDraft(snapshot);
+        return;
+      }
+      await ports.workbenchTask.saveDraft(snapshot);
+    },
+    [draftStorage, ports.workbenchTask],
+  );
+
+  const clearPersistedDraft = useCallback(async (): Promise<void> => {
+    if (draftStorage) {
+      await draftStorage.clearDraft();
+      return;
+    }
+    await ports.workbenchTask.clearDraft();
+  }, [draftStorage, ports.workbenchTask]);
+
   const runReadOnlyProbe = useCallback(
     async (onlineOverride?: boolean) => {
-      if (!mountedRef.current || probeInFlightRef.current) return;
+      if (!mountedRef.current) return;
       const effectiveOnline = onlineOverride ?? networkMonitor.isOnline();
       const epoch = ++probeEpochRef.current;
-      probeInFlightRef.current = true;
+      updatePendingConfirmation(null);
       if (mountedRef.current) setIsProbing(true);
       try {
-        const snapshot = await probeFirstUseEnvironment(ports, entries, {
-          isOnline: effectiveOnline,
-          now: () => clock.now(),
-        });
+        const [snapshot, source] = await Promise.all([
+          probeFirstUseEnvironment(ports, entries, {
+            isOnline: effectiveOnline,
+            now: () => clock.now(),
+          }),
+          ports.workbenchTask.getSource().catch(() => null),
+        ]);
         if (!mountedRef.current || epoch !== probeEpochRef.current) return;
         setProbeSnapshot(snapshot);
-        if (snapshot.phase === "ready") {
+        updateNativeSource(source);
+        if (snapshot.phase === "ready" || source !== null) {
           setAwaitingInstallReturn(false);
         }
       } finally {
-        if (epoch === probeEpochRef.current) {
-          probeInFlightRef.current = false;
-          if (mountedRef.current) setIsProbing(false);
+        if (epoch === probeEpochRef.current && mountedRef.current) {
+          setIsProbing(false);
         }
       }
     },
-    [clock, entries, networkMonitor, ports],
+    [
+      clock,
+      entries,
+      networkMonitor,
+      ports,
+      updateNativeSource,
+      updatePendingConfirmation,
+    ],
   );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      deliveryAbortRef.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+
+  useEffect(() => {
+    pendingConfirmationRef.current = pendingConfirmation;
+  }, [pendingConfirmation]);
 
   useEffect(() => {
     visibleRef.current = visible;
     if (visible) {
       setDismissal(dismissalRef.current);
       headingRef.current?.focus({ preventScroll: true });
+    } else {
+      updatePendingConfirmation(null);
+      setRewriteOpen(false);
+      setClearDraftDialogOpen(false);
     }
-  }, [visible]);
+  }, [updatePendingConfirmation, visible]);
 
   // Initiate read-only environment probe synchronously on first visible mount (< 300ms budget)
   useEffect(() => {
@@ -345,15 +505,15 @@ export function FirstUseGuide({
     }
   }, [networkMonitor, runReadOnlyProbe, visible]);
 
-  // Hydrate lossless native draft if storage port is injected (never localStorage)
+  // Hydrate lossless native draft on mount (never localStorage)
   useEffect(() => {
-    if (!draftStorage) return;
     let active = true;
-    void draftStorage
-      .loadDraft()
+    void loadPersistedDraft()
       .then((snapshot) => {
         if (!active || !mountedRef.current || !snapshot) return;
+        setHasSavedDraft(snapshot.content.length > 0);
         if (!draftDirtyRef.current && snapshot.content.length > 0) {
+          draftRef.current = snapshot.content;
           setDraft(snapshot.content);
         }
         if (snapshot.preferredAgentId) {
@@ -362,53 +522,89 @@ export function FirstUseGuide({
           );
         }
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (!active || !mountedRef.current) return;
-        setDraftNotice({
-          tone: "warning",
-          text: "暂时无法读取上次保存的本地草稿，你可以直接开始输入。",
-        });
+        // Surface storage read failures honestly while staying quiet for browser native-only previews.
+        if (draftStorage || extractRewriteErrorCode(error) !== null) {
+          setDraftNotice({
+            tone: "warning",
+            text: "暂时无法读取上次保存的本地草稿，你可以直接开始输入。",
+          });
+        }
       });
     return () => {
       active = false;
     };
-  }, [draftStorage]);
+  }, [draftStorage, loadPersistedDraft]);
 
   // Subscribe to online/offline transitions
   useEffect(() => {
     return networkMonitor.subscribe((online) => {
       if (!mountedRef.current) return;
+      isOnlineRef.current = online;
       setIsOnline(online);
+      updatePendingConfirmation(null);
       void runReadOnlyProbe(online);
     });
-  }, [networkMonitor, runReadOnlyProbe]);
+  }, [networkMonitor, runReadOnlyProbe, updatePendingConfirmation]);
 
-  // Auto re-scan on window return after #467 handoff or while waiting for setup (AC-5D)
+  // Track window focus & visibility to prevent out-of-focus / background dispatch and auto re-scan on return
   useEffect(() => {
-    if (!visible) return;
-    const shouldAutoRescan =
-      awaitingInstallReturn ||
-      phase === "not_installed" ||
-      phase === "missing_account" ||
-      phase === "unconfirmed";
-    if (!shouldAutoRescan) return;
-
-    const triggerRescan = () => {
+    const handleBlur = () => {
+      windowFocusedRef.current = false;
+      if (pendingConfirmationRef.current !== null) {
+        updatePendingConfirmation(null);
+        if (mountedRef.current) {
+          setDeliveryNotice({
+            tone: "warning",
+            text: "窗口已切换，本次发送确认已取消，请回到当前窗口后重新确认。",
+          });
+        }
+      }
+    };
+    const handleFocus = () => {
+      windowFocusedRef.current = true;
       if (!mountedRef.current || !visibleRef.current) return;
       void runReadOnlyProbe(networkMonitor.isOnline());
     };
     const handleVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        triggerRescan();
+      if (document.visibilityState !== "visible") {
+        if (pendingConfirmationRef.current !== null) {
+          updatePendingConfirmation(null);
+          if (mountedRef.current) {
+            setDeliveryNotice({
+              tone: "warning",
+              text: "页面已切换，本次发送确认已取消，请回到当前页面后重新确认。",
+            });
+          }
+        }
+        return;
+      }
+      if (!mountedRef.current || !visibleRef.current) return;
+      const shouldAutoRescan =
+        awaitingInstallReturn ||
+        phase === "not_installed" ||
+        phase === "missing_account" ||
+        phase === "unconfirmed";
+      if (shouldAutoRescan) {
+        void runReadOnlyProbe(networkMonitor.isOnline());
       }
     };
-    window.addEventListener("focus", triggerRescan);
+    window.addEventListener("blur", handleBlur);
+    window.addEventListener("focus", handleFocus);
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
-      window.removeEventListener("focus", triggerRescan);
+      window.removeEventListener("blur", handleBlur);
+      window.removeEventListener("focus", handleFocus);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [awaitingInstallReturn, networkMonitor, phase, runReadOnlyProbe, visible]);
+  }, [
+    awaitingInstallReturn,
+    networkMonitor,
+    phase,
+    runReadOnlyProbe,
+    updatePendingConfirmation,
+  ]);
 
   const publishDismissal = (nextState: DismissalState) => {
     dismissalRef.current = nextState;
@@ -425,6 +621,9 @@ export function FirstUseGuide({
     }
     setExistingConfigState(null);
     setConnectDrawerOpen(false);
+    setRewriteOpen(false);
+    setClearDraftDialogOpen(false);
+    updatePendingConfirmation(null);
     publishDismissal("pending");
     try {
       await queryClient.cancelQueries({ queryKey: featureKeys.firstUseGuide });
@@ -537,6 +736,9 @@ export function FirstUseGuide({
   };
 
   const handleSaveLocalDraft = async () => {
+    if (draftBusyRef.current || !mountedRef.current || !visibleRef.current) {
+      return;
+    }
     if (!draft.trim()) {
       setDraftNotice({
         tone: "info",
@@ -544,127 +746,418 @@ export function FirstUseGuide({
       });
       return;
     }
-    if (!draftStorage) {
-      setDraftNotice({
-        tone: "warning",
-        text: "当前草稿已在本次会话内存中保留；桌面端本地草稿落盘通道接通后将支持重启无损恢复。",
-      });
-      return;
-    }
+    draftBusyRef.current = true;
+    setDraftBusy(true);
+    const payload: FirstUseDraftSnapshot = {
+      content: draft,
+      updatedAtMs: clock.now(),
+      preferredAgentId: directDispatchSource?.agentId ?? preferredAgentId,
+    };
     try {
-      await draftStorage.saveDraft({
-        content: draft,
-        updatedAtMs: clock.now(),
-        preferredAgentId: activeEndpoint?.agentId ?? preferredAgentId,
-      });
+      await savePersistedDraft(payload);
+      const readback = await loadPersistedDraft();
       if (!mountedRef.current) return;
+      if (
+        !readback ||
+        readback.content !== payload.content ||
+        readback.preferredAgentId !== payload.preferredAgentId
+      ) {
+        setDraftNotice({
+          tone: "error",
+          text: "未能确认本地草稿已保存，原文仍保留在当前画布中，请重试。",
+        });
+        return;
+      }
+      setHasSavedDraft(true);
       setDraftNotice({
         tone: "info",
-        text: "草稿已保存到桌面本地存储（不写入浏览器缓存或云端）。",
+        text: "草稿已保存到桌面本地存储（已核对回读，不写入浏览器缓存或云端）。",
       });
     } catch {
       if (!mountedRef.current) return;
       setDraftNotice({
         tone: "error",
-        text: "暂时无法保存本地草稿，原文仍保留在当前画布中，请重试。",
+        text: "未能确认本地草稿已保存，原文仍保留在当前画布中，请重试。",
       });
+    } finally {
+      draftBusyRef.current = false;
+      if (mountedRef.current) setDraftBusy(false);
     }
   };
 
-  const handleExplicitSubmitTask = async () => {
-    if (submittingRef.current || !visibleRef.current) return;
-    const trimmed = draft.trim();
-    if (!trimmed) {
+  const handleConfirmClearDraft = async () => {
+    if (draftBusyRef.current || !mountedRef.current || !visibleRef.current) {
+      return;
+    }
+    draftBusyRef.current = true;
+    setDraftBusy(true);
+    try {
+      await clearPersistedDraft();
+      const readback = await loadPersistedDraft();
+      if (!mountedRef.current) return;
+      if (readback !== null) {
+        setClearDraftDialogOpen(false);
+        setDraftNotice({
+          tone: "error",
+          text: "未能确认清空本地草稿，当前编辑内容已保留，请重试。",
+        });
+        return;
+      }
+      draftDirtyRef.current = false;
+      draftRef.current = "";
+      setDraft("");
+      setHasSavedDraft(false);
+      setSelection(null);
+      updatePendingConfirmation(null);
+      setClearDraftDialogOpen(false);
+      setDraftNotice({
+        tone: "info",
+        text: "已清空草稿并核对本机记录已移除。",
+      });
+    } catch {
+      if (!mountedRef.current) return;
+      setClearDraftDialogOpen(false);
+      setDraftNotice({
+        tone: "error",
+        text: "未能确认清空本地草稿，当前编辑内容已保留，请重试。",
+      });
+    } finally {
+      draftBusyRef.current = false;
+      if (mountedRef.current) setDraftBusy(false);
+    }
+  };
+
+  const handlePrepareSubmitTask = async () => {
+    if (
+      submittingRef.current ||
+      preparingSendRef.current ||
+      !mountedRef.current ||
+      !visibleRef.current ||
+      isProbing
+    ) {
+      return;
+    }
+    if (
+      !windowFocusedRef.current ||
+      (typeof document !== "undefined" &&
+        document.visibilityState !== "visible")
+    ) {
+      setDeliveryNotice({
+        tone: "warning",
+        text: "窗口或页面未处于活动状态，请回到当前窗口后再试。",
+      });
+      return;
+    }
+    if (pendingVerification !== null) {
+      setDeliveryNotice({
+        tone: "warning",
+        text: "请先核对上一笔待确认请求，再发起新的发送。",
+      });
+      return;
+    }
+    const snapshotPrompt = draft;
+    if (!snapshotPrompt.trim()) {
       setDeliveryNotice({
         tone: "info",
         text: "请先输入你想交给 AI 处理的真实任务内容。",
       });
       return;
     }
-    if (!activeEndpoint) {
+    if (!directDispatchSource) {
       setDeliveryNotice({
         tone: "warning",
         text: !isOnline
-          ? "当前处于离线状态且未检测到可用的本机模型，请先保存本地草稿或接通本地模型地址。"
-          : "当前尚未检测到已就绪的模型或账号，请先完成接通后再发送。",
-      });
-      return;
-    }
-    if (!isOnline && !activeEndpoint.isLocalModel) {
-      setDeliveryNotice({
-        tone: "warning",
-        text: "离线状态下不允许外发云端请求，请选择本机模型或先保存本地草稿。",
-      });
-      return;
-    }
-    if (!taskDelivery) {
-      setDeliveryNotice({
-        tone: "warning",
-        text: "当前桌面端画布的实时投递通道尚未接通，你的原文草稿已完整保留，可点击「查看全部软件」在已装软件中继续。",
+          ? "当前处于离线状态且未检测到已核实的本机模型，请先保存本地草稿或接通本机模型。"
+          : "第一期工作台内直接发送仅支持已核实的 Codex 自有密钥、自定义网关或本机模型端点；当前暂不可直接发送。",
       });
       return;
     }
 
+    preparingSendRef.current = true;
+    setPreparingSend(true);
+    setDeliveryNotice(null);
+    const startEpoch = probeEpochRef.current;
+    const snapshotOnline = isOnlineRef.current;
+
+    try {
+      const freshSource = await ports.workbenchTask
+        .getSource()
+        .catch(() => null);
+      if (
+        !mountedRef.current ||
+        !visibleRef.current ||
+        !windowFocusedRef.current ||
+        (typeof document !== "undefined" &&
+          document.visibilityState !== "visible")
+      ) {
+        return;
+      }
+      if (
+        probeEpochRef.current !== startEpoch ||
+        draftRef.current !== snapshotPrompt ||
+        isOnlineRef.current !== snapshotOnline
+      ) {
+        setDeliveryNotice({
+          tone: "warning",
+          text: "页面状态或正文已变化，请重新点击发送并核对。",
+        });
+        return;
+      }
+      if (!freshSource) {
+        updateNativeSource(null);
+        setDeliveryNotice({
+          tone: "warning",
+          text: "当前工作台直连发送来源已不可用，请重新探测或检查 Codex 配置。",
+        });
+        return;
+      }
+      const changed = updateNativeSource(freshSource);
+      if (!snapshotOnline && !freshSource.isLocalModel) {
+        setDeliveryNotice({
+          tone: "warning",
+          text: "离线状态下不允许外发云端请求，请选择已核实的本机模型或先保存本地草稿。",
+        });
+        return;
+      }
+      updatePendingConfirmation({
+        source: freshSource,
+        promptText: snapshotPrompt,
+        probeEpoch: startEpoch,
+        online: snapshotOnline,
+        sourceUpdated: changed,
+      });
+      if (changed) {
+        setDeliveryNotice({
+          tone: "warning",
+          text: "检测到模型或计费来源已变更，请核对下方最新披露信息后再确认发送。",
+        });
+      }
+    } finally {
+      preparingSendRef.current = false;
+      if (mountedRef.current) setPreparingSend(false);
+    }
+  };
+
+  const handleConfirmSubmitTask = async () => {
+    const confirmation = pendingConfirmationRef.current;
+    if (
+      !confirmation ||
+      submittingRef.current ||
+      preparingSendRef.current ||
+      pendingVerification !== null
+    ) {
+      return;
+    }
+    if (
+      !mountedRef.current ||
+      !visibleRef.current ||
+      !windowFocusedRef.current ||
+      (typeof document !== "undefined" &&
+        document.visibilityState !== "visible")
+    ) {
+      updatePendingConfirmation(null);
+      setDeliveryNotice({
+        tone: "warning",
+        text: "窗口或页面已切换，本次未发送。请回到当前窗口后重新确认。",
+      });
+      return;
+    }
+    if (isProbing || probeEpochRef.current !== confirmation.probeEpoch) {
+      updatePendingConfirmation(null);
+      setDeliveryNotice({
+        tone: "warning",
+        text: "探测状态已更新，请核对最新信息后重新确认发送。",
+      });
+      return;
+    }
+    if (
+      draftRef.current !== confirmation.promptText ||
+      !confirmation.promptText.trim()
+    ) {
+      updatePendingConfirmation(null);
+      setDeliveryNotice({
+        tone: "warning",
+        text: "正文内容已修改，请重新确认后再发送。",
+      });
+      return;
+    }
+    if (
+      isOnlineRef.current !== confirmation.online ||
+      (!confirmation.online && !confirmation.source.isLocalModel)
+    ) {
+      updatePendingConfirmation(null);
+      setDeliveryNotice({
+        tone: "warning",
+        text: "网络状态已变化，请重新确认后再发送。",
+      });
+      return;
+    }
+    if (
+      !nativeSourceRef.current ||
+      sourcesDiffer(nativeSourceRef.current, confirmation.source)
+    ) {
+      updatePendingConfirmation(null);
+      setDeliveryNotice({
+        tone: "warning",
+        text: "模型或计费来源已变更，请重新核对披露信息并确认后再发送。",
+      });
+      return;
+    }
+
+    updatePendingConfirmation(null);
     submittingRef.current = true;
     setSubmitting(true);
-    setDeliveryNotice(null);
-    const controller = new AbortController();
-    deliveryAbortRef.current = controller;
-    const requestId = `first-use-${++requestSeqRef.current}-${clock.now()}`;
-    const dispatchEnvironment: FirstUseEnvironmentState = !isOnline
+    setDeliveryNotice({
+      tone: "info",
+      text: "正在等待本机服务返回结果；请求一旦发出，页面无法承诺撤回或取消。",
+    });
+
+    const requestId = crypto.randomUUID();
+    const dispatchEnvironment: FirstUseEnvironmentState = !confirmation.online
       ? "offline"
       : "ready";
 
     try {
-      const outcome = await taskDelivery.submitTask(
-        {
+      if (taskDelivery) {
+        const outcome = await taskDelivery.submitTask({
           requestId,
-          promptText: draft,
-          target: activeEndpoint,
+          promptText: confirmation.promptText,
+          target: confirmation.source,
           explicitUserDispatch: true,
-          offlineMode: !isOnline,
-        },
-        controller.signal,
-      );
-      if (!mountedRef.current || controller.signal.aborted) return;
+          offlineMode: !confirmation.online,
+        });
+        if (!mountedRef.current) return;
+        if (outcome.status === "completed") {
+          setRealResult({
+            requestId,
+            outputText: outcome.outputText,
+            modelUsed: outcome.modelUsed,
+            billingDisclosure: outcome.billingDisclosure,
+            agentId: confirmation.source.agentId,
+            billingSource: confirmation.source.billingSource,
+            environment: dispatchEnvironment,
+            confirmed: false,
+            fromNativePort: false,
+          });
+          setDeliveryNotice(null);
+          return;
+        }
+        setDeliveryNotice({
+          tone: outcome.status === "unavailable" ? "warning" : "error",
+          text: outcome.userMessage,
+        });
+        return;
+      }
 
-      if (outcome.status === "completed") {
-        setRealResult({
-          outputText: outcome.outputText,
-          modelUsed: outcome.modelUsed,
-          billingDisclosure: outcome.billingDisclosure,
-          agentId: activeEndpoint.agentId,
-          billingSource: activeEndpoint.billingSource,
-          environment: dispatchEnvironment,
-          confirmed: false,
+      const completed = await ports.workbenchTask.submitTask({
+        requestId,
+        promptText: confirmation.promptText,
+        sourceRevision: confirmation.source.revision,
+        explicitUserDispatch: true,
+      });
+      if (!mountedRef.current) return;
+      setRealResult({
+        requestId,
+        outputText: completed.outputText,
+        modelUsed: completed.modelUsed,
+        billingDisclosure: completed.billingDisclosure,
+        agentId: confirmation.source.agentId,
+        billingSource: confirmation.source.billingSource,
+        environment: dispatchEnvironment,
+        confirmed: false,
+        fromNativePort: true,
+      });
+      setDeliveryNotice(null);
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      const code = extractRewriteErrorCode(error);
+      if (code === "pending_verification") {
+        setPendingVerification({
+          requestId,
+          modelLabel:
+            confirmation.source.modelId ?? confirmation.source.displayName,
+          billingDisclosure: confirmation.source.billingDisclosure,
         });
         setDeliveryNotice(null);
         return;
       }
-
+      if (code === "source_changed" || code === "stale") {
+        setDeliveryNotice({
+          tone: "warning",
+          text: WORKBENCH_ERROR_COPY[code],
+        });
+        void runReadOnlyProbe(networkMonitor.isOnline());
+        return;
+      }
+      const warningCodes: ReadonlySet<RewriteError> = new Set([
+        "not_focused",
+        "expired",
+        "unavailable",
+        "offline",
+        "needs_auth",
+      ]);
       setDeliveryNotice({
-        tone: outcome.status === "unavailable" ? "warning" : "error",
-        text: outcome.userMessage,
-      });
-    } catch {
-      if (!mountedRef.current || controller.signal.aborted) return;
-      setDeliveryNotice({
-        tone: "error",
-        text: "本次任务未能送达，你的原文草稿已完整保留，请稍后重试。",
+        tone: code && warningCodes.has(code) ? "warning" : "error",
+        text: code
+          ? WORKBENCH_ERROR_COPY[code]
+          : "本次任务未能送达，你的原文草稿已完整保留，请稍后重试。",
       });
     } finally {
-      if (deliveryAbortRef.current === controller) {
-        deliveryAbortRef.current = null;
-      }
       submittingRef.current = false;
       if (mountedRef.current) setSubmitting(false);
     }
   };
 
-  const handleConfirmRealResult = () => {
-    if (!realResult || realResult.confirmed) return;
+  const handleConfirmRealResult = async () => {
+    if (!realResult || realResult.confirmed || confirmingResultRef.current) {
+      return;
+    }
     const confirmedAtMs = clock.now();
-    const interactiveAtMs = interactiveAtRef.current ?? confirmedAtMs;
+    const interactiveAtMs = Math.min(
+      interactiveAtRef.current ?? confirmedAtMs,
+      confirmedAtMs,
+    );
+
+    if (realResult.fromNativePort) {
+      confirmingResultRef.current = true;
+      setConfirmingResult(true);
+      try {
+        await ports.workbenchTask.recordMetric({
+          type: "real_task_confirmed",
+          requestId: realResult.requestId,
+          environment: realResult.environment,
+          interactiveAtMs,
+          confirmedAtMs,
+        });
+        if (!mountedRef.current) return;
+        setRealResult((current) =>
+          current && current.requestId === realResult.requestId
+            ? { ...current, confirmed: true }
+            : current,
+        );
+        emitMetric({
+          type: "real_task_confirmed",
+          kind: "real",
+          environment: realResult.environment,
+          interactiveAtMs,
+          confirmedAtMs,
+          elapsedMs: Math.max(0, confirmedAtMs - interactiveAtMs),
+          agentId: realResult.agentId,
+          billingSource: realResult.billingSource,
+        });
+      } catch {
+        if (!mountedRef.current) return;
+        setDeliveryNotice({
+          tone: "warning",
+          text: "暂时无法记录本次确认结果，你可以稍后重试。",
+        });
+      } finally {
+        confirmingResultRef.current = false;
+        if (mountedRef.current) setConfirmingResult(false);
+      }
+      return;
+    }
+
     setRealResult({ ...realResult, confirmed: true });
     emitMetric({
       type: "real_task_confirmed",
@@ -712,6 +1205,7 @@ export function FirstUseGuide({
         setDraft((current) =>
           applyRangeEdit(current, range.start, range.end, replacementText),
         );
+        setPendingConfirmation(null);
       } else if (range.surface === "real_result") {
         setRealResult((current) =>
           current
@@ -738,31 +1232,36 @@ export function FirstUseGuide({
         ? realResult.outputText
         : draft,
     selection,
-    canDispatchRealRewrite: activeEndpoint !== null,
+    canDispatchRealRewrite: directDispatchSource !== null,
     isSampleMode: showSampleDemo,
     onApplyRangeReplacement: handleApplyRangeReplacement,
   };
 
   const badgeMeta = PHASE_BADGE_MAP[phase];
-  const canDispatchRealTask =
+  const canPrepareDispatch =
     !isPending &&
     !submitting &&
+    !preparingSend &&
+    !isProbing &&
     visible &&
     phase !== "probing" &&
-    activeEndpoint !== null &&
+    directDispatchSource !== null &&
+    pendingVerification === null &&
     draft.trim().length > 0;
   const submitButtonLabel = submitting
     ? "正在处理…"
-    : !isOnline
-      ? "使用本机模型处理"
-      : "发送任务";
+    : preparingSend
+      ? "正在核对来源…"
+      : !isOnline
+        ? "使用本机模型处理"
+        : "发送任务";
 
   return (
     <section
       className="fy-first-use-guide"
       data-phase={phase}
       aria-label="首次使用引导"
-      aria-busy={isPending || submitting}
+      aria-busy={isPending || submitting || preparingSend || draftBusy}
     >
       <header className="fy-first-use-header">
         <div className="fy-first-use-title-group">
@@ -786,6 +1285,15 @@ export function FirstUseGuide({
             {isProbing ? "探测中…" : "重新探测"}
           </Button>
           <Button
+            disabled={isPending || !visible}
+            onClick={(event) => {
+              rewriteOriginRef.current = event.currentTarget;
+              setRewriteOpen(true);
+            }}
+          >
+            划词改写
+          </Button>
+          <Button
             className="fy-first-use-skip"
             disabled={isPending || !visible}
             onClick={() => void dismiss("/workbench")}
@@ -804,44 +1312,57 @@ export function FirstUseGuide({
               正在只读探测本机已安装软件与模型连接，不会修改你的既有配置；现在就可以直接输入任务草稿。
             </p>
           </div>
-        ) : phase === "ready" && activeEndpoint ? (
+        ) : phase === "ready" && directDispatchSource ? (
           <div className="fy-first-use-env-ready">
             <div className="fy-first-use-env-summary">
               <p className="fy-first-use-env-primary">
-                已就绪（只读接入）：
-                <strong>{activeEndpoint.displayName}</strong>
-                {activeEndpoint.summary ? ` · ${activeEndpoint.summary}` : ""}
+                工作台直接发送已就绪：
+                <strong>{directDispatchSource.displayName}</strong>
+                {directDispatchSource.summary
+                  ? ` · ${directDispatchSource.summary}`
+                  : directDispatchSource.modelId
+                    ? ` · ${directDispatchSource.modelId}`
+                    : ""}
               </p>
               <p className="fy-first-use-env-hint">
-                已沿用你本机现有配置，未经确认不会改动任何文件；发送前可随时切换来源。
+                {otherReadyEndpoints.length > 0
+                  ? `同时检测到其他已就绪软件（${otherReadyEndpoints.map((item) => item.displayName).join("、")}）；第一期工作台内直接发送仅支持已核实的 Codex 自有密钥、自定义网关或本机模型端点，如需配置其他软件可点击右侧入口。`
+                  : "发送前会再次展示模型与计费披露供你确认；未经确认不会外发任何原文。"}
               </p>
             </div>
             <div className="fy-first-use-env-controls">
-              {availableEndpoints.length > 1 ? (
-                <div
-                  className="fy-first-use-source-switcher"
-                  role="group"
-                  aria-label="一键切换已就绪来源"
-                >
-                  {availableEndpoints.map((endpoint) => {
-                    const selected =
-                      endpoint.agentId === activeEndpoint.agentId;
-                    return (
-                      <Button
-                        key={endpoint.agentId}
-                        className={
-                          selected ? "fy-control-button-primary" : undefined
-                        }
-                        aria-pressed={selected}
-                        disabled={isPending || submitting}
-                        onClick={() => setPreferredAgentId(endpoint.agentId)}
-                      >
-                        {endpoint.displayName}
-                      </Button>
-                    );
-                  })}
-                </div>
-              ) : null}
+              <Button
+                disabled={isPending || !visible}
+                onClick={(event) => {
+                  originRef.current = event.currentTarget;
+                  setConnectDrawerOpen(true);
+                }}
+              >
+                接通或切换来源
+              </Button>
+            </div>
+          </div>
+        ) : phase === "ready" && probedReadyEndpoints.length > 0 ? (
+          <div className="fy-first-use-env-ready">
+            <div className="fy-first-use-env-summary">
+              <p className="fy-first-use-env-primary">
+                已检测到已就绪软件：
+                <strong>
+                  {probedReadyEndpoints
+                    .map((item) => item.displayName)
+                    .join("、")}
+                </strong>
+                {probedReadyEndpoints[0]?.summary
+                  ? ` · ${probedReadyEndpoints[0].summary}`
+                  : ""}
+              </p>
+              <p className="fy-first-use-env-hint">
+                第一期工作台内直接发送仅支持已核实的 Codex
+                自有密钥、自定义网关或本机模型端点；当前来源暂不支持直接发送，可点击「接通或切换来源」配置
+                Codex 或查看已有软件。
+              </p>
+            </div>
+            <div className="fy-first-use-env-controls">
               <Button
                 disabled={isPending || !visible}
                 onClick={(event) => {
@@ -886,24 +1407,24 @@ export function FirstUseGuide({
               <p className="fy-first-use-env-primary">
                 当前处于离线状态，已禁止自动外发云端请求。
               </p>
-              {activeEndpoint ? (
+              {directDispatchSource ? (
                 <p className="fy-first-use-billing-line">
                   检测到可用本机模型：
-                  <strong>{activeEndpoint.displayName}</strong>
-                  {activeEndpoint.modelId
-                    ? `（${activeEndpoint.modelId}）`
+                  <strong>{directDispatchSource.displayName}</strong>
+                  {directDispatchSource.modelId
+                    ? `（${directDispatchSource.modelId}）`
                     : ""}
-                  。{activeEndpoint.billingDisclosure}
+                  。{directDispatchSource.billingDisclosure}
                 </p>
               ) : (
                 <p className="fy-first-use-env-hint">
-                  暂未检测到已配置的本机回环模型；你可以继续编辑并保存本地草稿，联网后会自动复扫恢复。
+                  暂未检测到已核实的本机直连模型；你可以继续编辑并保存本地草稿，联网后会自动复扫恢复。
                 </p>
               )}
             </div>
             <div className="fy-first-use-env-controls">
               <Button
-                disabled={isPending || !visible}
+                disabled={isPending || draftBusy || !visible}
                 onClick={() => void handleSaveLocalDraft()}
               >
                 保存本地草稿
@@ -968,13 +1489,17 @@ export function FirstUseGuide({
           placeholder="例如：把这段会议记录整理成 3 条行动项，标出负责人和截止日期…"
           onChange={(event) => {
             draftDirtyRef.current = true;
+            draftRef.current = event.target.value;
             setDraft(event.target.value);
+            if (pendingConfirmationRef.current !== null) {
+              updatePendingConfirmation(null);
+            }
             if (draftNotice) setDraftNotice(null);
           }}
           onSelect={handleSurfaceSelect("draft_editor")}
         />
 
-        {/* Explicit React slot boundary for #510 track C in-canvas selection rewrite */}
+        {/* Explicit React slot boundary for isolated selection-rewrite tests */}
         {renderSelectionRewrite ? (
           <div
             className="fy-first-use-selection-slot"
@@ -986,11 +1511,17 @@ export function FirstUseGuide({
 
         <div className="fy-first-use-canvas-bar">
           <div className="fy-first-use-canvas-disclosure">
-            {activeEndpoint ? (
-              <span>{activeEndpoint.billingDisclosure}</span>
+            {directDispatchSource ? (
+              <span>{directDispatchSource.billingDisclosure}</span>
+            ) : !isOnline && nativeSource && !nativeSource.isLocalModel ? (
+              <span>
+                离线状态下不允许外发云端请求，请选择已核实的本机模型或先保存本地草稿。
+              </span>
+            ) : probedReadyEndpoints.length > 0 ? (
+              <span>未核实可直连来源前，当前画布不会外发任何原文。</span>
             ) : (
               <span>
-                仅在你主动点击发送后才会提交请求；未就绪前不会外发任何原文。
+                仅在你主动确认发送后才会提交请求；未就绪前不会外发任何原文。
               </span>
             )}
           </div>
@@ -998,10 +1529,21 @@ export function FirstUseGuide({
           <div className="fy-first-use-canvas-actions">
             {phase !== "offline" ? (
               <Button
-                disabled={isPending || !visible}
+                disabled={isPending || draftBusy || !visible}
                 onClick={() => void handleSaveLocalDraft()}
               >
                 保存本地草稿
+              </Button>
+            ) : null}
+            {draft.length > 0 || hasSavedDraft ? (
+              <Button
+                disabled={isPending || submitting || draftBusy || !visible}
+                onClick={(event) => {
+                  clearDraftOriginRef.current = event.currentTarget;
+                  setClearDraftDialogOpen(true);
+                }}
+              >
+                清空草稿
               </Button>
             ) : null}
             <Button
@@ -1018,14 +1560,29 @@ export function FirstUseGuide({
             </Button>
             <Button
               className="fy-control-button-primary"
-              disabled={!canDispatchRealTask}
-              onClick={() => void handleExplicitSubmitTask()}
+              disabled={!canPrepareDispatch}
+              onClick={() => void handlePrepareSubmitTask()}
             >
               {submitButtonLabel}
             </Button>
           </div>
         </div>
 
+        {pendingVerification ? (
+          <InlineNotice tone="warning">
+            <span>
+              上次请求尚未确认结果，为避免重复计费不会自动重试。请先核对服务记录（待核查请求编号：
+              <code>{pendingVerification.requestId}</code>
+              ），核对后再继续新的发送。
+            </span>{" "}
+            <Button
+              disabled={isPending || submitting || !visible}
+              onClick={() => setPendingVerification(null)}
+            >
+              我已核对本次请求
+            </Button>
+          </InlineNotice>
+        ) : null}
         {draftNotice ? (
           <InlineNotice tone={draftNotice.tone}>
             {draftNotice.text}
@@ -1037,6 +1594,44 @@ export function FirstUseGuide({
           </InlineNotice>
         ) : null}
       </section>
+
+      {/* Explicit pre-send confirmation surface with model & billing disclosure */}
+      {pendingConfirmation ? (
+        <section className="fy-first-use-result" aria-label="发送前确认">
+          <div className="fy-first-use-result-header">
+            <div className="fy-first-use-result-title">
+              <h2>发送前确认</h2>
+              <Badge tone="accent">
+                {pendingConfirmation.source.displayName}
+              </Badge>
+            </div>
+            <span className="fy-first-use-result-billing">
+              {pendingConfirmation.source.billingDisclosure}
+            </span>
+          </div>
+          <p className="fy-first-use-confirm-hint">
+            目标模型：
+            {pendingConfirmation.source.modelId ??
+              pendingConfirmation.source.summary}
+            。仅在点击「确认发送」后提交当前草稿；请求一旦发出，页面无法承诺撤回或取消，原文草稿会继续保留。
+          </p>
+          <div className="fy-first-use-result-footer">
+            <Button
+              disabled={submitting || !visible}
+              onClick={() => updatePendingConfirmation(null)}
+            >
+              取消
+            </Button>
+            <Button
+              className="fy-control-button-primary"
+              disabled={isPending || submitting || isProbing || !visible}
+              onClick={() => void handleConfirmSubmitTask()}
+            >
+              确认发送
+            </Button>
+          </div>
+        </section>
+      ) : null}
 
       {/* Real task result surface (distinct from sample demos; requires manual confirmation) */}
       {realResult ? (
@@ -1074,10 +1669,10 @@ export function FirstUseGuide({
                 </span>
                 <Button
                   className="fy-control-button-primary"
-                  disabled={isPending || !visible}
-                  onClick={handleConfirmRealResult}
+                  disabled={isPending || confirmingResult || !visible}
+                  onClick={() => void handleConfirmRealResult()}
                 >
-                  确认结果有效
+                  {confirmingResult ? "正在确认…" : "确认结果有效"}
                 </Button>
               </>
             )}
@@ -1178,6 +1773,23 @@ export function FirstUseGuide({
           navigate(destination);
         }}
         onRescan={() => void runReadOnlyProbe(networkMonitor.isOnline())}
+      />
+
+      <SelectionRewriteDrawer
+        open={rewriteOpen}
+        onOpenChange={setRewriteOpen}
+        originRef={rewriteOriginRef}
+      />
+
+      <ConfirmDialog
+        open={clearDraftDialogOpen}
+        title="确认清空草稿"
+        description="清空后将移除当前画布正文与本机已保存的草稿，此操作不可撤销。"
+        confirmLabel="确认清空"
+        pending={draftBusy}
+        originRef={clearDraftOriginRef}
+        onCancel={() => setClearDraftDialogOpen(false)}
+        onConfirm={() => void handleConfirmClearDraft()}
       />
 
       <Dialog

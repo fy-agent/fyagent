@@ -2778,4 +2778,118 @@ describe("V3 Agent directory and configuration shell", () => {
     });
     expect(await within(configRow).findByText("gpt-5.4")).toBeVisible();
   });
+
+  it("exposes manual SelectionRewritePanel entry on returning directory visit without adding a route or reading eagerly", async () => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    const writeText = vi.fn(async () => undefined);
+    const readText = vi.fn(async () => "不应读取");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText, readText },
+    });
+    ports.workbenchTask.selectionRewrite.read = vi.fn(async () => ({
+      text: "复访划词草稿",
+      documentRevision: 1,
+      draft: {
+        draftId: "revisit-1",
+        draftVersion: 1,
+        original: "草稿",
+        proposed: "定稿",
+      },
+      receipt: null,
+      pendingId: null,
+    }));
+
+    renderPage(ports, "/agents");
+
+    expect(
+      await screen.findByRole("heading", { name: "我的 AI 软件" }),
+    ).toBeVisible();
+    expect(ports.workbenchTask.selectionRewrite.read).not.toHaveBeenCalled();
+
+    const trigger = screen.getByRole("button", { name: "划词改写" });
+    await user.click(trigger);
+
+    const drawer = await screen.findByRole("dialog", { name: "划词改写" });
+    expect(
+      await within(drawer).findByDisplayValue("复访划词草稿"),
+    ).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent("/agents");
+
+    await user.click(within(drawer).getByRole("button", { name: "复制结果" }));
+    expect(writeText).toHaveBeenCalledWith("定稿");
+    expect(readText).not.toHaveBeenCalled();
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "划词改写" }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("wires FirstUseGuide in AgentsPage directly to native workbenchTask ports without prop injection", async () => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    ports.settings.getFirstUseGuideState = vi.fn(
+      async () => "pending" as const,
+    );
+    ports.workbenchTask.getSource = vi.fn(async () => ({
+      agentId: "codex" as const,
+      displayName: "Codex",
+      modelId: "gpt-5.4",
+      baseUrl: "https://api.openai.com/v1",
+      summary: "个人 API Key · gpt-5.4",
+      billingSource: "personal_api_key" as const,
+      billingDisclosure: "计费源：使用你自己的个人 API Key 结算",
+      isLocalModel: false,
+      revision: "page-rev-1",
+    }));
+    ports.workbenchTask.getDraft = vi.fn(async () => null);
+    const submitTask = vi.fn<FeaturePorts["workbenchTask"]["submitTask"]>(
+      async () => ({
+        status: "completed" as const,
+        outputText: "真实入口首开结果",
+        modelUsed: "gpt-5.4",
+        billingDisclosure: "计费源：使用你自己的个人 API Key 结算",
+        deliveredAtMs: 12_345,
+      }),
+    );
+    const recordMetric = vi.fn<FeaturePorts["workbenchTask"]["recordMetric"]>(
+      async () => null,
+    );
+    ports.workbenchTask.submitTask = submitTask;
+    ports.workbenchTask.recordMetric = recordMetric;
+
+    renderPage(ports, "/agents");
+
+    expect(
+      await screen.findByRole("heading", { name: "直接开始你的第一件任务" }),
+    ).toBeVisible();
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "真实入口首开任务",
+    );
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmRegion = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    await user.click(
+      within(confirmRegion).getByRole("button", { name: "确认发送" }),
+    );
+    expect(await screen.findByText("真实入口首开结果")).toBeVisible();
+    expect(submitTask).toHaveBeenCalledTimes(1);
+    expect(recordMetric).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+    await waitFor(() => expect(recordMetric).toHaveBeenCalledTimes(1));
+    expect(recordMetric).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "real_task_confirmed",
+        requestId: submitTask.mock.calls[0]?.[0]?.requestId,
+        environment: "ready",
+      }),
+    );
+  });
 });

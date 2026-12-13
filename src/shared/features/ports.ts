@@ -125,6 +125,7 @@ import type { CodexDraftProbeRequest, FetchModelsOptions } from "./models";
 import type { OmpModelsPort } from "./omp";
 import type { HeaderDraft, HeaderSummary } from "./provider-headers";
 import type { UsageQuotaPort } from "./usage-quota";
+import type { WorkbenchTaskPort } from "./workbench-task";
 import type { WriteRequest } from "./write-receipts";
 
 export interface AgentCatalogPort {
@@ -449,4 +450,5 @@ export interface FeaturePorts {
   workspaceTransfer: import("./workspace-transfer").WorkspaceTransferPort;
   settings: SettingsPort;
   tooling: GrokToolingPort;
+  workbenchTask: WorkbenchTaskPort;
 }

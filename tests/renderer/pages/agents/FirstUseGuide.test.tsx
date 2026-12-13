@@ -24,6 +24,7 @@ import {
 } from "@/pages/agents/FirstUseGuide";
 import { FeatureProvider } from "@/shared/features/provider";
 import { useFirstUseGuideState } from "@/shared/features/queries";
+import { PersistentSurface } from "@/shared/ui/PersistentSurface";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import type { FeaturePorts } from "@/shared/features/ports";
 import type {
@@ -32,6 +33,11 @@ import type {
   ProviderAppId,
   ProviderLiveSummary,
 } from "@/shared/features/types";
+import type {
+  Review,
+  Snapshot,
+  WorkbenchSourceSummary,
+} from "@/shared/features/workbench-task";
 
 const configuredLive: ProviderLiveSummary = {
   target: "codex",
@@ -43,6 +49,33 @@ const configuredLive: ProviderLiveSummary = {
     protocol: "responses",
   },
 };
+
+const verifiedCodexSource: WorkbenchSourceSummary = {
+  agentId: "codex",
+  displayName: "Codex",
+  modelId: "file-model",
+  baseUrl: "https://live.example.test/v1",
+  summary: "个人 API Key · file-model",
+  billingSource: "personal_api_key",
+  billingDisclosure: "计费源：使用你自己的个人 API Key 结算，FyAgent 不代付",
+  isLocalModel: false,
+  revision: "codex-rev-1",
+};
+
+const verifiedLocalCodexSource: WorkbenchSourceSummary = {
+  agentId: "codex",
+  displayName: "Codex",
+  modelId: "qwen2.5:7b",
+  baseUrl: "http://127.0.0.1:11434/v1",
+  summary: "本机模型 · qwen2.5:7b",
+  billingSource: "local_model",
+  billingDisclosure: "计费源：本机 Codex 本地模型接口（不外发云端）",
+  isLocalModel: true,
+  revision: "codex-local-rev-1",
+};
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function makeReadiness(
   agentId: AgentCatalogEntry["id"],
@@ -311,7 +344,7 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     expect(await screen.findByText("未检测到已装软件")).toBeVisible();
   });
 
-  it("shows read-only ready state with billing disclosure before explicit send, requires manual real-result confirmation to record timing, and refuses to fake delivery when port is unwired", async () => {
+  it("shows read-only ready state with billing disclosure before explicit send, requires manual real-result confirmation to record timing, and refuses direct send when native source is unavailable", async () => {
     const user = userEvent.setup();
     ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
       agentId === "codex"
@@ -325,7 +358,10 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
       live: app === "codex" ? configuredLive : missingLive(app),
     }));
 
-    // 1. Unwired taskDelivery MUST NOT fake success
+    // 1. Unavailable native workbench source MUST NOT allow direct send or fake success
+    ports.workbenchTask.getSource = vi.fn(async () => null);
+    const submitSpy = vi.fn();
+    ports.workbenchTask.submitTask = submitSpy;
     const metricsUnwired: FirstUseMetricEvent[] = [];
     const { unmount } = renderGuide({
       metricsSink: {
@@ -336,21 +372,22 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     });
 
     expect(await screen.findByText("已就绪")).toBeVisible();
-    expect(screen.getByText(/file-model/)).toBeVisible();
-    expect(screen.getByText(/计费/)).toBeVisible();
+    const envRegion = screen.getByRole("region", { name: "本机环境状态" });
+    expect(within(envRegion).getByText(/file-model/)).toBeVisible();
+    expect(within(envRegion).getByText("Codex")).toBeVisible();
 
     const input = screen.getByRole("textbox", { name: /任务内容/ });
     await user.type(input, "请把这段周报改成三点结论");
-    await user.click(screen.getByRole("button", { name: "发送任务" }));
-
-    expect(await screen.findByText(/实时投递通道尚未接通/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+    expect(submitSpy).not.toHaveBeenCalled();
     expect(input).toHaveValue("请把这段周报改成三点结论");
     expect(
       metricsUnwired.some((event) => event.type === "real_task_confirmed"),
     ).toBe(false);
     unmount();
 
-    // 2. Wired taskDelivery: explicit dispatch only, manual confirmation records timing
+    // 2. Verified Codex source + injected taskDelivery: explicit pre-send confirmation & manual confirmation timing
+    ports.workbenchTask.getSource = vi.fn(async () => verifiedCodexSource);
     let nowMs = 10_000;
     const clock: FirstUseClock = { now: () => nowMs };
     const recorded: FirstUseMetricEvent[] = [];
@@ -385,14 +422,31 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
 
     nowMs = 18_500;
     await user.click(screen.getByRole("button", { name: "发送任务" }));
+    expect(submitTask).not.toHaveBeenCalled();
+
+    const confirmRegion = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    expect(within(confirmRegion).getByText(/file-model/)).toBeVisible();
+    expect(
+      within(confirmRegion).getByText(verifiedCodexSource.billingDisclosure),
+    ).toBeVisible();
+
+    await user.click(
+      within(confirmRegion).getByRole("button", { name: "确认发送" }),
+    );
 
     expect(submitTask).toHaveBeenCalledTimes(1);
     expect(submitTask.mock.calls[0]?.[0]).toMatchObject({
+      requestId: expect.stringMatching(UUID_REGEX),
       promptText: "整理三条本周结论",
       explicitUserDispatch: true,
       offlineMode: false,
     });
     expect(await screen.findByText(/1\. 完成首页改造/)).toBeVisible();
+    expect(screen.getByRole("textbox", { name: /任务内容/ })).toHaveValue(
+      "整理三条本周结论",
+    );
 
     // Timing MUST NOT be recorded before manual user confirmation
     expect(recorded.some((event) => event.type === "real_task_confirmed")).toBe(
@@ -413,7 +467,7 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
       confirmedAtMs: 24_200,
       elapsedMs: 14_200,
       agentId: "codex",
-      billingSource: "existing_live_config",
+      billingSource: "personal_api_key",
     });
     // Metric event must NEVER contain user draft or output text
     expect(JSON.stringify(recorded)).not.toContain("整理三条本周结论");
@@ -603,6 +657,11 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     const user = userEvent.setup();
     const recorded: FirstUseMetricEvent[] = [];
 
+    const recordMetricSpy = vi.fn(async () => null);
+    const submitTaskSpy = vi.fn();
+    ports.workbenchTask.recordMetric = recordMetricSpy;
+    ports.workbenchTask.submitTask = submitTaskSpy;
+
     renderGuide({
       metricsSink: {
         record: (event) => {
@@ -631,7 +690,7 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     expect(screen.getByRole("textbox", { name: /任务内容/ })).toHaveValue(
       userDraft,
     );
-    // Metrics record ONLY sample_demo_viewed, NEVER real_task_confirmed
+    // Metrics record ONLY sample_demo_viewed, NEVER real_task_confirmed or native metric
     expect(
       recorded.some(
         (event) =>
@@ -641,6 +700,8 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     expect(recorded.some((event) => event.type === "real_task_confirmed")).toBe(
       false,
     );
+    expect(recordMetricSpy).not.toHaveBeenCalled();
+    expect(submitTaskSpy).not.toHaveBeenCalled();
   });
 
   it("handles offline mode with local loopback model dispatch and lossless injectable draftStorage without localStorage", async () => {
@@ -683,6 +744,7 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
             }
           : missingLive(app),
     }));
+    ports.workbenchTask.getSource = vi.fn(async () => verifiedLocalCodexSource);
     const submitTask = vi.fn<FirstUseTaskDeliveryPort["submitTask"]>(
       async (req) => ({
         status: "completed",
@@ -716,14 +778,19 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     );
     expect(window.localStorage.length).toBe(0);
 
-    // Local loopback model can still execute offline
+    // Local loopback model can still execute offline after explicit confirmation
     await user.click(screen.getByRole("button", { name: "使用本机模型处理" }));
+    const confirmRegion = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    await user.click(
+      within(confirmRegion).getByRole("button", { name: "确认发送" }),
+    );
     expect(submitTask).toHaveBeenCalledWith(
       expect.objectContaining({
         offlineMode: true,
         target: expect.objectContaining({ isLocalModel: true }),
       }),
-      expect.anything(),
     );
     expect(await screen.findByText("本地模型整理结果")).toBeVisible();
   });
@@ -815,11 +882,11 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("supports one-click source switching between multiple ready endpoints while preserving draft", async () => {
+  it("separates detected ready software from verified Codex direct-dispatch source and gives configure/switch entry for other ready apps", async () => {
     const user = userEvent.setup();
     ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
-      agentId === "codex" || agentId === "claude-code"
-        ? makeReadiness(agentId, "installed")
+      agentId === "claude-code"
+        ? makeReadiness("claude-code", "installed")
         : makeReadiness(agentId, "not_installed"),
     );
     ports.providers.getSummary = vi.fn(async (app) => ({
@@ -827,54 +894,46 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
       providers: {},
       writeTargets: [],
       live:
-        app === "codex"
-          ? configuredLive
-          : app === "claude"
-            ? {
-                target: "claude" as const,
-                state: "configured" as const,
-                exists: true as const,
-                connection: {
-                  modelId: "claude-sonnet-4-5",
-                  baseUrl: "https://api.anthropic.com",
-                  protocol: "anthropic" as const,
-                },
-              }
-            : missingLive(app),
+        app === "claude"
+          ? {
+              target: "claude" as const,
+              state: "configured" as const,
+              exists: true as const,
+              connection: {
+                modelId: "claude-sonnet-4-5",
+                baseUrl: "https://api.anthropic.com",
+                protocol: "anthropic" as const,
+              },
+            }
+          : missingLive(app),
     }));
+    ports.workbenchTask.getSource = vi.fn(async () => null);
+    const submitSpy = vi.fn();
+    ports.workbenchTask.submitTask = submitSpy;
 
-    const submitTask = vi.fn<FirstUseTaskDeliveryPort["submitTask"]>(
-      async (req) => ({
-        status: "completed",
-        outputText: "切换后回复",
-        modelUsed: req.target.modelId ?? "unknown",
-        billingDisclosure: req.target.billingDisclosure,
-        deliveredAtMs: 5_000,
-      }),
-    );
-
-    renderGuide({ taskDelivery: { submitTask } });
+    renderGuide();
 
     expect(await screen.findByText("已就绪")).toBeVisible();
-    const draft = "保持原文不变的一键切源测试";
+    expect(screen.getByText(/Claude Code/)).toBeVisible();
+    expect(screen.getByText(/第一期.*Codex/)).toBeVisible();
+
+    const draft = "保持原文不变的来源隔离测试";
     await user.type(screen.getByRole("textbox", { name: /任务内容/ }), draft);
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+    expect(submitSpy).not.toHaveBeenCalled();
 
-    const switcher = screen.getByRole("group", { name: "一键切换已就绪来源" });
+    await user.click(screen.getByRole("button", { name: "接通或切换来源" }));
+    const drawer = await screen.findByRole("dialog", {
+      name: "接通模型或账号",
+    });
+    expect(
+      within(drawer).getByRole("button", { name: "配置 Claude Code" }),
+    ).toBeEnabled();
     await user.click(
-      within(switcher).getByRole("button", { name: "Claude Code" }),
+      within(drawer).getByRole("button", { name: "暂不接通，返回草稿" }),
     );
-
     expect(screen.getByRole("textbox", { name: /任务内容/ })).toHaveValue(
       draft,
-    );
-    expect(screen.getByText(/claude-sonnet-4-5/)).toBeVisible();
-
-    await user.click(screen.getByRole("button", { name: "发送任务" }));
-    expect(submitTask).toHaveBeenCalledWith(
-      expect.objectContaining({
-        target: expect.objectContaining({ agentId: "claude-code" }),
-      }),
-      expect.anything(),
     );
   });
 
@@ -991,5 +1050,474 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     expect(textarea).toHaveValue("纯键盘可达测试草稿");
     expect(checkUpdateSpy).not.toHaveBeenCalled();
     expect(applyUpdateSpy).not.toHaveBeenCalled();
+  });
+
+  it("integrates native workbenchTask ports end-to-end: pre-send confirmation, unique UUID requestId, preserved draft, and confirmed-only metric", async () => {
+    const user = userEvent.setup();
+    let nowMs = 20_000;
+    const clock: FirstUseClock = { now: () => nowMs };
+    ports.workbenchTask.getSource = vi.fn(async () => verifiedCodexSource);
+    ports.workbenchTask.getDraft = vi.fn(async () => null);
+    const submitTask = vi.fn<FeaturePorts["workbenchTask"]["submitTask"]>(
+      async () => ({
+        status: "completed" as const,
+        outputText: "原生真实模型结果",
+        modelUsed: "file-model",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        deliveredAtMs: 25_000,
+      }),
+    );
+    const recordMetric = vi.fn<FeaturePorts["workbenchTask"]["recordMetric"]>(
+      async () => null,
+    );
+    ports.workbenchTask.submitTask = submitTask;
+    ports.workbenchTask.recordMetric = recordMetric;
+
+    renderGuide({ clock });
+
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    const textarea = screen.getByRole("textbox", { name: /任务内容/ });
+    await user.type(textarea, "请整理本季度风险项");
+
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    expect(submitTask).not.toHaveBeenCalled();
+    const confirmRegion = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    expect(within(confirmRegion).getByText(/file-model/)).toBeVisible();
+    expect(
+      within(confirmRegion).getByText(verifiedCodexSource.billingDisclosure),
+    ).toBeVisible();
+
+    await user.click(
+      within(confirmRegion).getByRole("button", { name: "确认发送" }),
+    );
+    expect(await screen.findByText("原生真实模型结果")).toBeVisible();
+    expect(submitTask).toHaveBeenCalledTimes(1);
+    const firstReq = submitTask.mock.calls[0]![0];
+    expect(firstReq).toEqual({
+      requestId: expect.stringMatching(UUID_REGEX),
+      promptText: "请整理本季度风险项",
+      sourceRevision: "codex-rev-1",
+      explicitUserDispatch: true,
+    });
+    // Sent draft must NOT be auto-cleared
+    expect(textarea).toHaveValue("请整理本季度风险项");
+    // Metric must NOT be sent before manual confirmation
+    expect(recordMetric).not.toHaveBeenCalled();
+
+    nowMs = 31_000;
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+    await waitFor(() => expect(recordMetric).toHaveBeenCalledTimes(1));
+    expect(recordMetric).toHaveBeenCalledWith({
+      type: "real_task_confirmed",
+      requestId: firstReq.requestId,
+      environment: "ready",
+      interactiveAtMs: 20_000,
+      confirmedAtMs: 31_000,
+    });
+    expect(JSON.stringify(recordMetric.mock.calls)).not.toContain(
+      "请整理本季度风险项",
+    );
+    expect(JSON.stringify(recordMetric.mock.calls)).not.toContain(
+      "原生真实模型结果",
+    );
+
+    // Second dispatch MUST use a brand-new UUID requestId
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirm2 = await screen.findByRole("region", { name: "发送前确认" });
+    await user.click(
+      within(confirm2).getByRole("button", { name: "确认发送" }),
+    );
+    await waitFor(() => expect(submitTask).toHaveBeenCalledTimes(2));
+    const secondReq = submitTask.mock.calls[1]![0];
+    expect(secondReq.requestId).toMatch(UUID_REGEX);
+    expect(secondReq.requestId).not.toBe(firstReq.requestId);
+  });
+
+  it("blocks dispatch on window blur, page hide, source revision/billing change, and refuses to promise cancellation while in flight", async () => {
+    const user = userEvent.setup();
+    let currentSource: WorkbenchSourceSummary = verifiedCodexSource;
+    ports.workbenchTask.getSource = vi.fn(async () => currentSource);
+    ports.workbenchTask.getDraft = vi.fn(async () => null);
+    const submitGate = deferred<{
+      status: "completed";
+      outputText: string;
+      modelUsed: string;
+      billingDisclosure: string;
+      deliveredAtMs: number;
+    }>();
+    const submitTask = vi.fn<FeaturePorts["workbenchTask"]["submitTask"]>(
+      () => submitGate.promise,
+    );
+    ports.workbenchTask.submitTask = submitTask;
+
+    const view = (active: boolean) => (
+      <MemoryRouter initialEntries={["/agents"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <PersistentSurface active={active}>
+              <FirstUseGuide entries={mockCatalogEntries} />
+            </PersistentSurface>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+    const rendered = render(view(true));
+
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "关键任务正文",
+    );
+
+    // 1. Window blur invalidates pre-send confirmation
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    expect(
+      await screen.findByRole("region", { name: "发送前确认" }),
+    ).toBeVisible();
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(
+      screen.queryByRole("region", { name: "发送前确认" }),
+    ).not.toBeInTheDocument();
+    expect(submitTask).not.toHaveBeenCalled();
+
+    // Regain focus
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "发送任务" })).toBeEnabled(),
+    );
+
+    // 2. Page switch (PersistentSurface hidden) invalidates confirmation
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    expect(
+      await screen.findByRole("region", { name: "发送前确认" }),
+    ).toBeVisible();
+    rendered.rerender(view(false));
+    rendered.rerender(view(true));
+    expect(
+      screen.queryByRole("region", { name: "发送前确认" }),
+    ).not.toBeInTheDocument();
+    expect(submitTask).not.toHaveBeenCalled();
+
+    // 3. Billing source / revision change forces re-confirmation with updated disclosure
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "发送任务" })).toBeEnabled(),
+    );
+    currentSource = {
+      ...verifiedCodexSource,
+      billingSource: "custom_gateway",
+      modelId: "gateway-model-v2",
+      billingDisclosure: "计费源：自定义网关结算（已变更）",
+      revision: "codex-rev-2",
+    };
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const updatedConfirm = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    expect(within(updatedConfirm).getByText(/gateway-model-v2/)).toBeVisible();
+    expect(
+      within(updatedConfirm).getByText("计费源：自定义网关结算（已变更）"),
+    ).toBeVisible();
+    expect(submitTask).not.toHaveBeenCalled();
+
+    // 4. In-flight submit never promises cancellation of already-sent request
+    await user.click(
+      within(updatedConfirm).getByRole("button", { name: "确认发送" }),
+    );
+    expect(submitTask).toHaveBeenCalledTimes(1);
+    expect(submitTask.mock.calls[0]?.[0]).toMatchObject({
+      sourceRevision: "codex-rev-2",
+    });
+    expect(
+      screen.queryByRole("button", { name: /取消发送|撤回请求/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/无法承诺撤回/)).toBeVisible();
+
+    await act(async () => {
+      submitGate.resolve({
+        status: "completed",
+        outputText: "网关结果",
+        modelUsed: "gateway-model-v2",
+        billingDisclosure: "计费源：自定义网关结算（已变更）",
+        deliveredAtMs: 50_000,
+      });
+    });
+    expect(await screen.findByText("网关结果")).toBeVisible();
+  });
+
+  it("handles pending_verification without auto-retry, binds requestId for inspection, and blocks new sends until acknowledged", async () => {
+    const user = userEvent.setup();
+    ports.workbenchTask.getSource = vi.fn(async () => verifiedCodexSource);
+    ports.workbenchTask.getDraft = vi.fn(async () => null);
+    const submitTask = vi
+      .fn()
+      .mockRejectedValueOnce("pending_verification")
+      .mockResolvedValueOnce({
+        status: "completed" as const,
+        outputText: "核查后新发送结果",
+        modelUsed: "file-model",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        deliveredAtMs: 60_000,
+      });
+    ports.workbenchTask.submitTask = submitTask;
+
+    renderGuide();
+    expect(await screen.findByText("已就绪")).toBeVisible();
+
+    const textarea = screen.getByRole("textbox", { name: /任务内容/ });
+    await user.type(textarea, "不要自动重发计费");
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmRegion = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    await user.click(
+      within(confirmRegion).getByRole("button", { name: "确认发送" }),
+    );
+
+    const firstId = submitTask.mock.calls[0]?.[0]?.requestId as string;
+    expect(firstId).toMatch(UUID_REGEX);
+    expect(await screen.findByText(new RegExp(firstId))).toBeVisible();
+    expect(submitTask).toHaveBeenCalledTimes(1);
+    expect(textarea).toHaveValue("不要自动重发计费");
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "我已核对本次请求" }));
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirm2 = await screen.findByRole("region", { name: "发送前确认" });
+    await user.click(
+      within(confirm2).getByRole("button", { name: "确认发送" }),
+    );
+    expect(await screen.findByText("核查后新发送结果")).toBeVisible();
+    const secondId = submitTask.mock.calls[1]?.[0]?.requestId as string;
+    expect(secondId).toMatch(UUID_REGEX);
+    expect(secondId).not.toBe(firstId);
+  });
+
+  it("verifies authoritative readback for native draft save/clear and requires explicit confirmation before clearing", async () => {
+    const user = userEvent.setup();
+    let persisted: FirstUseDraftSnapshot | null = {
+      content: "上次加密保存的草稿",
+      preferredAgentId: "codex",
+      updatedAtMs: 1_000,
+    };
+    let readbackMismatch = false;
+    ports.workbenchTask.getSource = vi.fn(async () => verifiedCodexSource);
+    ports.workbenchTask.getDraft = vi.fn(async () =>
+      readbackMismatch
+        ? {
+            content: "旧内容",
+            preferredAgentId: "codex" as const,
+            updatedAtMs: 999,
+          }
+        : persisted,
+    );
+    ports.workbenchTask.saveDraft = vi.fn(async (req) => {
+      persisted = req;
+      return req;
+    });
+    ports.workbenchTask.clearDraft = vi.fn(async () => {
+      persisted = null;
+      return null;
+    });
+
+    renderGuide();
+    const textarea = await screen.findByRole("textbox", { name: /任务内容/ });
+    await waitFor(() => expect(textarea).toHaveValue("上次加密保存的草稿"));
+
+    // Readback mismatch keeps edited text and shows safe error
+    await user.type(textarea, "（新增）");
+    readbackMismatch = true;
+    await user.click(screen.getByRole("button", { name: "保存本地草稿" }));
+    expect(await screen.findByText(/未能确认本地草稿已保存/)).toBeVisible();
+    expect(textarea).toHaveValue("上次加密保存的草稿（新增）");
+
+    // Authoritative readback succeeds
+    readbackMismatch = false;
+    await user.click(screen.getByRole("button", { name: "保存本地草稿" }));
+    expect(await screen.findByText(/已核对回读/)).toBeVisible();
+
+    // Clear requires explicit confirmation; cancel preserves draft
+    await user.click(screen.getByRole("button", { name: "清空草稿" }));
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "确认清空草稿",
+    });
+    await user.click(
+      within(confirmDialog).getByRole("button", { name: "取消" }),
+    );
+    expect(ports.workbenchTask.clearDraft).not.toHaveBeenCalled();
+    expect(textarea).toHaveValue("上次加密保存的草稿（新增）");
+
+    // Confirm clear verifies null readback before clearing editor
+    await user.click(screen.getByRole("button", { name: "清空草稿" }));
+    const confirmDialog2 = await screen.findByRole("dialog", {
+      name: "确认清空草稿",
+    });
+    await user.click(
+      within(confirmDialog2).getByRole("button", { name: "确认清空" }),
+    );
+    await waitFor(() => expect(textarea).toHaveValue(""));
+    expect(ports.workbenchTask.clearDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens independent SelectionRewritePanel manually during first-use without inheriting draft text or reading clipboard", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn(async () => undefined);
+    const readText = vi.fn(async () => "不应读取的系统剪贴板");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText, readText },
+    });
+
+    const rewriteSnapshot: Snapshot = {
+      text: "独立划词正文",
+      documentRevision: 1,
+      draft: null,
+      receipt: null,
+      pendingId: null,
+    };
+    const rewriteReview: Review = {
+      documentRevision: 1,
+      draftId: "rw-1",
+      draftVersion: 1,
+      original: "划词",
+      model: "gpt-5.4",
+      billing: "个人 API Key",
+    };
+    const rewriteGenerated: Snapshot = {
+      ...rewriteSnapshot,
+      draft: {
+        draftId: "rw-1",
+        draftVersion: 1,
+        original: "划词",
+        proposed: "润色",
+      },
+    };
+    ports.workbenchTask.getSource = vi.fn(async () => verifiedCodexSource);
+    ports.workbenchTask.getDraft = vi.fn(async () => null);
+    ports.workbenchTask.selectionRewrite.read = vi.fn(
+      async () => rewriteSnapshot,
+    );
+    ports.workbenchTask.selectionRewrite.prepare = vi.fn(
+      async () => rewriteReview,
+    );
+    ports.workbenchTask.selectionRewrite.generate = vi.fn(
+      async () => rewriteGenerated,
+    );
+    ports.workbenchTask.selectionRewrite.replace = vi.fn(async (req) => ({
+      ...rewriteGenerated,
+      text: "独立润色正文",
+      documentRevision: 2,
+      receipt: {
+        kind: "replace" as const,
+        actionId: req.actionId,
+        confirmedVersion: 2,
+      },
+    }));
+    ports.workbenchTask.selectionRewrite.undo = vi.fn(async (req) => ({
+      ...rewriteGenerated,
+      text: "独立划词正文",
+      documentRevision: 3,
+      receipt: {
+        kind: "undo" as const,
+        actionId: req.actionId,
+        confirmedVersion: 3,
+      },
+    }));
+
+    renderGuide();
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "首开私密草稿不可带入划词",
+    );
+    expect(ports.workbenchTask.selectionRewrite.read).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "划词改写" }));
+    const drawer = await screen.findByRole("dialog", { name: "划词改写" });
+    const rewriteEditor = (await within(drawer).findByDisplayValue(
+      "独立划词正文",
+    )) as HTMLTextAreaElement;
+    expect(rewriteEditor.value).not.toContain("首开私密草稿");
+
+    rewriteEditor.focus();
+    rewriteEditor.setSelectionRange(2, 4);
+    fireEvent.select(rewriteEditor);
+    await user.click(within(drawer).getByRole("button", { name: "检查选区" }));
+    await user.click(within(drawer).getByRole("button", { name: "确认发送" }));
+    await within(drawer).findByText("润色");
+
+    expect(writeText).not.toHaveBeenCalled();
+    await user.click(within(drawer).getByRole("button", { name: "复制结果" }));
+    expect(writeText).toHaveBeenCalledWith("润色");
+    expect(readText).not.toHaveBeenCalled();
+
+    await user.click(within(drawer).getByRole("button", { name: "确认替换" }));
+    expect(rewriteEditor).toHaveValue("独立润色正文");
+    await user.click(within(drawer).getByRole("button", { name: "撤销替换" }));
+    expect(rewriteEditor).toHaveValue("独立划词正文");
+  });
+
+  it("ignores stale out-of-order probes and refreshes source when native submit returns source_changed", async () => {
+    const user = userEvent.setup();
+    const firstSourceGate = deferred<WorkbenchSourceSummary | null>();
+    const secondSource: WorkbenchSourceSummary = {
+      ...verifiedCodexSource,
+      modelId: "fresh-model-v2",
+      billingSource: "custom_gateway",
+      billingDisclosure: "计费源：最新自定义网关结算",
+      revision: "rev-fresh-2",
+    };
+    const thirdSource: WorkbenchSourceSummary = {
+      ...verifiedCodexSource,
+      modelId: "rotated-model-v3",
+      billingSource: "personal_api_key",
+      billingDisclosure: "计费源：轮换后的个人 API Key 结算",
+      revision: "rev-fresh-3",
+    };
+    ports.workbenchTask.getSource = vi
+      .fn()
+      .mockImplementationOnce(() => firstSourceGate.promise)
+      .mockResolvedValueOnce(secondSource)
+      .mockResolvedValueOnce(secondSource)
+      .mockResolvedValueOnce(thirdSource);
+    ports.workbenchTask.getDraft = vi.fn(async () => null);
+    ports.workbenchTask.submitTask = vi
+      .fn()
+      .mockRejectedValueOnce("source_changed");
+
+    renderGuide();
+    // Trigger newer probe via window focus before slow initial probe finishes
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(await screen.findByText("已就绪")).toBeVisible();
+
+    // Now let stale older probe resolve; it MUST NOT overwrite newer source
+    await act(async () => {
+      firstSourceGate.resolve(verifiedCodexSource);
+    });
+
+    const textarea = screen.getByRole("textbox", { name: /任务内容/ });
+    await user.type(textarea, "测试过时探测与来源变更保护");
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmRegion = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    expect(within(confirmRegion).getByText(/fresh-model-v2/)).toBeVisible();
+
+    // Backend rejects with source_changed -> must re-probe and show updated model, keeping draft
+    await user.click(
+      within(confirmRegion).getByRole("button", { name: "确认发送" }),
+    );
+    expect(await screen.findByText(/模型或计费来源已变化/)).toBeVisible();
+    expect(textarea).toHaveValue("测试过时探测与来源变更保护");
+    expect(await screen.findByText(/轮换后的个人 API Key 结算/)).toBeVisible();
   });
 });
