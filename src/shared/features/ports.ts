@@ -1,3 +1,4 @@
+import type { WorkbenchMemoryPort } from "./workbench-memory";
 import type { WorkbenchContextPort } from "./workbench-context";
 import type { Provider } from "../../domain/configuration/types";
 import type {
@@ -453,6 +454,7 @@ export interface FeaturePorts {
   settings: SettingsPort;
   tooling: GrokToolingPort;
   workbenchContext: WorkbenchContextPort;
+  workbenchMemory: WorkbenchMemoryPort;
   projectHome: ProjectHomePort;
   workbenchTask: WorkbenchTaskPort;
 }

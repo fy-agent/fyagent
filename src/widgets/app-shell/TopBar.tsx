@@ -1,3 +1,4 @@
+import { formatPrimaryShortcut } from "../../shared/platform/shortcuts";
 import { lazy, Suspense, useEffect, useRef } from "react";
 
 import { classNames } from "../../shared/design-system/classNames";
@@ -210,7 +211,7 @@ export function TopBar({
             ref={commandTriggerRef}
             className="fy-command-bar-trigger"
             data-testid="command-palette-trigger"
-            aria-label="全局导航与命令（快捷键 ⌘K）"
+            aria-label={`全局导航与命令（快捷键 ${formatPrimaryShortcut("K")}）`}
             aria-haspopup="dialog"
             aria-expanded={activeDialog === "command-palette"}
             aria-keyshortcuts="Meta+K Control+K"
@@ -222,7 +223,7 @@ export function TopBar({
             <SearchIcon size={15} />
             <span className="fy-command-bar-placeholder">快速跳转…</span>
             <kbd className="fy-command-bar-kbd" aria-hidden="true">
-              ⌘K
+              {formatPrimaryShortcut("K")}
             </kbd>
           </Button>
 

@@ -204,6 +204,10 @@ export function useOpenExternal(): ExternalOpenContextValue {
 
 // Only override the task transport. The query client, local notifications
 // and native authority continue to belong to the original feature provider.
+const TaskScope = createContext<string | null>(null);
+export function useTaskScope() {
+  return useContext(TaskScope);
+}
 export function ProjectTaskScope({
   scope,
   children,
@@ -221,6 +225,10 @@ export function ProjectTaskScope({
     };
   }, [features, scope]);
   return (
-    <FeatureContext.Provider value={value}>{children}</FeatureContext.Provider>
+    <TaskScope.Provider value={scope}>
+      <FeatureContext.Provider value={value}>
+        {children}
+      </FeatureContext.Provider>
+    </TaskScope.Provider>
   );
 }

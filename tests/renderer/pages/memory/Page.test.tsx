@@ -1083,3 +1083,32 @@ describe("MemoryPage native business management", () => {
     ).toBeVisible();
   });
 });
+
+it("loads the workbench inbox for the current project on demand and guards a new capture", async () => {
+  const { ports } = statefulMemoryPorts();
+  const scope = "c0000000-a001-8000-a000-000000000001";
+  const row = { id: "p", name: "当前项目" };
+  ports.projectHome.read = vi.fn(async () => ({
+    scope,
+    current: { ...row, revision: "1", seats: [], items: [] },
+    projects: [row],
+  }));
+  ports.workbenchMemory.read = vi.fn(async () => ({
+    scope,
+    revision: null,
+    captures: [],
+    items: [],
+    cleanupPending: 0,
+  }));
+  renderMemory(ports);
+  const user = userEvent.setup();
+  expect(ports.workbenchMemory.read).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("tab", { name: "工作台记忆" }));
+  const box = await screen.findByRole("textbox", { name: "待审记忆正文" });
+  expect(ports.workbenchMemory.read).toHaveBeenCalledWith(scope);
+  await user.type(box, "排版要求");
+  await user.click(screen.getByRole("tab", { name: "每日记忆" }));
+  expect(await screen.findByText("放弃未保存的更改？")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "取消" }));
+  expect(box).toHaveValue("排版要求");
+});

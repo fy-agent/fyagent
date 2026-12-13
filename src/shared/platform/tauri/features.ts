@@ -1,3 +1,4 @@
+import { createWorkbenchMemoryPort } from "./feature-ports/workbenchMemory";
 import { createContextPort } from "./feature-ports/workbenchContext";
 import { withSharedReads } from "./feature-ports/queryReads";
 import type { FeaturePorts } from "../../features/ports";
@@ -489,6 +490,7 @@ export function createTauriFeaturePorts(): FeaturePorts {
     },
     tooling: createGrokToolingPort(),
     workbenchContext: createContextPort(),
+    workbenchMemory: createWorkbenchMemoryPort(),
     projectHome: createProjectHomePort(),
     workbenchTask: createWorkbenchTaskPort(),
   });

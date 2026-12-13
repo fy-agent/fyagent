@@ -36,6 +36,16 @@ export function WorkbenchHome() {
   const waiting = view !== "task" && view !== "projects" && guide.isPending;
   const project = useActiveProject(visible && task);
   const publish = usePublishProject();
+  const [review, setReview] = useState<{
+    id: string;
+    kind: "task" | "rewrite";
+    scope: string;
+  } | null>(null);
+  const openReview = (id: string, kind: "task" | "rewrite") => {
+    if (!project.data?.scope) return;
+    setReview({ id, kind, scope: project.data.scope });
+    navigate("/workbench?view=task");
+  };
   const catalog = useAgentCatalog(visible && (task || waiting));
   const [started, setStarted] = useState(false);
   if (task && !started) setStarted(true);
@@ -53,6 +63,8 @@ export function WorkbenchHome() {
               port={ports.projectHome}
               active={visible && !task && !waiting}
               onView={publish}
+              onReviewTask={(id) => openReview(id, "task")}
+              onReviewRewrite={(id) => openReview(id, "rewrite")}
               onSeatSettings={(agentId) =>
                 navigate(
                   "/connections/software?target=" +
@@ -68,6 +80,16 @@ export function WorkbenchHome() {
         <PersistentSurface active={task && !waiting}>
           {catalog.isPending || project.isPending ? (
             <Spinner label="正在读取本机环境" />
+          ) : project.isError ? (
+            <EmptyState
+              title="暂时无法读取当前项目"
+              description="请重试，或到项目页重新选择。"
+              actions={
+                <Button onClick={() => void project.refetch()}>
+                  重新读取项目
+                </Button>
+              }
+            />
           ) : !catalog.data?.agents.length ? (
             <EmptyState
               title="暂时无法读取软件列表"
@@ -83,6 +105,9 @@ export function WorkbenchHome() {
             >
               <FirstUseGuide
                 inWorkbench
+                reviewTarget={
+                  review && review.scope === project.data?.scope ? review : null
+                }
                 revisit={guide.data === "dismissed"}
                 entries={catalog.data.agents}
                 onConfigure={({ agentId, intent }) => {

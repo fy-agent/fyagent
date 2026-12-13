@@ -39,9 +39,12 @@ import { FeatureTabPanel, FeatureTabs } from "../../shared/ui/FeatureTabs";
 import { CopyablePath } from "../../shared/features/controls/CopyablePath";
 import { SplitPanes } from "../../shared/ui/split";
 
+import { useActiveProject } from "../../shared/features/active-project";
+import { usePersistentVisibility } from "../../shared/ui/PersistentSurface";
+import { WorkbenchMemory } from "./workbench";
 import "./page.css";
 
-type MemoryTab = "long-term" | "daily";
+type MemoryTab = "long-term" | "daily" | "workbench";
 const LONG_TERM_SPLIT_LABELS = ["调整来源与编辑的宽度"];
 const DAILY_SPLIT_LABELS = ["调整列表与编辑的宽度"];
 type Notice = { tone: "info" | "error" | "warning"; message: string };
@@ -150,6 +153,9 @@ function NativeOrErrorState({
 export function MemoryPage() {
   const dialogOriginRef = useRef<HTMLElement | null>(null);
   const [activeTab, setActiveTab] = useState<MemoryTab>("long-term");
+  const { ports } = useFeatures();
+  const visible = usePersistentVisibility();
+  const project = useActiveProject(visible && activeTab === "workbench");
   const [dirty, setDirty] = useState(false);
   const [discardIntent, setDiscardIntent] = useState<DiscardIntent>(null);
   const shouldBlockNavigation = useCallback<BlockerFunction>(
@@ -205,9 +211,11 @@ export function MemoryPage() {
       <header className="fy-feature-header">
         <h1 className="fy-memory-page-title">记忆</h1>
         <span>
-          {activeTab === "daily"
-            ? "每日记忆仅适用于 OpenClaw"
-            : "长期记忆仅适用于 OpenClaw 和 Hermes"}
+          {activeTab === "workbench"
+            ? (project.data?.name ?? "核对当前项目")
+            : activeTab === "daily"
+              ? "每日记忆仅适用于 OpenClaw"
+              : "长期记忆仅适用于 OpenClaw 和 Hermes"}
         </span>
       </header>
       <FeatureTabs
@@ -220,6 +228,7 @@ export function MemoryPage() {
         options={[
           { id: "long-term", label: "长期记忆" },
           { id: "daily", label: "每日记忆" },
+          { id: "workbench", label: "工作台记忆" },
         ]}
       />
       <FeatureTabPanel
@@ -229,7 +238,26 @@ export function MemoryPage() {
         active
         className="fy-feature-workspace"
       >
-        {activeTab === "long-term" ? (
+        {activeTab === "workbench" ? (
+          project.isPending ? (
+            <Spinner label="正在核对当前项目" />
+          ) : project.isError || !project.data?.scope ? (
+            <EmptyState
+              title="暂时无法读取当前项目"
+              description="请在桌面应用中打开工作台，确认项目后重试。"
+              actions={
+                <Button onClick={() => void project.refetch()}>重新读取</Button>
+              }
+            />
+          ) : (
+            <WorkbenchMemory
+              port={ports.workbenchMemory}
+              active={visible}
+              scope={project.data.scope}
+              onDirtyChange={setDirty}
+            />
+          )
+        ) : activeTab === "long-term" ? (
           <LongTermView
             originRef={dialogOriginRef}
             onDirtyChange={setDirty}

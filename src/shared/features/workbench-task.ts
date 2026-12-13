@@ -1,3 +1,4 @@
+import { contextApproval, type ContextApproval } from "./workbench-context";
 import { AGENT_CATALOG_IDS, type AgentCatalogId } from "./directory";
 
 /** Maximum budget (ms) to initiate read-only local environment probing on first-use mount (#510 AC-5A). */
@@ -70,6 +71,7 @@ export interface WorkbenchSourceSummary extends FirstUseModelEndpointSummary {
 }
 
 export interface WorkbenchTaskSubmitRequest {
+  readonly context?: ContextApproval;
   readonly requestId: string;
   readonly promptText: string;
   readonly sourceRevision: string;
@@ -507,7 +509,12 @@ export function sanitizeWorkbenchTaskSubmitRequest(
 ): ParseOutcome<WorkbenchTaskSubmitRequest, "unsafe_input" | "stale"> {
   if (
     !isPlainRecord(request) ||
-    !hasExactOwnKeys(request, WORKBENCH_SUBMIT_REQUEST_KEYS)
+    !hasExactOwnKeys(
+      request,
+      request.context === undefined
+        ? WORKBENCH_SUBMIT_REQUEST_KEYS
+        : [...WORKBENCH_SUBMIT_REQUEST_KEYS, "context"],
+    )
   ) {
     return { ok: false, error: "unsafe_input" };
   }
@@ -521,6 +528,11 @@ export function sanitizeWorkbenchTaskSubmitRequest(
   ) {
     return { ok: false, error: "unsafe_input" };
   }
+  const context =
+    request.context === undefined
+      ? null
+      : contextApproval.safeParse(request.context);
+  if (context && !context.success) return { ok: false, error: "unsafe_input" };
   if (!isNonEmptyTrimmedString(request.sourceRevision)) {
     return { ok: false, error: "stale" };
   }
@@ -530,6 +542,7 @@ export function sanitizeWorkbenchTaskSubmitRequest(
       requestId: request.requestId,
       promptText: request.promptText,
       sourceRevision: request.sourceRevision,
+      ...(context?.success ? { context: context.data } : {}),
       explicitUserDispatch: true,
       interactiveAtMs: request.interactiveAtMs,
       environment: request.environment,

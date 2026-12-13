@@ -541,3 +541,23 @@
     animation: none;
   }
 }
+
+.fy-task-context,
+.fy-task-context fieldset {
+  display: grid;
+  min-width: 0;
+  gap: var(--fy-space-sm);
+  overflow-wrap: anywhere;
+}
+
+.fy-task-context fieldset {
+  padding: var(--fy-space-sm);
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-item);
+}
+
+.fy-task-context label {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--fy-space-sm);
+}

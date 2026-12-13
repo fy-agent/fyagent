@@ -30,6 +30,7 @@ export const contextView = z.strictObject({
   sensitive: z.boolean(),
   redactedPrompt: z.string().max(65536).nullable(),
   blocked: z.boolean(),
+  tooLarge: z.boolean().optional(),
   memories: z.array(
     z.strictObject({
       id: contextId,

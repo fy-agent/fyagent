@@ -45,6 +45,7 @@ export interface WorkbenchMemoryProps {
   readonly port: WorkbenchMemoryPort;
   readonly scope: string;
   readonly active: boolean;
+  readonly onDirtyChange?: (dirty: boolean) => void;
 }
 
 type FeedbackNotice = {
@@ -58,7 +59,9 @@ function WorkbenchMemoryWorkspace({
   port,
   scope,
   visible,
+  onDirtyChange,
 }: {
+  readonly onDirtyChange?: (dirty: boolean) => void;
   readonly port: WorkbenchMemoryPort;
   readonly scope: string;
   readonly visible: boolean;
@@ -76,6 +79,11 @@ function WorkbenchMemoryWorkspace({
   const [verificationRequired, setVerificationRequired] = useState(false);
 
   const [captureDraft, setCaptureDraft] = useState("");
+  const hasDraft = captureDraft.length > 0;
+  useEffect(() => {
+    onDirtyChange?.(hasDraft);
+  }, [onDirtyChange, hasDraft]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
   const [confirmTarget, setConfirmTarget] = useState<Capture | null>(null);
   const [confirmServerError, setConfirmServerError] = useState<string | null>(
     null,
@@ -761,7 +769,12 @@ function WorkbenchMemoryWorkspace({
   );
 }
 
-export function WorkbenchMemory({ port, scope, active }: WorkbenchMemoryProps) {
+export function WorkbenchMemory({
+  port,
+  scope,
+  active,
+  onDirtyChange,
+}: WorkbenchMemoryProps) {
   const visible = usePersistentVisibility() && active;
   const validatedScope = sanitizeWorkbenchMemoryScope(scope);
 
@@ -782,6 +795,7 @@ export function WorkbenchMemory({ port, scope, active }: WorkbenchMemoryProps) {
       port={port}
       scope={validatedScope.value}
       visible={visible}
+      onDirtyChange={onDirtyChange}
     />
   );
 }

@@ -33,7 +33,8 @@ export function createContextPort(): WorkbenchContextPort {
           return !m || m.required || m.selected;
         }) ||
         (!v.blocked &&
-          (v.sensitive ||
+          (v.tooLarge ||
+            v.sensitive ||
             v.conflicts.length > 0 ||
             v.memories.some(
               (m) => (m.required && !m.selected) || (m.selected && m.sensitive),

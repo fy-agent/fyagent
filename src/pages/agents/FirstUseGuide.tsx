@@ -13,7 +13,10 @@ import { useNavigate } from "react-router-dom";
 import {
   useFeatures,
   useReportProjectEditing,
+  useTaskScope,
 } from "../../shared/features/provider";
+import { TaskContextInspector } from "./first-use/TaskContextInspector";
+import { useTaskContext } from "./first-use/useTaskContext";
 import { featureKeys } from "../../shared/features/queries";
 import type {
   AgentCatalogEntry,
@@ -101,6 +104,7 @@ export type FirstUseGuideConfigureHandler = (
 
 export interface FirstUseGuideProps {
   inWorkbench?: boolean;
+  reviewTarget?: { id: string; kind: "task" | "rewrite" } | null;
   revisit?: boolean;
   entries: readonly AgentCatalogEntry[];
   onConfigure?: FirstUseGuideConfigureHandler;
@@ -259,6 +263,7 @@ function applyRangeEdit(
 export function FirstUseGuide({
   entries,
   inWorkbench = false,
+  reviewTarget,
   revisit = false,
   onConfigure,
   taskDelivery,
@@ -384,6 +389,49 @@ export function FirstUseGuide({
   const [selection, setSelection] = useState<CanvasTextSelectionRange | null>(
     null,
   );
+
+  const taskScope = useTaskScope();
+  const context = useTaskContext(
+    pendingConfirmation,
+    taskDelivery ? null : taskScope,
+  );
+  const needsContext = taskScope !== null && !taskDelivery;
+  const appliedReview = useRef<typeof reviewTarget>(null);
+  const reviewTargetRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!visible || !reviewTarget || appliedReview.current === reviewTarget)
+      return;
+    if (reviewTarget.kind === "task") {
+      if (pendingVerification?.requestId !== reviewTarget.id) return;
+      appliedReview.current = reviewTarget;
+      reviewTargetRef.current?.focus();
+      return;
+    }
+    let live = true;
+    void ports.workbenchTask.selectionRewrite.read().then(
+      (snapshot) => {
+        if (!live) return;
+        appliedReview.current = reviewTarget;
+        if (snapshot.pendingId === reviewTarget.id) setRewriteOpen(true);
+        else
+          setDeliveryNotice({
+            tone: "info",
+            text: "改写状态已有变化，请返回项目刷新。",
+          });
+      },
+      () => {
+        if (live)
+          setDeliveryNotice({
+            tone: "warning",
+            text: "暂时无法读取上次改写，请返回项目刷新。",
+          });
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [visible, reviewTarget, pendingVerification, ports.workbenchTask]);
 
   const updatePendingConfirmation = useCallback(
     (next: PendingSendConfirmation | null) => {
@@ -1623,6 +1671,12 @@ export function FirstUseGuide({
   };
 
   const handleConfirmSubmitTask = async () => {
+    if (
+      needsContext &&
+      (!context?.approval ||
+        context.edit.subject !== pendingConfirmationRef.current)
+    )
+      return;
     const confirmation = pendingConfirmationRef.current;
     if (
       !confirmation ||
@@ -1755,6 +1809,7 @@ export function FirstUseGuide({
       }
 
       const completed = await activePort.submitTask({
+        ...(context?.approval ? { context: context.approval } : {}),
         requestId,
         promptText: confirmation.promptText,
         sourceRevision: confirmation.source.revision,
@@ -2559,43 +2614,45 @@ export function FirstUseGuide({
         </div>
 
         {pendingVerification ? (
-          <InlineNotice tone="warning">
-            <span>
-              上次请求结果暂未确认，为避免重复计费不会自动重发。请求编号：
-              <code>{pendingVerification.requestId}</code>
-              {pendingVerification.lookupMessage
-                ? `。${pendingVerification.lookupMessage}`
-                : "。请先查询本机结果，或核对服务记录后再继续。"}
-            </span>{" "}
-            <Button
-              disabled={
-                isPending ||
-                submitting ||
-                checkingPendingResult ||
-                acknowledgingPending ||
-                confirmingResult ||
-                !reviewReady ||
-                !visible
-              }
-              onClick={() => void handleLookupPendingResult()}
-            >
-              {checkingPendingResult ? "正在查询…" : "查询本机结果"}
-            </Button>{" "}
-            <Button
-              disabled={
-                isPending ||
-                submitting ||
-                checkingPendingResult ||
-                acknowledgingPending ||
-                confirmingResult ||
-                !reviewReady ||
-                !visible
-              }
-              onClick={() => void handleAcknowledgePendingVerification()}
-            >
-              {acknowledgingPending ? "正在核对…" : "我已核对本次请求"}
-            </Button>
-          </InlineNotice>
+          <div tabIndex={-1} ref={reviewTargetRef}>
+            <InlineNotice tone="warning">
+              <span>
+                上次请求结果暂未确认，为避免重复计费不会自动重发。请求编号：
+                <code>{pendingVerification.requestId}</code>
+                {pendingVerification.lookupMessage
+                  ? `。${pendingVerification.lookupMessage}`
+                  : "。请先查询本机结果，或核对服务记录后再继续。"}
+              </span>{" "}
+              <Button
+                disabled={
+                  isPending ||
+                  submitting ||
+                  checkingPendingResult ||
+                  acknowledgingPending ||
+                  confirmingResult ||
+                  !reviewReady ||
+                  !visible
+                }
+                onClick={() => void handleLookupPendingResult()}
+              >
+                {checkingPendingResult ? "正在查询…" : "查询本机结果"}
+              </Button>{" "}
+              <Button
+                disabled={
+                  isPending ||
+                  submitting ||
+                  checkingPendingResult ||
+                  acknowledgingPending ||
+                  confirmingResult ||
+                  !reviewReady ||
+                  !visible
+                }
+                onClick={() => void handleAcknowledgePendingVerification()}
+              >
+                {acknowledgingPending ? "正在核对…" : "我已核对本次请求"}
+              </Button>
+            </InlineNotice>
+          </div>
         ) : null}
         {requiresNativeReview &&
         reviewNotice &&
@@ -2666,6 +2723,21 @@ export function FirstUseGuide({
               pendingConfirmation.source.summary}
             。仅在点击「确认发送」后提交当前草稿；请求一旦发出，页面无法承诺撤回或取消，原文草稿会继续保留。
           </p>
+          {context && (
+            <TaskContextInspector
+              state={context}
+              onRedact={(text) => {
+                draftDirtyRef.current = true;
+                draftRef.current = text;
+                setDraft(text);
+                updatePendingConfirmation(null);
+                setDeliveryNotice({
+                  tone: "info",
+                  text: "已移除疑似敏感内容。请核对草稿，再决定是否发送。",
+                });
+              }}
+            />
+          )}
           <div className="fy-first-use-result-footer">
             <Button
               disabled={submitting || !visible}
@@ -2693,6 +2765,7 @@ export function FirstUseGuide({
                 checkingPendingResult ||
                 isProbing ||
                 !reviewReady ||
+                (needsContext && !context?.approval) ||
                 !visible
               }
               onClick={() => void handleConfirmSubmitTask()}
