@@ -13,6 +13,8 @@ use crate::store::AppState;
 #[path = "mcp_bulk_assignment.rs"]
 pub(crate) mod bulk_assignment;
 
+pub(crate) mod capability_list;
+
 #[path = "mcp_live_changes.rs"]
 mod live_changes;
 
