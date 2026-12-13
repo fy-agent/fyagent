@@ -21,7 +21,7 @@ use crate::{
     },
     store::AppState,
 };
-pub(crate) use recovery::{acknowledge, delivery_id, lookup, pending, Proof};
+pub(crate) use recovery::{acknowledge, delivery_id, lookup, pending, AssignmentTarget, Proof};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -149,9 +149,17 @@ impl Request {
         })
     }
 
+    fn assignment_target(&self) -> AssignmentTarget<'_> {
+        AssignmentTarget::Cells {
+            skill: self.skill(),
+            cells: &self.operations,
+        }
+    }
+
     pub(crate) fn preview(&self, state: &AppState) -> Result<WriteRequest, AppError> {
         self.validate()?;
         self.locked(state, || {
+            self.assignment_target().check(&state.db, None)?;
             self.ticket(state, &self.inspect(state)?, Uuid::new_v4().to_string())
         })
     }
@@ -195,6 +203,9 @@ impl Request {
     ) -> Result<OperationResult, AppError> {
         use ItemState::*;
         let count = self.operations.len();
+        // The assignment lease spans reservation, this recheck and publication.
+        self.assignment_target()
+            .check(&state.db, Some(&self.operation_id))?;
         let before = self.inspect(state)?;
         let fresh = self.ticket(state, &before, write.preview_id.clone())?;
         if fresh.request_digest != write.request_digest

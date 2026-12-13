@@ -318,6 +318,7 @@ pub(crate) fn preview_user_config_write(
     request: UserConfigWrite,
 ) -> Result<WriteRequest, AppError> {
     let _guard = lock(state, request.is_mcp())?;
+    request.check_pending_assignment(state)?;
     let plan = request.plan(state)?;
     request.preview(
         &plan,
@@ -328,6 +329,16 @@ pub(crate) fn preview_user_config_write(
 }
 
 impl UserConfigWrite {
+    fn check_pending_assignment(&self, state: &AppState) -> Result<(), AppError> {
+        let id = match self {
+            Self::McpUpsert { server, .. } => &server.id,
+            Self::McpDelete { id } => id,
+            _ => return Ok(()),
+        };
+        crate::services::batch_toggle::recorded::AssignmentTarget::Definition(id)
+            .check(&state.db, None)
+    }
+
     fn target(&self) -> &'static str {
         match self {
             Self::McpUpsert { .. } => "mcp.upsert",
@@ -620,8 +631,10 @@ impl UserConfigWrite {
         if !self.is_mcp() {
             prompt::before_prompt_lock();
         }
+        let _assignment = self.is_mcp().then(super::assignment_lease).transpose()?;
         let _guard = transaction_lock()?;
         let _domain = lock(state, self.is_mcp())?;
+        self.check_pending_assignment(state)?;
         let mut plan = self.plan(state)?;
         let change = &plan.record;
         let verify = |draft: Option<&SnapshotDraft>| -> Result<(), AppError> {

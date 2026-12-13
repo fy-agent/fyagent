@@ -596,11 +596,17 @@ pub(crate) fn apply_operations(
     operations: &[BatchToggleOperation],
 ) -> Result<Option<String>> {
     check_limit(operations.len())?;
+    let _assignment = crate::services::change_snapshot::assignment_lease()?;
     let _tx = transaction_lock()?;
     let _guard = skill_state_write_guard();
     let _restore = crate::services::database_restore::restore_mutex()
         .try_lock()
         .map_err(|_| AppError::Conflict("正在恢复数据".into()))?;
+    crate::services::batch_toggle::recorded::AssignmentTarget::Cells {
+        skill: true,
+        cells: operations,
+    }
+    .check(db, None)?;
     project_locked(db, operations, None, None)
 }
 

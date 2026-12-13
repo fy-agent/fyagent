@@ -1415,6 +1415,15 @@ fn receipt508_pending_assignment_blocks_old_and_new_mcp_entries_until_review() {
     assert!(original.execute(&state, &ticket).is_err());
     let reopened = AppState::new(state.db.clone());
     assert!(make(Claude).preview(&reopened).is_ok());
+    use crate::services::change_snapshot::config_write::{
+        preview_user_config_write, UserConfigWrite,
+    };
+    let deletion = UserConfigWrite::McpDelete {
+        id: "managed".into(),
+    };
+    assert!(preview_user_config_write(&reopened, deletion.clone()).is_err());
+    assert!(deletion.apply(&reopened, None).is_err());
+    assert!(state.db.get_mcp_server("managed").unwrap().is_some());
     let blocked = make(Codex).preview(&reopened).is_err();
     let refused = competing.execute(&reopened, &second).is_err()
         || crate::services::change_snapshot::receipts::lookup_operation(&competing.operation_id)

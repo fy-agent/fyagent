@@ -184,11 +184,17 @@ pub(crate) fn apply_operations(
     state: &AppState,
     operations: &[BatchToggleOperation],
 ) -> Result<Option<String>, AppError> {
+    let _assignment = crate::services::change_snapshot::assignment_lease()?;
     let _transaction = transaction_lock()?;
     let _targets = lock_operations(state, operations)?;
     let _restore = crate::services::database_restore::restore_mutex()
         .try_lock()
         .map_err(|_| database_conflict())?;
+    crate::services::batch_toggle::recorded::AssignmentTarget::Cells {
+        skill: false,
+        cells: operations,
+    }
+    .check(&state.db, None)?;
     let before = observe(state, operations, false)?;
     if before.drift.contains(&true) {
         return Err(database_conflict());

@@ -25,12 +25,66 @@ fn hash(operation: &str, value: &str) -> String {
 }
 
 fn database(state: &AppState, id: &str) -> Result<String, AppError> {
-    let path = change_snapshot::business_database_identity(&state.db)?;
-    let incarnation = state
-        .db
+    database_scope(&state.db, id)
+}
+
+fn database_scope(db: &Database, id: &str) -> Result<String, AppError> {
+    let path = change_snapshot::business_database_identity(db)?;
+    let incarnation = db
         .get_setting(Database::ROUTE_INCARNATION)?
         .unwrap_or_default();
     Ok(hash(id, &format!("{path}\0{incarnation}")))
+}
+
+// Inspect the encrypted inbox without rebuilding or applying a projection.
+// A pending preconfiguration and a live assignment own the same cell. A
+// definition edit can affect every target of the same MCP server.
+pub(crate) enum AssignmentTarget<'a> {
+    Cells { skill: bool, cells: &'a [Cell] },
+    Definition(&'a str),
+}
+
+impl AssignmentTarget<'_> {
+    pub(crate) fn check(&self, db: &Database, reserving: Option<&str>) -> Result<(), AppError> {
+        let skill = matches!(self, Self::Cells { skill: true, .. });
+        for id in change_snapshot::pending_assignment_ids()? {
+            if reserving == Some(id.as_str()) {
+                continue;
+            }
+            let receipt = receipts::lookup_operation(&id)?.ok_or_else(invalid)?;
+            if receipt.state != ItemState::PendingVerification
+                || (receipt.target_id == "skill.bulk") != skill
+            {
+                continue;
+            }
+            let proof = receipt.assignment.as_ref().ok_or_else(invalid)?;
+            if proof.database != database_scope(db, &id)? {
+                continue;
+            }
+            let overlaps = match self {
+                Self::Cells { cells, .. } => {
+                    let requested = cells
+                        .iter()
+                        .map(|cell| (hash(&id, &cell.id), &cell.target))
+                        .collect::<HashSet<_>>();
+                    proof
+                        .cells
+                        .iter()
+                        .any(|(key, target, _)| requested.contains(&(key.clone(), target)))
+                }
+                Self::Definition(server) => {
+                    let key = hash(&id, server);
+                    proof.cells.iter().any(|(previous, _, _)| previous == &key)
+                }
+            };
+            if overlaps {
+                return Err(AppError::Conflict(
+                    "上次分配结果尚未核对，请先核对后再操作。".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Proof {
