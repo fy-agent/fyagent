@@ -3769,6 +3769,34 @@ mod tests {
             .contains(&ManagedAuthReasonCode::MigrationBlocked));
     }
 
+    #[tokio::test]
+    async fn early_migration_read_failure_cannot_restore_plaintext_rotation() {
+        use crate::proxy::providers::xai_oauth_auth::XaiOAuthManager;
+        let (service, dir) = service_with_memory();
+        let source = dir.path().join("xai_oauth_auth.json");
+        let mut body = serde_json::to_vec(&serde_json::json!({
+            "version": 1, "default_account_id": "fixture",
+            "accounts": {"fixture": {"account_id": "fixture","authenticated_at": 42,
+                        "refresh_token": "synthetic-revoked"}}
+        }))
+        .unwrap();
+        body.resize(1024 * 1024 + 1, b' ');
+        std::fs::write(&source, &body).unwrap();
+        service.startup().unwrap();
+        assert!(service
+            .repository
+            .get_migration(XAI_MIGRATION_ID)
+            .unwrap()
+            .is_none());
+        assert_eq!(std::fs::read(&source).unwrap().len(), body.len());
+        let manager = XaiOAuthManager::with_store_policy(
+            dir.path().into(),
+            service.legacy_store_sealed(XAI_MIGRATION_ID),
+        );
+        assert!(manager.list_accounts().await.is_empty());
+        assert!(manager.default_account_id().await.is_none());
+    }
+
     #[test]
     fn empty_legacy_store_is_left_unsealed() {
         let (service, dir) = service_with_memory();
@@ -3800,6 +3828,63 @@ mod tests {
             authenticated_at: 1_700_000_000,
             make_default: false,
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn removal_cannot_strand_a_published_opencode_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = TestHome::set(dir.path());
+        let db = Arc::new(Database::memory().unwrap());
+        let vault = MemorySecretBackend::new();
+        let open = || {
+            ManagedAuthService::new(
+                db.clone(),
+                SecretService::new(vault.clone()),
+                dir.path().into(),
+            )
+        };
+        let service = open();
+        let first = service
+            .provision_legacy_credential(opencode_input("handoff"))
+            .unwrap();
+        let provider = first.provider;
+        let path = service.opencode_auth_path();
+        let action = ManagedAuthConnectionActionRequest {
+            connection_id: opencode::slot_connection_id(provider),
+            expected_revision: opencode::observe_auth_store(&path).revision,
+            action: ManagedAuthConnectionAction::ConnectAccount,
+            account_id: Some(first.identity_id.clone()),
+        };
+        let preview = service.preview_connection_action(&action).unwrap();
+        db.conn.lock().unwrap().execute_batch("CREATE TEMP TRIGGER reject_oc BEFORE UPDATE OF refresh_owner ON managed_auth_credentials WHEN NEW.refresh_owner='opencode' BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        assert!(service
+            .apply_connection_action(&action, Some(&preview.preview_id))
+            .is_err());
+        let bytes = std::fs::read(&path).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_oc")
+            .unwrap();
+        assert!(
+            service.remove_credential_record(&first).is_err(),
+            "the preview no longer describes the owner"
+        );
+        drop(service);
+        let recovered = open();
+        recovered.recover_opencode().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let stored = recovered
+            .repository
+            .get_credential(&first.credential_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.refresh_owner, RefreshOwner::Opencode);
+        recovered.remove_credential_record(&stored).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let slot = fence::native_slot(&recovered.secrets, provider.as_str()).unwrap();
+        assert!(slot.pending.is_none() && slot.active.is_none());
     }
 
     #[test]
@@ -3854,6 +3939,11 @@ mod tests {
             let revision=opencode::observe_auth_store(&path).revision;
             recovered.opencode_disconnect(provider,&revision).unwrap();
             assert!(recovered.detached_opencode(&stored));
+            let empty=opencode::observe_auth_store(&path);
+            assert!(empty.slot_empty(provider));
+            recovered.opencode_ack_restart(provider,&empty.revision).unwrap();
+            let account=recovered.overview().accounts.into_iter().find(|a|a.account_id==stored.identity_id).unwrap();
+            assert!(account.reauth_consumers.contains(&ManagedAuthConsumer::Opencode));
             assert!(recovered.admitted_bundle(&first).is_err());
             let mut fresh=opencode_input("handoff");
             fresh.refresh_token=Some(Zeroizing::new("new-login-rt".into()));

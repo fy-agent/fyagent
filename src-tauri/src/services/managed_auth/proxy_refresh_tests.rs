@@ -871,3 +871,72 @@ fn blocked_restore_cannot_return_to_legacy_refresh() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn id_and_access_claims_must_agree_even_with_an_explicit_member() {
+    use crate::services::managed_auth::providers::openai::{
+        extract_identity, refresh_matches_identity, OpenAiTokenGrant,
+    };
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let jwt = |claims: serde_json::Value| {
+        format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims.to_string()))
+    };
+    let mut grant = OpenAiTokenGrant {
+        id_token: Some(jwt(
+            serde_json::json!({"chatgpt_account_id":"work","chatgpt_user_id":"member-a","sub":"subject-a"}),
+        )),
+        access_token: jwt(serde_json::json!({"chatgpt_account_id":"work","sub":"subject-a"})),
+        refresh_token: None,
+        expires_in: None,
+    };
+    let a = extract_identity(&grant).unwrap();
+    grant.access_token = jwt(serde_json::json!({"chatgpt_account_id":"work","sub":"subject-b"}));
+    assert!(!refresh_matches_identity(
+        ManagedAuthProvider::Openai,
+        &a.subject,
+        &a.tenant,
+        &grant.access_token,
+        grant.id_token.as_deref()
+    ));
+    assert!(extract_identity(&grant).is_err());
+}
+
+#[test]
+fn ignored_rotation_can_be_retired_after_restart_without_reenabling_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = MemorySecretBackend::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let open = || {
+        ManagedAuthService::new(
+            db.clone(),
+            SecretService::new(vault.clone()),
+            dir.path().into(),
+        )
+    };
+    let service = open();
+    let old = service.provision_legacy_credential(input()).unwrap();
+    db.conn.lock().unwrap().execute_batch("CREATE TEMP TRIGGER refuse_version BEFORE UPDATE OF generation ON managed_auth_credentials BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let result = runtime().block_on(service.resolve_credential_access_with(
+        old.clone(),
+        None,
+        |_, _| async { Ok(grant("fixture-rotated")) },
+    ));
+    assert!(result.is_err());
+    db.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER refuse_version")
+        .unwrap();
+    drop(service);
+    let recovered = open();
+    recovered.startup().unwrap();
+    let current = recovered
+        .repository
+        .get_credential(&old.credential_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.generation, old.generation);
+    assert!(recovered.admitted_bundle(&current).is_err());
+    recovered.remove_credential_record(&current).unwrap();
+    assert!(!vault.contains(old.secret_handle.secret_ref()));
+}
