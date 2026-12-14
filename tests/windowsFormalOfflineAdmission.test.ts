@@ -295,13 +295,28 @@ function writeAdmittedPlatformMetadata(
 }
 
 describe("formal offline Windows admission", () => {
-  it("rebuilds Windows when this release has no sealed admission manifest", () => {
-    expect(() =>
-      readFileSync(
-        path.join(ROOT, "docs/release/windows-formal-offline-admission.json"),
-        "utf8",
-      ),
-    ).toThrow();
+  it("checks the repository admission against the canonical release version", () => {
+    const version = execFileSync(
+      process.execPath,
+      [path.join(ROOT, "scripts/version.mjs"), "get"],
+      { cwd: ROOT, encoding: "utf8" },
+    ).trim();
+    const directory = path.join(ROOT, "docs/release");
+    const file = "windows-formal-offline-admission.json";
+    const manifest = readdirSync(directory).includes(file)
+      ? readFormalOfflineAdmissionManifest(
+          JSON.parse(readFileSync(path.join(directory, file), "utf8")),
+        )
+      : null;
+    expect(classifyWindowsByteSource({ mode: "formal", version, manifest })).toBe(
+      manifest ? "offline-sealed" : "rebuild",
+    );
+    expect(classifyWindowsByteSource({ mode: "preflight", version, manifest })).toBe(
+      "rebuild",
+    );
+  });
+
+  it("rejects quoted tree paths and preserves the product build jobs", () => {
     const quotedTree = execSync("git -c core.quotePath=true ls-tree -r HEAD", {
       cwd: ROOT,
       encoding: "utf8",
@@ -314,6 +329,9 @@ describe("formal offline Windows admission", () => {
       path.join(ROOT, ".github/workflows/release.yml"),
       "utf8",
     ))).toBe(PRODUCT_JOB_FINGERPRINT);
+  });
+
+  it("rebuilds Windows when the admission manifest is absent", () => {
     expect(classifyWindowsByteSource({
       mode: "formal",
       version: "0.4.16",
@@ -324,6 +342,20 @@ describe("formal offline Windows admission", () => {
       version: "0.4.16",
       manifest: null,
     })).toBe("rebuild");
+  });
+
+  it("uses a matching seal only in formal mode and rejects a stale manifest", () => {
+    const { manifest } = fixture().input;
+    const version = manifest.version;
+    expect(classifyWindowsByteSource({ mode: "formal", version, manifest })).toBe(
+      "offline-sealed",
+    );
+    expect(classifyWindowsByteSource({ mode: "preflight", version, manifest })).toBe(
+      "rebuild",
+    );
+    expect(() =>
+      classifyWindowsByteSource({ mode: "formal", version: "0.4.16", manifest }),
+    ).toThrow(/version does not match/);
   });
 
   it("keeps the delta from the sealed source inside the workflow allowlist", () => {
