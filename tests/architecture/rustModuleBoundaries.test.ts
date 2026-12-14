@@ -268,7 +268,28 @@ describe("Rust modular architecture boundaries", () => {
     expectBlock(
       vault,
       `
+      fn as_store_user<T>(operation: impl FnOnce() -> Result<T, VaultError>) -> Result<T, VaultError> {
+          crate::services::change_snapshot::as_user(|| Ok(operation()))
+              .map_err(|_| VaultError::Storage)?
+      }
+      `,
+    );
+    expectBlock(
+      vault,
+      `
+      pub(in crate::services::secret) fn open(path: &Path) -> Result<Self, VaultError> {
+          as_store_user(|| {
+              #[cfg(test)]
+              crate::services::change_snapshot::assert_user_scope();
+              config::validate_user_file_path(&path.join(DATA)).map_err(|_| VaultError::Storage)?;
+      `,
+    );
+    expectBlock(
+      vault,
+      `
       fn checked(&self, name: &str) -> Result<PathBuf, VaultError> {
+          #[cfg(test)]
+          crate::services::change_snapshot::assert_user_scope();
           self.parent
               .verify(&self.path)
               .map_err(|_| VaultError::Storage)?;
@@ -280,6 +301,9 @@ describe("Rust modular architecture boundaries", () => {
           &self,
           name: &str,
       ) -> Result<Option<Vec<u8>>, VaultError> {
+          as_store_user(|| self.read_owned(name))
+      }
+      fn read_owned(&self, name: &str) -> Result<Option<Vec<u8>>, VaultError> {
           let path = self.checked(name)?;
           let data = config::read_user_file_limited(&path, LIMIT).map_err(|_| VaultError::Storage)?;
           self.checked(name)?;
@@ -290,18 +314,41 @@ describe("Rust modular architecture boundaries", () => {
           name: &str,
           bytes: &[u8],
       ) -> Result<(), VaultError> {
-          if bytes.len() as u64 > LIMIT {
-              return Err(VaultError::Storage);
-          }
-          let path = self.checked(name)?;
-          // Atomic, 0600 from creation, fsync, no rolling backup or undo sidecar.
-          config::write_backup_file(&path, bytes).map_err(|_| VaultError::Storage)?;
-          if self.read(name)?.as_deref() != Some(bytes) {
-              return Err(VaultError::Integrity);
-          }
-          Ok(())
+          as_store_user(|| {
+              if bytes.len() as u64 > LIMIT {
+                  return Err(VaultError::Storage);
+              }
+              let path = self.checked(name)?;
+              // Atomic, 0600 from creation, fsync, no rolling backup or undo sidecar.
+              config::write_backup_file(&path, bytes).map_err(|_| VaultError::Storage)?;
+              if self.read_owned(name)?.as_deref() != Some(bytes) {
+                  return Err(VaultError::Integrity);
+              }
+              Ok(())
+          })
       }
-    `,
+      `,
+    );
+    expectBlock(
+      vault,
+      `
+      pub(in crate::services::secret) fn remove(
+          &self,
+          name: &str,
+          expected: &[u8],
+      ) -> Result<(), VaultError> {
+          as_store_user(|| {
+              let path = self.checked(name)?;
+      `,
+    );
+    expectBlock(
+      vault,
+      `
+      fn epoch(&self) -> Result<u64, VaultError> {
+          as_store_user(|| {
+              #[cfg(test)]
+              crate::services::change_snapshot::assert_user_scope();
+      `,
     );
   });
 
