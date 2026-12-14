@@ -139,6 +139,19 @@ describe("offline expansion evidence", () => {
     expect(demo.nextDay.rate).toBeNull();
     expect(demo.sevenDay.rate).toBeNull();
   });
+  it("reads the entire export when a pipe spans multiple writes", () => {
+    const rows = Array.from({ length: 2048 }, (_, i) =>
+      triple("task-" + i),
+    ).flat();
+    const report = evaluate({ ...prefix, gateway: gateway(rows) });
+    expect(report.gateway).toMatchObject({
+      tasks: 2048,
+      status: "simulation_only",
+      reductionRate: 0.3,
+      addedP95Ms: 200,
+    });
+  });
+
   it("computes nearest-rank P95 of matched per-task differences, independent of row order and full-load cost", () => {
     const measurements = Array.from({ length: 20 }, (_, i) => {
       const rows = triple("task" + i);

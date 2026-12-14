@@ -2,8 +2,8 @@
 
 // #514 / #511 / #504. Consume an already de-identified, consented export on stdin.
 // Never inspect the application, its database, or a user's files.
-import { readFileSync } from "node:fs";
 import process from "node:process";
+import { buffer } from "node:stream/consumers";
 
 const DAY = 86_400_000;
 const WEEK = 7 * DAY;
@@ -450,7 +450,9 @@ function assess(input) {
 
 try {
   requireEvidence(process.argv.length === 2 && !process.stdin.isTTY);
-  const input = JSON.parse(readFileSync(0, "utf8"), parseMeasurement);
+  // A pipe can pause between chunks. Wait for EOF before parsing the export.
+  const raw = await buffer(process.stdin);
+  const input = JSON.parse(raw.toString("utf8"), parseMeasurement);
   const report = assess(input);
   console.log(JSON.stringify(report, null, 2));
   const requested = [];
