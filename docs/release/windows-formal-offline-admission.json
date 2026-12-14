@@ -1,0 +1,24 @@
+{
+  "schema": "fyagent-windows-formal-offline-admission/v1",
+  "version": "0.4.19",
+  "artifactSourceSha": "cbd295cbdfc4e8ab40b008873c30be8e610931e2",
+  "productTreeHash": "9e0618fc1d196f221bb66507587cceb2f1a50d4d152b35bd7e8692b89fbb6c72",
+  "preflightRunId": "49278070903",
+  "preflightRunAttempt": "1",
+  "offlineRunId": "49322349364",
+  "offlineRunAttempt": "1",
+  "assets": [
+    {
+      "signedSha256": "a47ef8ac6d11b70937bdc6582a0e2c2b25804d2121b2ff44b3532124cd143382",
+      "architecture": "x64",
+      "rawSha256": "79f2c0a6a08cda5fae88876211599627bb4ed3744d0cf8e050e337afb2694f1f",
+      "name": "FyAgent-0.4.19-Windows-x64-setup.exe"
+    },
+    {
+      "signedSha256": "3577d62a709a9daddc33461a9544cf6b37ffdbc837df764fab606550ea36d8bb",
+      "architecture": "arm64",
+      "rawSha256": "96d04df01456e7d32e8a22eac6f7ab4b64c3ecd437c8cdaedece3fdd5aae3103",
+      "name": "FyAgent-0.4.19-Windows-arm64-setup.exe"
+    }
+  ]
+}
