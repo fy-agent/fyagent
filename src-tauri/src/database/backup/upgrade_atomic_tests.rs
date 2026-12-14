@@ -167,7 +167,7 @@ mod ac504_upgrade {
 
     #[test]
     #[serial]
-    fn ac505_upgrade_and_restart_keep_revoked_credentials_unusable() -> Result<(), AppError> {
+    fn ac505_upgrade_and_reopen_keep_revoked_codex_provider_key_unusable() -> Result<(), AppError> {
         use crate::services::provider::ProviderCredentials;
         use crate::services::secret::{
             SecretBackend, SecretHandle, SecretMaterial, SecretPurpose, SecretRef, SecretVersion,
@@ -191,7 +191,7 @@ mod ac504_upgrade {
             logical_image(&conn)?
         };
 
-        // A leftover entry must never make a revoked account usable again.
+        // Even if the memory backend retains the old Codex key, the v29 revocation must win.
         let backend = MemorySecretBackend::new();
         let material = SecretMaterial::from_native_input(
             b"synthetic-revoked-fixture".to_vec(),
