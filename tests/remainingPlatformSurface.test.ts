@@ -1334,40 +1334,29 @@ describe("durable supported-platform surface contract", () => {
     );
     expect(checker.scanRustImplicitPredicates(drifted)).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ rule: "rust:allowance-drift" }),
-        expect.objectContaining({ rule: "rust:implicit-target" }),
+        expect.objectContaining({
+          path: first.file,
+          rule: "rust:allowance-drift",
+          excerpt: first.id,
+        }),
+        expect.objectContaining({
+          path: first.file,
+          rule: "rust:implicit-target",
+        }),
       ]),
     );
 
+    // Group independent fixtures in one scan, keeping the complete production
+    // inventory so a missing allowance can never masquerade as a fixture failure.
     const broad = {
       path: "src-tauri/tests/fixture.rs",
       source: `#[cfg(\n  ${checker.SURFACE_MARKERS.broadRustFamily}\n)]\nfn fixture() {}`,
     };
-    expect(checker.scanRustImplicitPredicates([...entries, broad])).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          path: broad.path,
-          rule: "rust:implicit-target",
-        }),
-      ]),
-    );
-
     const invertedMac = {
       path: "src-tauri/tests/inverted.rs",
       source: '#[cfg(not(target_os = "macos"))]\nfn fallback() {}',
     };
-    expect(
-      checker.scanRustImplicitPredicates([...entries, invertedMac]),
-    ).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          path: invertedMac.path,
-          rule: "rust:implicit-target",
-        }),
-      ]),
-    );
-
-    for (const [name, source] of Object.entries({
+    const negativeCases = Object.entries({
       family: '#[cfg(not(target_family = "windows"))]\nfn fallback() {}',
       macro: 'fn fallback() { if cfg!(not(target_os = "windows")) {} }',
       multilineMacro:
@@ -1387,25 +1376,53 @@ describe("durable supported-platform surface contract", () => {
       runtimeOs: `fn fallback() { if std::env::consts::${["O", "S"].join(
         "",
       )} != "macos" { generic(); } }`,
-    })) {
-      expect(
-        checker.scanRustImplicitPredicates([
-          ...entries,
-          { path: `src-tauri/tests/${name}.rs`, source },
-        ]),
-        name,
-      ).toEqual(
+    }).map(([name, source]) => ({
+      name,
+      path: `src-tauri/tests/${name}.rs`,
+      source,
+      rule:
+        name === "manual" || name === "runtimeOs"
+          ? "rust:manual-target"
+          : "rust:implicit-target",
+    }));
+    const reordered = {
+      path: "src-tauri/tests/reordered.rs",
+      source:
+        '#[cfg(all(not(feature = "x"), target_os = "windows"))]\nfn supported_only() {}',
+    };
+    const injectedFindings = checker.scanRustImplicitPredicates([
+      ...entries,
+      broad,
+      invertedMac,
+      ...negativeCases.map(({ path: relativePath, source }) => ({
+        path: relativePath,
+        source,
+      })),
+      reordered,
+    ]);
+    expect(injectedFindings).toHaveLength(2 + negativeCases.length);
+    expect(injectedFindings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          path: broad.path,
+          rule: "rust:implicit-target",
+        }),
+        expect.objectContaining({
+          path: invertedMac.path,
+          rule: "rust:implicit-target",
+        }),
+      ]),
+    );
+    for (const { name, path: relativePath, rule } of negativeCases) {
+      expect(injectedFindings, name).toEqual(
         expect.arrayContaining([
-          expect.objectContaining({
-            path: `src-tauri/tests/${name}.rs`,
-            rule:
-              name === "manual" || name === "runtimeOs"
-                ? "rust:manual-target"
-                : "rust:implicit-target",
-          }),
+          expect.objectContaining({ path: relativePath, rule }),
         ]),
       );
     }
+    expect(
+      injectedFindings.filter((item) => item.path === reordered.path),
+    ).toEqual([]);
 
     const movedMacro = entries.map((entry) =>
       entry.path === "src-tauri/src/lib.rs"

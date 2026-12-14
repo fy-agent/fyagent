@@ -719,7 +719,7 @@
     ],
     [
       "tests/architecture/rustModuleBoundaries.test.ts",
-      "cb0073f2842a4944c77f618dcca4a99e0c7ab7cdd347f0519c1f326f5be6ba0d"
+      "6b99435e929354b67040f5ed85d084c89483454e3728b7196929e61f9e9298ac"
     ],
     [
       "tests/codexUserHelperContract.test.ts",
@@ -743,7 +743,7 @@
     ],
     [
       "tests/remainingPlatformSurface.test.ts",
-      "da33fa58e48a28b0a6a8c6957e24bbbcc6f83c2bf2f78986f2612850eaff627c"
+      "7491a4de23a0274252ecc7725ea83c310847471bd4a15ab397d7d34beec0b57e"
     ],
     [
       "tests/singleInstanceActivationContract.test.ts",
