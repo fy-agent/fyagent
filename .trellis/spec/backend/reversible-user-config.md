@@ -67,7 +67,7 @@ private ledger refuses extended ACLs on its directory, database and sidecars.
   authorizes no primary write.
 - Same-directory exclusive temporary creation, flush/sync and native atomic
   replacement avoid half-written primary files. Unix private writes/backups
-  are `0600` before publication. Windows uses `ReplaceFileW`, never a
+  are `0600` before publication. Windows uses `ReplaceFileW` for ordinary configuration files, never a
   delete-primary fallback. Refuse symlink/non-regular leaves and unreadable or
   oversized inputs. Recovery reads are bounded to 64 MiB and markers to 4 KiB.
 - Recheck the source before committing. On a failed primary write, compensate
@@ -130,6 +130,16 @@ backup/export artifact without recursively backing up the backup;
 history to failed intermediate bytes. Architecture tests enumerate their
 owners. A new bypass caller requires review and a corresponding negative
 boundary test; ordinary config writes never use these helpers.
+
+The local encrypted vault owns its recovery journal and holds its directory
+lease while publishing. Only its storage layer may call `write_vault_file`.
+Validate the private staged file and destination under the desktop identity,
+then recheck parent, file identities and digests. Keep exclusive publication
+when the destination was absent. For an existing Windows vault file, rename
+the verified sibling into place. On Windows Server 2025, `ReplaceFileW` can
+merge an additional access entry, breaking the single-user permission check.
+Never accept that extra entry. Recheck the published identity, permissions
+and exact bytes. Do not create adjacent configuration undo artifacts.
 
 WorkBuddy and Qoder protected native writers retain their existing focused
 transaction/backup contracts. This mechanism is not permission to replace

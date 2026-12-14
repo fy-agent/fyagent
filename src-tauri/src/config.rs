@@ -486,6 +486,36 @@ pub(crate) fn write_backup_file(path: &Path, data: &[u8]) -> Result<(), AppError
     atomic_write_unbacked(path, data, true)
 }
 
+/// The locked vault owns a private directory and its own recovery journal.
+/// Validate both file permissions before publishing within that directory.
+pub(crate) fn write_vault_file(
+    path: &Path,
+    data: &[u8],
+    check_private: fn(&Path) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let staged = stage_write(path, data, Some(0o600), true)?;
+    let publish = || {
+        check_private(&staged.tmp)?;
+        check_private(path)?;
+        #[cfg(target_os = "windows")]
+        if staged.original.is_some() {
+            // ReplaceFileW can merge a second ACE into the user-only DACL on
+            // Windows Server 2025. Keep the verified staged file's own ACL.
+            #[cfg(test)]
+            recovery::edit_before_publication(path);
+            staged.verify()?;
+            let target = staged
+                .parent
+                .resolved
+                .join(path.file_name().ok_or_else(invalid_path)?);
+            fs::rename(&staged.tmp, target).map_err(|e| AppError::io(path, e))?;
+            return staged.sync_directory();
+        }
+        staged.publish()
+    };
+    publish().inspect_err(|_| staged.cleanup())
+}
+
 /// Bootstrap an absent private file without adopting an intervening writer's
 /// contents as the preimage. Both the staged check and publication require absence.
 pub(crate) fn create_private_file(path: &Path, data: &[u8]) -> Result<(), AppError> {
@@ -1260,6 +1290,32 @@ fn rename_staged(tmp: &Path, path: &Path, parent: &Parent) -> Result<(), AppErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vault_replacement_rejects_bad_staging_and_late_edits_without_sidecars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("synthetic.json");
+        fs::write(&path, b"first").unwrap();
+        let deny_stage = |candidate: &Path| {
+            assert!(candidate
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(".tmp."));
+            Err(invalid_path())
+        };
+        assert!(write_vault_file(&path, b"next", deny_stage).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        let edit_target = |candidate: &Path| {
+            if candidate.file_name().unwrap() == "synthetic.json" {
+                fs::write(candidate, b"external").unwrap();
+            }
+            Ok(())
+        };
+        assert!(write_vault_file(&path, b"next", edit_target).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
 
     #[cfg(target_os = "windows")]
     #[test]

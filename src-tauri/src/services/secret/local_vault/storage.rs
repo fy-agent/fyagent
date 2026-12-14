@@ -87,7 +87,8 @@ impl PrivateFiles {
             }
             let path = self.checked(name)?;
             // Atomic, 0600 from creation, fsync, no rolling backup or undo sidecar.
-            config::write_backup_file(&path, bytes).map_err(|_| VaultError::Storage)?;
+            config::write_vault_file(&path, bytes, check_private_file)
+                .map_err(|_| VaultError::Storage)?;
             if self.read_owned(name)?.as_deref() != Some(bytes) {
                 return Err(VaultError::Integrity);
             }
@@ -360,6 +361,20 @@ impl Transaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_private_replacement_survives_reopen_without_extra_permissions() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("vault");
+        let files = PrivateFiles::open(&path).unwrap();
+        for generation in [1_u8, 2, 3] {
+            files.set(DATA, &[generation]).unwrap();
+            assert_eq!(files.read(DATA).unwrap(), Some(vec![generation]));
+        }
+        drop(files);
+        let reopened = PrivateFiles::open(&path).unwrap();
+        assert_eq!(reopened.read(DATA).unwrap(), Some(vec![3]));
+    }
+
     #[test]
     fn precharged_backoff_caps_at_thirty_minutes() {
         let root = tempfile::tempdir().unwrap();

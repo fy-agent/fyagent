@@ -68,6 +68,9 @@ describe("Rust modular architecture boundaries", () => {
       "hermes_config.rs": 1,
       "openclaw_config.rs": 1,
       "services/managed_auth/codex_handoff.rs": 1,
+    });
+    expect(references(/\bwrite_vault_file\b/gu)).toEqual({
+      "config.rs": 3, // definition and two rejection checks
       "services/secret/local_vault/storage.rs": 1,
     });
     expect(references(/\bcreate_private_file\b/gu)).toEqual({
@@ -262,6 +265,33 @@ describe("Rust modular architecture boundaries", () => {
       }
     `,
     );
+    expectBlock(
+      config,
+      `
+      let staged = stage_write(path, data, Some(0o600), true)?;
+      let publish = || {
+          check_private(&staged.tmp)?;
+          check_private(path)?;
+          #[cfg(target_os = "windows")]
+          if staged.original.is_some() {
+      `,
+    );
+    expectBlock(
+      config,
+      `
+          staged.verify()?;
+          let target = staged
+              .parent
+              .resolved
+              .join(path.file_name().ok_or_else(invalid_path)?);
+          fs::rename(&staged.tmp, target).map_err(|e| AppError::io(path, e))?;
+          return staged.sync_directory();
+        }
+        staged.publish()
+      };
+      publish().inspect_err(|_| staged.cleanup())
+      `,
+    );
     const vault = read("src-tauri/src/services/secret/local_vault/storage.rs");
     expect(vault).toContain("let lease = private_lease(path)");
     expect(vault).toContain("let parent = config::Parent::open(path, false)");
@@ -320,7 +350,8 @@ describe("Rust modular architecture boundaries", () => {
               }
               let path = self.checked(name)?;
               // Atomic, 0600 from creation, fsync, no rolling backup or undo sidecar.
-              config::write_backup_file(&path, bytes).map_err(|_| VaultError::Storage)?;
+              config::write_vault_file(&path, bytes, check_private_file)
+                  .map_err(|_| VaultError::Storage)?;
               if self.read_owned(name)?.as_deref() != Some(bytes) {
                   return Err(VaultError::Integrity);
               }

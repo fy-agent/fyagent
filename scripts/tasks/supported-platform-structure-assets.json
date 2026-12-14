@@ -171,7 +171,7 @@
     ],
     [
       "src-tauri/src/config.rs",
-      "f3118ac59adbd6758fd5c135ba7947ef132809ebd18202c661d9403744f466d2"
+      "03bea4904ac193a3d6c9caf66b37f3e4c9767d1ae7a2a78669ac896bd14149f7"
     ],
     [
       "src-tauri/src/config/legacy.rs",
@@ -719,7 +719,7 @@
     ],
     [
       "tests/architecture/rustModuleBoundaries.test.ts",
-      "6b99435e929354b67040f5ed85d084c89483454e3728b7196929e61f9e9298ac"
+      "1ae037e874c7f12ad111e6df5505a9713f577ef0be6cf5f80665e6323202c31b"
     ],
     [
       "tests/codexUserHelperContract.test.ts",
