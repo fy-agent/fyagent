@@ -167,6 +167,72 @@ mod ac504_upgrade {
 
     #[test]
     #[serial]
+    fn ac505_upgrade_and_restart_keep_revoked_credentials_unusable() -> Result<(), AppError> {
+        use crate::services::provider::ProviderCredentials;
+        use crate::services::secret::{
+            SecretBackend, SecretHandle, SecretMaterial, SecretPurpose, SecretRef, SecretVersion,
+        };
+
+        let home = IsolatedDatabaseHome::new();
+        seed_v29(&home, false)?;
+        let handle = SecretHandle::new(SecretRef::generate(), SecretVersion::generate());
+        let expected = {
+            let conn = Connection::open(home.db_path())?;
+            conn.execute(
+                "INSERT INTO providers(id,app_type,name,settings_config,meta)
+                 VALUES('p505','codex','revoked-before-upgrade','{\"auth\":{},\"credentialRef\":\"c505\"}','{}')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_credentials(credential_id,provider_id,secret_ref,secret_version,status)
+                 VALUES('c505','p505',?1,?2,'revoked')",
+                [handle.secret_ref().as_str(), handle.version().as_str()],
+            )?;
+            logical_image(&conn)?
+        };
+
+        // A leftover entry must never make a revoked account usable again.
+        let backend = MemorySecretBackend::new();
+        let material = SecretMaterial::from_native_input(
+            b"synthetic-revoked-fixture".to_vec(),
+            SecretPurpose::CodexApiKey,
+        )
+        .expect("synthetic material");
+        backend
+            .create_new(handle.secret_ref(), &material)
+            .expect("seed memory backend");
+        let operations = backend.operation_count();
+
+        for _ in 0..2 {
+            let db = Database::init_with_provider_secrets(Box::new(backend.clone()))?;
+            assert_eq!(Database::get_user_version(&db.conn.lock().unwrap())?, 30);
+            let record = db
+                .provider_credential("c505", "p505")?
+                .expect("revoked record");
+            assert_eq!(record.status, "revoked");
+            assert_eq!(record.handle, handle);
+            assert!(record.storage.is_none());
+            let provider = db
+                .get_provider_by_id("p505", "codex")?
+                .expect("saved provider");
+            for result in [
+                ProviderCredentials::resolve(&db, "codex", &provider),
+                ProviderCredentials::comparison(&db, &provider, &provider),
+                ProviderCredentials::merge_edit(&db, "codex", &provider),
+            ] {
+                assert!(
+                    matches!(result, Err(AppError::Message(code)) if code == "provider_secret_revoked")
+                );
+            }
+            assert_eq!(backend.operation_count(), operations);
+            assert!(backend.contains(handle.secret_ref()));
+            require_preimage(&home, &expected)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
     fn ac504_failed_v30_ddl_rolls_back_earlier_schema_and_settings_writes() -> Result<(), AppError>
     {
         let home = IsolatedDatabaseHome::new();
