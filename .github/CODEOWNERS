@@ -5,9 +5,9 @@
 # Without that live setting, the mappings are advisory and do not block merge.
 
 # Global fallback for review routing.
-*                 @farion1231
+*                 @NongHua123 @junshi-fy @zgyj4532
 
 # Most sensitive paths — CI/signing/release and the Rust backend. Keep their
 # review ownership explicit even if the global mapping changes later.
-/.github/         @farion1231
-/src-tauri/       @farion1231
+/.github/         @NongHua123 @junshi-fy @zgyj4532
+/src-tauri/       @NongHua123 @junshi-fy @zgyj4532
