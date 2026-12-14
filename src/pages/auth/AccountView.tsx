@@ -35,7 +35,7 @@ import {
   connectionStatusPresentation,
   loginRequiredConnectionsForAccount,
   formatAuthenticatedAt,
-  formatManagedAuthQuotaWindow,
+  accountQuotaCopy,
   formatVerifiedAt,
   managedAuthConsumerLabel,
   managedAuthManagerLabel,
@@ -56,30 +56,9 @@ function supportsAccountQuota(provider: ManagedAuthProvider): boolean {
   return provider === "openai" || provider === "xai";
 }
 
-function accountQuotaCopy({
-  quota,
-  pending,
-  reason,
-}: {
-  quota: ManagedAuthAccountQuota | null;
-  pending: boolean;
-  reason: ManagedAuthReasonCode | null;
-}): string {
-  if (quota?.status === "available") {
-    return quota.windows.map(formatManagedAuthQuotaWindow).join("；");
-  }
-  if (quota?.status === "native_refresh_required") {
-    return "请重新登录以读取额度";
-  }
-  if (quota?.status === "requires_reauth" || reason === "requires_reauth") {
-    return "登录已失效，请重新登录。";
-  }
-  if (pending && quota === null) return "正在读取额度";
-  return "暂时无法读取额度";
-}
-
 function AccountConnection({
   originRef,
+  account,
   connection,
   mutationBusy,
   actions,
@@ -87,6 +66,7 @@ function AccountConnection({
   loginConnectLabel,
   onLoginConnect,
 }: {
+  account: ManagedAuthAccountSummary;
   connection: ManagedAuthConnectionSummary;
   mutationBusy: boolean;
   actions: ManagedAuthConnectionAction[];
@@ -98,11 +78,18 @@ function AccountConnection({
   originRef?: DialogOriginRef;
   onLoginConnect?: () => void;
 }) {
+  const matchedAccount =
+    connection.accountId === account.accountId ? account : null;
   const status = connectionStatusPresentation(
     connection.authStatus,
     connection.reasonCodes,
+    connection.accountId,
   );
-  const phase = connectionPhaseCopy(connection);
+  const phase = connectionPhaseCopy(connection, matchedAccount);
+  const isUnconfiguredUnknown =
+    connection.requestMode === "unknown" &&
+    connection.accountId === null &&
+    connection.authStatus === "disconnected";
   const consumerLabel = managedAuthConsumerLabel(connection.consumer);
   const targetLabel = connection.targetLabel?.trim();
   const inlineSwitchToOfficial =
@@ -143,15 +130,21 @@ function AccountConnection({
       <dl className="fy-feature-definition">
         <DefinitionRow label="当前请求">
           <span className="fy-auth-source-value">
-            <span>
-              {requestModeLabel(
-                connection.requestMode,
-                connection.requestProviderLabel,
-              )}
-            </span>
-            {connection.requestMode === "unknown" ? (
-              <StatusBadge label="来源未知" tone="warning" />
-            ) : null}
+            {isUnconfiguredUnknown ? (
+              <StatusBadge label="未配置" tone="neutral" />
+            ) : (
+              <>
+                <span>
+                  {requestModeLabel(
+                    connection.requestMode,
+                    connection.requestProviderLabel,
+                  )}
+                </span>
+                {connection.requestMode === "unknown" ? (
+                  <StatusBadge label="来源未知" tone="warning" />
+                ) : null}
+              </>
+            )}
           </span>
         </DefinitionRow>
         <DefinitionRow label="官方登录">
@@ -159,7 +152,7 @@ function AccountConnection({
             ? "不适用"
             : connection.officialSessionPreserved
               ? "已保留"
-              : "未确认保留"}
+              : "未保留"}
         </DefinitionRow>
         <DefinitionRow label="自动续期">
           {managedAuthManagerLabel(connection.credentialManager)}
@@ -267,6 +260,9 @@ function AccountDetail({
           <p>
             {managedAuthProviderLabel(account.provider)}
             {account.planSummary ? ` · ${account.planSummary}` : ""}
+            {account.provider !== "github_copilot"
+              ? ` · 成员标识 ${account.accountId.slice(-8)}`
+              : ""}
           </p>
         </div>
       </header>
@@ -316,7 +312,7 @@ function AccountDetail({
           <DefinitionRow label="上次认证">
             {formatAuthenticatedAt(account.lastAuthenticatedAt)}
           </DefinitionRow>
-          <DefinitionRow label="上次核验">
+          <DefinitionRow label="核验时间">
             {formatVerifiedAt(lastVerifiedAt)}
           </DefinitionRow>
           <DefinitionRow label="额度状态">
@@ -331,12 +327,11 @@ function AccountDetail({
                   });
                   const effectiveQuotaVerifiedAt =
                     activeQuota?.checkedAt || quotaVerifiedAt;
-                  return activeQuota?.status === "available" &&
-                    effectiveQuotaVerifiedAt
+                  return activeQuota?.windows.length && effectiveQuotaVerifiedAt
                     ? `${text}（核验于 ${formatVerifiedAt(effectiveQuotaVerifiedAt)}）`
                     : text;
                 })()
-              : (account.quotaSummary ?? "暂时没有额度信息")}
+              : (account.quotaSummary ?? "暂不可查")}
           </DefinitionRow>
         </dl>
       </section>
@@ -359,6 +354,7 @@ function AccountDetail({
             {linkedConnections.map((connection) => (
               <AccountConnection
                 key={connection.connectionId}
+                account={account}
                 connection={connection}
                 mutationBusy={mutationBusy}
                 actions={accountPageConnectionActions(
@@ -388,6 +384,7 @@ function AccountDetail({
             {connectableConnections.map((connection) => (
               <AccountConnection
                 key={connection.connectionId}
+                account={account}
                 connection={connection}
                 mutationBusy={mutationBusy}
                 actions={accountPageConnectionActions(
@@ -401,6 +398,7 @@ function AccountDetail({
             {loginRequiredConnections.map((connection) => (
               <AccountConnection
                 key={connection.connectionId}
+                account={account}
                 connection={connection}
                 mutationBusy={mutationBusy}
                 actions={[]}
@@ -447,6 +445,7 @@ export function AccountView({
   onProviderFilterChange,
   onSelectAccount,
   onClearSelection,
+  onClearPreferredConsumer,
   onAddAccount,
   onReauthenticate,
   onSetDefault,
@@ -471,6 +470,7 @@ export function AccountView({
   onProviderFilterChange: (value: ManagedAuthProvider | "all") => void;
   onSelectAccount: (accountId: string) => void;
   onClearSelection: () => void;
+  onClearPreferredConsumer?: () => void;
   onAddAccount: () => void;
   onReauthenticate: (account: ManagedAuthAccountSummary) => void;
   onSetDefault: (account: ManagedAuthAccountSummary) => void;
@@ -507,17 +507,37 @@ export function AccountView({
         title={
           preferredConsumer === "codex"
             ? "Codex 还没有可用的 OpenAI 账号"
-            : "还没有官方账号"
+            : preferredConsumer
+              ? `${managedAuthConsumerLabel(preferredConsumer)} 还没有可用账号`
+              : "还没有官方账号"
         }
         description={
           preferredConsumer === "codex"
-            ? "添加账号后可以直接连接到 Codex。"
-            : "添加 OpenAI、xAI 或 GitHub Copilot 账号后，可以在支持的软件之间管理连接。"
+            ? "添加账号后可以在软件连接中绑定到 Codex。"
+            : preferredConsumer
+              ? `添加官方账号后，可在软件连接中查看 ${managedAuthConsumerLabel(preferredConsumer)} 的可用方式。`
+              : "添加 OpenAI、xAI 或 GitHub Copilot 账号后，可以在支持的软件之间管理连接。"
         }
         actions={
-          <Button dialogOriginRef={originRef} onClick={onAddAccount}>
-            添加账号
-          </Button>
+          <div className="fy-feature-actions">
+            {preferredConsumer && onClearPreferredConsumer ? (
+              <Button
+                type="button"
+                aria-label={`清除筛选：${managedAuthConsumerLabel(preferredConsumer)}`}
+                onClick={onClearPreferredConsumer}
+              >
+                筛选：{managedAuthConsumerLabel(preferredConsumer)} ×
+              </Button>
+            ) : null}
+            <Button
+              className="fy-control-button-primary"
+              disabled={mutationBusy}
+              dialogOriginRef={originRef}
+              onClick={onAddAccount}
+            >
+              添加账号
+            </Button>
+          </div>
         }
       />
     );
@@ -543,6 +563,22 @@ export function AccountView({
             placeholder="搜索账号"
             aria-label="搜索账号"
           />
+          {preferredConsumer && onClearPreferredConsumer ? (
+            <div
+              className="fy-auth-filter-row"
+              role="group"
+              aria-label="当前软件筛选"
+            >
+              <PressableButton
+                type="button"
+                aria-pressed="true"
+                aria-label={`清除筛选：${managedAuthConsumerLabel(preferredConsumer)}`}
+                onClick={onClearPreferredConsumer}
+              >
+                筛选：{managedAuthConsumerLabel(preferredConsumer)} ×
+              </PressableButton>
+            </div>
+          ) : null}
           <div className="fy-auth-filter-row" aria-label="按账号类型筛选">
             {PROVIDER_FILTERS.map((provider) => (
               <PressableButton
@@ -577,6 +613,28 @@ export function AccountView({
                 .map((connection) =>
                   managedAuthConsumerLabel(connection.consumer),
                 );
+              const connectionLabel =
+                account.health === "ready"
+                  ? consumers.length > 0
+                    ? `已连接：${[...new Set(consumers)].join("、")}`
+                    : linkedConnections.some(
+                          (connection) =>
+                            connection.pendingRestart ||
+                            connection.authStatus === "pending_restart",
+                        )
+                      ? "配置已写入，等待重启"
+                      : linkedConnections.length > 0
+                        ? summarizeConnections(linkedConnections).label
+                        : "账号已登录，尚未连接软件"
+                  : health.label;
+              const plan = account.planSummary;
+              const summary = account.quotaSummary;
+              const quotaLabel = summary
+                ?.replace(/(\d+) 小时剩余 /g, "$1h余")
+                .replace(/(\d+) 天剩余 /g, "$1d余");
+              const fullLabel = [plan, summary, connectionLabel]
+                .filter(Boolean)
+                .join(" · ");
               return (
                 <AuthListItem
                   key={account.accountId}
@@ -584,19 +642,11 @@ export function AccountView({
                   label={account.login}
                   leading={<ProviderMark provider={account.provider} />}
                   summary={
-                    account.health === "ready"
-                      ? consumers.length > 0
-                        ? `已连接：${[...new Set(consumers)].join("、")}`
-                        : linkedConnections.some(
-                              (connection) =>
-                                connection.pendingRestart ||
-                                connection.authStatus === "pending_restart",
-                            )
-                          ? "配置已写入，等待重启"
-                          : linkedConnections.length > 0
-                            ? summarizeConnections(linkedConnections).label
-                            : "账号已登录，尚未连接软件"
-                      : health.label
+                    <span title={fullLabel}>
+                      {plan && <span>{plan.replace(/^ChatGPT /, "")} · </span>}
+                      {quotaLabel && <span>{quotaLabel} · </span>}
+                      <span>{connectionLabel}</span>
+                    </span>
                   }
                   trailing={
                     account.isDefault ? (

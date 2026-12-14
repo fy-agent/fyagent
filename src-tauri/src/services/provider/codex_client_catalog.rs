@@ -131,7 +131,7 @@ pub(crate) fn reset_test_env() {
 #[cfg(target_os = "macos")]
 fn read_process_table() -> Option<String> {
     // `-ww`：输出不是终端时 进程工具可能截断命令行。
-    let output = std::process::Command::new("ps")
+    let output = std::process::Command::new("/bin/ps")
         .args(["-ww", "-Ao", "pid=,etime=,command="])
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
@@ -153,7 +153,7 @@ fn read_process_table() -> Option<String> {
     if !ps_exe.is_file() {
         return None;
     }
-    let script = r#"Get-CimInstance Win32_Process -Filter "Name LIKE 'codex%'" -ErrorAction SilentlyContinue | ForEach-Object { if ($_.CreationDate -and $_.CommandLine) { $s = [math]::Max(0, [int]((Get-Date) - $_.CreationDate).TotalSeconds); "{0} {1:D2}:{2:D2} {3}" -f $_.ProcessId, [int][math]::Floor($s / 60), ($s % 60), $_.CommandLine } }"#;
+    let script = r#"Get-CimInstance Win32_Process -Filter "Name LIKE 'codex%'" -ErrorAction Stop | ForEach-Object { if (-not $_.CreationDate -or -not $_.CommandLine) { exit 1 } else { $s = [math]::Max(0, [int]((Get-Date) - $_.CreationDate).TotalSeconds); "{0} {1:D2}:{2:D2} {3}" -f $_.ProcessId, [int][math]::Floor($s / 60), ($s % 60), $_.CommandLine } }"#;
     let mut child = std::process::Command::new(ps_exe)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .creation_flags(CREATE_NO_WINDOW)
@@ -355,6 +355,60 @@ fn is_stale(history: &[Generation], current: &str, started_ms: u64) -> bool {
         .is_none_or(|generation| generation.fingerprint != current)
 }
 
+/// A catalogue hint may ignore a different daemon pid. A rotating grant
+/// cannot assume a daemon is unrelated just because its pid file is stale.
+/// Never export command lines or process identifiers to the renderer.
+pub(crate) fn auth_server_may_be_running() -> bool {
+    let table = (env().process_table)().map(zeroize::Zeroizing::new);
+    auth_server_present(table.as_ref().map(|s| s.as_str()))
+}
+
+fn auth_server_present(table: Option<&str>) -> bool {
+    let Some(table) = table else { return true };
+    table.lines().any(|line| {
+        // Windows CIM preserves quoting of both executable and subcommand.
+        let normalized;
+        let line = if line.contains('"') {
+            normalized = line.replace('"', "");
+            normalized.as_str()
+        } else {
+            line
+        };
+        if !line.contains("app-server") {
+            return false;
+        }
+        let Some((_, _, command)) = split_row(line) else {
+            return true;
+        };
+        app_server_role(command).is_some()
+            || after_codex_executable(command).is_some_and(|args| {
+                // Unrecognized global flags can have separate values. Include
+                // ambiguous candidates unless this is a management command.
+                let mut words = args.split_whitespace();
+                words.any(|w| w == "app-server")
+                    && !matches!(words.next(), Some("daemon" | "proxy"))
+            })
+    })
+}
+
+#[test]
+fn auth_server_requires_positive_process_observation() {
+    assert!(auth_server_present(None));
+    assert!(auth_server_present(Some(
+        "12 00:01 /bin/codex app-server --managed-daemon"
+    )));
+    assert!(auth_server_present(Some(
+        r#"23 00:23 "C:\Program Files\Codex\codex.exe" app-server --stdio"#
+    )));
+    assert!(auth_server_present(Some(
+        "34 00:12 codex --profile work app-server"
+    )));
+    assert!(!auth_server_present(Some(
+        "12 00:12 codex app-server daemon status"
+    )));
+    assert!(!auth_server_present(Some("34 00:12 codex exec test")));
+}
+
 fn probe(env: &Env) -> AppServers {
     let Some(table) = (env.process_table)() else {
         return AppServers::default();
@@ -485,7 +539,7 @@ fn after_codex_executable(command: &str) -> Option<&str> {
             if let Some(stripped) = rest.strip_prefix('"') {
                 rest = stripped;
             }
-            if rest.is_empty() || rest.starts_with(' ') {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
                 return Some(rest);
             }
         }
@@ -874,4 +928,18 @@ mod tests {
         );
         assert_eq!(lifecycle_status("not json"), None);
     }
+}
+
+#[test]
+fn auth_server_quoted_windows_command() {
+    assert!(auth_server_present(Some(
+        r#"23 00:03 "C:\Program Files\Codex\codex.exe" "app-server" --stdio"#
+    )));
+}
+
+#[test]
+fn auth_server_quoted_windows_command_with_tab() {
+    assert!(auth_server_present(Some(
+        r#"23 00:03 "C:\Apps\codex.exe"	"app-server" --stdio"#
+    )));
 }

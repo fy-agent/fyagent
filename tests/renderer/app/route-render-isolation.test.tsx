@@ -1,11 +1,10 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import {
-  createMemoryRouter,
-  RouterProvider,
-  useNavigate,
-} from "react-router-dom";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { expect, it, vi } from "vitest";
 import { PersistentPrimaryOutlet } from "@/app/PersistentPrimaryOutlet";
+import { FeatureProvider } from "@/shared/features/provider";
+import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 
 const { renders } = vi.hoisted(() => ({ renders: { skills: 0 } }));
 vi.mock("@/shared/platform/useFrontendReady", () => ({
@@ -23,25 +22,30 @@ vi.mock("@/app/primaryPages", () => ({
 }));
 
 it("does not rerender an already hidden page just because another route changes", async () => {
-  function Shell() {
-    const navigate = useNavigate();
-    return (
-      <>
-        <button onClick={() => void navigate("/agents")}>Agents route</button>
-        <button onClick={() => void navigate("/auth")}>Auth route</button>
-        <PersistentPrimaryOutlet />
-      </>
-    );
-  }
-  const router = createMemoryRouter([{ path: "*", element: <Shell /> }], {
-    initialEntries: ["/skills"],
-  });
-  render(<RouterProvider router={router} />);
-  fireEvent.click(screen.getByText("Agents route"));
-  await screen.findByText("Agents");
+  const user = userEvent.setup();
+  const router = createMemoryRouter(
+    [{ path: "*", element: <PersistentPrimaryOutlet /> }],
+    {
+      initialEntries: ["/connections/capabilities/skills"],
+    },
+  );
+  render(
+    <FeatureProvider ports={createBrowserFeaturePorts()}>
+      <RouterProvider router={router} />
+    </FeatureProvider>,
+  );
+  const nav = within(
+    screen.getByRole("navigation", { name: "连接与能力分区" }),
+  );
+  const skills = screen.getByText("Skills content");
+  expect(skills).toBeVisible();
+  await user.click(nav.getByRole("link", { name: "软件列表" }));
+  expect(await screen.findByText("Agents")).toBeVisible();
+  expect(skills).not.toBeVisible();
   const hiddenCount = renders.skills;
-  fireEvent.click(screen.getByText("Auth route"));
-  await screen.findByText("Auth");
-  await waitFor(() => expect(renders.skills).toBe(hiddenCount));
-  expect(screen.getByText("Skills content")).not.toBeVisible();
+  await user.click(nav.getByRole("link", { name: "来源与账号" }));
+  expect(await screen.findByText("Auth")).toBeVisible();
+  expect(renders.skills).toBe(hiddenCount);
+  expect(screen.getByText("Skills content")).toBe(skills);
+  expect(skills).not.toBeVisible();
 });

@@ -9,10 +9,9 @@ use chrono::{SecondsFormat, Utc};
 use zeroize::Zeroizing;
 
 use super::consumers::codex::{
-    file_projection_enabled, live_codex_requires_restart_for_app, project_codex_official_account,
-    restore_unofficial_codex_selector, CodexChatGptAuthDocument,
+    file_projection_enabled, live_codex_requires_restart_for_app, restore_unofficial_codex_selector,
 };
-use super::core::{stable_connection_id, stable_revision, ConnectionRecord, ConnectionStatus};
+use super::core::{stable_connection_id, ConnectionStatus};
 use super::login_sessions::{map_openai_reason, LoginSessionHandle};
 use super::migration::LegacyCredentialInput;
 use super::providers::openai::{
@@ -26,8 +25,8 @@ use super::{
     CredentialPurpose, CredentialStatus, CredentialWithIdentity, ManagedAuthConsumer,
     ManagedAuthCoreError, ManagedAuthErrorDto, ManagedAuthLoginMethod, ManagedAuthLoginPurpose,
     ManagedAuthLoginSessionSnapshot, ManagedAuthLoginStage, ManagedAuthMutationOutcome,
-    ManagedAuthMutationResult, ManagedAuthProvider, ManagedAuthReasonCode, ManagedAuthRequestMode,
-    RefreshOwner, StartManagedAuthLoginRequest,
+    ManagedAuthMutationResult, ManagedAuthProvider, ManagedAuthReasonCode, RefreshOwner,
+    StartManagedAuthLoginRequest,
 };
 use crate::services::secret::SecretBackend;
 
@@ -71,6 +70,8 @@ where
         request: StartManagedAuthLoginRequest,
     ) -> Result<ManagedAuthLoginSessionSnapshot, ManagedAuthErrorDto> {
         request.validate()?;
+        let mut request = request;
+        self.resolve_login_consumer(&mut request)?;
         if request.provider == ManagedAuthProvider::Xai {
             return self.start_xai_login(request);
         }
@@ -114,6 +115,15 @@ where
         session_id: &str,
     ) -> Result<ManagedAuthLoginSessionSnapshot, ManagedAuthErrorDto> {
         self.login_sessions.get(session_id)
+    }
+
+    pub(crate) fn confirm_login(
+        &self,
+        session_id: &str,
+        confirmation_id: &str,
+    ) -> Result<ManagedAuthLoginSessionSnapshot, ManagedAuthErrorDto> {
+        self.login_sessions
+            .confirm_review(session_id, confirmation_id)
     }
 
     pub(crate) fn cancel_login(
@@ -179,10 +189,11 @@ where
     pub(super) fn apply_prepared_connection_action(
         &self,
         request: &super::ManagedAuthConnectionActionRequest,
+        target_revision: Option<&str>,
     ) -> Result<ManagedAuthMutationResult, ManagedAuthErrorDto> {
         let grok_slot = stable_connection_id(ManagedAuthConsumer::Grokbuild, "", "xai");
         if super::consumers::opencode::slot_for_connection_id(&request.connection_id).is_some() {
-            return self.apply_opencode_connection_action(request);
+            return self.apply_opencode_connection_action(request, target_revision);
         }
         if request.connection_id == grok_slot
             || self
@@ -196,10 +207,22 @@ where
                         && row.consumer == ManagedAuthConsumer::Grokbuild
                 })
         {
-            return self.apply_grok_connection_action(request);
+            return self.apply_grok_connection_action(request, target_revision);
         }
+        let _guard = matches!(
+            request.action,
+            super::ManagedAuthConnectionAction::Disconnect
+                | super::ManagedAuthConnectionAction::Restart
+        )
+        .then(|| {
+            self.guard_codex_mutation()
+                .map_err(ManagedAuthErrorDto::from_reason)
+        })
+        .transpose()?;
         match request.action {
             super::ManagedAuthConnectionAction::Refresh => {
+                self.recover_codex_handoff()
+                    .map_err(ManagedAuthErrorDto::from_reason)?;
                 Ok(self.mutation_result(ManagedAuthMutationOutcome::Completed, None))
             }
             super::ManagedAuthConnectionAction::Disconnect => {
@@ -213,12 +236,18 @@ where
                 }) || request.connection_id
                     == stable_connection_id(ManagedAuthConsumer::Codex, "", "openai");
                 let restored = if is_codex {
-                    restore_unofficial_codex_selector(&self.codex_home())
-                        .map_err(ManagedAuthErrorDto::from_reason)?
+                    restore_unofficial_codex_selector(
+                        &self.codex_home(),
+                        &request.expected_revision,
+                    )
+                    .map_err(ManagedAuthErrorDto::from_reason)?
                 } else {
                     false
                 };
-                let pending_restart = restored
+                let was_pending = rows
+                    .iter()
+                    .any(|row| row.connection_id == request.connection_id && row.pending_restart);
+                let pending_restart = (restored || was_pending)
                     && self
                         .with_app_state(live_codex_requires_restart_for_app)
                         .unwrap_or(true);
@@ -236,30 +265,95 @@ where
                         .map_err(ManagedAuthErrorDto::from_core)?;
                 }
                 Ok(self.mutation_result(
-                    ManagedAuthMutationOutcome::Completed,
+                    if pending_restart {
+                        ManagedAuthMutationOutcome::Partial
+                    } else {
+                        ManagedAuthMutationOutcome::Completed
+                    },
                     pending_restart.then_some(ManagedAuthReasonCode::PendingRestart),
                 ))
             }
+            super::ManagedAuthConnectionAction::AdoptExternal
+            | super::ManagedAuthConnectionAction::ReapplyAccount => {
+                let proof = target_revision.ok_or_else(ManagedAuthErrorDto::invalid_request)?;
+                let result = self
+                    .with_app_state(|state| {
+                        let _guard = futures::executor::block_on(
+                            state
+                                .proxy_service
+                                .lock_switch_for_app(crate::app_config::AppType::Codex.as_str()),
+                        );
+                        self.resolve_external_codex(request, proof, || {
+                            live_codex_requires_restart_for_app(state)
+                        })
+                    })
+                    .ok_or_else(|| {
+                        ManagedAuthErrorDto::with_reason(
+                            ManagedAuthReasonCode::ConnectionUnavailable,
+                        )
+                    })?
+                    .map_err(ManagedAuthErrorDto::with_reason)?;
+                Ok(match result {
+                    Some(receipt) => self.mutation_result(receipt.outcome, receipt.reason),
+                    None => self.mutation_result(ManagedAuthMutationOutcome::Completed, None),
+                })
+            }
             super::ManagedAuthConnectionAction::ConnectAccount
             | super::ManagedAuthConnectionAction::SwitchAccount => {
-                self.apply_codex_official_projection(request)
+                self.apply_codex_official_projection(request, target_revision)
             }
             super::ManagedAuthConnectionAction::Restart => {
-                if let Some(mut connection) = self
+                let mut connection = self
                     .repository
                     .list_connections()
                     .map_err(ManagedAuthErrorDto::from_core)?
                     .into_iter()
-                    .find(|row| row.connection_id == request.connection_id)
+                    .find(|row| {
+                        row.connection_id == request.connection_id
+                            && row.consumer == ManagedAuthConsumer::Codex
+                            && row.pending_restart
+                    })
+                    .ok_or_else(|| {
+                        ManagedAuthErrorDto::from_reason(
+                            ManagedAuthReasonCode::ConnectionUnavailable,
+                        )
+                    })?;
+                if self
+                    .with_app_state(live_codex_requires_restart_for_app)
+                    .unwrap_or(true)
                 {
-                    connection.pending_restart = false;
-                    connection.status = ConnectionStatus::Connected;
-                    connection.updated_at = chrono::Utc::now().timestamp();
-                    self.repository
-                        .upsert_connection(&connection)
-                        .map_err(ManagedAuthErrorDto::from_core)?;
+                    return Ok(self.mutation_result(
+                        ManagedAuthMutationOutcome::Partial,
+                        Some(ManagedAuthReasonCode::PendingRestart),
+                    ));
                 }
-                Ok(self.mutation_result(ManagedAuthMutationOutcome::Completed, None))
+                let live = super::consumers::codex::observe_codex_home(&self.codex_home());
+                if live.connection_revision() != request.expected_revision {
+                    return Err(ManagedAuthErrorDto::from_reason(
+                        ManagedAuthReasonCode::ExternalChangeDetected,
+                    ));
+                }
+                connection.pending_restart = false;
+                connection.status = if connection.credential_id.is_some() {
+                    ConnectionStatus::Checking
+                } else {
+                    ConnectionStatus::Disconnected
+                };
+                connection.updated_at = chrono::Utc::now().timestamp();
+                self.repository
+                    .upsert_connection(&connection)
+                    .map_err(ManagedAuthErrorDto::from_core)?;
+                Ok(self.mutation_result(
+                    if connection.credential_id.is_some() {
+                        ManagedAuthMutationOutcome::Partial
+                    } else {
+                        ManagedAuthMutationOutcome::Completed
+                    },
+                    connection
+                        .credential_id
+                        .as_ref()
+                        .map(|_| ManagedAuthReasonCode::PartialCompletion),
+                ))
             }
             _ => Err(ManagedAuthErrorDto::from_reason(
                 ManagedAuthReasonCode::ProviderNotSupported,
@@ -270,54 +364,36 @@ where
     fn apply_codex_official_projection(
         &self,
         request: &super::ManagedAuthConnectionActionRequest,
+        target_revision: Option<&str>,
     ) -> Result<ManagedAuthMutationResult, ManagedAuthErrorDto> {
         let selected = self.resolve_codex_target_account(request)?.ok_or_else(|| {
             ManagedAuthErrorDto::from_reason(ManagedAuthReasonCode::TargetSelectionRequired)
         })?;
+        if target_revision != Some(super::service::account_revision(&selected).as_str()) {
+            return Err(ManagedAuthErrorDto::with_reason(
+                ManagedAuthReasonCode::TargetChanged,
+            ));
+        }
         if !file_projection_enabled() {
             return Err(ManagedAuthErrorDto::from_reason(
                 ManagedAuthReasonCode::NativeProjectionUnavailable,
             ));
         }
-        let document = self
-            .materialize_codex_auth_document(&selected)
-            .map_err(ManagedAuthErrorDto::from_reason)?;
         let Some(app_state_result) = self.with_app_state(|app_state| {
-            let codex_home = self.codex_home();
-            // Absorb Codex-rotated tokens for the outgoing managed account
-            // before covering live auth.json.
-            let _ = self.reconcile_outgoing_codex_live_tokens(
-                &codex_home,
-                &selected.identity.provider_subject,
+            let _guard = futures::executor::block_on(
+                app_state
+                    .proxy_service
+                    .lock_switch_for_app(crate::app_config::AppType::Codex.as_str()),
             );
-            project_codex_official_account(
-                app_state,
-                &codex_home,
-                &selected.identity.provider_subject,
-                &document,
-                &request.expected_revision,
-            )
+            self.apply_codex_handoff(&selected, &request.expected_revision, || {
+                live_codex_requires_restart_for_app(app_state)
+            })
         }) else {
-            // Tests and early startup without AppHandle: persist metadata only.
-            self.upsert_codex_connection_metadata(&selected, false)
-                .map_err(ManagedAuthErrorDto::from_core)?;
-            return Ok(self.mutation_result(
-                ManagedAuthMutationOutcome::Partial,
-                Some(ManagedAuthReasonCode::PartialCompletion),
+            return Err(ManagedAuthErrorDto::from_reason(
+                ManagedAuthReasonCode::ConnectionUnavailable,
             ));
         };
         let outcome = app_state_result.map_err(ManagedAuthErrorDto::from_reason)?;
-        self.upsert_codex_connection_metadata(&selected, outcome.pending_restart)
-            .map_err(ManagedAuthErrorDto::from_core)?;
-        if outcome.wrote_auth {
-            let _ = self.repository.transfer_refresh_owner(
-                &selected.credential.credential_id,
-                selected.credential.generation,
-                selected.credential.refresh_owner,
-                RefreshOwner::CodexNative,
-                chrono::Utc::now().timestamp(),
-            );
-        }
         Ok(self.mutation_result(outcome.outcome, outcome.reason))
     }
 
@@ -356,13 +432,6 @@ where
             row.credential.purpose == CredentialPurpose::CodexNative
                 && row.credential.status == CredentialStatus::Ready
         }))
-    }
-
-    fn materialize_codex_auth_document(
-        &self,
-        selected: &CredentialWithIdentity,
-    ) -> Result<CodexChatGptAuthDocument, ManagedAuthReasonCode> {
-        self.materialize_codex_document_for(selected)
     }
 
     fn spawn_login(
@@ -475,8 +544,7 @@ where
         )
         .await
         .map_err(map_openai_reason)?;
-        let save_res = self.save_grant(request, handle, grant).await;
-        save_res
+        self.save_grant(request, handle, grant).await
     }
 
     async fn run_device_login(
@@ -572,6 +640,36 @@ where
         }
     }
 
+    pub(super) fn check_login_target(
+        &self,
+        request: &StartManagedAuthLoginRequest,
+        account: &str,
+        purpose: CredentialPurpose,
+        consumer: Option<ManagedAuthConsumer>,
+    ) -> Result<(), (ManagedAuthLoginStage, ManagedAuthReasonCode)> {
+        if request.purpose != ManagedAuthLoginPurpose::Reauthenticate {
+            return Ok(());
+        }
+        let mismatch = (
+            ManagedAuthLoginStage::Failed,
+            ManagedAuthReasonCode::IdentityMismatch,
+        );
+        if request.account_id.as_deref() != Some(account) {
+            return Err(mismatch);
+        }
+        let existing = self
+            .credentials_for_account(account)
+            .map_err(|_| mismatch)?;
+        if !existing.iter().any(|row| {
+            row.credential.provider == request.provider
+                && row.credential.purpose == purpose
+                && row.credential.consumer == consumer
+        }) {
+            return Err(mismatch);
+        }
+        Ok(())
+    }
+
     async fn save_grant(
         &self,
         request: &StartManagedAuthLoginRequest,
@@ -584,30 +682,69 @@ where
                 ManagedAuthReasonCode::Cancelled,
             ));
         }
-        self.set_stage(handle, ManagedAuthLoginStage::SavingAccount, None)?;
+        let issued_at = Utc::now().timestamp();
         let identity_res = extract_identity(&grant);
-        let identity = identity_res.map_err(map_openai_reason)?;
+        let mut identity = identity_res.map_err(map_openai_reason)?;
+        let verified = identity.tenant.starts_with("member-v2:");
+        if !verified {
+            identity.tenant = format!("unverified-v2:{}", uuid::Uuid::new_v4());
+        }
         let (purpose, consumer) = purpose_for_login(request);
+        if grant.access_token.trim().is_empty()
+            || (purpose == CredentialPurpose::CodexNative
+                && [grant.refresh_token.as_deref(), grant.id_token.as_deref()]
+                    .into_iter()
+                    .any(|value| value.is_none_or(|v| v.trim().is_empty())))
+        {
+            return Err((
+                ManagedAuthLoginStage::Failed,
+                ManagedAuthReasonCode::InvalidResponse,
+            ));
+        }
+        let account =
+            super::core::stable_identity_id(request.provider, &identity.subject, &identity.tenant);
+        let target = self.login_target(request, &account, purpose, consumer)?;
+        let matches = self
+            .check_login_target(request, &account, purpose, consumer)
+            .is_ok();
+        let review = crate::services::managed_auth::login_review::LoginReview::new(
+            &identity.login,
+            &account,
+            &identity.subject,
+            verified,
+            matches,
+            target.is_some(),
+        );
+        self.login_sessions.review(handle, review).await?;
+        self.check_login_target(request, &account, purpose, consumer)?;
         let provision_res = tokio::task::block_in_place(|| {
-            self.provision_legacy_credential(LegacyCredentialInput {
-                migration_id: None,
-                provider: ManagedAuthProvider::Openai,
-                purpose,
-                consumer,
-                legacy_account_id: format!("{}:{}", purpose.as_str(), identity.subject),
-                provider_subject: identity.subject.clone(),
-                provider_tenant: identity.tenant.clone(),
-                login: identity.login.clone(),
-                display_name: None,
-                avatar_url: None,
-                access_token: Some(Zeroizing::new(grant.access_token.clone())),
-                refresh_token: grant.refresh_token.clone().map(Zeroizing::new),
-                id_token: grant.id_token.clone().map(Zeroizing::new),
-                desired_status: CredentialStatus::Ready,
-                refresh_owner: RefreshOwner::Fyagent,
-                authenticated_at: chrono::Utc::now().timestamp(),
-                make_default: true,
-            })
+            self.provision_confirmed_grant(
+                target.as_ref(),
+                LegacyCredentialInput {
+                    migration_id: None,
+                    provider: ManagedAuthProvider::Openai,
+                    purpose,
+                    consumer,
+                    legacy_account_id: target
+                        .as_ref()
+                        .map(|c| c.legacy_account_id.clone())
+                        .unwrap_or_else(|| format!("{}:{}", purpose.as_str(), account)),
+                    provider_subject: identity.subject.clone(),
+                    provider_tenant: identity.tenant.clone(),
+                    login: identity.login.clone(),
+                    display_name: None,
+                    avatar_url: None,
+                    access_token: Some(Zeroizing::new(grant.access_token.clone())),
+                    refresh_token: grant.refresh_token.clone().map(Zeroizing::new),
+                    id_token: grant.id_token.clone().map(Zeroizing::new),
+                    access_expires_at: super::service::exchange_expiry(issued_at, grant.expires_in),
+                    desired_status: CredentialStatus::Ready,
+                    refresh_owner: RefreshOwner::Fyagent,
+                    authenticated_at: issued_at,
+                    // Saving a login never authorizes changing the default billing identity.
+                    make_default: false,
+                },
+            )
         });
         let admitted = provision_res.map_err(|error| match error {
             ManagedAuthCoreError::CredentialTooLarge => (
@@ -705,35 +842,6 @@ where
             .unwrap_or_else(|error| error.into_inner())
             .clone()
     }
-
-    fn upsert_codex_connection_metadata(
-        &self,
-        row: &CredentialWithIdentity,
-        pending_restart: bool,
-    ) -> Result<(), ManagedAuthCoreError> {
-        let now = chrono::Utc::now().timestamp();
-        let connection_id = stable_connection_id(ManagedAuthConsumer::Codex, "", "openai");
-        self.repository.upsert_connection(&ConnectionRecord {
-            connection_id: connection_id.clone(),
-            consumer: ManagedAuthConsumer::Codex,
-            target_id: String::new(),
-            provider_slot: "openai".to_string(),
-            credential_id: Some(row.credential.credential_id.clone()),
-            desired_revision: stable_revision(&[&connection_id, "desired"]),
-            observed_revision: Some(stable_revision(&[&connection_id, "observed"])),
-            status: if pending_restart {
-                ConnectionStatus::PendingRestart
-            } else {
-                ConnectionStatus::Connected
-            },
-            request_mode: ManagedAuthRequestMode::Unknown,
-            request_provider_label: None,
-            official_session_preserved: Some(true),
-            pending_restart,
-            created_at: now,
-            updated_at: now,
-        })
-    }
 }
 
 fn purpose_for_login(
@@ -796,6 +904,10 @@ mod tests {
     use std::sync::atomic::Ordering;
     use tempfile::tempdir;
 
+    mod guard_tests {
+        include!("login_guard_tests.rs");
+    }
+
     fn jwt(payload: &str) -> String {
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
         let body = URL_SAFE_NO_PAD.encode(payload.as_bytes());
@@ -804,7 +916,7 @@ mod tests {
 
     fn token_json() -> serde_json::Value {
         let access = jwt(
-            r#"{"chatgpt_account_id":"acct-login-1","email":"person@example.com","organizations":[{"id":"ws-1"}]}"#,
+            r#"{"sub":"user-1","chatgpt_account_id":"acct-login-1","email":"person@example.com","organizations":[{"id":"ws-1"}]}"#,
         );
         serde_json::json!({
             "access_token": access,
@@ -890,6 +1002,11 @@ mod tests {
     ) -> ManagedAuthLoginSessionSnapshot {
         for _ in 0..80 {
             let snapshot = service.get_login_session(session_id).expect("session");
+            if let Some(review) = &snapshot.review {
+                service
+                    .confirm_login(session_id, &review.confirmation_id)
+                    .unwrap();
+            }
             if snapshot.terminal {
                 return snapshot;
             }
@@ -1095,6 +1212,21 @@ mod tests {
         let rows = service.repository.list_all_credentials().expect("rows");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].credential.purpose, CredentialPurpose::CodexNative);
+        let expiry = rows[0]
+            .credential
+            .access_expires_at
+            .expect("access expiry returned by exchange");
+        assert!((3500..=3600).contains(&(expiry - chrono::Utc::now().timestamp())));
+        assert_eq!(
+            service
+                .readback_bundle(&rows[0].credential.secret_handle)
+                .unwrap()
+                .expires_at(),
+            Some(expiry)
+        );
+        service
+            .assert_exchange_quota(&rows[0].credential.identity_id)
+            .await;
         let json = serde_json::to_string(&finished)
             .unwrap()
             .to_ascii_lowercase();
@@ -1217,12 +1349,14 @@ mod tests {
                 access_token: None,
                 refresh_token: Some(Zeroizing::new("proxy-refresh".into())),
                 id_token: None,
+                access_expires_at: None,
                 desired_status: CredentialStatus::Ready,
                 refresh_owner: RefreshOwner::Fyagent,
                 authenticated_at: 1_700_000_000,
                 make_default: true,
             })
             .expect("proxy");
+        let token = jwt(r#"{"chatgpt_account_id":"acct-1","email":"person@example.com"}"#);
         let codex = service
             .provision_legacy_credential(LegacyCredentialInput {
                 migration_id: None,
@@ -1235,9 +1369,10 @@ mod tests {
                 login: "person@example.com".into(),
                 display_name: None,
                 avatar_url: None,
-                access_token: None,
+                access_token: Some(Zeroizing::new(token.clone())),
                 refresh_token: Some(Zeroizing::new("codex-refresh".into())),
-                id_token: None,
+                id_token: Some(Zeroizing::new(token)),
+                access_expires_at: None,
                 desired_status: CredentialStatus::Ready,
                 refresh_owner: RefreshOwner::Fyagent,
                 authenticated_at: 1_700_000_000,
@@ -1246,6 +1381,25 @@ mod tests {
             .expect("codex");
         assert_eq!(proxy.identity_id, codex.identity_id);
         assert_ne!(proxy.credential_id, codex.credential_id);
+        // A saved grant is not a connection. Keep both identity and count
+        // assertions after a real projection into the isolated Codex home.
+        let saved = service.overview();
+        assert_eq!(saved.accounts[0].connected_consumer_count, 1);
+        let observed = saved
+            .connections
+            .iter()
+            .find(|c| c.consumer == ManagedAuthConsumer::Codex)
+            .unwrap();
+        assert!(observed.account_id.is_none());
+        let selected = service
+            .credentials_for_account(&codex.identity_id)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.credential.credential_id == codex.credential_id)
+            .unwrap();
+        service
+            .apply_codex_handoff(&selected, &observed.revision, || false)
+            .unwrap();
         let overview = service.overview();
         assert_eq!(overview.accounts.len(), 1);
         let account_id = overview.accounts[0].account_id.as_str();

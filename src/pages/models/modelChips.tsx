@@ -5,13 +5,18 @@ import { useMemo, useState, type ReactNode } from "react";
 import { resolveModelVendorIcon } from "../../shared/assets/models";
 import { classNames } from "../../shared/design-system/classNames";
 import { FeatureSearch } from "../../shared/ui/FeatureSearch";
-import { PressableButton } from "../../shared/ui/Button";
+import { Button, PressableButton } from "../../shared/ui/Button";
 import {
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
 } from "../../shared/ui/Collapsible";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
+import {
+  DEFAULT_VISIBLE_MODEL_CHIP_LIMIT,
+  modelGroupDisplayLabel,
+  partitionModelChips,
+} from "./modelChipPartition";
 import { groupModelIds } from "./workBuddyModels";
 
 export function ModelVendorIcon({
@@ -43,6 +48,8 @@ export function GroupedModelChips({
   onSelect,
   ownedByById,
   renderTrailing,
+  initialVisibleLimit = DEFAULT_VISIBLE_MODEL_CHIP_LIMIT,
+  disableCollapse = false,
   emptyLabel,
 }: {
   ids: readonly string[];
@@ -56,9 +63,32 @@ export function GroupedModelChips({
   onSelect?: (modelId: string) => void;
   ownedByById?: Readonly<Record<string, string>>;
   renderTrailing?: (modelId: string) => ReactNode;
+  initialVisibleLimit?: number;
+  disableCollapse?: boolean;
   emptyLabel: string;
 }) {
-  const groups = useMemo(() => groupModelIds(ids), [ids]);
+  const [expanded, setExpanded] = useState(false);
+  const partition = useMemo(
+    () =>
+      partitionModelChips(ids, {
+        limit: disableCollapse ? Number.POSITIVE_INFINITY : initialVisibleLimit,
+        selectedId,
+        selectedIds,
+        expanded,
+      }),
+    [
+      disableCollapse,
+      expanded,
+      ids,
+      initialVisibleLimit,
+      selectedId,
+      selectedIds,
+    ],
+  );
+  const groups = useMemo(
+    () => groupModelIds(partition.visibleIds),
+    [partition.visibleIds],
+  );
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
 
   if (ids.length === 0) {
@@ -69,6 +99,7 @@ export function GroupedModelChips({
     <div className="fy-models-groups">
       {groups.map((group) => {
         const isCollapsed = collapsed.has(group.type);
+        const displayLabel = modelGroupDisplayLabel(group.type);
         return (
           <Collapsible
             key={group.type}
@@ -89,9 +120,9 @@ export function GroupedModelChips({
                   type="button"
                   className="fy-models-group-toggle"
                   aria-expanded={!isCollapsed}
-                  aria-label={`${group.type} 分组`}
+                  aria-label={`${displayLabel} 分组`}
                 >
-                  <span>{group.type}</span>
+                  <span>{displayLabel}</span>
                   <span className="fy-models-group-count">
                     {group.ids.length}
                   </span>
@@ -162,6 +193,17 @@ export function GroupedModelChips({
           </Collapsible>
         );
       })}
+      {partition.isCollapsible ? (
+        <div className="fy-models-chips-toggle">
+          <Button
+            aria-expanded={expanded}
+            data-hidden-count={partition.hiddenCount}
+            onClick={() => setExpanded((current) => !current)}
+          >
+            {expanded ? "收起部分模型" : `展开全部 (${partition.totalCount})`}
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }

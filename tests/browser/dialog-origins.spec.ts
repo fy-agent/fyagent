@@ -1,5 +1,8 @@
 import { expect, test } from "@playwright/test";
-import { installRichTauriFeatureFixture } from "./support/features";
+import {
+  expectSingleAssignment,
+  installRichTauriFeatureFixture,
+} from "./support/features";
 import {
   expectHealthyPage,
   monitorPageHealth,
@@ -199,6 +202,11 @@ test("WorkBuddy trust uses a non-blocking banner instead of a modal at /mcp", as
   await source.click();
   await expect(source).toBeChecked();
   await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expectSingleAssignment(page, "mcp.toggle", {
+    id: "fixture-context",
+    target: "workbuddy",
+    enabled: true,
+  });
   const banner = page.getByRole("status", { name: "WorkBuddy 信任提示" });
   await expect(banner).toBeVisible();
   await banner.getByRole("button", { name: "知道了" }).click();
@@ -289,16 +297,27 @@ for (const { delay, failure } of [
             Array.isArray(frames) &&
             frames.some((frame) => "width" in frame)
           ) {
-            const started = performance.now();
+            // The animation starts on the document timeline. A busy frame can
+            // dispatch this callback much later than that frame's timestamp.
+            const timeline = animation.timeline;
+            let started: number | null = null;
+            void animation.ready.then(
+              () => {
+                if (typeof animation.startTime === "number")
+                  started = animation.startTime;
+              },
+              () => undefined, // The finished promise records cancellation.
+            );
             const row = { elapsed: 0, outcome: "running" };
             window.__dialogOriginTracks.push(row);
             void animation.finished.then(
               () => {
-                row.elapsed = performance.now() - started;
-                row.outcome = "finished";
+                const ended = timeline?.currentTime;
+                if (typeof ended === "number" && started !== null)
+                  row.elapsed = ended - started;
+                row.outcome = animation.playState;
               },
               () => {
-                row.elapsed = performance.now() - started;
                 row.outcome = "cancelled";
               },
             );

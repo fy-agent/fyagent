@@ -1,0 +1,93 @@
+.fy-tool-catalog-card {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.fy-tool-catalog-body {
+  display: grid;
+  gap: var(--fy-space-sm);
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior: contain;
+}
+
+.fy-tool-catalog-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.fy-tool-catalog-value {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.fy-tool-catalog-note {
+  margin: 0;
+  color: var(--fy-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.fy-tool-catalog-confirm {
+  display: grid;
+  gap: var(--fy-space-sm);
+  padding: 12px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-item);
+  background: var(--fy-surface-soft);
+}
+
+.fy-tool-catalog-confirm-title {
+  margin: 0;
+  color: var(--fy-text);
+  font-size: 13px;
+  font-weight: var(--fy-weight-semibold);
+}
+
+.fy-tool-catalog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.fy-tool-catalog-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fy-text-secondary);
+  font-size: 13px;
+}
+
+@container fy-info-card (max-width: 320px) {
+  .fy-tool-catalog-body {
+    max-height: min(60vh, 420px);
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+
+  .fy-tool-catalog-value {
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 560px) {
+  .fy-tool-catalog-body {
+    max-height: min(60vh, 420px);
+    overflow-y: auto;
+    overflow-x: auto;
+  }
+
+  .fy-tool-catalog-actions {
+    justify-content: flex-start;
+  }
+}

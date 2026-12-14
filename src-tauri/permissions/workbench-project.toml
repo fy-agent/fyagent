@@ -1,0 +1,13 @@
+[[permission]]
+identifier = "allow-workbench-project"
+description = "Read and change the active local project, open one verified outcome, or explicitly export its history."
+commands.allow = [
+  "read_workbench_project",
+  "read_workbench_history_page",
+  "create_workbench_project",
+  "select_workbench_project",
+  "remove_workbench_index",
+  "save_workbench_next_step",
+  "read_workbench_outcome",
+  "export_workbench_history",
+]

@@ -35,7 +35,7 @@ describe("session migration strict schemas", () => {
   it("uses the backend provider identifier for Grok Build", () => {
     expect(SUPPORTED_PROVIDER_IDS).toContain("grokbuild");
     expect(SUPPORTED_PROVIDER_IDS).not.toContain("grok");
-    expect(PROVIDER_LABELS.grokbuild).toBe("Grok");
+    expect(PROVIDER_LABELS.grokbuild).toBe("Grok Build");
   });
 
   it("preserves body code points while parsing the closed package", () => {

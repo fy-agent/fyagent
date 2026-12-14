@@ -1,8 +1,9 @@
 import { lazy, type ComponentType, type LazyExoticComponent } from "react";
 
 import {
-  navigationItems,
-  type NavigationItem,
+  resolveCanonicalPageId,
+  resolveLegacyRoute,
+  type PageId,
 } from "../shared/config/navigation";
 
 type PrimaryPageModule = { default: ComponentType };
@@ -45,13 +46,10 @@ const primaryPageLoaders = {
   sessions: cachedLoader(async () => ({
     default: (await import("../pages/sessions/Page")).SessionsPage,
   })),
-} satisfies Record<
-  NavigationItem["id"],
-  () => Promise<{ default: ComponentType }>
->;
+} satisfies Record<PageId, () => Promise<{ default: ComponentType }>>;
 
 export const primaryPages: Record<
-  NavigationItem["id"],
+  PageId,
   LazyExoticComponent<ComponentType>
 > = {
   agents: lazy(primaryPageLoaders.agents),
@@ -72,9 +70,38 @@ export function prefetchPrimaryRoutes(): void {
   }
 }
 
-export function initialPrimaryPageId(hash: string): NavigationItem["id"] {
-  const pathname = hash.replace(/^#/, "").split(/[?#]/, 1)[0];
-  return navigationItems.find((item) => item.path === pathname)?.id ?? "agents";
+const SECTION_PREFIX_LEGACY_ALIAS: Readonly<Record<string, string>> = {
+  "/knowledge": "/prompts",
+  "/connections": "/agents",
+  "/connections/sources": "/auth",
+  "/connections/capabilities": "/skills",
+};
+
+function normalizePathname(pathname: string): string {
+  const trimmed = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+  return trimmed.toLowerCase();
+}
+
+export function initialPrimaryPageId(hash: string): PageId {
+  const cleaned = hash.replace(/^#/, "");
+  const queryStart = cleaned.indexOf("?");
+  const rawPathname = queryStart < 0 ? cleaned : cleaned.slice(0, queryStart);
+  const pathname = normalizePathname(rawPathname);
+  const search = queryStart < 0 ? "" : cleaned.slice(queryStart);
+
+  const direct = resolveCanonicalPageId(pathname);
+  if (direct) return direct;
+
+  const migrated = resolveLegacyRoute(
+    SECTION_PREFIX_LEGACY_ALIAS[pathname] ?? pathname,
+    search,
+  );
+  if (migrated) {
+    const migratedPath = migrated.split("?", 1)[0];
+    return resolveCanonicalPageId(migratedPath) ?? "sessions";
+  }
+
+  return "sessions";
 }
 
 export async function preloadInitialPrimaryRoute(hash: string): Promise<void> {

@@ -241,7 +241,13 @@ fn snapshot_unreadable_row_postimage_recovers_scoped_baseline_with_confirmation(
                 [],
             )
             .unwrap();
-        let id = capture.finish(state).unwrap().unwrap();
+        // The write may already have landed. Keep the original recovery ID
+        // while reporting that readback failed, never a fabricated success.
+        let id = capture.staged_id();
+        assert!(matches!(
+            capture.finish(state),
+            Err(AppError::Config(code)) if code == "snapshot_observation_failed"
+        ));
         state
             .db
             .conn

@@ -33,7 +33,7 @@ fn backup_mcp_path() -> PathBuf {
     qoderwork_home().join("mcp.json.backup")
 }
 
-fn should_sync_qoderwork_mcp() -> bool {
+pub(super) fn should_sync_qoderwork_mcp() -> bool {
     qoderwork_home().exists() || canonical_mcp_path().exists()
 }
 

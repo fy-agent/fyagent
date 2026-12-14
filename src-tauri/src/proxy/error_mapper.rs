@@ -28,6 +28,8 @@ pub(super) fn get_log_error_message(error: &ProxyError) -> String {
         ProxyError::TransformError(_) => "请求/响应转换错误: transformation failed".to_string(),
         // 认证交换、CONNECT 状态行和其他自由文本也可能携带上游正文或凭据。
         ProxyError::AuthError(_) => "认证失败: authentication failed".to_string(),
+        ProxyError::ResultUnknown(_) => "结果未知，请核对来源记录".to_string(),
+        ProxyError::NotSent(_) => "连接未建立，请求未发送".to_string(),
         ProxyError::ForwardFailed(message) if message.contains("connection reset by peer") => {
             "请求转发失败: connection reset by peer".to_string()
         }

@@ -11,6 +11,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { executeBatchAssignmentWithSnapshot } from "@/shared/features/bulk-assignment";
@@ -27,6 +28,7 @@ import {
 } from "@/shared/features/change-snapshots-ui/undoToastStore";
 import { FeatureProvider } from "@/shared/features/provider";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
+import { AppShell } from "@/widgets/app-shell/AppShell";
 import { TopBar } from "@/widgets/app-shell/TopBar";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -73,13 +75,15 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   resetUndoToastStore();
   setDocumentHidden(false);
 });
 
 describe("UndoToastRegion", () => {
   it("shows toast, pauses 10s countdown on hover, focus and document.hidden, and auto-dismisses when resumed", () => {
-    vi.useFakeTimers();
+    // Only the toast deadline is simulated. Dialog focus returns on a real animation frame.
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const ports = createBrowserFeaturePorts();
 
     render(
@@ -445,7 +449,7 @@ describe("UndoToastRegion", () => {
   });
 
   it("pauses all undo toast countdowns while ChangeHistoryDialog has an open conflict modal", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const ports = createBrowserFeaturePorts();
     const conflictSnapshot = makeSnapshot({
       snapshotId: SNAPSHOT_B,
@@ -488,7 +492,7 @@ describe("UndoToastRegion", () => {
 
     // Open conflict modal from ChangeHistoryDialog
     const historyDialog = screen.getByRole("dialog", {
-      name: "变更历史与备份恢复",
+      name: "变更历史",
     });
     const historyUndoBtn = within(historyDialog).getByRole("button", {
       name: "撤销",
@@ -524,23 +528,90 @@ describe("UndoToastRegion", () => {
 });
 
 describe("ChangeHistoryDialog and shell integration", () => {
-  it("renders timeline, expands affected paths, filters undoable items, handles undo and conflict, and opens .db recovery", async () => {
+  it("区分不能自动撤销与已撤销，筛选只保留可操作记录", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
-    const onOpenDatabaseRecovery = vi.fn();
+    ports.changeSnapshots.list = vi.fn(async () => [
+      makeSnapshot({ summary: "旧记录", canUndo: false }),
+      makeSnapshot({ snapshotId: SNAPSHOT_B, summary: "新记录" }),
+    ]);
+    render(
+      <FeatureProvider ports={ports}>
+        <ChangeHistoryDialog open onClose={vi.fn()} />
+      </FeatureProvider>,
+    );
+    const old = (await screen.findByText("旧记录")).closest("article")!;
+    expect(old).not.toHaveTextContent("已撤销");
+    expect(old).toHaveTextContent("无法自动撤销");
+    expect(within(old).queryByRole("button", { name: "撤销" })).toBeNull();
+    expect(screen.getByText("共 2 条记录 · 可撤销 1 条")).toBeVisible();
+    await user.click(screen.getByRole("checkbox", { name: "仅看可撤销" }));
+    expect(screen.queryByText("旧记录")).toBeNull();
+    expect(screen.getByText("新记录")).toBeVisible();
+    expect(screen.getByRole("button", { name: "撤销" })).toBeEnabled();
+  });
+
+  it("展开时只有受影响路径能显示已确认的文件变化，缺失或歧义只列路径", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const affectedPaths = [
+      "~/old",
+      "~/new",
+      "~/edited",
+      "~/path-only",
+      "~/ambiguous",
+    ];
+    ports.changeSnapshots.list = vi.fn(async () => [
+      makeSnapshot({
+        affectedPaths,
+        fileChanges: [
+          { path: "~/edited", kind: "updated" },
+          { path: "~/outside", kind: "removed" },
+          { path: "~/new", kind: "created" },
+          { path: "~/old", kind: "removed" },
+          { path: "~/ambiguous", kind: "created" },
+          { path: "~/ambiguous", kind: "removed" },
+        ],
+      }),
+    ]);
+    render(
+      <FeatureProvider ports={ports}>
+        <ChangeHistoryDialog open onClose={vi.fn()} />
+      </FeatureProvider>,
+    );
+    const expand = await screen.findByRole("button", {
+      name: "查看涉及文件（5）",
+    });
+    expect(screen.queryByText("~/new")).toBeNull();
+    await user.click(expand);
+    expect(screen.queryByText("~/outside")).toBeNull();
+    expect(
+      affectedPaths.map((p) =>
+        screen.getByText(p).closest("li")!.textContent?.trim(),
+      ),
+    ).toEqual([
+      "删除 ~/old",
+      "新增 ~/new",
+      "修改 ~/edited",
+      "~/path-only",
+      "~/ambiguous",
+    ]);
+    await user.click(expand);
+    expect(screen.queryByText("~/edited")).toBeNull();
+  });
+
+  it("renders timeline, expands affected paths, filters undoable items, handles undo and conflict, without offering database recovery", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
 
     render(
       <FeatureProvider ports={ports}>
-        <ChangeHistoryDialog
-          open
-          onClose={vi.fn()}
-          onOpenDatabaseRecovery={onOpenDatabaseRecovery}
-        />
+        <ChangeHistoryDialog open onClose={vi.fn()} />
       </FeatureProvider>,
     );
 
     const dialog = await screen.findByRole("dialog", {
-      name: "变更历史与备份恢复",
+      name: "变更历史",
     });
     expect(
       within(dialog).getByText(
@@ -623,11 +694,7 @@ describe("ChangeHistoryDialog and shell integration", () => {
       ),
     ).toBeVisible();
 
-    // Switch to .db full database recovery
-    await user.click(
-      within(dialog).getByRole("button", { name: "数据库整库恢复（.db）" }),
-    );
-    expect(onOpenDatabaseRecovery).toHaveBeenCalledOnce();
+    expect(dialog).not.toHaveTextContent(/整库|数据库|\.db/u);
   });
 
   it("opens ChangeHistoryDialog directly from UndoToastRegion [历史] button via TopBar", async () => {
@@ -655,7 +722,7 @@ describe("ChangeHistoryDialog and shell integration", () => {
     });
 
     const dialog = await screen.findByRole("dialog", {
-      name: "变更历史与备份恢复",
+      name: "变更历史",
     });
     expect(dialog).toBeVisible();
     expect(
@@ -663,25 +730,62 @@ describe("ChangeHistoryDialog and shell integration", () => {
     ).toBeVisible();
   });
 
-  it("opens ChangeHistoryDialog directly from the TopBar 变更历史 trigger", async () => {
+  it("opens ChangeHistoryDialog from the main navigation's 系统与安全 drawer", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    const router = createMemoryRouter(
+      [{ path: "/workbench", element: <AppShell /> }],
+      {
+        initialEntries: ["/workbench"],
+      },
+    );
 
     render(
       <FeatureProvider ports={ports}>
-        <TopBar />
+        <RouterProvider router={router} />
       </FeatureProvider>,
     );
 
-    await user.click(screen.getByTestId("change-history-trigger"));
+    const nav = screen.getByRole("navigation", { name: "主导航" });
+    const safety = within(nav).getByRole("button", { name: "系统与安全" });
+    await user.click(safety);
+    const drawer = await screen.findByRole("dialog", { name: "系统与安全" });
+    const history = within(drawer).getByRole("button", { name: "变更历史" });
+    expect(history).toBe(screen.getByTestId("change-history-trigger"));
+    await user.click(history);
     await act(async () => {
       await vi.dynamicImportSettled();
     });
 
-    const dialog = await screen.findByRole("dialog", {
-      name: "变更历史与备份恢复",
-    });
+    const dialog = (
+      await screen.findByTestId("change-history-dialog")
+    ).closest<HTMLElement>('[role="dialog"]')!;
     expect(dialog).toBeVisible();
+    expect(within(dialog).queryByRole("button", { name: /恢复/u })).toBeNull();
+    expect(dialog).toHaveAccessibleName("变更历史");
+    expect(dialog).not.toHaveTextContent(/整库|数据库|\.db/u);
+    await waitFor(() =>
+      expect(
+        within(dialog).getByRole("button", { name: "关闭" }),
+      ).toHaveFocus(),
+    );
+    const close = within(dialog).getByRole("button", { name: "关闭" });
+    for (const modifier of ["ctrlKey", "metaKey", "shiftKey"]) {
+      expect(
+        fireEvent.keyDown(close, {
+          key: "Tab",
+          altKey: true,
+          [modifier]: true,
+        }),
+      ).toBe(true);
+    }
+    expect(close).toHaveFocus();
+    await user.keyboard("{Alt>}{Tab}{/Alt}");
+    const filter = within(dialog).getByRole("checkbox", { name: "仅看可撤销" });
+    expect(filter).toHaveFocus();
+    expect(filter).not.toBeChecked();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(safety).toHaveFocus());
   });
 
   it("formats both singular and plural skill batch assignment action types and keeps undo toasts stacked above dialogs without blocking clicks", () => {
@@ -814,8 +918,334 @@ describe("ChangeSnapshots deferred port and atomic batch assignment", () => {
     expect(outcome.snapshotId).toBe(SNAPSHOT_A);
     expect(outcome.changedCount).toBe(1);
     expect(outcome.results).toEqual([
-      { id: "skill-1", name: "Skill 1", status: "confirmed" },
-      { id: "skill-2", name: "Skill 2", status: "confirmed" },
+      { id: "skill-1", name: "Skill 1", target: "claude", status: "confirmed" },
+      { id: "skill-2", name: "Skill 2", target: "claude", status: "unchanged" },
     ]);
+  });
+});
+
+it("cleans legacy records only after a local preview and a separate confirmation", async () => {
+  const user = userEvent.setup();
+  const ports = createBrowserFeaturePorts();
+  const preview = {
+    previewId: SNAPSHOT_A,
+    legacySnapshots: 3,
+    affectedFiles: 4,
+    bytes: 1024,
+    pendingCleanup: false,
+  };
+  ports.changeSnapshots.previewLegacyCleanup = vi.fn(async () => preview);
+  const confirm = vi.fn(async () => ({
+    status: "stale" as const,
+    removedSnapshots: 0,
+    removedFiles: 0,
+  }));
+  ports.changeSnapshots.confirmLegacyCleanup = confirm;
+  const { LegacyCleanup } = await import(
+    "@/shared/features/change-snapshots-ui/LegacyCleanup"
+  );
+  render(
+    <FeatureProvider ports={ports}>
+      <LegacyCleanup onChange={vi.fn()} disabled={false} />
+    </FeatureProvider>,
+  );
+  expect(confirm).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "检查旧版记录" }));
+  expect(await screen.findByText(/3 条旧版记录/u)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "取消" }));
+  expect(confirm).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "检查旧版记录" }));
+  await user.click(await screen.findByRole("button", { name: "确认清理" }));
+  expect(confirm).toHaveBeenCalledExactlyOnceWith(SNAPSHOT_A);
+  expect(await screen.findByText(/请重新检查/u)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "确认清理" })).toBeNull();
+});
+
+it.each([false, true])(
+  "键盘检查旧版记录，默认可取消且完成后回到入口（断点续清 %s）",
+  async (pendingCleanup) => {
+    // jsdom 25 lacks the pointer events generated by Motion on Enter.
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    vi.stubGlobal("isTauri", true);
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.changeSnapshots.list = vi.fn(async () => []);
+    const preview = vi.fn(async () => ({
+      previewId: SNAPSHOT_A,
+      legacySnapshots: pendingCleanup ? 0 : 2,
+      affectedFiles: 4,
+      bytes: 1024,
+      pendingCleanup,
+    }));
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const confirm = vi.fn(async () => {
+      await pending;
+      return {
+        status: "cleaned" as const,
+        removedSnapshots: 2,
+        removedFiles: 4,
+      };
+    });
+    ports.changeSnapshots.previewLegacyCleanup = preview;
+    ports.changeSnapshots.confirmLegacyCleanup = confirm;
+    render(
+      <FeatureProvider ports={ports}>
+        <ChangeHistoryDialog open onClose={vi.fn()} />
+      </FeatureProvider>,
+    );
+    const close = screen.getByRole("button", { name: "关闭" });
+    await waitFor(() => expect(close).toHaveFocus());
+    await user.tab({ shift: true });
+    const check = () => screen.getByRole("button", { name: "检查旧版记录" });
+    const area = screen.getByRole("region", { name: "本机旧版记录" });
+    const reveal = vi.fn();
+    area.scrollIntoView = reveal;
+    expect(check()).toHaveFocus();
+    await user.keyboard("{Enter}");
+    const cancel = await screen.findByRole("button", { name: "取消" });
+    expect(cancel).toHaveFocus();
+    expect(reveal).toHaveBeenCalledWith({ block: "nearest" });
+    expect(screen.getByText(/已自行导出/u)).toHaveTextContent(/无法清理/u);
+    expect(screen.getByText(/无法再用/u)).toBeVisible();
+    expect(confirm).not.toHaveBeenCalled();
+    await user.keyboard("{Enter}");
+    expect(check()).toHaveFocus();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(ports.changeSnapshots.list).toHaveBeenCalledOnce();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("button", { name: "取消" })).toHaveFocus();
+    await user.tab();
+    const action = screen.getByRole("button", {
+      name: pendingCleanup ? "继续清理" : "确认清理",
+    });
+    expect(action).toHaveFocus();
+    expect(action).toHaveClass("fy-control-button-danger");
+    expect(confirm).not.toHaveBeenCalled();
+    reveal.mockClear();
+    await user.keyboard(" ");
+    expect(screen.getByRole("button", { name: "处理中…" })).toBeDisabled();
+    await act(async () => finish());
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "本机已清理 2 条旧版记录",
+    );
+    expect(check()).toHaveFocus();
+    expect(reveal).toHaveBeenCalledWith({ block: "nearest" });
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(SNAPSHOT_A);
+    expect(ports.changeSnapshots.list).toHaveBeenCalledTimes(2);
+    expect(preview).toHaveBeenCalledTimes(2);
+  },
+);
+
+it("旧版记录预览迟到时不抢回用户已移走的焦点", async () => {
+  vi.stubGlobal("PointerEvent", MouseEvent);
+  vi.stubGlobal("isTauri", true);
+  const user = userEvent.setup();
+  const ports = createBrowserFeaturePorts();
+  ports.changeSnapshots.list = vi.fn(async () => []);
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  ports.changeSnapshots.previewLegacyCleanup = vi.fn(async () => {
+    await pending;
+    return {
+      previewId: SNAPSHOT_A,
+      legacySnapshots: 1,
+      affectedFiles: 1,
+      bytes: 512,
+      pendingCleanup: false,
+    };
+  });
+  render(
+    <FeatureProvider ports={ports}>
+      <ChangeHistoryDialog open onClose={vi.fn()} />
+    </FeatureProvider>,
+  );
+  const close = screen.getByRole("button", { name: "关闭" });
+  await waitFor(() => expect(close).toHaveFocus());
+  await user.tab({ shift: true });
+  await user.keyboard("{Enter}");
+  expect(screen.getByRole("button", { name: "处理中…" })).toBeDisabled();
+  close.focus();
+  await act(async () => finish());
+  expect(await screen.findByRole("button", { name: "取消" })).toBeVisible();
+  expect(close).toHaveFocus();
+});
+
+it("rejects bad tickets and discards untrusted cleanup responses", async () => {
+  const { createTauriFeaturePorts } = await import(
+    "@/shared/platform/tauri/features"
+  );
+  const port = createTauriFeaturePorts().changeSnapshots;
+  await expect(port.confirmLegacyCleanup("../other")).rejects.toThrow();
+  expect(invoke).not.toHaveBeenCalled();
+  invoke.mockResolvedValueOnce({
+    previewId: SNAPSHOT_A,
+    legacySnapshots: -1,
+    affectedFiles: 4,
+    bytes: 1,
+    pendingCleanup: false,
+  });
+  await expect(port.previewLegacyCleanup()).rejects.toThrow();
+  invoke.mockResolvedValueOnce({
+    status: "ok",
+    removedSnapshots: 1,
+    removedFiles: 1,
+  });
+  await expect(port.confirmLegacyCleanup(SNAPSHOT_A)).rejects.toThrow();
+  expect(invoke).toHaveBeenLastCalledWith("confirm_legacy_snapshot_cleanup", {
+    previewId: SNAPSHOT_A,
+  });
+});
+
+describe("撤销确认只对应用户看到的那次外部修改", () => {
+  const reviewX = "cccccccc-cccc-4ccc-8ccc-ccccccccccc1";
+  const reviewY = "cccccccc-cccc-4ccc-8ccc-ccccccccccc2";
+  const paths = ["~/.claude/skills/fixture/SKILL.md"];
+  const snapshot = makeSnapshot({
+    apps: ["claude"],
+    actionType: "skills_batch_assign",
+    summary: "分配 Skill",
+    affectedPaths: paths,
+  });
+  const conflict = (conflictReviewId: string) => ({
+    status: "conflict",
+    snapshot,
+    conflictPaths: paths,
+    conflictReviewId,
+  });
+  const restored = {
+    status: "undone",
+    snapshot: { ...snapshot, canUndo: false, undoneAt: snapshot.createdAt },
+    conflictPaths: [],
+  };
+
+  it.each(["变更历史", "撤销通知"])(
+    "%s 在同一文件被再次修改、回复丢失后仍只确认旧提示，收到新提示后才切换",
+    async (entry) => {
+      const { createTauriFeaturePorts } = await import(
+        "@/shared/platform/tauri/features"
+      );
+      const ports = createBrowserFeaturePorts();
+      ports.changeSnapshots.list = vi.fn(async () => [snapshot]);
+      const undo = vi.fn(createTauriFeaturePorts().changeSnapshots.undo);
+      ports.changeSnapshots.undo = undo;
+      invoke
+        .mockResolvedValueOnce(conflict(reviewX))
+        .mockRejectedValueOnce(new Error("LOST-REPLY-Y"))
+        .mockResolvedValueOnce(conflict(reviewY))
+        .mockResolvedValueOnce(restored);
+      const user = userEvent.setup();
+      render(
+        <FeatureProvider ports={ports}>
+          {entry === "变更历史" ? (
+            <ChangeHistoryDialog open onClose={vi.fn()} />
+          ) : (
+            <UndoToastRegion />
+          )}
+        </FeatureProvider>,
+      );
+      if (entry === "撤销通知") {
+        act(() => {
+          notifyUndoableChange({
+            snapshotId: SNAPSHOT_A,
+            summary: snapshot.summary,
+            apps: snapshot.apps,
+          });
+        });
+      }
+      await user.click(await screen.findByRole("button", { name: "撤销" }));
+      await act(async () => {
+        await vi.dynamicImportSettled();
+      });
+      const modal = within(
+        await screen.findByRole("dialog", { name: "检测到外部修改" }),
+      );
+      const confirm = () =>
+        user.click(modal.getByRole("button", { name: "仍要恢复" }));
+      expect(modal.getByText(paths[0])).toBeVisible();
+      await confirm();
+      expect(await modal.findByRole("alert")).toBeVisible();
+      expect(document.body).not.toHaveTextContent("LOST-REPLY-Y");
+      expect(invoke).toHaveBeenCalledTimes(2);
+      await confirm();
+      expect(
+        await modal.findByText(/确认期间检测到新的外部修改/),
+      ).toBeVisible();
+      expect(modal.getByText(paths[0])).toBeVisible();
+      expect(document.body).not.toHaveTextContent(reviewY);
+      await confirm();
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("dialog", { name: "检测到外部修改" }),
+        ).toBeNull(),
+      );
+      expect(undo.mock.calls).toEqual([
+        [SNAPSHOT_A, false],
+        [SNAPSHOT_A, true, paths, reviewX],
+        [SNAPSHOT_A, true, paths, reviewX],
+        [SNAPSHOT_A, true, paths, reviewY],
+      ]);
+      expect(invoke.mock.calls.slice(1)).toEqual(
+        [reviewX, reviewX, reviewY].map((expectedConflictReviewId) => [
+          "undo_change_snapshot",
+          {
+            snapshotId: SNAPSHOT_A,
+            forceOverwriteExternal: true,
+            expectedConflictPaths: paths,
+            expectedConflictReviewId,
+          },
+        ]),
+      );
+    },
+  );
+
+  it("拒绝伪造编号、错误快照和已带编号后缺失编号的冲突回复", async () => {
+    const { createTauriFeaturePorts } = await import(
+      "@/shared/platform/tauri/features"
+    );
+    const { undo } = createTauriFeaturePorts().changeSnapshots;
+    await expect(
+      undo(SNAPSHOT_A, true, paths, "../not-a-review"),
+    ).rejects.toThrow();
+    await expect(undo(SNAPSHOT_A, false, paths, reviewX)).rejects.toThrow();
+    await expect(undo(SNAPSHOT_A, true, undefined, reviewX)).rejects.toThrow();
+    expect(invoke).not.toHaveBeenCalled();
+    for (const response of [
+      conflict("bad"),
+      { ...restored, conflictReviewId: reviewX },
+      {
+        ...conflict(reviewX),
+        snapshot: { ...snapshot, snapshotId: SNAPSHOT_B },
+      },
+      { status: "conflict", snapshot, conflictPaths: paths },
+    ]) {
+      invoke.mockResolvedValueOnce(response);
+      await expect(undo(SNAPSHOT_A, true, paths, reviewX)).rejects.toThrow();
+    }
+    expect(invoke).toHaveBeenCalledTimes(4);
+  });
+
+  it("浏览器演示的旧编号不能恢复同一路径的下一次冲突", async () => {
+    const port = createBrowserFeaturePorts().changeSnapshots;
+    const id = (await port.list())[1].snapshotId;
+    const first = await port.undo(id, false);
+    expect(first.conflictReviewId).toEqual(expect.any(String));
+    const next = await port.undo(id, false);
+    expect(next.conflictReviewId).not.toBe(first.conflictReviewId);
+    const stale = await port.undo(
+      id,
+      true,
+      first.conflictPaths,
+      first.conflictReviewId,
+    );
+    expect(stale.status).toBe("conflict");
+    expect(
+      (await port.undo(id, true, stale.conflictPaths, stale.conflictReviewId))
+        .status,
+    ).toBe("undone");
   });
 });

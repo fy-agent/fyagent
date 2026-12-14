@@ -54,7 +54,12 @@ impl CodexManagedAuthObservation {
         crate::services::managed_auth::stable_revision(&[
             "codex-connection-files",
             &self.config_revision,
-            self.auth_revision.as_deref().unwrap_or("missing-auth"),
+            match &self.auth_state {
+                CodexNativeAuthState::Missing => "missing-auth",
+                CodexNativeAuthState::Oversized => "oversized-auth",
+                CodexNativeAuthState::Unreadable => "unreadable-auth",
+                _ => self.auth_revision.as_deref().unwrap_or("unknown-auth"),
+            },
             self.effective_store.as_str(),
         ])
     }
@@ -93,7 +98,7 @@ pub(crate) fn observe_managed_auth(codex_home: &Path) -> CodexManagedAuthObserva
                 provider_route: CodexProviderRoute::Invalid,
                 request_mode: ManagedAuthRequestMode::Unknown,
                 request_provider_label: None,
-                auth_state: observe_auth_file(&auth_path).1,
+                auth_state: CodexNativeAuthState::Unreadable,
                 selector_commented: false,
                 may_need_restart: false,
             };
@@ -109,7 +114,13 @@ pub(crate) fn observe_managed_auth(codex_home: &Path) -> CodexManagedAuthObserva
     let (provider_route, request_mode, request_provider_label) =
         classify_provider_route(&config_text, config_ok);
 
-    let (auth_revision, auth_state) = observe_auth_file(&auth_path);
+    // A residual file proves nothing about the active credential store.
+    // Do not even fingerprint it, including when the config cannot be parsed.
+    let (auth_revision, auth_state) = if effective_store.allows_native_file_projection() {
+        observe_auth_file(&auth_path)
+    } else {
+        (None, CodexNativeAuthState::Unreadable)
+    };
 
     CodexManagedAuthObservation {
         config_revision: revision_for_bytes(config_text.as_bytes()),
@@ -232,8 +243,13 @@ pub(crate) fn live_chatgpt_account_id(state: &CodexNativeAuthState) -> Option<&s
     }
 }
 
-pub(crate) fn auth_matches_account(state: &CodexNativeAuthState, provider_subject: &str) -> bool {
-    live_chatgpt_account_id(state) == Some(provider_subject)
+pub(crate) fn auth_matches_account(
+    state: &CodexNativeAuthState,
+    provider_subject: &str,
+    expected_member: Option<&str>,
+) -> bool {
+    matches!(state, CodexNativeAuthState::ChatGptKnown {account_id,member,..}
+        if account_id==provider_subject && member.as_deref()==expected_member)
 }
 
 /// Build a ChatGPT auth document from a SecretRef bundle when tokens are complete.

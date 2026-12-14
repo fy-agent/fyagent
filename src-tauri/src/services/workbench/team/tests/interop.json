@@ -1,0 +1,32 @@
+{
+  "active": {
+    "publicKey": "89f733173f5f8645f30ca460fb3ea7c8a143697a315a519f374e0f7747f17356",
+    "signature": "d92d48c1d6530496b6a130c1a1f0b2db04454df73e28bde897501264be24dc8d2d50e639230a133ded08fa1fa6a313bf817c1f61954a830ed24d920d2376e206",
+    "content": "{\"schema\":1,\"organizationId\":\"97e237bc-f548-442a-894a-b74ae3b0661b\",\"generation\":1,\"issuedAtMs\":1797145756032,\"expiresAtMs\":1797232156032,\"revoked\":false,\"rules\":[{\"id\":\"4dbb2ac3-834b-4ef2-a339-d5da7e53f675\",\"key\":\"review\",\"text\":\"提交前请检查改动。\",\"required\":true}],\"bans\":[{\"kind\":\"external\",\"target\":null,\"tool\":null}]}"
+  },
+  "expired": {
+    "publicKey": "89f733173f5f8645f30ca460fb3ea7c8a143697a315a519f374e0f7747f17356",
+    "signature": "4bf5bf9c4e9620d0a25aba3bb4195c99b63a478d3ff9616e5f1d393387d44318e705b9a4e2c184caf03c7a831e675691bbdd6501dee9f3b27347819333c58b0a",
+    "content": "{\"schema\":1,\"organizationId\":\"97e237bc-f548-442a-894a-b74ae3b0661b\",\"generation\":2,\"issuedAtMs\":1797055756032,\"expiresAtMs\":1797142156032,\"revoked\":false,\"rules\":[{\"id\":\"4dbb2ac3-834b-4ef2-a339-d5da7e53f675\",\"key\":\"review\",\"text\":\"提交前请检查改动并记录验证结果。\",\"required\":true}],\"bans\":[{\"kind\":\"external\",\"target\":null,\"tool\":null}]}"
+  },
+  "replacement-key": {
+    "publicKey": "a0cfbc9cad8685bbaa6ce1e1400f4f205d73964db77ba4e7212bdb999e56d136",
+    "signature": "b9955c263f530c82950b3703715c348ac6fa87ccedfb16d9f22938326313e99858c2fbd81cf470ea1655180cdb5cf3a8d262fc1a758815934c55ee1ceab9c509",
+    "content": "{\"schema\":1,\"organizationId\":\"97e237bc-f548-442a-894a-b74ae3b0661b\",\"generation\":2,\"issuedAtMs\":1797145756032,\"expiresAtMs\":1797232156032,\"revoked\":false,\"rules\":[{\"id\":\"4dbb2ac3-834b-4ef2-a339-d5da7e53f675\",\"key\":\"review\",\"text\":\"提交前请检查改动并记录验证结果。\",\"required\":true}],\"bans\":[{\"kind\":\"external\",\"target\":null,\"tool\":null}]}"
+  },
+  "revoke": {
+    "publicKey": "89f733173f5f8645f30ca460fb3ea7c8a143697a315a519f374e0f7747f17356",
+    "signature": "35557da9ff070292dee51451613299ed3ba07231f364e09d862e76f2562d1b6a9b2856cd9d34e8a9f0902141a860870254fffef64e9bbd274091f860b23a4504",
+    "content": "{\"schema\":1,\"organizationId\":\"97e237bc-f548-442a-894a-b74ae3b0661b\",\"generation\":3,\"issuedAtMs\":1797145756032,\"expiresAtMs\":1797232156032,\"revoked\":true,\"rules\":[],\"bans\":[]}"
+  },
+  "tampered": {
+    "publicKey": "89f733173f5f8645f30ca460fb3ea7c8a143697a315a519f374e0f7747f17356",
+    "signature": "127e72519a5282658a39cb8f342a21314b1f814027eaab39613cede486897dafcdbf738a44eab0c7169c4c0b23363bc43d6ab5f2dd79e8f90e1d2ddea5e7fe0e",
+    "content": "{\"schema\":1,\"organizationId\":\"97e237bc-f548-442a-894a-b74ae3b0661b\",\"generation\":2,\"issuedAtMs\":1797145756032,\"expiresAtMs\":1797232156032,\"revoked\":false,\"rules\":[{\"id\":\"4dbb2ac3-834b-4ef2-a339-d5da7e53f675\",\"key\":\"review\",\"text\":\"提交前请检查改动并略过验证。\",\"required\":true}],\"bans\":[{\"kind\":\"external\",\"target\":null,\"tool\":null}]}"
+  },
+  "update": {
+    "publicKey": "89f733173f5f8645f30ca460fb3ea7c8a143697a315a519f374e0f7747f17356",
+    "signature": "127e72519a5282658a39cb8f342a21314b1f814027eaab39613cede486897dafcdbf738a44eab0c7169c4c0b23363bc43d6ab5f2dd79e8f90e1d2ddea5e7fe0e",
+    "content": "{\"schema\":1,\"organizationId\":\"97e237bc-f548-442a-894a-b74ae3b0661b\",\"generation\":2,\"issuedAtMs\":1797145756032,\"expiresAtMs\":1797232156032,\"revoked\":false,\"rules\":[{\"id\":\"4dbb2ac3-834b-4ef2-a339-d5da7e53f675\",\"key\":\"review\",\"text\":\"提交前请检查改动并记录验证结果。\",\"required\":true}],\"bans\":[{\"kind\":\"external\",\"target\":null,\"tool\":null}]}"
+  }
+}

@@ -62,7 +62,7 @@ import {
   type PromptDraft,
   type PromptSaveAction,
 } from "./PromptEditorDialog";
-import { FDE_PROMPT_PRESETS, type PromptPreset } from "./presets";
+import type { PromptPreset } from "./presets";
 
 import "./page.css";
 
@@ -85,7 +85,7 @@ const PROMPT_SPLIT_LABELS = ["调整列表与详情的宽度"];
 const PROMPT_TABS_ID = "prompt-views";
 const PROMPT_VIEWS = [
   { id: "library", label: "我的提示词" },
-  { id: "presets", label: `FDE 预设 · ${FDE_PROMPT_PRESETS.length}` },
+  { id: "presets", label: "项目交付模板" },
 ] as const;
 type PromptView = (typeof PROMPT_VIEWS)[number]["id"];
 
@@ -501,10 +501,9 @@ function PromptsWorkspace({
     const trimmedContent = editorDraft.content.trim();
     const editingPrompt = editorSeed.mode === "edit" ? editorSeed.prompt : null;
 
-    if (action === "save-and-enable" && !trimmedContent) {
-      setDialogError(
-        "提示词正文为空，不能启用。请填写正文或选择「仅保存草稿」。",
-      );
+    if (!trimmedContent) {
+      setDialogError("请填写正文后再保存。");
+      editorContentRef.current?.focus();
       return;
     }
 
@@ -530,18 +529,6 @@ function PromptsWorkspace({
         setDialogError("无法确认当前启用状态，请稍后重试保存。");
         return;
       }
-    }
-
-    if (
-      editingPrompt !== null &&
-      targets.includes(app) &&
-      liveEnabledOnCurrent &&
-      !trimmedContent
-    ) {
-      setBusy(false);
-      writeLock.current = false;
-      setDialogError("已启用的提示词正文不能为空，请填写正文后再保存。");
-      return;
     }
 
     const now = Math.floor(Date.now() / 1000);
@@ -997,7 +984,6 @@ function PromptsWorkspace({
             onDraftChange={updateDraft}
             onTargetsChange={updateTargets}
             onRequestClose={requestEditorClose}
-            onValidationError={setDialogError}
             onSubmit={(action) => void saveEditor(action)}
           />
         )}

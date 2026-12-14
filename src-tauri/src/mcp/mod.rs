@@ -35,6 +35,7 @@ pub(crate) use codex::{
 pub use codex::{
     import_from_codex, remove_server_from_codex, sync_enabled_to_codex, sync_single_server_to_codex,
 };
+pub(crate) use gemini::gemini_import_matches;
 pub use gemini::{
     import_from_gemini, remove_server_from_gemini, sync_enabled_to_gemini,
     sync_single_server_to_gemini,
@@ -129,5 +130,22 @@ pub(crate) fn live_config_contains_id(
             let root: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid())?;
             root.get("mcpServers").and_then(|map| map.get(id)).is_some()
         }
+    })
+}
+
+pub(crate) fn target_ready_for_assignment(
+    target: crate::app_config::McpTargetId,
+) -> Result<bool, crate::error::AppError> {
+    use crate::app_config::McpTargetId::*;
+    Ok(match target {
+        Claude => claude::should_sync_claude_mcp(),
+        Codex => codex::should_sync_codex_mcp(),
+        Gemini => gemini::should_sync_gemini_mcp(),
+        GrokBuild => grokbuild::should_sync_grokbuild_mcp(),
+        OpenCode => opencode::should_sync_opencode_mcp()?,
+        Hermes => hermes::should_sync_hermes_mcp(),
+        WorkBuddy => workbuddy::should_sync_workbuddy_mcp(),
+        QoderWork => qoderwork::should_sync_qoderwork_mcp(),
+        TraeWork => traework::should_sync_traework_mcp(),
     })
 }

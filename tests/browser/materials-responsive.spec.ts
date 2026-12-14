@@ -6,8 +6,6 @@ import {
   sampleControlBoundaryContrast,
 } from "./support/visual";
 import { openRendererPage, expectNoHorizontalOverflow } from "./support";
-import { mkdir } from "node:fs/promises";
-import path from "node:path";
 
 test("keeps actual text readable on blended surfaces and dialogs", async ({
   page,
@@ -83,7 +81,7 @@ test("keeps actual text readable on blended surfaces and dialogs", async ({
       expect
         .soft(navigation.filter((sample) => sample.ratio < 4.5))
         .toEqual([]);
-      await page.getByRole("button", { name: "管理 Codex 账号与来源" }).hover();
+      await page.getByRole("button", { name: "管理 Codex 账号与认证" }).hover();
       const hovered = await sampleTextContrast(page, ".fy-models-source-entry");
       expect.soft(hovered.filter((sample) => sample.ratio < 4.5)).toEqual([]);
     }
@@ -100,10 +98,8 @@ test("keeps actual text readable on blended surfaces and dialogs", async ({
     body: await page.screenshot(),
     contentType: "image/png",
   });
-  const directory = path.resolve("node_modules/.cache/fyagent-ux-round4");
-  await mkdir(directory, { recursive: true });
   await page.screenshot({
-    path: path.join(directory, `${info.project.name}-dialog.png`),
+    path: info.outputPath(`${info.project.name}-dialog.png`),
   });
   await expectNoHorizontalOverflow(page);
 });
@@ -115,7 +111,9 @@ test("long copy remains inside a 320px detail container independently of window 
   await openRendererPage(page, "/models?target=codex");
   const panel = page.getByRole("region", { name: "Codex 模型配置" });
   await expect(panel).toBeVisible();
-  await expect(panel.locator(".fy-models-status-item strong").first()).toBeVisible();
+  await expect(
+    panel.locator(".fy-models-status-item strong").first(),
+  ).toBeVisible();
   await expect(panel.locator(".fy-models-source-entry")).toBeVisible();
   await panel.evaluate((element) => {
     element.style.width = "320px";
@@ -182,13 +180,13 @@ test("glass has blurred backing, readable fallback and fixed reachable actions",
     await overlay.evaluate(
       (element) => getComputedStyle(element).backdropFilter,
     ),
-  ).toContain("blur(");
+  ).toBe("none");
   const glass = dialog.locator(".fy-frosted-surface");
   expect(
     await glass.evaluate(
       (element) => getComputedStyle(element).backgroundColor,
     ),
-  ).toBe("rgba(237, 246, 253, 0.74)");
+  ).toBe("rgb(255, 255, 255)");
   await expect(glass.locator(".fy-glass-rim")).toHaveCount(1);
   expect(
     await glass

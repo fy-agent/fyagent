@@ -20,8 +20,8 @@ use crate::services::managed_auth::providers::openai::OPENAI_OFFICIAL_HOST;
 
 const MAX_SESSIONS: usize = 8;
 
-#[derive(Clone)]
 pub(crate) struct LoginSessionRecord {
+    pub(super) pending: Option<super::login_review::PendingReview>,
     pub snapshot: ManagedAuthLoginSessionSnapshot,
     pub generation: u64,
     pub cancel: watch::Sender<bool>,
@@ -88,6 +88,7 @@ impl LoginSessionStore {
         sessions.insert(
             session_id.clone(),
             LoginSessionRecord {
+                pending: None,
                 snapshot: snapshot.clone(),
                 generation,
                 cancel,
@@ -132,9 +133,10 @@ impl LoginSessionStore {
         let record = sessions
             .get_mut(session_id)
             .ok_or_else(ManagedAuthErrorDto::invalid_request)?;
-        if record.snapshot.terminal {
+        if !record.snapshot.can_cancel {
             return Ok(record.snapshot.clone());
         }
+        record.pending = None;
         let _ = record.cancel.send(true);
         record.generation = record.generation.saturating_add(1);
         record
@@ -156,6 +158,12 @@ impl LoginSessionStore {
         let record = sessions
             .get_mut(session_id)
             .ok_or_else(ManagedAuthErrorDto::invalid_request)?;
+        if !record.snapshot.can_switch_to_device_code {
+            return Err(ManagedAuthErrorDto::from_reason(
+                ManagedAuthReasonCode::OperationConflict,
+            ));
+        }
+        record.pending = None;
         let _ = record.cancel.send(true);
         record.generation = record.generation.saturating_add(1);
         record
@@ -177,7 +185,7 @@ impl LoginSessionStore {
         let record = sessions
             .get_mut(session_id)
             .ok_or_else(ManagedAuthErrorDto::invalid_request)?;
-        if record.generation != expected_generation {
+        if record.snapshot.terminal || record.generation != expected_generation {
             return Err(ManagedAuthErrorDto::from_reason(
                 ManagedAuthReasonCode::OperationConflict,
             ));
@@ -208,13 +216,16 @@ impl LoginSessionStore {
         let record = sessions
             .get_mut(session_id)
             .ok_or_else(ManagedAuthErrorDto::invalid_request)?;
-        if record.generation != expected_generation {
+        if record.snapshot.terminal || record.generation != expected_generation {
             return Err(ManagedAuthErrorDto::from_reason(
                 ManagedAuthReasonCode::OperationConflict,
             ));
         }
         apply(&mut record.snapshot);
         record.snapshot = rebuild_flags(record.snapshot.clone());
+        if record.snapshot.terminal {
+            record.pending = None;
+        }
         Ok(record.snapshot.clone())
     }
 
@@ -232,7 +243,7 @@ impl LoginSessionStore {
                 snapshot,
                 stage,
                 reason_code,
-                account_id.clone(),
+                account_id.clone().or_else(|| snapshot.account_id.clone()),
                 connection_id.clone(),
             );
         })
@@ -260,7 +271,7 @@ impl LoginSessionStore {
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, LoginSessionRecord>> {
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, LoginSessionRecord>> {
         self.inner.lock().unwrap_or_else(|error| error.into_inner())
     }
 }
@@ -295,6 +306,7 @@ pub(crate) fn build_snapshot(
     reason_code: Option<ManagedAuthReasonCode>,
 ) -> ManagedAuthLoginSessionSnapshot {
     rebuild_flags(ManagedAuthLoginSessionSnapshot {
+        review: None,
         contract_version: MANAGED_AUTH_CONTRACT_VERSION,
         session_id,
         provider,
@@ -335,6 +347,7 @@ fn apply_stage(
             (None, None, None)
         };
     rebuild_flags(ManagedAuthLoginSessionSnapshot {
+        review: None,
         contract_version: MANAGED_AUTH_CONTRACT_VERSION,
         session_id: current.session_id.clone(),
         provider: current.provider,
@@ -359,14 +372,22 @@ fn apply_stage(
 fn rebuild_flags(mut snapshot: ManagedAuthLoginSessionSnapshot) -> ManagedAuthLoginSessionSnapshot {
     let terminal = is_terminal(snapshot.stage);
     snapshot.terminal = terminal;
-    snapshot.can_cancel = !terminal;
+    // Entering SavingAccount is a serialized commitment point. Before it,
+    // cancellation invalidates the worker generation. Afterwards only the
+    // actual persistence result may terminate this session.
+    snapshot.can_cancel = !terminal
+        && !matches!(
+            snapshot.stage,
+            ManagedAuthLoginStage::SavingAccount | ManagedAuthLoginStage::Verifying
+        );
     snapshot.can_retry = matches!(
         snapshot.stage,
         ManagedAuthLoginStage::Failed | ManagedAuthLoginStage::Expired
     );
     snapshot.can_switch_to_device_code = snapshot.provider == ManagedAuthProvider::Openai
         && snapshot.method == ManagedAuthLoginMethod::BrowserLoopback
-        && !terminal;
+        && snapshot.can_cancel
+        && snapshot.stage != ManagedAuthLoginStage::AwaitingConfirmation;
     if snapshot.method == ManagedAuthLoginMethod::BrowserLoopback {
         snapshot.user_code = None;
         snapshot.verification_uri = None;
@@ -419,7 +440,10 @@ pub(crate) fn map_openai_reason(
             ManagedAuthLoginStage::Failed,
             ManagedAuthReasonCode::LoginFailed,
         ),
-        OpenAiOAuthError::IoError | OpenAiOAuthError::NetworkError => (
+        OpenAiOAuthError::RefreshNotSent
+        | OpenAiOAuthError::RefreshRateLimited(_)
+        | OpenAiOAuthError::IoError
+        | OpenAiOAuthError::NetworkError => (
             ManagedAuthLoginStage::Failed,
             ManagedAuthReasonCode::CallbackUnavailable,
         ),
@@ -455,7 +479,9 @@ pub(crate) fn map_xai_reason(
             ManagedAuthLoginStage::Failed,
             ManagedAuthReasonCode::LoginFailed,
         ),
-        XaiOAuthError::TokenFetchFailed(_)
+        XaiOAuthError::RefreshNotSent
+        | XaiOAuthError::RefreshRateLimited(_)
+        | XaiOAuthError::TokenFetchFailed(_)
         | XaiOAuthError::NetworkError(_)
         | XaiOAuthError::IoError(_)
         | XaiOAuthError::AccountNotFound(_) => (

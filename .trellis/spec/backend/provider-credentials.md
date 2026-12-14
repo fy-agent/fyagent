@@ -40,6 +40,17 @@ provider_id, secret_ref UNIQUE, secret_version, status)`. Status is constrained
 - Migration is per Provider and never writes external files. Failure preserves
   original plaintext exactly; legacy unbound rows remain readable. Conflicting
   or extra unsupported inline credentials defer migration rather than guessing.
+- Migration from an unlocked local vault is explicit. A stored provider row
+  alone cannot establish eligibility. Check the exact API-key binding against
+  the authenticated manifest at the displayed vault revision. A reset followed
+  by restoration of an older business database must leave retired rows ineligible.
+- Resume only the pending operation and its original destination. If restoring
+  the database returned the same connection to its exact prior local binding,
+  re-read and verify the existing destination before the conditional switch.
+  Never recreate a previously verified item. Any missing, conflicting or
+  unreadable evidence keeps the local copy. Recheck the native material and
+  current business reference before retiring the local entry. Opening the
+  overview or unlocking a vault must never resume a migration.
 - Blank, `[REDACTED]` or all-star/bullet edits retain the same Provider binding.
   Fresh input can repair a missing backend item. Locked/denied/unavailable remains
   fail closed. A bound read never falls back to inline/env/live values.

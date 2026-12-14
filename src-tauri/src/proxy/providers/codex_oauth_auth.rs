@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
@@ -138,7 +138,9 @@ impl From<OpenAiOAuthError> for CodexOAuthError {
                 Self::TokenFetchFailed("token exchange failed".into())
             }
             OpenAiOAuthError::RefreshTokenInvalid => Self::RefreshTokenInvalid,
-            OpenAiOAuthError::NetworkError => Self::NetworkError("oauth network failed".into()),
+            OpenAiOAuthError::RefreshNotSent
+            | OpenAiOAuthError::RefreshRateLimited(_)
+            | OpenAiOAuthError::NetworkError => Self::NetworkError("oauth network failed".into()),
             OpenAiOAuthError::ParseError => Self::ParseError("oauth parse failed".into()),
             OpenAiOAuthError::IoError => Self::IoError("oauth io failed".into()),
             OpenAiOAuthError::Cancelled => Self::Cancelled,
@@ -403,11 +405,27 @@ pub struct CodexOAuthManager {
     storage_lock: Arc<Mutex<()>>,
     storage_path: PathBuf,
     store_loaded: bool,
-    json_store_sealed: AtomicBool,
+    json_store_sealed: bool,
 }
 
 impl CodexOAuthManager {
     pub fn new(data_dir: PathBuf) -> Self {
+        Self::with_store_policy(data_dir, true)
+    }
+
+    #[cfg(test)]
+    fn open_legacy_fixture(data_dir: PathBuf) -> Self {
+        Self::with_store_policy(data_dir, false)
+    }
+
+    // Decide before loading any account, cache or binding. A sealed source
+    // must never become a fallback after a restore, even for one request.
+    pub(crate) fn with_store_policy(data_dir: PathBuf, sealed: bool) -> Self {
+        let backup = data_dir.join("codex_oauth_auth.json.managed-auth-v1.bak");
+        let json_store_sealed = sealed
+            || backup
+                .try_exists()
+                .unwrap_or_else(|error| error.kind() != std::io::ErrorKind::NotADirectory);
         let storage_path = data_dir.join("codex_oauth_auth.json");
 
         let mut manager = Self {
@@ -424,8 +442,11 @@ impl CodexOAuthManager {
             storage_lock: Arc::new(Mutex::new(())),
             storage_path,
             store_loaded: false,
-            json_store_sealed: AtomicBool::new(false),
+            json_store_sealed,
         };
+        if json_store_sealed {
+            return manager;
+        }
 
         match manager.load_from_disk_sync() {
             Ok(()) => manager.store_loaded = true,
@@ -437,10 +458,6 @@ impl CodexOAuthManager {
 
     pub fn store_loaded(&self) -> bool {
         self.store_loaded
-    }
-
-    pub fn seal_json_store(&self) {
-        self.json_store_sealed.store(true, Ordering::SeqCst);
     }
 
     // ==================== 设备码流程 ====================
@@ -1897,7 +1914,7 @@ impl CodexOAuthManager {
     }
 
     async fn save_to_disk(&self) -> Result<(), CodexOAuthError> {
-        if self.json_store_sealed.load(Ordering::SeqCst) {
+        if self.json_store_sealed {
             log::info!("[CodexOAuth] vault owns credentials; skipping plaintext store write");
             return Ok(());
         }
@@ -2132,6 +2149,29 @@ fn extract_account_metadata_from_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sealed_legacy_source_cannot_serve_reintroduced_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = CodexOAuthManager::open_legacy_fixture(dir.path().into());
+        writer
+            .add_account_internal(
+                "account".into(),
+                "fixture".into(),
+                Some("member@example.test".into()),
+                "access".into(),
+                Some(3600),
+            )
+            .await
+            .unwrap();
+        let protected = CodexOAuthManager::new(dir.path().into());
+        assert!(protected.list_accounts().await.is_empty());
+        let live = CodexOAuthManager::open_legacy_fixture(dir.path().into());
+        assert_eq!(live.list_accounts().await.len(), 1);
+        let restored = CodexOAuthManager::with_store_policy(dir.path().into(), true);
+        assert!(restored.list_accounts().await.is_empty());
+        assert!(restored.default_account_id().await.is_none());
+    }
     use std::collections::HashMap;
     use std::fs;
 
@@ -2231,7 +2271,7 @@ mod tests {
     #[tokio::test]
     async fn test_manager_initial_state() {
         let temp = tempfile::tempdir().unwrap();
-        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let manager = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         assert!(!manager.is_authenticated().await);
         assert!(manager.list_accounts().await.is_empty());
     }
@@ -2242,7 +2282,7 @@ mod tests {
         let path = temp.path().to_path_buf();
         let credential_id;
         {
-            let manager = CodexOAuthManager::new(path.clone());
+            let manager = CodexOAuthManager::open_legacy_fixture(path.clone());
             let account = manager
                 .add_account_internal(
                     "acc-123".to_string(),
@@ -2261,7 +2301,7 @@ mod tests {
             assert!(!json.contains("at-secret"));
         }
 
-        let manager2 = CodexOAuthManager::new(path);
+        let manager2 = CodexOAuthManager::open_legacy_fixture(path);
         let accounts = manager2.list_accounts().await;
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].id, credential_id);
@@ -2271,7 +2311,7 @@ mod tests {
     #[tokio::test]
     async fn test_remove_account() {
         let temp = tempfile::tempdir().unwrap();
-        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let manager = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
 
         let first = manager
             .add_account_internal(
@@ -2303,7 +2343,7 @@ mod tests {
     #[tokio::test]
     async fn same_workspace_two_users_coexist_under_distinct_credential_ids() {
         let temp = tempfile::tempdir().unwrap();
-        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let manager = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         let alice = manager
             .add_account_internal(
                 "team-workspace".to_string(),
@@ -2351,7 +2391,7 @@ mod tests {
             }
         });
         fs::write(&path, serde_json::to_vec(&v1).unwrap()).unwrap();
-        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let manager = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         let backup = path.with_extension("json.v1.bak");
         assert!(backup.exists());
         let migrated: serde_json::Value =
@@ -2416,14 +2456,14 @@ mod tests {
     fn corrupt_store_does_not_count_as_loaded() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("codex_oauth_auth.json"), "{not-json").unwrap();
-        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let manager = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         assert!(!manager.store_loaded());
     }
 
     #[test]
     fn missing_store_is_an_empty_successful_load() {
         let temp = tempfile::tempdir().unwrap();
-        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let manager = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         assert!(manager.store_loaded());
     }
 
@@ -2444,10 +2484,10 @@ mod tests {
             }
         });
         fs::write(&path, serde_json::to_vec(&v1).unwrap()).unwrap();
-        let first = CodexOAuthManager::new(temp.path().to_path_buf());
+        let first = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         let first_id = first.list_accounts().await[0].id.clone();
         let backup = fs::read_to_string(path.with_extension("json.v1.bak")).unwrap();
-        let second = CodexOAuthManager::new(temp.path().to_path_buf());
+        let second = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         assert_eq!(second.list_accounts().await[0].id, first_id);
         assert_eq!(
             fs::read_to_string(path.with_extension("json.v1.bak")).unwrap(),
@@ -2460,7 +2500,7 @@ mod tests {
     #[tokio::test]
     async fn missing_bound_credential_does_not_yield_another_routing_id() {
         let temp = tempfile::tempdir().unwrap();
-        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let manager = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         let alice = manager
             .add_account_internal(
                 "ws".to_string(),

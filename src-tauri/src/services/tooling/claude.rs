@@ -49,6 +49,16 @@ impl ClaudeLifecycleError {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(super) async fn locally_installed() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        super::configuration_windows::installed(
+            crate::services::external_agents::AgentCatalogId::ClaudeCode,
+        )
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(super) async fn version() -> ToolVersion {
     let observed = tokio::task::spawn_blocking(observe).await;

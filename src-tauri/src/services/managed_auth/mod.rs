@@ -13,9 +13,11 @@ mod connection_actions;
 pub(crate) mod consumers;
 mod core;
 mod login;
+mod login_review;
 mod login_sessions;
 mod migration;
 pub(crate) mod providers;
+pub(crate) mod refresh_transport;
 mod repository;
 mod secret_bundle;
 mod service;
@@ -108,6 +110,8 @@ pub enum ManagedAuthConnectionState {
 pub enum ManagedAuthConnectionAction {
     ConnectAccount,
     SwitchAccount,
+    AdoptExternal,
+    ReapplyAccount,
     Disconnect,
     Refresh,
     Restart,
@@ -140,7 +144,15 @@ pub enum ManagedAuthCredentialManager {
 pub enum ManagedAuthReasonCode {
     NativeOnly,
     ObserverUnavailable,
+    OpencodeStoreBusy,
+    OpencodeStoreReadOnly,
+    OpencodeStoreUnsupported,
+    OpencodeStoreCorrupt,
+    OpencodeStoreAmbiguous,
     OperationConflict,
+    RefreshOutcomeUnknown,
+    RefreshPaused,
+    RefreshRateLimited,
     RequiresReauth,
     MigrationBlocked,
     SecretUnavailable,
@@ -150,6 +162,7 @@ pub enum ManagedAuthReasonCode {
     TargetSelectionRequired,
     TargetChanged,
     PendingRestart,
+    CodexExitRequired,
     ExternalChangeDetected,
     ProviderNotSupported,
     CallbackUnavailable,
@@ -169,6 +182,7 @@ pub enum ManagedAuthLoginStage {
     OpeningBrowser,
     AwaitingUser,
     ExchangingCode,
+    AwaitingConfirmation,
     SavingAccount,
     ConnectingConsumer,
     Verifying,
@@ -197,9 +211,67 @@ pub struct ManagedAuthProviderSummary {
     pub reason_codes: Vec<ManagedAuthReasonCode>,
 }
 
+/// Display-only markers matching the account and workspace shown at login.
+/// They cannot be substituted for the full native identity during admission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedAuthBillingIdentity {
+    pub workspace_label: String,
+    pub member_tag: String,
+}
+
+pub(crate) fn billing_identity(identity: &IdentityRecord) -> Option<ManagedAuthBillingIdentity> {
+    use sha2::{Digest, Sha256};
+    let subject = identity.provider_subject.as_str();
+    let tenant = identity.provider_tenant.as_str();
+    if subject.is_empty()
+        || subject.len() > 512
+        || subject.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    match identity.provider {
+        ManagedAuthProvider::Openai => {
+            let member = tenant.strip_prefix("member-v2:")?;
+            if member.len() != 64 || !member.bytes().all(|c| matches!(c,b'0'..=b'9'|b'a'..=b'f')) {
+                return None;
+            }
+        }
+        ManagedAuthProvider::Xai if tenant.is_empty() => {}
+        _ => return None,
+    }
+    let account = stable_identity_id(identity.provider, subject, tenant);
+    if account != identity.identity_id {
+        return None;
+    }
+    Some(ManagedAuthBillingIdentity {
+        workspace_label: format!("{:x}", Sha256::digest(subject.as_bytes()))[..8].to_owned(),
+        member_tag: account[account.len() - 8..].to_owned(),
+    })
+}
+
+/// Metadata eligibility only. No grant lookup, fallback or secret access.
+pub(crate) fn proxy_credential_ready(credential: &CredentialRecord) -> bool {
+    matches!(
+        credential.provider,
+        ManagedAuthProvider::Openai | ManagedAuthProvider::Xai
+    ) && credential.purpose == CredentialPurpose::ProxyUpstream
+        && credential.consumer == Some(ManagedAuthConsumer::FyagentProxy)
+        && credential.status == CredentialStatus::Ready
+        && credential.refresh_owner == RefreshOwner::Fyagent
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedAuthAccountSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing_identity: Option<ManagedAuthBillingIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_ready: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_revision: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reauth_consumers: Vec<ManagedAuthConsumer>,
     pub account_id: String,
     pub revision: String,
     pub provider: ManagedAuthProvider,
@@ -219,6 +291,7 @@ pub struct ManagedAuthAccountSummary {
 #[serde(rename_all = "snake_case")]
 pub enum ManagedAuthQuotaStatus {
     Available,
+    Stale,
     Unavailable,
     RequiresReauth,
     NativeRefreshRequired,
@@ -242,6 +315,8 @@ pub struct ManagedAuthAccountQuota {
     pub status: ManagedAuthQuotaStatus,
     pub reason_code: Option<ManagedAuthReasonCode>,
     pub windows: Vec<ManagedAuthQuotaWindow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_summary: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -268,6 +343,8 @@ pub struct ManagedAuthConnectionSummary {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedAuthLoginSessionSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<login_review::LoginReview>,
     pub contract_version: u8,
     pub session_id: String,
     pub provider: ManagedAuthProvider,
@@ -371,6 +448,14 @@ pub struct ManagedAuthAccountRemovalPreview {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ManagedAuthWriteTarget {
+    pub path: String,
+    pub backup_path: Option<String>,
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ManagedAuthConnectionActionPreview {
     pub contract_version: u8,
     pub preview_id: String,
@@ -378,7 +463,7 @@ pub struct ManagedAuthConnectionActionPreview {
     pub expected_revision: String,
     pub action: ManagedAuthConnectionAction,
     pub account_id: Option<String>,
-    pub write_targets: Vec<crate::config::FileWriteTarget>,
+    pub write_targets: Vec<ManagedAuthWriteTarget>,
     pub preserved_paths: Vec<String>,
     pub can_apply: bool,
     pub reason_codes: Vec<ManagedAuthReasonCode>,
@@ -387,6 +472,8 @@ pub struct ManagedAuthConnectionActionPreview {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedAuthMutationResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) removal: Option<service::removal::RemovalReceipt>,
     pub contract_version: u8,
     pub operation_id: String,
     pub outcome: ManagedAuthMutationOutcome,
@@ -494,6 +581,7 @@ impl ManagedAuthConnectionActionRequest {
             self.action,
             ManagedAuthConnectionAction::ConnectAccount
                 | ManagedAuthConnectionAction::SwitchAccount
+                | ManagedAuthConnectionAction::ReapplyAccount
         );
         if !valid_prefixed_hex(&self.connection_id, "mc1:", 32)
             || !valid_revision(&self.expected_revision)

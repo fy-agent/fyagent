@@ -1,5 +1,8 @@
 import { expect, test } from "@playwright/test";
-import { installRichTauriFeatureFixture } from "./support/features";
+import {
+  installRichTauriFeatureFixture,
+  featureFixtureCalls,
+} from "./support/features";
 import {
   expectHealthyPage,
   monitorPageHealth,
@@ -11,22 +14,6 @@ for (const flow of ["discovery", "editor"] as const) {
     page,
   }) => {
     await installRichTauriFeatureFixture(page);
-    await page.addInitScript(() => {
-      const writes: Record<string, unknown> = {};
-      const invoke = window.__TAURI_INTERNALS__.invoke;
-      window.__TAURI_INTERNALS__.invoke = async (command, payload = {}) => {
-        if (command === "upsert_mcp_server") {
-          const server = payload.server as { id: string };
-          window.__FYAGENT_FEATURE_FIXTURE__.calls.push({ command, payload });
-          writes[server.id] = structuredClone(server);
-          return;
-        }
-        const result = await invoke(command, payload);
-        return command === "get_mcp_servers"
-          ? { ...(result as Record<string, unknown>), ...writes }
-          : result;
-      };
-    });
     const health = monitorPageHealth(page);
     await openRendererPage(page, "/mcp");
     if (flow === "discovery") {
@@ -80,16 +67,33 @@ for (const flow of ["discovery", "editor"] as const) {
     });
     await expect(notice).toBeVisible();
     await expect(notice).toContainText("连接器 → 自定义连接器");
-    await expect
-      .poll(() =>
-        page.evaluate(
-          () =>
-            window.__FYAGENT_FEATURE_FIXTURE__.calls.filter(
-              (call) => call.command === "upsert_mcp_server",
-            ).length,
-        ),
-      )
-      .toBe(1);
+    const calls = await featureFixtureCalls(page);
+    const writes = calls.filter(
+      ({ command }) =>
+        command === "preview_user_config_write" ||
+        command === "upsert_mcp_server",
+    );
+    expect(writes.map((call) => call.command)).toEqual([
+      "preview_user_config_write",
+      "upsert_mcp_server",
+    ]);
+    const id = flow === "discovery" ? "time" : "fixture-origin-save";
+    const [preview, save] = writes;
+    expect(save.payload).toMatchObject({
+      server: { id, apps: { workbuddy: true } },
+      createOnly: true,
+      write: { targetId: "mcp.upsert" },
+    });
+    expect(preview.payload.request).toEqual({
+      targetId: "mcp.upsert",
+      server: save.payload.server,
+      createOnly: true,
+    });
+    expect(
+      calls
+        .slice(calls.indexOf(save) + 1)
+        .some((call) => call.command === "get_mcp_servers"),
+    ).toBe(true);
     await notice.getByRole("button", { name: "知道了", exact: true }).click();
     await expect(notice).toHaveCount(0);
     await expectHealthyPage(page, health);

@@ -49,8 +49,8 @@ pub(crate) async fn pick_workspace_pack_export_path(
     .map_err(|_| "无法打开保存位置窗口".to_string())?;
     file.map(|f| {
         f.into_path()
-            .map(|p| p.to_string_lossy().into_owned())
             .map_err(|_| "请选择本机上的保存位置".to_string())
+            .and_then(workspace_pack::remember_export_selection)
     })
     .transpose()
 }

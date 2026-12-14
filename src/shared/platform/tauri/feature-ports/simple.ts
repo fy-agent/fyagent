@@ -1,12 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
+import { initialRead } from "./initialRead";
 
 import type { FeaturePorts } from "../../../features/ports";
 import { parseFirstUseGuideState } from "../../../features/first-use-guide";
-import {
-  curatedSkillScenesSchema,
-  skillPreviewSchema,
-  skillsShSearchSchema,
-} from "../../../features/skill-discovery";
 import {
   parseObservedInstalledSkills,
   parseObservedUnmanagedSkills,
@@ -14,12 +10,19 @@ import {
 import {
   MCP_IMPORT_SOURCES,
   REMOTE_MCP_PROBE_CATEGORIES,
+  isValidMcpPreconfiguredTargets,
   type McpImportReport,
   type McpImportSourceId,
   type McpServersMap,
   type RemoteMcpProbeCategory,
   type RemoteMcpProbeResult,
 } from "../../../features/mcp";
+
+async function writeConfig(
+  ...args: Parameters<typeof import("./configWrites").writeConfig>
+) {
+  return (await import("./configWrites")).writeConfig(...args);
+}
 
 function isMcpImportSource(value: unknown): value is McpImportSourceId {
   return MCP_IMPORT_SOURCES.some((source) => source.id === value);
@@ -165,6 +168,8 @@ function parseMcpImportReport(
 
 function parseMcpSourceMetadata(value: McpServersMap): McpServersMap {
   for (const server of Object.values(value)) {
+    if (!isValidMcpPreconfiguredTargets(server.preconfiguredTargets))
+      throw new Error("无法核对预配置，请刷新后重试");
     if (
       server.sources !== undefined &&
       (!Array.isArray(server.sources) ||
@@ -195,15 +200,21 @@ export function createSimpleFeaturePorts(): Pick<
   return {
     skills: {
       getCuratedScenes: async () =>
-        curatedSkillScenesSchema.parse(
+        (
+          await import("../../../features/skill-discovery")
+        ).curatedSkillScenesSchema.parse(
           await invoke<unknown>("get_curated_skill_scenes"),
         ),
       previewDiscoverableSkill: async (request) =>
-        skillPreviewSchema.parse(
+        (
+          await import("../../../features/skill-discovery")
+        ).skillPreviewSchema.parse(
           await invoke<unknown>("preview_discoverable_skill", { request }),
         ),
       searchSkillsSh: async (query, limit, offset) =>
-        skillsShSearchSchema.parse(
+        (
+          await import("../../../features/skill-discovery")
+        ).skillsShSearchSchema.parse(
           await invoke<unknown>("search_skills_sh", { query, limit, offset }),
         ),
       getInstalled: async () =>
@@ -248,10 +259,39 @@ export function createSimpleFeaturePorts(): Pick<
         invoke("install_skills_from_zip", { filePath, currentApp }),
     },
     mcp: {
+      probeRuntimes: async () => {
+        const raw = await invoke<unknown>("probe_mcp_runtimes");
+        if (
+          !raw ||
+          typeof raw !== "object" ||
+          !("node" in raw) ||
+          !("npx" in raw) ||
+          typeof raw.node !== "boolean" ||
+          typeof raw.npx !== "boolean"
+        )
+          throw new Error("暂时无法核对本机环境");
+        return { node: raw.node, npx: raw.npx };
+      },
+      create: async (server) => {
+        await writeConfig("mcp.upsert", { server, createOnly: true }, (write) =>
+          invoke<unknown>("upsert_mcp_server", {
+            server,
+            createOnly: true,
+            write,
+          }),
+        );
+      },
       getAll: async () =>
         parseMcpSourceMetadata(await invoke<McpServersMap>("get_mcp_servers")),
-      upsert: (server) => invoke("upsert_mcp_server", { server }),
-      delete: (id) => invoke("delete_mcp_server", { id }),
+      upsert: async (server, expected) => {
+        await writeConfig("mcp.upsert", { server, expected }, (write) =>
+          invoke<unknown>("upsert_mcp_server", { server, expected, write }),
+        );
+      },
+      delete: (id) =>
+        writeConfig("mcp.delete", { id }, (write) =>
+          invoke<unknown>("delete_mcp_server", { id, write }),
+        ),
       toggleApp: (serverId, app, enabled) =>
         invoke("toggle_mcp_app", { serverId, app, enabled }),
       importFromApps: async (selection) => {
@@ -281,7 +321,7 @@ export function createSimpleFeaturePorts(): Pick<
       save: (settings) => invoke("save_settings", { settings }),
       getFirstUseGuideState: async () =>
         parseFirstUseGuideState(
-          await invoke<unknown>("get_first_use_guide_state"),
+          await initialRead(invoke<unknown>("get_first_use_guide_state")),
         ),
       dismissFirstUseGuide: async () => {
         const state = parseFirstUseGuideState(

@@ -43,6 +43,10 @@ pub(crate) struct WorkBuddySubscriptionRecord {
     provider_id: String,
     status: String,
     desired: bool,
+    // A stopped connection may still own a file delta. Never discard its
+    // restoration chain or let another activation bury an unresolved edit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restore_pending: bool,
     connected: bool,
     version: u64,
     listen_address: String,
@@ -59,6 +63,16 @@ impl WorkBuddySubscriptionRecord {
         }
     }
 
+    fn account_ready(&self, db: &Database) -> bool {
+        crate::services::experimental_subscriptions::binding_account_ready(
+            db,
+            &self.account_id,
+            &self.provider,
+            &self.credential_id,
+            &self.legacy_account_id,
+        )
+    }
+
     pub(crate) fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -67,6 +81,7 @@ impl WorkBuddySubscriptionRecord {
         self.schema_version == SCHEMA_VERSION
             && self.route_id == ROUTE_ID
             && self.desired
+            && !self.restore_pending
             && self.connected
             && self.status == STATUS_ACTIVE
             && provider_id_is_closed(&self.provider, &self.provider_id)
@@ -142,17 +157,25 @@ pub(crate) fn mark_listener_down(db: &Database) {
     }
     record.connected = false;
     if let Ok(encoded) = serde_json::to_string(&record) {
-        let _ = db.set_workbuddy_subscription_binding(&encoded);
+        let _ = db.compare_exchange_workbuddy_subscription_binding(Some(&raw), Some(&encoded));
     }
 }
 
-pub(crate) fn mark_account_unavailable(db: &Database) {
-    let Ok(Some(mut record)) = load_record(db) else {
+pub(crate) fn mark_account_unavailable(db: &Database, observed: &WorkBuddySubscriptionRecord) {
+    let Ok(Some(raw)) = db.get_workbuddy_subscription_binding() else {
         return;
     };
+    let Ok(mut record) = parse_record(&raw) else {
+        return;
+    };
+    if &record != observed {
+        return;
+    }
     record.status = STATUS_ACCOUNT_UNAVAILABLE.to_string();
     record.connected = false;
-    let _ = save_record(db, &record);
+    if let Ok(encoded) = serde_json::to_string(&record) {
+        let _ = db.compare_exchange_workbuddy_subscription_binding(Some(&raw), Some(&encoded));
+    }
 }
 
 /// `Ok(Some(true))` only when this binding is the connected route for the account.
@@ -173,6 +196,11 @@ pub(crate) fn observe_connected_binding(
         .parse::<IpAddr>()
         .is_ok_and(|address| address.is_loopback());
     let matched = record.is_servable()
+        && crate::services::experimental_subscriptions::workbuddy_allowed(
+            db,
+            &record.account_id,
+            &record.provider,
+        )
         && record.auth_kind() == auth_kind
         && record.legacy_account_id == legacy_account_id
         && record.listen_port == listener_port
@@ -181,8 +209,8 @@ pub(crate) fn observe_connected_binding(
     Ok(Some(matched))
 }
 
-// 第一刀仅测试覆盖，第二刀再挂命令。
-#[cfg_attr(not(test), allow(dead_code))]
+// Legacy loopback setup is restricted to the native transport test fixture.
+#[cfg(test)]
 pub(crate) async fn publish_workbuddy_subscription<B: SecretBackend>(
     state: &AppState,
     auth: &ManagedAuthService<B>,
@@ -225,6 +253,7 @@ pub(crate) async fn publish_workbuddy_subscription<B: SecretBackend>(
         provider_id,
         status: STATUS_ACTIVE.to_string(),
         desired: true,
+        restore_pending: false,
         connected: false,
         version: 1,
         listen_address: global.listen_address,
@@ -270,6 +299,21 @@ pub(crate) async fn restore_workbuddy_subscription<B: SecretBackend>(
         return Ok(None);
     };
     if !record.desired || record.status != STATUS_ACTIVE {
+        record.connected = false;
+        save_record(&state.db, &record)?;
+        return Ok(Some(record.snapshot()));
+    }
+    if !record.account_ready(&state.db) {
+        record.status = STATUS_ACCOUNT_UNAVAILABLE.to_string();
+        record.connected = false;
+        save_record(&state.db, &record)?;
+        return Err(account_unavailable());
+    }
+    if !crate::services::experimental_subscriptions::workbuddy_allowed(
+        &state.db,
+        &record.account_id,
+        &record.provider,
+    ) {
         record.connected = false;
         save_record(&state.db, &record)?;
         return Ok(Some(record.snapshot()));
@@ -342,22 +386,171 @@ pub(crate) async fn restore_workbuddy_subscription<B: SecretBackend>(
     Ok(Some(record.snapshot()))
 }
 
-// 第一刀仅测试覆盖，第二刀再挂命令。
-#[cfg_attr(not(test), allow(dead_code))]
+// This operation is deliberately local. A disconnected listener, expired
+// account or revoked consent cannot prevent restoration of a verified delta.
+fn restore_offline(
+    state: &AppState,
+    record: &WorkBuddySubscriptionRecord,
+) -> Result<(), WorkBuddySubscriptionError> {
+    use crate::error::AppError;
+    use crate::services::change_snapshot::workbuddy;
+    use zeroize::Zeroizing;
+    let paths = super::config::current_paths();
+    let (live, _) = super::config::load_workbuddy_files(&paths).map_err(|_| recovery_required())?;
+    let missing = !live.exists;
+    let mut originally_absent = false;
+    let current = Zeroizing::new(live.original_bytes);
+    let mut output = Zeroizing::new(Some(current.to_vec()));
+    let mut expected = record.clone();
+    let conflict = || AppError::Conflict("workbuddy_subscription_drift".into());
+    let key = Zeroizing::new(
+        state
+            .db
+            .get_setting("proxy_access_key")
+            .map_err(|_| internal())?
+            .ok_or_else(recovery_required)?,
+    );
+    workbuddy::visit(state, |snapshot| {
+        let applied = parse_record(&snapshot.applied).map_err(|_| conflict())?;
+        if applied.account_id != expected.account_id
+            || applied.provider_id != expected.provider_id
+            || applied.model_id != expected.model_id
+            || applied.version > expected.version
+            || applied.listen_address != expected.listen_address
+            || applied.listen_port != expected.listen_port
+        {
+            return Err(conflict());
+        }
+        if missing {
+            // The user may have moved a pre-existing file. Only a verified
+            // empty preimage of the first managed write proves restoration.
+            if !snapshot.post_hash.is_empty() {
+                originally_absent = snapshot.before.is_none();
+            }
+        } else if !snapshot.post_hash.is_empty() {
+            let before = super::config::load_config_bytes((*snapshot.before).clone())
+                .map_err(|_| conflict())?;
+            let request = super::types::SaveWorkBuddyModelsRequest {
+                base_url: source_for(&applied).local_base_url,
+                api_key: key.to_string(),
+                allow_no_api_key: false,
+                selected_model_ids: vec![applied.model_id.clone()],
+                manual_model_ids: vec![],
+                removed_model_ids: vec![],
+                clear_existing_api_keys: false,
+                expected_revision: before.revision.clone(),
+                overwrite_token: None,
+            };
+            let projected = Zeroizing::new(
+                super::config::project_save_file(&before, &request).map_err(|_| conflict())?,
+            );
+            if format!("{:x}", Sha256::digest(&*projected)) != snapshot.post_hash {
+                return Err(conflict());
+            }
+            output = Zeroizing::new(super::offline_restore::restore_projection(
+                snapshot.before.as_deref(),
+                &projected,
+                output.as_deref().ok_or_else(conflict)?,
+            )?);
+        }
+        let Some(prior) = snapshot.prior else {
+            return Ok(true);
+        };
+        expected = parse_record(&prior).map_err(|_| conflict())?;
+        Ok(!expected.desired || expected.status == STATUS_INACTIVE)
+    })
+    .map_err(|_| recovery_required())?;
+    if missing {
+        return originally_absent
+            .then_some(())
+            .ok_or_else(recovery_required);
+    }
+    if output.as_deref() == Some(current.as_slice()) {
+        return Ok(());
+    }
+    let hash = format!("{:x}", Sha256::digest(&*current));
+    #[cfg(target_os = "windows")]
+    super::config::restore_history_file(&paths.models, output.as_deref(), Some(&hash))
+        .map_err(|_| recovery_required())?;
+    #[cfg(not(target_os = "windows"))]
+    crate::config::restore_file_preimage_if_owned(&paths.models, output.as_deref(), Some(&hash))
+        .map_err(|_| recovery_required())?;
+    let (after, _) =
+        super::config::load_workbuddy_files(&paths).map_err(|_| recovery_required())?;
+    if after.exists.then_some(after.original_bytes.as_slice()) != output.as_deref() {
+        return Err(recovery_required());
+    }
+    Ok(())
+}
+
 pub(crate) async fn deactivate_workbuddy_subscription(
     state: &AppState,
 ) -> Result<Option<WorkBuddySubscriptionSnapshot>, WorkBuddySubscriptionError> {
-    let Some(mut record) = load_record(&state.db)? else {
+    if load_record(&state.db)?.is_none() {
         return Ok(None);
+    }
+    crate::services::experimental_subscriptions::revoke_target(&state.db, "workbuddy")
+        .map_err(|_| internal())?;
+    let (summary, restored) = {
+        let _tx = crate::services::change_snapshot::transaction_lock().map_err(|_| internal())?;
+        let _write = super::config::write_lock()
+            .try_lock()
+            .map_err(|_| stale())?;
+        let raw = state
+            .db
+            .get_workbuddy_subscription_binding()
+            .map_err(|_| internal())?
+            .ok_or_else(stale)?;
+        let mut record = parse_record(&raw)?;
+        if !record.desired && !record.restore_pending {
+            return Ok(None);
+        }
+        record.connected = false;
+        record.desired = false;
+        record.restore_pending = true;
+        record.status = STATUS_INACTIVE.into();
+        let replacement = serde_json::to_string(&record).map_err(|_| internal())?;
+        if !state
+            .db
+            .compare_exchange_workbuddy_subscription_binding(Some(&raw), Some(&replacement))
+            .map_err(|_| internal())?
+        {
+            return Err(stale());
+        }
+        // Mark complete only after the restored file has been read back.
+        // A crash or conflict leaves the stopped record available for retry.
+        let restored = restore_offline(state, &record).and_then(|()| {
+            record.restore_pending = false;
+            let complete = serde_json::to_string(&record).map_err(|_| recovery_required())?;
+            state
+                .db
+                .compare_exchange_workbuddy_subscription_binding(
+                    Some(&replacement),
+                    Some(&complete),
+                )
+                .map_err(|_| recovery_required())?
+                .then_some(())
+                .ok_or_else(recovery_required)
+        });
+        (record.snapshot(), restored)
     };
-    record.status = STATUS_INACTIVE.to_string();
-    record.desired = false;
-    record.connected = false;
-    save_record(&state.db, &record)?;
-    if !other_agent_proxy_enabled(&state.db).await && state.proxy_service.is_running().await {
+    let _activation = state
+        .proxy_service
+        .lock_managed_activation(&crate::app_config::AppType::OpenCode)
+        .await;
+    if !other_agent_proxy_enabled(&state.db).await
+        && !needs_listener(&state.db)
+        && state.proxy_service.is_running().await
+    {
         let _ = state.proxy_service.stop().await;
     }
-    Ok(Some(record.snapshot()))
+    restored?;
+    Ok(Some(summary))
+}
+
+// A read error cannot prove that stopping the shared listener is safe.
+pub(crate) fn needs_listener(db: &Database) -> bool {
+    load_record(db).map_or(true, |record| record.is_some_and(|r| r.is_servable()))
 }
 
 pub(crate) fn build_provider(record: &WorkBuddySubscriptionRecord) -> Option<Provider> {
@@ -411,6 +604,18 @@ pub(crate) fn admit_record<B: SecretBackend>(
     auth: &ManagedAuthService<B>,
     record: &WorkBuddySubscriptionRecord,
 ) -> Result<WorkBuddyAccountAdmission, WorkBuddySubscriptionError> {
+    if !record.account_ready(auth.repository.database()) {
+        return Err(account_unavailable());
+    }
+    if !crate::services::experimental_subscriptions::workbuddy_allowed(
+        auth.repository.database(),
+        &record.account_id,
+        &record.provider,
+    ) {
+        return Err(WorkBuddySubscriptionError::new(
+            WorkBuddySubscriptionErrorCode::ExperimentalSubscriptionPolicyBlocked,
+        ));
+    }
     if !record.is_servable() {
         return Err(unavailable());
     }
@@ -637,6 +842,17 @@ pub(crate) fn prepare_subscription(
     state: &AppState,
     request: super::types::SaveWorkBuddySubscriptionRequest,
 ) -> Result<SubscriptionDraft, WorkBuddySubscriptionError> {
+    crate::services::experimental_subscriptions::require(
+        &state.db,
+        &request.account_id,
+        "workbuddy",
+        request.consent_id.as_deref(),
+    )
+    .map_err(|_| {
+        WorkBuddySubscriptionError::new(
+            WorkBuddySubscriptionErrorCode::ExperimentalSubscriptionPolicyBlocked,
+        )
+    })?;
     validate_account_id(&request.account_id)?;
     validate_model_id(&request.model_id)?;
     let admitted = admit_from_state(state, &request.account_id)?;
@@ -645,6 +861,12 @@ pub(crate) fn prepare_subscription(
         .get_workbuddy_subscription_binding()
         .map_err(|_| internal())?;
     let previous = previous_raw.as_deref().map(parse_record).transpose()?;
+    if previous
+        .as_ref()
+        .is_some_and(|record| record.restore_pending)
+    {
+        return Err(recovery_required());
+    }
     if previous.as_ref().map(|record| record.version) != request.expected_binding_version {
         return Err(stale());
     }
@@ -674,6 +896,7 @@ pub(crate) fn prepare_subscription(
         ),
         status: STATUS_ACTIVE.to_string(),
         desired: true,
+        restore_pending: false,
         connected: true,
         version: previous
             .as_ref()
@@ -701,8 +924,8 @@ pub(crate) fn prepare_subscription(
         expected_revision: request.expected_revision.clone(),
         overwrite_token: None,
     };
-    let published = super::config::project_subscription_file(&before, &file_request)
-        .map_err(|_| invalid_request())?;
+    let published =
+        super::config::project_save_file(&before, &file_request).map_err(|_| invalid_request())?;
     Ok(SubscriptionDraft {
         request,
         previous,
@@ -720,6 +943,17 @@ pub(crate) fn validate_subscription_draft(
     state: &AppState,
     draft: &SubscriptionDraft,
 ) -> Result<(), WorkBuddySubscriptionError> {
+    crate::services::experimental_subscriptions::require(
+        &state.db,
+        &draft.request.account_id,
+        "workbuddy",
+        draft.request.consent_id.as_deref(),
+    )
+    .map_err(|_| {
+        WorkBuddySubscriptionError::new(
+            WorkBuddySubscriptionErrorCode::ExperimentalSubscriptionPolicyBlocked,
+        )
+    })?;
     if state
         .db
         .get_workbuddy_subscription_binding()
@@ -747,6 +981,41 @@ pub(crate) fn validate_subscription_draft(
         return Err(stale());
     }
     Ok(())
+}
+
+pub(crate) fn binding_state(
+    state: &AppState,
+) -> Result<Option<(&'static str, &'static str)>, WorkBuddySubscriptionError> {
+    let Some(record) = load_record(&state.db)? else {
+        return Ok(None);
+    };
+    if !record.desired && !record.restore_pending {
+        return Ok(None);
+    }
+    let provider = match record.provider.as_str() {
+        "openai" => "openai",
+        "xai" => "xai",
+        _ => return Err(unavailable()),
+    };
+    let status = if record.restore_pending {
+        "unknown"
+    } else if !record.is_servable()
+        || !crate::services::experimental_subscriptions::workbuddy_allowed(
+            &state.db,
+            &record.account_id,
+            provider,
+        )
+    {
+        "paused"
+    } else if futures::executor::block_on(state.proxy_service.is_running())
+        && read_subscription_source(state)
+            .is_ok_and(|s| s.source.as_ref() == Some(&source_for(&record)))
+    {
+        "active"
+    } else {
+        "unknown"
+    };
+    Ok(Some((provider, status)))
 }
 
 pub(crate) fn read_subscription_source(
@@ -859,6 +1128,17 @@ pub(crate) fn commit_subscription_locked(
             return Err(stale());
         }
         subscription_fault(SubscriptionFaultPoint::BindingCommit)?;
+        crate::services::experimental_subscriptions::require(
+            &state.db,
+            &draft.request.account_id,
+            "workbuddy",
+            draft.request.consent_id.as_deref(),
+        )
+        .map_err(|_| {
+            WorkBuddySubscriptionError::new(
+                WorkBuddySubscriptionErrorCode::ExperimentalSubscriptionPolicyBlocked,
+            )
+        })?;
         if load_record(&state.db)? != draft.previous
             || admit_from_state(state, &draft.request.account_id)? != draft.admitted
         {
@@ -1023,13 +1303,14 @@ pub(crate) mod plan_tests {
                     consumer: Some(ManagedAuthConsumer::FyagentProxy),
                     legacy_account_id: "subscription-plan".into(),
                     provider_subject: "subscription-plan".into(),
-                    provider_tenant: String::new(),
+                    provider_tenant: format!("member-v2:{}", "a".repeat(64)),
                     login: "fixture@example.test".into(),
                     display_name: None,
                     avatar_url: None,
                     access_token: None,
                     refresh_token: Some(zeroize::Zeroizing::new("synthetic-refresh".into())),
                     id_token: None,
+                    access_expires_at: None,
                     desired_status: CredentialStatus::Ready,
                     refresh_owner: RefreshOwner::Fyagent,
                     authenticated_at: 1_700_000_000,
@@ -1080,6 +1361,11 @@ pub(crate) mod plan_tests {
 
         pub(crate) fn request(&self) -> super::super::types::SaveWorkBuddySubscriptionRequest {
             super::super::types::SaveWorkBuddySubscriptionRequest {
+                consent_id: Some(crate::services::experimental_subscriptions::grant_for_test(
+                    &self.state.db,
+                    &self.account_id,
+                    "workbuddy",
+                )),
                 account_id: self.account_id.clone(),
                 model_id: "probe-model".into(),
                 expected_revision: None,

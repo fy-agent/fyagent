@@ -848,3 +848,64 @@ async fn legacy_managed_first_file_interrupt_keeps_retryable_preview() {
     assert_eq!(fs::read(path).unwrap(), original_bytes);
     assert!(db.get_live_backup_sync("claude").unwrap().is_none());
 }
+
+#[tokio::test]
+#[serial]
+async fn gate507_opencode_offline_exit_keeps_later_models_and_refuses_selection_drift() {
+    for drift in [false, true] {
+        let (_home, db, service) = fixture();
+        let path = crate::opencode_config::get_opencode_config_path().unwrap();
+        assert!(path.starts_with(crate::config::get_home_dir()));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original =
+            json!({"model":"ordinary/old","provider":{"ordinary":{"models":{"old":{}}}}});
+        fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let mut provider = crate::provider::Provider::with_id(
+            "fyagent-xai-opencode-36f9183012e56a72390a0dd4".into(),
+            "Subscription fixture".into(),
+            json!({"npm":"@ai-sdk/openai","options":{"apiKey":"PROXY_MANAGED"},
+                "models":{"grok-build":{"name":"grok-build"}}}),
+            None,
+        );
+        provider.meta = Some(crate::provider::ProviderMeta {
+            provider_type: Some("xai_oauth".into()),
+            ..Default::default()
+        });
+        {
+            let _guard = crate::opencode_config::lock_opencode_config();
+            service
+                .project_opencode_managed_locked(&provider, "http://127.0.0.1:23456")
+                .unwrap();
+        }
+        mark_enabled(&db, "opencode").await;
+        let mut edit: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        edit["provider"]["later"] = json!({"models":{"new":{"name":"Later"}}});
+        if drift {
+            edit["model"] = json!("later/new");
+        }
+        let before = serde_json::to_vec(&edit).unwrap();
+        fs::write(&path, &before).unwrap();
+        assert!(!service.is_running().await);
+        let result = service.set_takeover_for_app("opencode", false).await;
+        assert!(!service.is_running().await);
+        let after = fs::read(&path).unwrap();
+        if drift {
+            assert!(result.is_err());
+            assert_eq!(after, before);
+            assert!(db.get_live_backup_sync("opencode").unwrap().is_some());
+        } else {
+            result.unwrap();
+            let actual: serde_json::Value = serde_json::from_slice(&after).unwrap();
+            let mut expected = original;
+            expected["provider"]["later"] = edit["provider"]["later"].clone();
+            assert!(actual == expected);
+            assert!(
+                !db.get_proxy_config_for_app("opencode")
+                    .await
+                    .unwrap()
+                    .enabled
+            );
+        }
+    }
+}

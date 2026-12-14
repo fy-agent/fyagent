@@ -268,6 +268,46 @@ impl Database {
         Ok(updated == 1)
     }
 
+    /// A fresh login uses a different vault item. Publish its handle and
+    /// generation in the same statement without ever replacing the old item.
+    pub(crate) fn managed_auth_publish_login(
+        &self,
+        current: &CredentialRecord,
+        next: &SecretHandle,
+        authenticated_at: i64,
+        access_expires_at: Option<i64>,
+    ) -> Result<bool, AppError> {
+        let generation = i64::try_from(current.generation)
+            .ok()
+            .filter(|g| *g < i64::MAX)
+            .ok_or_else(|| AppError::Database("managed auth generation overflow".to_owned()))?;
+        let conn = lock_conn!(self.conn);
+        let updated = conn
+            .execute(
+                "UPDATE managed_auth_credentials
+             SET secret_ref=?1,secret_version=?2,generation=generation+1,status='ready',refresh_owner='fyagent',
+                 access_expires_at=?12,authenticated_at=?3,refreshed_at=?4,updated_at=?4
+             WHERE credential_id=?5 AND identity_id=?6 AND generation=?7 AND refresh_owner=?8
+                AND status=?9 AND secret_ref=?10 AND secret_version=?11",
+                params![
+                    next.secret_ref().as_str(),
+                    next.version().as_str(),
+                    authenticated_at,
+                    chrono::Utc::now().timestamp(),
+                    current.credential_id,
+                    current.identity_id,
+                    generation,
+                    current.refresh_owner.as_str(),
+                    current.status.as_str(),
+                    current.secret_handle.secret_ref().as_str(),
+                    current.secret_handle.version().as_str(),
+                    access_expires_at
+                ],
+            )
+            .map_err(|e| database_error("publish verified login", e))?;
+        Ok(updated == 1)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn managed_auth_update_secret_cas(
         &self,
@@ -292,7 +332,8 @@ impl Database {
                  SET secret_version = ?4, generation = ?5, access_expires_at = ?6,
                      status = ?7, refreshed_at = ?8, updated_at = ?8,
                      authenticated_at = COALESCE(?9, authenticated_at)
-                 WHERE credential_id = ?1 AND generation = ?2 AND refresh_owner = ?3",
+                 WHERE credential_id = ?1 AND generation = ?2 AND refresh_owner = ?3
+                   AND (?3 <> 'unavailable' OR status = 'ready')",
                 params![
                     credential_id,
                     expected_generation,
@@ -517,6 +558,12 @@ impl Database {
         &self,
     ) -> Result<Vec<CredentialWithIdentity>, AppError> {
         let conn = lock_conn!(self.conn);
+        Self::managed_auth_overview_on_conn(&conn)
+    }
+
+    pub(in crate::database) fn managed_auth_overview_on_conn(
+        conn: &Connection,
+    ) -> Result<Vec<CredentialWithIdentity>, AppError> {
         let mut statement = conn
             .prepare(
                 "SELECT
@@ -801,13 +848,62 @@ impl Database {
             .map_err(|error| database_error("decode managed auth migrations", error))
     }
 
+    /// Freeze both lineages before projection, or commit the two transitions
+    /// and the binding together. Even a zero-row UPDATE rolls back the batch.
+    pub(crate) fn managed_auth_codex_transition(
+        &self,
+        changes: &[(&CredentialRecord, RefreshOwner)],
+        binding: Option<&ConnectionRecord>,
+    ) -> Result<bool, AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn
+            .transaction()
+            .map_err(|e| database_error("begin Codex handoff", e))?;
+        for (credential, next) in changes {
+            let count = tx
+                .execute(
+                    "UPDATE managed_auth_credentials SET refresh_owner = ?1, updated_at = ?2
+                 WHERE credential_id = ?3 AND identity_id = ?4 AND generation = ?5
+                   AND refresh_owner = ?6 AND secret_version = ?7 AND status = 'ready'
+                   AND purpose = 'codex_native' AND provider = 'openai' AND consumer = 'codex'",
+                    params![
+                        next.as_str(),
+                        chrono::Utc::now().timestamp(),
+                        credential.credential_id,
+                        credential.identity_id,
+                        credential.generation,
+                        credential.refresh_owner.as_str(),
+                        credential.secret_handle.version().as_str()
+                    ],
+                )
+                .map_err(|e| database_error("update Codex handoff", e))?;
+            if count != 1 {
+                return Ok(false);
+            }
+        }
+        if let Some(binding) = binding {
+            Self::managed_auth_upsert_connection_on_conn(&tx, binding)?;
+        }
+        tx.commit()
+            .map_err(|e| database_error("commit Codex handoff", e))?;
+        Ok(true)
+    }
+
     pub(crate) fn managed_auth_upsert_connection(
         &self,
         connection: &ConnectionRecord,
     ) -> Result<(), AppError> {
         let conn = lock_conn!(self.conn);
-        conn.execute(
-            "INSERT INTO managed_auth_connections (
+        Self::managed_auth_upsert_connection_on_conn(&conn, connection)
+    }
+
+    fn managed_auth_upsert_connection_on_conn(
+        conn: &Connection,
+        connection: &ConnectionRecord,
+    ) -> Result<(), AppError> {
+        let changed = conn
+            .execute(
+                "INSERT INTO managed_auth_connections (
                 connection_id, consumer, target_id, provider_slot, credential_id,
                 desired_revision, observed_revision, status, request_mode,
                 request_provider_label, official_session_preserved, pending_restart,
@@ -824,26 +920,31 @@ impl Database {
                 official_session_preserved = excluded.official_session_preserved,
                 pending_restart = excluded.pending_restart,
                 updated_at = excluded.updated_at",
-            params![
-                connection.connection_id,
-                connection.consumer.as_str(),
-                connection.target_id,
-                connection.provider_slot,
-                connection.credential_id,
-                connection.desired_revision,
-                connection.observed_revision,
-                connection.status.as_str(),
-                connection.request_mode.as_str(),
-                connection.request_provider_label,
-                connection
-                    .official_session_preserved
-                    .map(|value| if value { 1 } else { 0 }),
-                if connection.pending_restart { 1 } else { 0 },
-                connection.created_at,
-                connection.updated_at,
-            ],
-        )
-        .map_err(|error| database_error("upsert managed auth connection", error))?;
+                params![
+                    connection.connection_id,
+                    connection.consumer.as_str(),
+                    connection.target_id,
+                    connection.provider_slot,
+                    connection.credential_id,
+                    connection.desired_revision,
+                    connection.observed_revision,
+                    connection.status.as_str(),
+                    connection.request_mode.as_str(),
+                    connection.request_provider_label,
+                    connection
+                        .official_session_preserved
+                        .map(|value| if value { 1 } else { 0 }),
+                    if connection.pending_restart { 1 } else { 0 },
+                    connection.created_at,
+                    connection.updated_at,
+                ],
+            )
+            .map_err(|error| database_error("upsert managed auth connection", error))?;
+        if changed != 1 {
+            return Err(AppError::Database(
+                "managed auth binding not updated".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -908,8 +1009,87 @@ impl Database {
     }
 }
 
+// The native client replaced this grant outside FyAgent. Do not transfer
+// refresh ownership back without a fresh login. The OS fence is suspended
+// before this transaction, so a failed compare never enables a stale grant.
+impl Database {
+    pub(crate) fn managed_auth_retire_uncertain_projection(
+        &self,
+        prior: &CredentialRecord,
+    ) -> Result<bool, AppError> {
+        let conn = lock_conn!(self.conn);
+        let affected = conn
+            .execute(
+                "UPDATE managed_auth_credentials
+                SET refresh_owner='fyagent', status='requires_reauth', updated_at=?1
+             WHERE credential_id=?2 AND identity_id=?3 AND generation=?4 AND secret_ref=?5
+                AND secret_version=?6 AND status='ready' AND refresh_owner=?7
+                AND refresh_owner IN ('unavailable','fyagent')
+                AND purpose='codex_native' AND provider='openai' AND consumer='codex'
+                AND NOT EXISTS (SELECT 1 FROM managed_auth_connections WHERE credential_id=?2)",
+                params![
+                    chrono::Utc::now().timestamp(),
+                    prior.credential_id,
+                    prior.identity_id,
+                    prior.generation,
+                    prior.secret_handle.secret_ref().as_str(),
+                    prior.secret_handle.version().as_str(),
+                    prior.refresh_owner.as_str()
+                ],
+            )
+            .map_err(|e| database_error("retire uncertain Codex projection", e))?;
+        Ok(affected == 1)
+    }
+
+    pub(crate) fn managed_auth_detach_codex(
+        &self,
+        previous: &CredentialRecord,
+        connection: &ConnectionRecord,
+        accepted_revision: Option<&str>,
+    ) -> Result<bool, AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn
+            .transaction()
+            .map_err(|e| database_error("begin Codex detach", e))?;
+        let now = chrono::Utc::now().timestamp();
+        if tx
+            .execute(
+                "UPDATE managed_auth_credentials SET status='requires_reauth',updated_at=?1
+             WHERE credential_id=?2 AND identity_id=?3 AND generation=?4 AND secret_ref=?5
+               AND secret_version=?6 AND status='ready' AND refresh_owner='codex_native'
+               AND purpose='codex_native' AND provider='openai' AND consumer='codex'",
+                params![
+                    now,
+                    previous.credential_id,
+                    previous.identity_id,
+                    previous.generation,
+                    previous.secret_handle.secret_ref().as_str(),
+                    previous.secret_handle.version().as_str()
+                ],
+            )
+            .map_err(|e| database_error("pause previous Codex login", e))?
+            != 1
+        {
+            return Ok(false);
+        }
+        if tx.execute(
+            "UPDATE managed_auth_connections SET credential_id=NULL,status='disconnected',
+                 pending_restart=0,updated_at=?1,observed_revision=?7
+             WHERE connection_id=?2 AND credential_id=?3 AND consumer='codex' AND provider_slot='openai'
+               AND desired_revision=?4 AND observed_revision IS ?5 AND updated_at=?6",
+            params![now,connection.connection_id,previous.credential_id,connection.desired_revision,
+                connection.observed_revision,connection.updated_at,accepted_revision],
+        ).map_err(|e| database_error("detach replaced Codex login", e))? != 1 {
+            return Ok(false);
+        }
+        tx.commit()
+            .map_err(|e| database_error("commit Codex detach", e))?;
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::services::managed_auth::{
         stable_credential_id, stable_identity_id, ManagedAuthProvider,
     };
@@ -917,7 +1097,7 @@ mod tests {
 
     use super::*;
 
-    fn new_credential(db: &Database) -> NewCredential {
+    pub(crate) fn new_credential(db: &Database) -> NewCredential {
         let now = 1_750_000_000;
         let provider = ManagedAuthProvider::Openai;
         let purpose = CredentialPurpose::ProxyUpstream;

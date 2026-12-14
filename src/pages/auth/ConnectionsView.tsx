@@ -1,10 +1,10 @@
 import type { ReactNode } from "react";
-import {
-  MANAGED_AUTH_CONSUMERS,
-  type ManagedAuthConnectionAction,
-  type ManagedAuthConnectionSummary,
-  type ManagedAuthConsumer,
-  type ManagedAuthOverview,
+import { codexExternalLogin } from "../../shared/features/managed-auth";
+import type {
+  ManagedAuthConnectionAction,
+  ManagedAuthConnectionSummary,
+  ManagedAuthConsumer,
+  ManagedAuthOverview,
 } from "../../shared/features/managed-auth";
 import {
   CatalogDetail,
@@ -16,10 +16,15 @@ import { Button } from "../../shared/ui/Button";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
 import { EmptyState } from "../../shared/ui/primitives";
 import { PersistentSurface } from "../../shared/ui/PersistentSurface";
-import { connectionPresentation, summarizeConnections } from "./summary";
+import {
+  connectionPresentation,
+  summarizeConnections,
+  summarizeVisibleSoftware,
+} from "./summary";
 import { GrokOfficialLogin } from "./GrokOfficialLogin";
 import {
   AuthListItem,
+  ConsumerBrandMark,
   DefinitionRow,
   ProviderMark,
   ReasonList,
@@ -42,6 +47,7 @@ function ConnectionCard({
   lastVerifiedAt,
   mutationBusy,
   onAction,
+  onStartLogin,
   onRefreshOverview,
 }: {
   connection: ManagedAuthConnectionSummary;
@@ -53,15 +59,20 @@ function ConnectionCard({
     connection: ManagedAuthConnectionSummary,
     action: ManagedAuthConnectionAction,
   ) => void;
+  onStartLogin?: (connection: ManagedAuthConnectionSummary) => void;
   onRefreshOverview?: () => void;
 }) {
   const account = connection.accountId
-    ? overview.accounts.find(
+    ? (overview.accounts.find(
         (candidate) => candidate.accountId === connection.accountId,
-      )
+      ) ?? null)
     : null;
-  const status = connectionPresentation(connection);
-  const phase = connectionPhaseCopy(connection);
+  const status = connectionPresentation(connection, account);
+  const phase = connectionPhaseCopy(connection, account);
+  const isUnconfiguredUnknown =
+    connection.requestMode === "unknown" &&
+    connection.accountId === null &&
+    connection.authStatus === "disconnected";
   const inlineOfficialAction: ManagedAuthConnectionAction | null =
     connection.consumer === "codex" &&
     (connection.requestMode === "third_party_api" ||
@@ -77,6 +88,32 @@ function ConnectionCard({
         (action) => action !== inlineOfficialAction,
       )
     : connection.allowedActions;
+  const canStartDirectLogin =
+    onStartLogin !== undefined &&
+    connection.authStatus === "disconnected" &&
+    connection.accountId === null &&
+    connection.provider !== null &&
+    !connection.allowedActions.includes("connect_account") &&
+    !connection.allowedActions.includes("switch_account") &&
+    !codexExternalLogin(connection) &&
+    !connection.reasonCodes.includes("native_projection_unavailable") &&
+    !connection.reasonCodes.includes("connection_unavailable") &&
+    !connection.reasonCodes.includes("observer_unavailable") &&
+    overview.providers.some(
+      (provider) =>
+        provider.provider === connection.provider &&
+        provider.available &&
+        provider.consumers.includes(connection.consumer),
+    );
+  const visibleReasonCodes = connection.reasonCodes.filter(
+    (reason) =>
+      reason !== phase.explainedReason &&
+      !(
+        connection.accountId === null &&
+        reason === "native_projection_unavailable"
+      ),
+  );
+
   return (
     <article className="fy-auth-consumer-connection">
       <div className="fy-auth-connection-card-heading">
@@ -112,30 +149,36 @@ function ConnectionCard({
       </div>
 
       <dl className="fy-feature-definition fy-auth-definition">
-        <DefinitionRow label="受管账号绑定">
+        <DefinitionRow label="当前账号">
           {account
             ? `${managedAuthProviderLabel(account.provider)} · ${account.login}`
-            : "尚未绑定受管账号"}
+            : "未关联账号"}
         </DefinitionRow>
         <DefinitionRow label="当前模型来源">
           <span className="fy-auth-source-value">
-            <span>
-              {requestModeLabel(
-                connection.requestMode,
-                connection.requestProviderLabel,
-              )}
-            </span>
-            {connection.requestMode === "unknown" ? (
-              <StatusBadge label="来源未知" tone="warning" />
-            ) : null}
+            {isUnconfiguredUnknown ? (
+              <StatusBadge label="未配置" tone="neutral" />
+            ) : (
+              <>
+                <span>
+                  {requestModeLabel(
+                    connection.requestMode,
+                    connection.requestProviderLabel,
+                  )}
+                </span>
+                {connection.requestMode === "unknown" ? (
+                  <StatusBadge label="来源未知" tone="warning" />
+                ) : null}
+              </>
+            )}
           </span>
         </DefinitionRow>
-        <DefinitionRow label="上次核验">
+        <DefinitionRow label="核验时间">
           {formatVerifiedAt(connection.checkedAt || lastVerifiedAt)}
         </DefinitionRow>
         {connection.officialSessionPreserved !== null ? (
           <DefinitionRow label="官方登录">
-            {connection.officialSessionPreserved ? "已保留" : "未确认保留"}
+            {connection.officialSessionPreserved ? "已保留" : "未保留"}
           </DefinitionRow>
         ) : null}
         <DefinitionRow label="自动续期">
@@ -143,11 +186,22 @@ function ConnectionCard({
         </DefinitionRow>
       </dl>
 
-      <ReasonList reasons={connection.reasonCodes} />
+      <ReasonList reasons={visibleReasonCodes} />
 
-      {bottomActions.length > 0 ||
+      {canStartDirectLogin ||
+      bottomActions.length > 0 ||
       (connection.requestMode === "unknown" && onRefreshOverview) ? (
         <div className="fy-feature-actions">
+          {canStartDirectLogin && connection.provider ? (
+            <Button
+              className="fy-control-button-primary"
+              dialogOriginRef={originRef}
+              disabled={mutationBusy}
+              onClick={() => onStartLogin(connection)}
+            >
+              登录 {managedAuthProviderLabel(connection.provider)} 账号
+            </Button>
+          ) : null}
           {bottomActions.map((action) => (
             <Button
               key={action}
@@ -186,6 +240,7 @@ export function ConnectionsView({
   onSelectConsumer,
   onClearSelection,
   onAction,
+  onStartLogin,
   onRefreshOverview,
   codexSourceControls,
 }: {
@@ -202,8 +257,13 @@ export function ConnectionsView({
     connection: ManagedAuthConnectionSummary,
     action: ManagedAuthConnectionAction,
   ) => void;
+  onStartLogin?: (connection: ManagedAuthConnectionSummary) => void;
   onRefreshOverview?: () => void;
 }) {
+  const accountsById = new Map(
+    overview.accounts.map((account) => [account.accountId, account]),
+  );
+  const visibleSoftware = summarizeVisibleSoftware(overview);
   const selectedConnections = selectedConsumer
     ? overview.connections.filter(
         (connection) => connection.consumer === selectedConsumer,
@@ -217,25 +277,21 @@ export function ConnectionsView({
       <CatalogRail
         ariaLabel="软件连接列表"
         title="软件连接"
-        meta={summarizeConnections(overview.connections).countsLabel}
+        meta={visibleSoftware.countsLabel}
         className="fy-auth-rail"
       >
         <CatalogList>
-          {MANAGED_AUTH_CONSUMERS.map((consumer) => {
+          {visibleSoftware.visibleConsumers.map((consumer) => {
             const connections = overview.connections.filter(
               (connection) => connection.consumer === consumer,
             );
-            const status = summarizeConnections(connections);
+            const status = summarizeConnections(connections, accountsById);
             return (
               <AuthListItem
                 key={consumer}
                 selected={consumer === selectedConsumer}
                 label={managedAuthConsumerLabel(consumer)}
-                leading={
-                  <span className="fy-auth-consumer-mark" aria-hidden>
-                    {managedAuthConsumerLabel(consumer).slice(0, 1)}
-                  </span>
-                }
+                leading={<ConsumerBrandMark consumer={consumer} size="list" />}
                 summary={status.summary}
                 onSelect={() => onSelectConsumer(consumer)}
                 testId={`managed-auth-consumer-${consumer}`}
@@ -262,7 +318,9 @@ export function ConnectionsView({
                 <h2>{managedAuthConsumerLabel(selectedConsumer)}</h2>
               </div>
               {selectedConnections.length > 1 ? (
-                <StatusBadge {...summarizeConnections(selectedConnections)} />
+                <StatusBadge
+                  {...summarizeConnections(selectedConnections, accountsById)}
+                />
               ) : null}
             </header>
             {selectedConnections.length === 0 ? (
@@ -281,6 +339,7 @@ export function ConnectionsView({
                     lastVerifiedAt={lastVerifiedAt}
                     mutationBusy={mutationBusy}
                     onAction={onAction}
+                    onStartLogin={onStartLogin}
                     onRefreshOverview={onRefreshOverview}
                   />
                 ))}

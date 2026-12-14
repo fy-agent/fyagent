@@ -15,28 +15,21 @@ body,
 }
 
 html {
-  background: var(--fy-bg);
+  background: var(--fy-bg-canvas);
   font-family:
     -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI",
     "PingFang SC", "Microsoft YaHei UI", sans-serif;
-  color: var(--fy-text);
+  color: var(--fy-text-primary);
   font-size: var(--fy-font-body);
   line-height: var(--fy-line-body);
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
+  scrollbar-color: var(--fy-border-control) transparent;
 }
 
 body {
   overflow: hidden;
-  background:
-    radial-gradient(circle at 18% -12%, var(--fy-ambient-sky), transparent 42%),
-    radial-gradient(circle at 86% 9%, var(--fy-ambient-cyan), transparent 35%),
-    linear-gradient(
-      145deg,
-      var(--fy-bg) 0%,
-      var(--fy-bg-mid) 52%,
-      var(--fy-bg-air) 100%
-    );
+  background: var(--fy-bg-canvas);
 }
 
 button,
@@ -44,8 +37,17 @@ a {
   font: inherit;
 }
 
+a {
+  text-underline-offset: 0.18em;
+}
+
 button {
   color: inherit;
+}
+
+input,
+textarea {
+  caret-color: var(--fy-accent);
 }
 
 h1,
@@ -70,12 +72,31 @@ h4 {
   font-size: var(--fy-font-body);
 }
 
+:focus:not(:focus-visible),
+[data-fy-pointer-return="true"]:focus-visible {
+  outline: none;
+}
+
 :focus-visible {
   outline: 2px solid var(--fy-focus);
   outline-offset: 2px;
 }
 
+@media (prefers-contrast: more) {
+  :focus-visible {
+    outline-width: 3px;
+    outline-offset: 2px;
+  }
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}
+
 ::selection {
-  color: var(--fy-text);
-  background: rgba(185, 234, 255, 0.28);
+  color: var(--fy-text-primary);
+  background: var(--fy-selected);
 }

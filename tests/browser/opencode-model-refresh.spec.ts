@@ -75,6 +75,8 @@ test("OpenCode refreshes a saved connection and saves only the selected new mode
     (call) => call.command === "save_opencode_models",
   );
   expect(writes).toHaveLength(1);
+  const uuid =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
   expect(writes[0].payload).toEqual({
     request: {
       providerId: "vibekey",
@@ -85,7 +87,17 @@ test("OpenCode refreshes a saved connection and saves only the selected new mode
       removedModelIds: [],
       expectedRevision: "fixture-vibekey-revision-1",
     },
+    write: {
+      operationId: expect.stringMatching(uuid),
+      requestDigest: expect.stringMatching(uuid),
+      previewId: expect.stringMatching(uuid),
+      targetId: "opencode",
+      expectedRevision: "fixture-vibekey-revision-1",
+    },
   });
+  const write = writes[0].payload.write as Record<string, unknown>;
+  expect(write.previewId).toBe(write.operationId);
+  expect(write.requestDigest).not.toBe(write.operationId);
 
   await panel.getByRole("button", { name: /当前已有的第三方模型 ID/ }).click();
   const existing = panel.getByRole("region", {

@@ -13,7 +13,11 @@ import {
   InlineNotice,
   Spinner,
 } from "../../ui/primitives";
-import type { ChangeSnapshotSummary } from "../change-snapshots";
+import {
+  confirmUndoConflict,
+  isChangeSnapshotId,
+  type ChangeSnapshotSummary,
+} from "../change-snapshots";
 import { useFeatures } from "../provider";
 import {
   formatFullTimestamp,
@@ -22,12 +26,18 @@ import {
   formatSnapshotAppLabel,
   formatUndoErrorMessage,
 } from "./formatters";
+import {
+  InterruptedConfigAction,
+  useReviewResult,
+  type ReviewOutcome,
+} from "./InterruptedConfigAction";
+import { LegacyCleanup } from "./LegacyCleanup";
 import { invalidateAfterSnapshotUndo } from "./invalidateAfterUndo";
 import {
   enterConflictModalPause,
   markSnapshotUndoneInToasts,
 } from "./undoToastStore";
-import "./change-snapshots.css";
+import "./change-history.css";
 
 const SNAPSHOT_LIMIT = 30;
 const SNAPSHOT_LIST_KEY = [
@@ -122,28 +132,43 @@ export function UndoConflictDialog({
 interface PendingConflict {
   snapshot: ChangeSnapshotSummary;
   conflictPaths: string[];
+  conflictReviewId?: string;
   notice: string | null;
+}
+
+function canUndo(item: ChangeSnapshotSummary) {
+  return !item.interrupted && item.canUndo && item.undoneAt === null;
+}
+
+function fileChangeLabel(item: ChangeSnapshotSummary, path: string) {
+  const matches = item.fileChanges?.filter((entry) => entry.path === path);
+  if (matches?.length !== 1) return "";
+  switch (matches[0].kind) {
+    case "created":
+      return "新增 ";
+    case "updated":
+      return "修改 ";
+    case "removed":
+      return "删除 ";
+  }
 }
 
 export interface ChangeHistoryDialogProps {
   open: boolean;
   originRef?: DialogOriginRef;
   onClose: () => void;
-  onOpenDatabaseRecovery?: () => void;
-  databaseRecoveryOriginRef?: DialogOriginRef;
 }
 
 export function ChangeHistoryDialog({
   open,
   originRef,
   onClose,
-  onOpenDatabaseRecovery,
-  databaseRecoveryOriginRef,
 }: ChangeHistoryDialogProps) {
   const { ports } = useFeatures();
   const isBrowserPreview = !detectRuntime().isNative;
   const queryClient = useQueryClient();
   const closeRef = useRef<HTMLButtonElement>(null);
+  const filterRef = useRef<HTMLInputElement>(null);
   const conflictOriginRef = useRef<HTMLElement | null>(null);
   const [onlyUndoable, setOnlyUndoable] = useState(false);
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(
@@ -153,7 +178,9 @@ export function ChangeHistoryDialog({
   const [feedback, setFeedback] = useState<{
     tone: "info" | "warning" | "error";
     text: string;
+    reviewSource?: HTMLElement | null;
   } | null>(null);
+  const resultRef = useReviewResult(feedback?.reviewSource);
   const [conflict, setConflict] = useState<PendingConflict | null>(null);
   const [forcePending, setForcePending] = useState(false);
   const [conflictError, setConflictError] = useState<string | null>(null);
@@ -177,16 +204,12 @@ export function ChangeHistoryDialog({
   }, [snapshotsQuery.data]);
 
   const undoableCount = useMemo(
-    () =>
-      allItems.filter((item) => item.canUndo && item.undoneAt === null).length,
+    () => allItems.filter(canUndo).length,
     [allItems],
   );
 
   const visibleItems = useMemo(
-    () =>
-      onlyUndoable
-        ? allItems.filter((item) => item.canUndo && item.undoneAt === null)
-        : allItems,
+    () => (onlyUndoable ? allItems.filter(canUndo) : allItems),
     [allItems, onlyUndoable],
   );
 
@@ -219,7 +242,7 @@ export function ChangeHistoryDialog({
             ? `已撤销「${updated.summary}」并恢复原配置。`
             : `「${updated.summary}」已撤销，无需重复操作。`,
       });
-      await invalidateAfterSnapshotUndo(queryClient);
+      await invalidateAfterSnapshotUndo(queryClient, updated);
     },
     [patchSnapshotInCache, queryClient],
   );
@@ -239,6 +262,7 @@ export function ChangeHistoryDialog({
         setConflict({
           snapshot: result.snapshot,
           conflictPaths: result.conflictPaths,
+          conflictReviewId: result.conflictReviewId,
           notice: null,
         });
       } catch (error) {
@@ -258,10 +282,10 @@ export function ChangeHistoryDialog({
     setForcePending(true);
     setConflictError(null);
     try {
-      const result = await ports.changeSnapshots.undo(
+      const result = await confirmUndoConflict(
+        ports.changeSnapshots,
         conflict.snapshot.snapshotId,
-        true,
-        conflict.conflictPaths,
+        conflict,
       );
       if (result.status === "undone" || result.status === "already_undone") {
         setConflict(null);
@@ -271,6 +295,7 @@ export function ChangeHistoryDialog({
       setConflict({
         snapshot: result.snapshot,
         conflictPaths: result.conflictPaths,
+        conflictReviewId: result.conflictReviewId,
         notice:
           "确认期间检测到新的外部修改，请核对更新后的文件列表后再决定是否恢复。",
       });
@@ -280,6 +305,29 @@ export function ChangeHistoryDialog({
       setForcePending(false);
     }
   }, [applyUndoOutcome, conflict, forcePending, ports.changeSnapshots]);
+
+  const refreshAfterReview = async (
+    snapshotId: string,
+    outcome: ReviewOutcome,
+    reviewSource: HTMLElement | null,
+  ) => {
+    const fresh = await snapshotsQuery.refetch();
+    const kept =
+      outcome === "kept" &&
+      fresh.isSuccess &&
+      !fresh.data.some(
+        (row) => row.snapshotId === snapshotId && row.interrupted,
+      );
+    setFeedback({
+      reviewSource,
+      tone: kept ? "info" : "warning",
+      text: kept
+        ? "已保留当前配置，只解除了这条记录的限制。"
+        : outcome === "unavailable"
+          ? "暂时无法核对当前配置，请刷新变更历史后重新核对。"
+          : "无法确认处理结果。请查看最新记录，如仍有中断，请重新核对。",
+    });
+  };
 
   const toggleExpanded = (snapshotId: string) => {
     setExpandedIds((current) => {
@@ -296,32 +344,36 @@ export function ChangeHistoryDialog({
         open={open}
         originRef={originRef}
         initialFocusRef={closeRef}
+        dismissible={undoingId === null && !forcePending}
         onOpenChange={(next) => {
           if (!next && undoingId === null && !forcePending) onClose();
         }}
         size="wide"
-        title="变更历史与备份恢复"
-        description="按时间查看最近的模型配置与批量分配记录，支持文件级撤销；如需恢复整套应用数据，可切换至数据库整库恢复。"
+        title="变更历史"
+        description="按时间查看最近的配置变更。撤销只恢复相关配置和记录，不影响云端登录、已发出的请求和已产生的费用。"
         actions={
-          <>
-            {onOpenDatabaseRecovery ? (
-              <Button
-                aria-haspopup="dialog"
-                dialogOriginRef={databaseRecoveryOriginRef}
-                disabled={undoingId !== null || forcePending}
-                onClick={onOpenDatabaseRecovery}
-              >
-                数据库整库恢复（.db）
-              </Button>
-            ) : null}
-            <Button
-              ref={closeRef}
-              disabled={undoingId !== null || forcePending}
-              onClick={onClose}
-            >
-              关闭
-            </Button>
-          </>
+          <Button
+            ref={closeRef}
+            onKeyDown={(event) => {
+              // WebKit can loop Option+Tab back to this same footer button.
+              if (
+                event.key === "Tab" &&
+                event.altKey &&
+                !event.shiftKey &&
+                !event.ctrlKey &&
+                !event.metaKey &&
+                !event.defaultPrevented
+              ) {
+                filterRef.current?.focus();
+                if (filterRef.current === document.activeElement)
+                  event.preventDefault();
+              }
+            }}
+            disabled={undoingId !== null || forcePending}
+            onClick={onClose}
+          >
+            关闭
+          </Button>
         }
       >
         <div className="fy-change-history" data-testid="change-history-dialog">
@@ -334,6 +386,7 @@ export function ChangeHistoryDialog({
             <div className="fy-change-history-toolbar-left">
               <label className="fy-snapshot-filter-toggle">
                 <Checkbox
+                  ref={filterRef}
                   checked={onlyUndoable}
                   onCheckedChange={setOnlyUndoable}
                   label="仅看可撤销"
@@ -352,12 +405,28 @@ export function ChangeHistoryDialog({
             </Button>
           </div>
 
-          {feedback ? (
-            <InlineNotice tone={feedback.tone}>{feedback.text}</InlineNotice>
-          ) : null}
+          <div
+            ref={resultRef}
+            tabIndex={-1}
+            hidden={!feedback}
+            onFocus={(event) =>
+              event.currentTarget.scrollIntoView?.({ block: "nearest" })
+            }
+          >
+            {feedback ? (
+              <InlineNotice tone={feedback.tone}>{feedback.text}</InlineNotice>
+            ) : null}
+          </div>
 
           {snapshotsQuery.isLoading ? (
-            <Spinner label="正在读取变更历史" />
+            <div
+              className="fy-change-history-loading"
+              role="status"
+              aria-live="polite"
+            >
+              <Spinner label="正在读取变更历史" />
+              <span>正在读取变更历史…</span>
+            </div>
           ) : snapshotsQuery.isError ? (
             <InlineNotice tone="warning">
               无法读取变更历史，请点击「刷新」重试。
@@ -370,7 +439,7 @@ export function ChangeHistoryDialog({
               description={
                 allItems.length === 0
                   ? "保存模型配置、切换模型或批量分配后，变更记录会自动出现在这里。"
-                  : "取消勾选「仅看可撤销」可查看已撤销的历史记录。"
+                  : "取消勾选「仅看可撤销」可查看全部记录。"
               }
             />
           ) : (
@@ -381,7 +450,8 @@ export function ChangeHistoryDialog({
             >
               {visibleItems.map((item) => {
                 const action = formatSnapshotActionLabel(item.actionType);
-                const isUndone = !item.canUndo || item.undoneAt !== null;
+                const { undoneAt } = item;
+                const isUndone = undoneAt !== null;
                 const isExpanded = expandedIds.has(item.snapshotId);
                 const isBusy = undoingId === item.snapshotId;
                 const fullTime = formatFullTimestamp(item.createdAt);
@@ -417,12 +487,32 @@ export function ChangeHistoryDialog({
                         <p className="fy-snapshot-summary">{item.summary}</p>
                       </div>
                       <div className="fy-snapshot-entry-action">
-                        {isUndone ? (
+                        {item.interrupted === true &&
+                        !isUndone &&
+                        !item.canUndo &&
+                        isChangeSnapshotId(item.snapshotId) ? (
+                          <InterruptedConfigAction
+                            item={item}
+                            disabled={
+                              snapshotsQuery.isFetching ||
+                              undoingId !== null ||
+                              forcePending
+                            }
+                            resultRef={resultRef}
+                            onStart={() => setFeedback(null)}
+                            onResult={(outcome, source) =>
+                              void refreshAfterReview(
+                                item.snapshotId,
+                                outcome,
+                                source,
+                              )
+                            }
+                          />
+                        ) : !canUndo(item) ? (
                           <span className="fy-snapshot-undone-tag">
-                            已撤销
-                            {item.undoneAt
-                              ? ` · ${formatFullTimestamp(item.undoneAt)}`
-                              : ""}
+                            {isUndone
+                              ? `已撤销 · ${formatFullTimestamp(undoneAt)}`
+                              : "无法自动撤销"}
                           </span>
                         ) : (
                           <Button
@@ -450,6 +540,7 @@ export function ChangeHistoryDialog({
                           <ul className="fy-snapshot-path-list">
                             {item.affectedPaths.map((filePath) => (
                               <li key={filePath}>
+                                {fileChangeLabel(item, filePath)}
                                 <code>{filePath}</code>
                               </li>
                             ))}
@@ -463,13 +554,15 @@ export function ChangeHistoryDialog({
             </div>
           )}
 
-          {onOpenDatabaseRecovery ? (
-            <div className="fy-change-history-recovery-hint">
-              <span>
-                以上撤销仅恢复对应配置文件与记录，不会撤销云端账号登录态。如需回滚整库数据，请使用本机
-                .db 副本恢复。
-              </span>
-            </div>
+          {open && !isBrowserPreview ? (
+            <LegacyCleanup
+              disabled={undoingId !== null || forcePending}
+              onChange={() =>
+                void queryClient.invalidateQueries({
+                  queryKey: SNAPSHOT_LIST_KEY,
+                })
+              }
+            />
           ) : null}
         </div>
       </Dialog>

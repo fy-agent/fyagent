@@ -101,11 +101,15 @@ not the public generic quick-setup surface. Ordinary model writes and managed
 binding serialize on the same lock. Subscription conflicts have no automatic
 overwrite/rebase path. Proxy lifecycle/recovery owns its loopback projection;
 native OpenCode `auth.json` and independent native login remain untouched.
-The ordinary model writer refuses reserved managed Provider IDs and any active
-managed projection. Explicit target restore uses the existing Proxy takeover
-owner; after authoritative snapshot/overview reread the ordinary writer can
-resume. It cannot silently replace the sole managed provider via its legacy
-single-provider convenience rule.
+The ordinary model writer refuses reserved managed Provider IDs. With a live
+subscription, the native snapshot exposes `canEditProviders` only after checking
+the bound file, selected model and owned provider. Validate again under the
+config lock before reading saved credentials and before publishing the proposed
+edit. Unknown ownership, a legacy proof or managed drift blocks edits. A
+missing flag on an older snapshot containing a managed ID also blocks edits.
+The restore entry stays available. An unchanged file can recover its exact
+preimage. Otherwise release only the verified subscription fields and keep
+subsequent edits to unrelated providers, models, comments and MCP entries.
 
 Unknown providers, models, and extension fields outside the managed mutation
 survive. Invalid existing configuration fails closed instead of being replaced

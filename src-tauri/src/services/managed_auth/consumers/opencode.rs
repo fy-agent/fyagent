@@ -1,8 +1,14 @@
-//! OpenCode Desktop `auth.json` consumer.
+//! OpenCode Desktop credential storage.
 //!
-//! Path and schema follow official OpenCode MIT pin `b578b726`
-//! (`Global.Path.data/auth.json`). This module does not copy cockpit-tools
-//! and does not probe the private Desktop sidecar.
+//! The legacy `Global.Path.data/auth.json` location follows OpenCode MIT
+//! pin `b578b726`. Never infer an active file from a leftover migration input.
+//! No CLI invocation or discovery of the private Desktop sidecar.
+
+mod ownership;
+mod sqlite;
+use ownership::{live_revision, SlotProof};
+pub(crate) use ownership::{prepare_projection, remove_projection};
+mod storage;
 
 use std::fs;
 use std::io::Read;
@@ -64,7 +70,6 @@ type LoadedAuthJson = (Zeroizing<AuthJsonMap>, Zeroizing<Option<Vec<u8>>>);
 /// External `auth.json` writes are not proven to hot-reload a live Desktop.
 pub(crate) const OPENCODE_EXTERNAL_WRITE_HOT_RELOAD_PROVEN: bool = false;
 
-#[cfg_attr(not(test), allow(dead_code))]
 const AUTH_JSON_NAME: &str = "auth.json";
 const MAX_AUTH_JSON_BYTES: usize = 256 * 1024;
 const MAX_PROVIDER_KEYS: usize = 64;
@@ -94,6 +99,7 @@ pub(crate) struct ObservedProvider {
     pub label: String,
     pub kind: ObservedEntryKind,
     pub managed_provider: Option<ManagedAuthProvider>,
+    proof: Option<SlotProof>,
 }
 
 impl ObservedProvider {
@@ -114,6 +120,7 @@ pub(crate) struct OpencodeAuthObservation {
     pub providers: Vec<ObservedProvider>,
     #[allow(dead_code)]
     pub unknown_entry_count: usize,
+    pub storage_error: Option<OpencodeAuthError>,
 }
 
 impl OpencodeAuthObservation {
@@ -124,16 +131,18 @@ impl OpencodeAuthObservation {
             revision: missing_revision(),
             providers: Vec::new(),
             unknown_entry_count: 0,
+            storage_error: None,
         }
     }
 
-    fn unreadable(file_present: bool) -> Self {
+    fn unreadable(file_present: bool, error: OpencodeAuthError) -> Self {
         Self {
             file_present,
             readable: false,
             revision: missing_revision(),
             providers: Vec::new(),
             unknown_entry_count: 0,
+            storage_error: Some(error),
         }
     }
 
@@ -168,6 +177,25 @@ pub(crate) enum OpencodeAuthError {
     Invalid,
     Stale,
     Io,
+    ReadOnly,
+    Unsupported,
+    Ambiguous,
+    Busy,
+    Corrupt,
+}
+
+impl OpencodeAuthError {
+    pub(crate) fn reason_code(self) -> ManagedAuthReasonCode {
+        match self {
+            Self::Busy => ManagedAuthReasonCode::OpencodeStoreBusy,
+            Self::ReadOnly => ManagedAuthReasonCode::OpencodeStoreReadOnly,
+            Self::Unsupported => ManagedAuthReasonCode::OpencodeStoreUnsupported,
+            Self::Corrupt | Self::Invalid => ManagedAuthReasonCode::OpencodeStoreCorrupt,
+            Self::Ambiguous => ManagedAuthReasonCode::OpencodeStoreAmbiguous,
+            Self::Io => ManagedAuthReasonCode::ObserverUnavailable,
+            Self::Stale | Self::NotFound => ManagedAuthReasonCode::ExternalChangeDetected,
+        }
+    }
 }
 
 impl From<OpencodeAuthError> for ManagedAuthCoreError {
@@ -176,13 +204,27 @@ impl From<OpencodeAuthError> for ManagedAuthCoreError {
             OpencodeAuthError::NotFound => Self::NotFound,
             OpencodeAuthError::Invalid => Self::InvalidData,
             OpencodeAuthError::Stale => Self::Stale,
-            OpencodeAuthError::Io => Self::Io,
+            OpencodeAuthError::Io | OpencodeAuthError::ReadOnly => Self::Io,
+            OpencodeAuthError::Unsupported => Self::MigrationBlocked,
+            OpencodeAuthError::Ambiguous | OpencodeAuthError::Busy => Self::Conflict,
+            OpencodeAuthError::Corrupt => Self::InvalidData,
         }
     }
 }
 
 pub(crate) fn default_auth_json_path() -> PathBuf {
     crate::opencode_config::get_opencode_auth_json_path()
+}
+
+pub(crate) fn auth_write_target(path: &Path) -> Result<PathBuf, OpencodeAuthError> {
+    if let Some(db) = storage::database_candidate(path)? {
+        if sqlite::observe(&db)?.is_some() {
+            storage::ensure_writable(&db)?;
+            return Ok(db);
+        }
+    }
+    storage::ensure_writable(path)?;
+    Ok(path.to_owned())
 }
 
 pub(crate) fn slot_connection_id(provider: ManagedAuthProvider) -> String {
@@ -210,48 +252,65 @@ pub(crate) fn observe_auth_store(path: &Path) -> OpencodeAuthObservation {
     observe_auth_store_locked(path)
 }
 
-pub(crate) fn upsert_projection(
+// Synthetic external-writer fixture used by the original adapter tests.
+// Production managed writes must present an independently verified proof.
+#[cfg(test)]
+fn upsert_projection(
     path: &Path,
     provider: ManagedAuthProvider,
     entry: &ProjectionEntry,
     expected_revision: Option<&str>,
 ) -> Result<AuthJsonWriteReceipt, OpencodeAuthError> {
-    let _guard = auth_json_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current = observe_auth_store(path);
+    let expected = expected_revision.unwrap_or(&current.revision);
+    prepare_projection(
+        path,
+        provider,
+        entry,
+        expected,
+        current.slot_fingerprint(provider),
+    )?
+    .publish()
+}
+
+fn write_file(
+    path: &Path,
+    key: &str,
+    entry: Option<&ProjectionEntry>,
+    expected_revision: Option<&str>,
+) -> Result<AuthJsonWriteReceipt, OpencodeAuthError> {
     let (mut raw, source_bytes) = load_raw_map(path)?;
     let current = revision_for_source(path.exists(), source_bytes.as_deref());
-    if let Some(expected) = expected_revision {
-        if expected != current {
-            return Err(OpencodeAuthError::Stale);
-        }
+    if expected_revision.is_some_and(|expected| expected != current) {
+        return Err(OpencodeAuthError::Stale);
     }
-    let _replaced = raw
-        .insert(file_key_for(provider).to_string(), projection_value(entry)?)
-        .map(|value| Zeroizing::new(AuthJsonValue(value)));
+    let _old = match entry {
+        Some(entry) => raw.insert(key.to_owned(), projection_value(entry)?),
+        None => Some(raw.remove(key).ok_or(OpencodeAuthError::NotFound)?),
+    }
+    .map(|value| Zeroizing::new(AuthJsonValue(value)));
     commit_map(path, &raw, source_bytes.as_deref())
 }
 
-pub(crate) fn remove_file_key(
+fn remove_locked(
     path: &Path,
     official_key: &str,
     expected_revision: Option<&str>,
 ) -> Result<AuthJsonWriteReceipt, OpencodeAuthError> {
-    let _guard = auth_json_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (mut raw, source_bytes) = load_raw_map(path)?;
-    let current = revision_for_source(path.exists(), source_bytes.as_deref());
-    if let Some(expected) = expected_revision {
-        if expected != current {
-            return Err(OpencodeAuthError::Stale);
-        }
+    let target = auth_write_target(path)?;
+    if target != path {
+        return sqlite::write(&target, official_key, None, expected_revision);
     }
-    let _removed = Zeroizing::new(AuthJsonValue(
-        raw.remove(official_key)
-            .ok_or(OpencodeAuthError::NotFound)?,
-    ));
-    commit_map(path, &raw, source_bytes.as_deref())
+    write_file(path, official_key, None, expected_revision)
+}
+
+fn remove_file_key(
+    path: &Path,
+    official_key: &str,
+    expected_revision: Option<&str>,
+) -> Result<AuthJsonWriteReceipt, OpencodeAuthError> {
+    let _guard = auth_json_lock().lock().unwrap_or_else(|p| p.into_inner());
+    remove_locked(path, official_key, expected_revision)
 }
 
 pub(crate) fn remove_capability(
@@ -260,13 +319,22 @@ pub(crate) fn remove_capability(
     expected_revision: Option<&str>,
 ) -> Result<AuthJsonWriteReceipt, OpencodeAuthError> {
     let observed = observe_auth_store(path);
-    let official_key = observed
+    if let Some(error) = observed.storage_error {
+        return Err(error);
+    }
+    let mut matches = observed
         .providers
         .iter()
-        .find(|provider| provider.capability_id() == capability_id)
-        .map(|provider| provider.official_key().to_string())
-        .ok_or(OpencodeAuthError::NotFound)?;
-    remove_file_key(path, &official_key, expected_revision)
+        .filter(|provider| provider.capability_id() == capability_id);
+    let provider = matches.next().ok_or(OpencodeAuthError::NotFound)?;
+    if provider.kind == ObservedEntryKind::Unknown || matches.next().is_some() {
+        return Err(OpencodeAuthError::Ambiguous);
+    }
+    remove_file_key(
+        path,
+        provider.official_key(),
+        expected_revision.or(Some(&observed.revision)),
+    )
 }
 
 pub(crate) fn connection_summaries(
@@ -319,22 +387,57 @@ fn slot_summary(
     connections: &[ConnectionRecord],
     checked_at: String,
 ) -> ManagedAuthConnectionSummary {
+    use crate::services::managed_auth::{ConnectionStatus, RefreshOwner};
+
     let file_kind = observation.closed_kind(provider);
-    let stored = connections.iter().find(|row| {
+    let connection_id = slot_connection_id(provider);
+    let mut bindings = connections.iter().filter(|row| {
         row.consumer == ManagedAuthConsumer::Opencode && row.provider_slot == provider.as_str()
     });
-    let independent = rows.iter().find(|row| {
+    let stored = bindings.next();
+    let ambiguous = bindings.next().is_some()
+        || stored
+            .is_some_and(|row| row.connection_id != connection_id || !row.target_id.is_empty());
+    let eligible = |row: &CredentialWithIdentity| {
         row.credential.provider == provider
+            && row.identity.provider == provider
+            && row.identity.identity_id == row.credential.identity_id
             && row.credential.purpose == CredentialPurpose::OpencodeProvider
+            && row.credential.consumer == Some(ManagedAuthConsumer::Opencode)
             && row.credential.status == CredentialStatus::Ready
-    });
-    let pending_restart = stored.is_some_and(|row| row.pending_restart);
+    };
+    // A separately held FyAgent grant is a candidate, never evidence of
+    // the active native user. Only a checked, injected fence proof can bind.
+    let account = stored
+        .filter(|row| {
+            !ambiguous
+                && matches!(
+                    row.status,
+                    ConnectionStatus::Connected | ConnectionStatus::PendingRestart
+                )
+                && row.observed_revision.as_ref() == Some(&row.desired_revision)
+                && observation.slot_fingerprint(provider) == Some(row.desired_revision.as_str())
+        })
+        .and_then(|row| row.credential_id.as_ref())
+        .and_then(|id| {
+            rows.iter().find(|row| {
+                eligible(row)
+                    && row.credential.credential_id == *id
+                    && row.credential.refresh_owner == RefreshOwner::Opencode
+            })
+        });
     let connected = observation.file_present
         && matches!(
             file_kind,
             Some(ObservedEntryKind::Oauth | ObservedEntryKind::Api)
         );
-    let auth_status = if !observation.readable {
+    let was_bound = stored.is_some_and(|row| row.credential_id.is_some());
+    let drift = ambiguous || (was_bound && account.is_none());
+    let foreign = connected && account.is_none();
+    let available = observation.readable && !drift && file_kind != Some(ObservedEntryKind::Unknown);
+    let writable = available && (account.is_some() || observation.slot_empty(provider));
+    let pending_restart = writable && stored.is_some_and(|row| row.pending_restart);
+    let auth_status = if !available {
         ManagedAuthConnectionState::Unavailable
     } else if pending_restart {
         ManagedAuthConnectionState::PendingRestart
@@ -345,33 +448,38 @@ fn slot_summary(
     };
     let mut reason_codes = Vec::new();
     if !observation.readable {
-        reason_codes.push(ManagedAuthReasonCode::ObserverUnavailable);
+        reason_codes.push(
+            observation
+                .storage_error
+                .map(OpencodeAuthError::reason_code)
+                .unwrap_or(ManagedAuthReasonCode::ObserverUnavailable),
+        );
+    } else if drift || foreign {
+        reason_codes.push(ManagedAuthReasonCode::ExternalChangeDetected);
+    } else if !writable {
+        reason_codes.push(ManagedAuthReasonCode::TargetSelectionRequired);
+    }
+    let mut allowed_actions = vec![ManagedAuthConnectionAction::Refresh];
+    if account.is_some() {
+        allowed_actions.push(ManagedAuthConnectionAction::Disconnect);
+    }
+    if writable
+        && rows
+            .iter()
+            .any(|row| eligible(row) && row.credential.refresh_owner == RefreshOwner::Fyagent)
+    {
+        allowed_actions.push(if connected {
+            ManagedAuthConnectionAction::SwitchAccount
+        } else {
+            ManagedAuthConnectionAction::ConnectAccount
+        });
     }
     if pending_restart {
         reason_codes.push(ManagedAuthReasonCode::PendingRestart);
-    }
-    let mut allowed_actions = vec![ManagedAuthConnectionAction::Refresh];
-    if connected {
-        allowed_actions.push(ManagedAuthConnectionAction::Disconnect);
-    }
-    if observation.readable && independent.is_some() {
-        if connected {
-            allowed_actions.push(ManagedAuthConnectionAction::SwitchAccount);
-        } else {
-            allowed_actions.push(ManagedAuthConnectionAction::ConnectAccount);
-        }
-    }
-    if observation.readable && pending_restart {
         allowed_actions.push(ManagedAuthConnectionAction::Restart);
     }
-    let account = stored
-        .and_then(|row| row.credential_id.as_ref())
-        .and_then(|id| rows.iter().find(|row| row.credential.credential_id == *id))
-        .or(independent);
     ManagedAuthConnectionSummary {
-        connection_id: stored
-            .map(|row| row.connection_id.clone())
-            .unwrap_or_else(|| slot_connection_id(provider)),
+        connection_id,
         revision: observation.revision.clone(),
         consumer: ManagedAuthConsumer::Opencode,
         target_id: None,
@@ -395,29 +503,40 @@ fn slot_summary(
 }
 
 fn observe_auth_store_locked(path: &Path) -> OpencodeAuthObservation {
+    match storage::database_candidate(path).and_then(|candidate| match candidate {
+        Some(db) => sqlite::observe(&db),
+        None => Ok(None),
+    }) {
+        Ok(Some(observed)) => return observed,
+        Err(error) => return OpencodeAuthObservation::unreadable(true, error),
+        Ok(None) => {}
+    }
     match read_auth_bytes(path) {
         Ok(None) => OpencodeAuthObservation::empty_missing(),
-        Ok(Some(bytes)) => classify_bytes(&bytes),
-        Err(_) => OpencodeAuthObservation::unreadable(path.exists()),
+        Ok(Some(bytes)) => classify_bytes(path, &bytes),
+        Err(error) => OpencodeAuthObservation::unreadable(path.exists(), error),
     }
 }
 
-fn classify_bytes(bytes: &[u8]) -> OpencodeAuthObservation {
+fn classify_bytes(path: &Path, bytes: &[u8]) -> OpencodeAuthObservation {
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-        return OpencodeAuthObservation::unreadable(true);
+        return OpencodeAuthObservation::unreadable(true, OpencodeAuthError::Invalid);
     };
     let value = Zeroizing::new(AuthJsonValue(value));
     let Some(object) = value.0.as_object() else {
-        return OpencodeAuthObservation::unreadable(true);
+        return OpencodeAuthObservation::unreadable(true, OpencodeAuthError::Invalid);
     };
     if object.len() > MAX_PROVIDER_KEYS {
-        return OpencodeAuthObservation::unreadable(true);
+        return OpencodeAuthObservation::unreadable(true, OpencodeAuthError::Invalid);
     }
     let mut providers = Vec::new();
     let mut unknown_entry_count = 0;
     for (key, entry) in object {
         match classify_entry(key, entry) {
-            Some(provider) => {
+            Some(mut provider) => {
+                if provider.managed_provider.is_some() {
+                    provider.proof = SlotProof::legacy(path, key, entry).ok();
+                }
                 if provider.kind == ObservedEntryKind::Unknown {
                     unknown_entry_count += 1;
                 }
@@ -432,15 +551,19 @@ fn classify_bytes(bytes: &[u8]) -> OpencodeAuthObservation {
         revision: revision_for_source(true, Some(bytes)),
         providers,
         unknown_entry_count,
+        storage_error: None,
     }
 }
 
 fn classify_entry(key: &str, value: &Value) -> Option<ObservedProvider> {
+    observed_provider(key, parse_entry_kind(value))
+}
+
+fn observed_provider(key: &str, kind: ObservedEntryKind) -> Option<ObservedProvider> {
     if key.is_empty() || key.chars().count() > MAX_PROVIDER_KEY_CHARS {
         return None;
     }
     let managed_provider = provider_from_file_key(key);
-    let kind = parse_entry_kind(value);
     let include = managed_provider.is_some()
         || (is_safe_provider_key(key) && kind != ObservedEntryKind::Unknown);
     if !include {
@@ -454,6 +577,7 @@ fn classify_entry(key: &str, value: &Value) -> Option<ObservedProvider> {
             .to_string(),
         kind,
         managed_provider,
+        proof: None,
     })
 }
 
@@ -564,39 +688,42 @@ fn load_raw_map(path: &Path) -> Result<LoadedAuthJson, OpencodeAuthError> {
             }
             Ok((object, Zeroizing::new(Some(std::mem::take(&mut *bytes)))))
         }
-        Err(_) => Err(OpencodeAuthError::Io),
+        Err(error) => Err(error),
     }
 }
 
 fn commit_map(
     path: &Path,
     raw: &Map<String, Value>,
-    _preimage: Option<&[u8]>,
+    preimage: Option<&[u8]>,
 ) -> Result<AuthJsonWriteReceipt, OpencodeAuthError> {
     let mut serialized = Zeroizing::new(Vec::new());
     serde_json::to_writer_pretty(&mut *serialized, raw).map_err(|_| OpencodeAuthError::Invalid)?;
-    write_auth_json_0600(path, &serialized).map_err(|_| OpencodeAuthError::Io)?;
+    if serialized.len() > MAX_AUTH_JSON_BYTES || raw.len() > MAX_PROVIDER_KEYS {
+        return Err(OpencodeAuthError::Invalid);
+    }
+    if auth_write_target(path)? != path
+        || read_auth_bytes(path)?.as_deref().map(Vec::as_slice) != preimage
+    {
+        return Err(OpencodeAuthError::Stale);
+    }
+    // Even an API-key edit can rotate a neighbouring OAuth grant into an
+    // ordinary backup. Compare under the shared lock without retaining it.
+    crate::config::try_replace_rotating_auth(path, preimage, &serialized)
+        .map_err(|_| OpencodeAuthError::Io)?;
     match read_auth_bytes(path) {
         Ok(Some(readback)) if readback == serialized => Ok(AuthJsonWriteReceipt {
             revision: revision_for_source(true, Some(&readback)),
             pending_restart: !OPENCODE_EXTERNAL_WRITE_HOT_RELOAD_PROVEN,
         }),
-        // The shared writer already read back its own bytes and compensates
-        // write failures. A later mismatch belongs to an external writer;
-        // never overwrite it with our captured preimage.
+        // Never restore a captured token if another writer won the race.
         Ok(Some(_)) | Ok(None) => Err(OpencodeAuthError::Stale),
         Err(_) => Err(OpencodeAuthError::Io),
     }
 }
 
-fn write_auth_json_0600(path: &Path, bytes: &[u8]) -> Result<(), ManagedAuthCoreError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|_| ManagedAuthCoreError::Io)?;
-    }
-    crate::config::atomic_write_private(path, bytes).map_err(|_| ManagedAuthCoreError::Io)
-}
-
 fn read_auth_bytes(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, OpencodeAuthError> {
+    storage::regular_file(path)?;
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -648,7 +775,7 @@ fn projection_value(entry: &ProjectionEntry) -> Result<Value, OpencodeAuthError>
 
 fn revision_for_source(present: bool, bytes: Option<&[u8]>) -> String {
     match (present, bytes) {
-        (true, Some(bytes)) => stable_revision(&["opencode-auth-json", &sha256_hex(bytes)]),
+        (true, Some(bytes)) => live_revision(&["opencode-auth-json", &sha256_hex(bytes)]),
         _ => missing_revision(),
     }
 }
@@ -999,3 +1126,7 @@ mod tests {
             .any(|(id, label)| { label == "xAI" && id.starts_with("p1:") && id.len() == 35 }));
     }
 }
+
+#[cfg(test)]
+#[path = "opencode/tests.rs"]
+mod storage_tests;

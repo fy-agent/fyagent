@@ -55,6 +55,7 @@ export interface DesktopPresetTemplate {
   name: string;
   summary: string;
   apiKeyUrl: string;
+  optionalDefaultApiKey?: string;
   targets: Partial<Record<BatchSetupTargetId, DesktopPresetTargetMapping>>;
 }
 
@@ -62,13 +63,51 @@ export const BATCH_CONFIGURABLE_TARGETS: readonly {
   id: BatchSetupTargetId;
   label: string;
   defaultChecked: boolean;
+  modelSelection: "primary" | "list";
+  defaultProtocol: ApiProtocol;
 }[] = [
-  { id: "workbuddy", label: "WorkBuddy", defaultChecked: true },
-  { id: "codex", label: "Codex", defaultChecked: true },
-  { id: "claude", label: "Claude Code", defaultChecked: true },
-  { id: "opencode", label: "OpenCode", defaultChecked: true },
-  { id: "omp", label: "Oh My Pi (omp)", defaultChecked: true },
-  { id: "grokbuild", label: "Grok Build", defaultChecked: false },
+  {
+    id: "workbuddy",
+    label: "WorkBuddy",
+    defaultChecked: true,
+    modelSelection: "list",
+    defaultProtocol: "chat",
+  },
+  {
+    id: "codex",
+    label: "Codex",
+    defaultChecked: true,
+    modelSelection: "primary",
+    defaultProtocol: "responses",
+  },
+  {
+    id: "claude",
+    label: "Claude Code",
+    defaultChecked: true,
+    modelSelection: "primary",
+    defaultProtocol: "anthropic",
+  },
+  {
+    id: "opencode",
+    label: "OpenCode",
+    defaultChecked: true,
+    modelSelection: "list",
+    defaultProtocol: "chat",
+  },
+  {
+    id: "omp",
+    label: "Oh My Pi (omp)",
+    defaultChecked: true,
+    modelSelection: "list",
+    defaultProtocol: "chat",
+  },
+  {
+    id: "grokbuild",
+    label: "Grok Build",
+    defaultChecked: false,
+    modelSelection: "primary",
+    defaultProtocol: "responses",
+  },
 ];
 
 export const DESKTOP_PRESET_TEMPLATES: readonly DesktopPresetTemplate[] = [
@@ -110,6 +149,156 @@ export const DESKTOP_PRESET_TEMPLATES: readonly DesktopPresetTemplate[] = [
         baseUrl: "https://api.deepseek.com",
         modelId: "deepseek-flash",
         protocol: "responses",
+      },
+    },
+  },
+  {
+    id: "openai",
+    name: "OpenAI",
+    summary: "OpenAI 官方 Responses / Chat 接口，支持 GPT 系列主力模型",
+    apiKeyUrl: "https://platform.openai.com/api-keys",
+    targets: {
+      workbuddy: {
+        baseUrl: "https://api.openai.com/v1",
+        modelId: "gpt-5.4",
+        extraModelIds: ["gpt-5.4-mini"],
+        protocol: "chat",
+      },
+      codex: {
+        baseUrl: "https://api.openai.com/v1",
+        modelId: "gpt-5.4",
+        protocol: "responses",
+      },
+      opencode: {
+        baseUrl: "https://api.openai.com/v1",
+        modelId: "gpt-5.4",
+        extraModelIds: ["gpt-5.4-mini"],
+        protocol: "chat",
+      },
+      omp: {
+        baseUrl: "https://api.openai.com/v1",
+        modelId: "gpt-5.4",
+        extraModelIds: ["gpt-5.4-mini"],
+        protocol: "chat",
+      },
+      grokbuild: {
+        baseUrl: "https://api.openai.com/v1",
+        modelId: "gpt-5.4",
+        protocol: "responses",
+      },
+    },
+  },
+  {
+    id: "anthropic",
+    name: "Anthropic (Claude)",
+    summary: "Anthropic 官方 Messages 接口，直连 Claude 旗舰编码模型",
+    apiKeyUrl: "https://console.anthropic.com/settings/keys",
+    targets: {
+      claude: {
+        baseUrl: "https://api.anthropic.com",
+        modelId: "claude-sonnet-4-6",
+        protocol: "anthropic",
+      },
+    },
+  },
+  {
+    id: "gemini",
+    name: "Google Gemini",
+    summary: "Google AI Studio OpenAI 兼容接口，直连 Gemini 2.5 系列模型",
+    apiKeyUrl: "https://aistudio.google.com/apikey",
+    targets: {
+      workbuddy: {
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+        modelId: "gemini-2.5-pro",
+        extraModelIds: ["gemini-2.5-flash"],
+        protocol: "chat",
+      },
+      codex: {
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+        modelId: "gemini-2.5-pro",
+        protocol: "chat",
+      },
+      opencode: {
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+        modelId: "gemini-2.5-pro",
+        extraModelIds: ["gemini-2.5-flash"],
+        protocol: "chat",
+      },
+      omp: {
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+        modelId: "gemini-2.5-pro",
+        extraModelIds: ["gemini-2.5-flash"],
+        protocol: "chat",
+      },
+    },
+  },
+  {
+    id: "xai",
+    name: "xAI (Grok)",
+    summary: "xAI 官方 API，原生支持 Responses 与 OpenAI 兼容协议",
+    apiKeyUrl: "https://console.x.ai/",
+    targets: {
+      workbuddy: {
+        baseUrl: "https://api.x.ai/v1",
+        modelId: "grok-4",
+        extraModelIds: ["grok-3-mini"],
+        protocol: "chat",
+      },
+      codex: {
+        baseUrl: "https://api.x.ai/v1",
+        modelId: "grok-4",
+        protocol: "responses",
+      },
+      opencode: {
+        baseUrl: "https://api.x.ai/v1",
+        modelId: "grok-4",
+        extraModelIds: ["grok-3-mini"],
+        protocol: "chat",
+      },
+      omp: {
+        baseUrl: "https://api.x.ai/v1",
+        modelId: "grok-4",
+        extraModelIds: ["grok-3-mini"],
+        protocol: "chat",
+      },
+      grokbuild: {
+        baseUrl: "https://api.x.ai/v1",
+        modelId: "grok-4",
+        protocol: "responses",
+      },
+    },
+  },
+  {
+    id: "ollama",
+    name: "Ollama (本地模型)",
+    summary: "本机 127.0.0.1:11434 离线推理，默认无需外部 API Key",
+    apiKeyUrl: "https://ollama.com/download",
+    optionalDefaultApiKey: "ollama",
+    targets: {
+      workbuddy: {
+        baseUrl: "http://127.0.0.1:11434/v1",
+        modelId: "qwen2.5-coder:14b",
+        protocol: "chat",
+      },
+      codex: {
+        baseUrl: "http://127.0.0.1:11434/v1",
+        modelId: "qwen2.5-coder:14b",
+        protocol: "chat",
+      },
+      claude: {
+        baseUrl: "http://127.0.0.1:11434",
+        modelId: "qwen2.5-coder:14b",
+        protocol: "anthropic",
+      },
+      opencode: {
+        baseUrl: "http://127.0.0.1:11434/v1",
+        modelId: "qwen2.5-coder:14b",
+        protocol: "chat",
+      },
+      omp: {
+        baseUrl: "http://127.0.0.1:11434/v1",
+        modelId: "qwen2.5-coder:14b",
+        protocol: "chat",
       },
     },
   },

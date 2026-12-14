@@ -163,18 +163,28 @@ async function installLongFixture(page: Page) {
         };
       const result = await invoke(command, payload);
       if (command === "managed_auth_get_overview") {
-        const overview = result as { accounts: Array<Record<string, unknown>> };
+        const overview = result as {
+          accounts: Array<{ billingIdentity: { workspaceLabel: string } }>;
+        };
+        const sample = overview.accounts[0];
         return {
           ...overview,
           accounts: [
             ...overview.accounts,
-            ...Array.from({ length: 38 }, (_, i) => ({
-              ...overview.accounts[0],
-              accountId: `ma1:${(i + 1).toString(16).padStart(32, "0")}`,
-              login: `scroll-account-${i}@example.test`,
-              isDefault: false,
-              connectedConsumerCount: 0,
-            })),
+            ...Array.from({ length: 38 }, (_, i) => {
+              const accountId = `ma1:${(i + 1).toString(16).padStart(32, "0")}`;
+              return {
+                ...sample,
+                accountId,
+                billingIdentity: {
+                  ...sample.billingIdentity,
+                  memberTag: accountId.slice(-8),
+                },
+                login: `scroll-account-${i}@example.test`,
+                isDefault: false,
+                connectedConsumerCount: 0,
+              };
+            }),
           ],
         };
       }
@@ -398,9 +408,24 @@ for (const route of [
       await root
         .getByRole("button", { name: /当前已有的第三方模型 ID/ })
         .click();
+      const existing = root.getByRole("region", {
+        name: "当前已有的第三方模型 ID",
+      });
+      const expand = existing.getByRole("button", {
+        name: "展开全部 (80)",
+        exact: true,
+      });
+      await expect(expand).toHaveAttribute("aria-expanded", "false");
+      const last = existing.getByText("fixture-model-79", { exact: true });
+      await expect(last).not.toBeAttached();
+      await expand.click();
       await expect(
-        root.getByText("fixture-model-79", { exact: true }),
-      ).toBeAttached();
+        existing.getByRole("button", { name: "收起部分模型" }),
+      ).toHaveAttribute("aria-expanded", "true");
+      await expect(last).toBeAttached();
+      await expect(existing.locator(".fy-models-chip code")).toHaveText(
+        Array.from({ length: 80 }, (_, index) => "fixture-model-" + index),
+      );
       await expect
         .poll(() =>
           root
@@ -414,9 +439,19 @@ for (const route of [
     // or force auto-positioning; the only movement comes from physical wheel.
     // Flow pages deliberately scroll their ancestor viewport; include it,
     // rather than incorrectly requiring every route to add a nested scroller.
-    const owners = page.locator(
-      '[data-testid="content-viewport"], [data-testid="content-viewport"] *',
-    );
+    const accounts =
+      route === "auth"
+        ? root.getByRole("region", { name: "官方账号列表" })
+        : null;
+    if (accounts) {
+      await expect(accounts.getByRole("listitem")).toHaveCount(40);
+      await expect(accounts.getByRole("listitem").last()).not.toBeInViewport();
+    }
+    const owners =
+      accounts ??
+      page.locator(
+        '[data-testid="content-viewport"], [data-testid="content-viewport"] *',
+      );
     const eligible = async () =>
       owners.evaluateAll((nodes) =>
         nodes
@@ -462,7 +497,13 @@ for (const route of [
         ),
       )
       .toBeLessThan(2);
+    if (accounts) {
+      await expect(accounts.getByRole("listitem").last()).toBeInViewport();
+    }
     await wheelInside(page, owner, -100_000);
     await expect.poll(() => owner.evaluate((n) => n.scrollTop)).toBeLessThan(2);
+    if (accounts) {
+      await expect(accounts.getByRole("listitem").first()).toBeInViewport();
+    }
   });
 }

@@ -26,4 +26,21 @@ describe("Auth page styles", () => {
       /\.fy-auth-page\[data-mobile-detail="true"\][\s\S]*?\.fy-auth-mobile-back[\s\S]*?display:\s*inline-flex;/,
     );
   });
+
+  it("lets a short auth page scroll from its header to the last connection action", () => {
+    const short =
+      pageCss.split("@media (max-height: 420px)")[1]?.split("@media")[0] ?? "";
+    expect(short).toMatch(
+      /\.fy-split-page\.fy-auth-page\s*\{[^}]*overflow:\s*auto;/,
+    );
+    expect(short).toMatch(
+      /\.fy-auth-view-panel[^{}]*:not\(\[hidden\]\)[^{}]*\{[^}]*flex:\s*none;[^}]*overflow:\s*visible;/,
+    );
+    expect(short).toMatch(
+      /\.fy-auth-master-detail[^{}]*\.fy-split-group[^{}]*\{[^}]*min-height:\s*0\s*!important;/,
+    );
+    expect(short).toMatch(
+      /\.fy-auth-master-detail[^{}]*\.fy-split-pane\s*\{[^}]*overflow:\s*visible\s*!important;/,
+    );
+  });
 });

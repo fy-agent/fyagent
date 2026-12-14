@@ -45,14 +45,18 @@ useFrontendReady(ready?: boolean): void
 `PrimaryBlockerProvider`, one `SideNavigation`, and one `ContentViewport`.
 Only `TopBar.tsx` may declare `data-tauri-drag-region` in Renderer production code.
 
-The chrome row contains the brand, `ThemeToggle` and a trailing About action
-outside the native drag strip. ThemeToggle remains the first keyboard action
-in shell document order; the existing navigation follows unchanged. [Appearance](./appearance.md) owns
+The first shell action is the project switcher in the regular layout and
+the navigation trigger in compact-menu mode. Keep the command palette
+trigger and optional status action outside the drag surface. System and
+safety controls and `ThemeToggle` live at the end of the side navigation or
+inside the compact navigation menu. [Appearance](./appearance.md) owns
 the paired palettes, preference and radial transition.
 
-The About action adds a small blue dot inside its existing button only for
-`available` and `readyToInstall`. Its accessible name includes the available
-version. The dot is decorative. The first Tab still lands on `ThemeToggle`.
+About is accessible through System and Safety and the command palette.
+When an update is available the About entry includes its version in the
+accessible name. The status button offers the update when there is no
+higher-priority alert. A keyboard user can advance from the focused footer
+close button to the first available control in the About content.
 
 Opening About loads the comfortable shared Dialog and its lazy update card.
 The card shows the native snapshot's current version, with

@@ -153,19 +153,76 @@ missing/delayed `ResizeObserver`, reduced motion, and right-side interaction.
 Primary-nav lens tests during Agent directory scan require
 `backdrop-filter: none` and `lens.right <= host.right + 0.5`.
 
-Production builds must emit separately identifiable primary-route chunks. A
-build contract inspects the generated manifest/chunk graph and an app-owned
-initial-chunk budget; do not raise Vite's warning threshold to hide a
-monolithic entry. Vendor budgets must name their source and remain separate
-from the app route budget.
+### Production startup, route chunks and readiness
 
-The browser gate also boots the production bundle and visits all eight registered routes
-through `config/playwright.performance.config.ts` (the `production boots` case).
-Passing Vite dev-server tests or producing a manifest does not prove bundled
-module initialization. `config/vite.config.ts` uses Rollup's dependency-aware named
-entry groups; route-only Radix Dialog/Popover/Select/Tabs stay outside the eager
-vendor group. It does not use a catch-all node_modules path partition that can split React
-initialization from its helpers and produce cross-chunk cycles.
+Keep the [Navigation](./navigation.md) registry and build checks in sync.
+`pnpm build:renderer` runs Vite followed by `scripts/verify-route-chunks.mjs`.
+The verifier declares its API in `scripts/verify-route-chunks.d.mts`.
+
+```ts
+export function verifyRouteChunks(options?: {
+  distributionDirectory?: string;
+  budget?: RouteChunkBudget;
+}): Promise<RouteChunkVerification>;
+```
+
+By default it reads `dist/.vite/manifest.json` with `RENDERER_BUILD_BUDGET`.
+Follow static `imports` from `index.html`. Count uncompressed output bytes,
+including vendor files in the initial graph. Reject missing manifest records
+and asset paths that escape the distribution directory.
+
+| Check | Required limit or graph |
+| --- | --- |
+| Initial JavaScript | 650 KiB total, 300 KiB per chunk |
+| Initial CSS | 64 KiB total across unique files |
+| Bootstrap dynamic imports | Exact union of `RENDERER_ROUTE_ENTRIES`, `RENDERER_BOOTSTRAP_DEFERRED_PORT_ENTRIES` and `RENDERER_DEFERRED_SHELL_ENTRIES` across the initial static graph |
+| Page entries | Nine distinct dynamic JS files, one for each of eight `Page.tsx` loaders and one for `pages/agents/WorkbenchHome.tsx` |
+| Individual dynamic entry size | At most 180 KiB for each page, deferred port including nested subscriptions, deferred shell entry and `FirstUseGuide` |
+
+Keep the page, port and shell entries, `FirstUseGuide` and `UpdateSection`
+out of the initial static graph.
+Both the Agents page and WorkbenchHome must dynamically import the guide.
+About must dynamically import UpdateSection. Each nested entry stays outside
+its host's static graph. The Models port dynamically imports exactly
+`managedSubscriptions.ts` and `experimentalSubscriptions.ts`. Only the
+experimental port also appears in the bootstrap list. The 180 KiB check
+measures the named entry file. UpdateSection has a separate graph check.
+
+`config/vite.config.ts` uses Rollup's dependency-aware named groups.
+Keep route-only Radix Dialog/Popover/Select/Tabs out of the eager vendor
+group. A catch-all `node_modules` path split can separate React from its
+initialization helpers and create cross-chunk cycles. Keep vendor-specific
+budgets attributable to their source. Never raise thresholds to mask a
+monolithic entry.
+
+`pnpm test:browser` first runs the `production boots` filter with
+`config/playwright.performance.config.ts` against a fresh build and preview.
+Then it runs the regular browser suite. Require runtime evidence in addition
+to manifest checks and dev-server tests.
+
+- `tests/browser/navigation-performance.spec.ts` opens `/#/workbench`
+  with separate simulated native states. With the guide pending, require focus
+  on 直接开始你的第一件任务, one guide script and only `boot-ready:task`.
+  With dismissal and no projects, require 还没有项目, zero guide requests
+  and only `boot-ready:projects`. The marks observe `frontend-deeplink-ready`
+  against committed DOM. Reject early `boot-ready:loading`, duplicates and
+  uncaught page errors. Also load the native default project shape in both
+  states. Verify the task scope for draft, review and source reads and the
+  project heading and seats when the guide is dismissed.
+- Drop one initial project or guide reply and all initial catalog replies
+  separately. Require a usable retry surface before the native reload timer
+  or the ordinary project fallback for an unavailable guide. Retry the read
+  explicitly and reject late replies before committing the active view.
+- The eight-page traversal starts at the `/#/agents` bookmark and follows
+  visible links through all eight feature IDs. In the fixture, require eight
+  directory cards, one 浏览器会话 Alpha, `list_sessions` and
+  `list_restore_attempts` calls, seven distinct `probe_local_provider`
+  provider IDs and no initialization errors. The pending software guide case
+  checks on-demand loading, the local sample, one dismissal and no guide reload.
+  Keep the [retired Health bookmark](./health.md) case in the startup filter.
+- `tests/browser/presentation-performance.spec.ts` checks production dialog
+  timing through the `/#/auth` bookmark. The browser uses simulated native
+  calls. Native startup and external data validity need separate evidence.
 
 For navigation profiling run `mise exec -- pnpm exec playwright test --config
 config/playwright.performance.config.ts`. It uses a serial production server,

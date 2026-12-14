@@ -1,5 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -11,6 +12,9 @@ import {
   createBrowserFeaturePorts,
   NATIVE_ONLY_ERROR,
 } from "@/shared/platform/browser/features";
+import { TooltipProvider } from "@/shared/ui/primitives";
+import { ShellProvider } from "@/widgets/app-shell/ShellProvider";
+import { SideNavigation } from "@/widgets/app-shell/SideNavigation";
 import { TopBar } from "@/widgets/app-shell/TopBar";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -47,19 +51,36 @@ function fixture(
   ports.settings.getAppVersion = vi.fn(async () => "9.8.7");
   ports.databaseRecovery = { list, restore, checkReadability };
   render(
-    <FeatureProvider ports={ports}>
-      <TopBar />
-    </FeatureProvider>,
+    <MemoryRouter initialEntries={["/workbench"]}>
+      <TooltipProvider>
+        <FeatureProvider ports={ports}>
+          <ShellProvider>
+            <TopBar />
+            <SideNavigation />
+          </ShellProvider>
+        </FeatureProvider>
+      </TooltipProvider>
+    </MemoryRouter>,
   );
   const user = userEvent.setup();
-  const trigger = screen.getByRole("button", { name: "关于 FyAgent" });
+  const trigger = screen.getByRole("button", { name: "系统与安全" });
   // jsdom has no layout. Give only the actual source and persistent return
   // controls finite geometry, so the existing transient-origin contract runs.
   vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue(
-    new DOMRect(600, 20, 80, 32),
+    new DOMRect(12, 520, 180, 36),
   );
   const open = async () => {
     await user.click(trigger);
+    const safetyDrawer = await screen.findByRole("dialog", {
+      name: "系统与安全",
+    });
+    const aboutTrigger = within(safetyDrawer).getByRole("button", {
+      name: "关于 FyAgent",
+    });
+    vi.spyOn(aboutTrigger, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(600, 320, 120, 32),
+    );
+    await user.click(aboutTrigger);
     await act(async () => {
       await vi.dynamicImportSettled();
     });
@@ -125,9 +146,7 @@ describe("About database recovery composition", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
     );
     await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "关于 FyAgent" }),
-      ).toHaveFocus(),
+      expect(screen.getByRole("button", { name: "系统与安全" })).toHaveFocus(),
     );
     expect(restore).not.toHaveBeenCalled();
   });

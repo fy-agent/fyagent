@@ -80,6 +80,7 @@ describe("WorkBuddy save Change Plan workspace", () => {
         applyChangePlan: apply,
         cancelChangeJob: vi.fn(),
         getChangeJob: get,
+        readChangePlanReceipts: vi.fn(),
         listRecoverableChangeJobs: vi.fn(async () => []),
       },
     };

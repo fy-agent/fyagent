@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionsPage } from "@/pages/sessions/Page";
 import type { ImportPackageDialogProps } from "@/pages/sessions/components/ImportPackageDialog";
 import { FeatureProvider } from "@/shared/features/provider";
+import { featureKeys } from "@/shared/features/queries";
 import {
   localProviderProbeSchema,
   migratableSessionSchema,
@@ -135,6 +136,48 @@ describe("Sessions visibility query ownership", () => {
   beforeEach(() => {
     delegates.import = null;
   });
+  it("keeps the local empty state actionable and scans only after an explicit retry", async () => {
+    const ports = pagePorts();
+    vi.mocked(ports.sessions.listSessions).mockResolvedValueOnce([]);
+    const user = userEvent.setup();
+    renderPage(ports);
+    expect(await screen.findByText("暂无本地会话")).toBeVisible();
+    expect(
+      screen.queryByRole("searchbox", { name: "搜索会话" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("按AI软件筛选")).not.toBeInTheDocument();
+    expect(screen.queryByText(/请从左侧选择/)).not.toBeInTheDocument();
+    expect(screen.getByText(/默认扫描位置/)).toBeVisible();
+    expect(screen.getByText(/自定义目录/)).toBeVisible();
+    expect(screen.getByText(/\.codex\/sessions/)).toBeVisible();
+    expect(screen.getByText(/\.claude\/projects/)).toBeVisible();
+    expect(screen.getByText("Grok Build")).toBeVisible();
+    expect(screen.getByRole("button", { name: /导出选中会话/ })).toBeDisabled();
+    expect(ports.sessions.getSessionMessages).not.toHaveBeenCalled();
+    const retry = screen.getByRole("button", { name: "重新扫描" });
+    retry.focus();
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    try {
+      await user.keyboard("{Enter}");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(await screen.findByText("可见性样本")).toBeVisible();
+    expect(screen.getByRole("button", { name: /本地会话/ })).toHaveFocus();
+    expect(ports.sessions.listSessions).toHaveBeenCalledTimes(2);
+    expect(ports.sessions.probeLocalProvider).toHaveBeenCalledTimes(7);
+    expect(screen.queryByText(/默认扫描位置/)).not.toBeInTheDocument();
+    expect(screen.getByRole("searchbox", { name: "搜索会话" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Grok Build" }));
+    expect(screen.getByText("未找到匹配会话")).toBeVisible();
+    expect(screen.queryByText("暂无本地会话")).not.toBeInTheDocument();
+    expect(screen.queryByText(/请从左侧选择/)).not.toBeInTheDocument();
+    expect(screen.getByRole("searchbox", { name: "搜索会话" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: /全部/ }));
+    await user.click(screen.getByRole("checkbox", { name: "勾选以导出" }));
+    expect(screen.getByRole("button", { name: /导出选中会话/ })).toBeEnabled();
+  });
+
   it("defers hidden reads, stops stale observations, and resumes them with the same search draft", async () => {
     const user = userEvent.setup();
     const ports = pagePorts();
@@ -230,6 +273,13 @@ describe("Sessions visibility query ownership", () => {
         );
       });
       view.visibility(false);
+      if (operation === "review-rejection") {
+        // Reproduce a wall-clock adjustment between the cached read and
+        // reconciliation. The persisted receipt must still replace the cache.
+        view.client().setQueryData(featureKeys.sessionRestoreAttempts, [], {
+          updatedAt: Date.now() + 60_000,
+        });
+      }
       vi.mocked(ports.sessions.listRestoreAttempts).mockResolvedValue([
         receipt,
       ]);
@@ -237,12 +287,11 @@ describe("Sessions visibility query ownership", () => {
         release();
         await settled;
       });
-      // The cache was populated just before the operation (inside 15s).
-      // Explicit staleTime: 0 must still reread the persisted terminal receipt.
+      // The terminal operation must reread even a fresh or future-dated cache.
       expect(ports.sessions.listRestoreAttempts).toHaveBeenCalledTimes(2);
-      expect(view.client().getQueryData(["sessions-attempts"])).toEqual([
-        receipt,
-      ]);
+      expect(
+        view.client().getQueryData(featureKeys.sessionRestoreAttempts),
+      ).toEqual([receipt]);
       expect(ports.sessions.listSessions).toHaveBeenCalledTimes(1);
       expect(ports.sessions.probeLocalProvider).toHaveBeenCalledTimes(14);
       if (
@@ -294,9 +343,9 @@ describe("Sessions visibility query ownership", () => {
     });
     await waitFor(() => {
       expect(ports.sessions.listRestoreAttempts).toHaveBeenCalledTimes(2);
-      expect(view.client().getQueryData(["sessions-attempts"])).toEqual([
-        after,
-      ]);
+      expect(
+        view.client().getQueryData(featureKeys.sessionRestoreAttempts),
+      ).toEqual([after]);
     });
     expect(ports.sessions.listSessions).toHaveBeenCalledTimes(1);
     expect(ports.sessions.probeLocalProvider).toHaveBeenCalledTimes(7);
@@ -317,7 +366,9 @@ describe("Sessions visibility query ownership", () => {
       ]);
       const view = renderPage(ports);
       await settledReads(ports);
-      view.client().setQueryDefaults(["sessions-attempts"], { retry: false });
+      view
+        .client()
+        .setQueryDefaults(featureKeys.sessionRestoreAttempts, { retry: false });
       const operationError = new Error("original operation rejected");
       const readError = new Error("persisted receipt read failed");
       ports.sessions.restoreSessionPackage = vi.fn(async () => {
@@ -344,7 +395,9 @@ describe("Sessions visibility query ownership", () => {
           error = reason;
         }
       });
-      const state = view.client().getQueryState(["sessions-attempts"]);
+      const state = view
+        .client()
+        .getQueryState(featureKeys.sessionRestoreAttempts);
       expect(state?.status).toBe("error");
       expect(state?.error).toBe(readError);
       expect(state?.data).toEqual([receipt]);
@@ -386,7 +439,7 @@ describe("Sessions visibility query ownership", () => {
       oldRead = view
         .client()
         .fetchQuery({
-          queryKey: ["sessions-attempts"],
+          queryKey: featureKeys.sessionRestoreAttempts,
           queryFn: () => ports.sessions.listRestoreAttempts(),
           staleTime: 0,
         })
@@ -412,12 +465,16 @@ describe("Sessions visibility query ownership", () => {
       expect(await restored).toEqual([after]);
     });
     expect(ports.sessions.listRestoreAttempts).toHaveBeenCalledTimes(3);
-    expect(view.client().getQueryData(["sessions-attempts"])).toEqual([after]);
+    expect(
+      view.client().getQueryData(featureKeys.sessionRestoreAttempts),
+    ).toEqual([after]);
     await act(async () => {
       releaseOldRead();
       await oldRead;
     });
-    expect(view.client().getQueryData(["sessions-attempts"])).toEqual([after]);
+    expect(
+      view.client().getQueryData(featureKeys.sessionRestoreAttempts),
+    ).toEqual([after]);
     expect(ports.sessions.restoreSessionPackage).toHaveBeenCalledTimes(1);
     expect(ports.sessions.listSessions).toHaveBeenCalledTimes(1);
     expect(ports.sessions.probeLocalProvider).toHaveBeenCalledTimes(14);

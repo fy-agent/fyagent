@@ -28,6 +28,7 @@ pub(crate) enum CodexNativeAuthState {
     Missing,
     ChatGptKnown {
         account_id: String,
+        member: Option<String>,
         revision: String,
     },
     ChatGptUnmanaged {
@@ -62,6 +63,7 @@ pub(crate) struct CodexChatGptAuthDocument {
     access_token: Zeroizing<String>,
     refresh_token: Zeroizing<String>,
     account_id: Option<String>,
+    member: Option<String>,
     last_refresh: String,
 }
 
@@ -175,6 +177,7 @@ impl CodexChatGptAuthDocument {
             access_token: Zeroizing::new(access_token.to_string()),
             refresh_token: Zeroizing::new(refresh_token.to_string()),
             account_id: account,
+            member: verified_member(&identity.tenant).map(str::to_owned),
             last_refresh,
         })
     }
@@ -202,6 +205,10 @@ impl CodexChatGptAuthDocument {
         self.account_id.as_deref() == Some(provider_subject)
     }
 
+    pub(crate) fn member(&self) -> Option<&str> {
+        self.member.as_deref()
+    }
+
     pub(crate) fn id_token(&self) -> &str {
         self.id_token.as_str()
     }
@@ -222,6 +229,7 @@ impl CodexChatGptAuthDocument {
             return None;
         }
         if value_present(&parsed.openai_api_key)
+            || value_present(&parsed.agent_identity)
             || value_present(&parsed.personal_access_token)
             || value_present(&parsed.bedrock_api_key)
         {
@@ -250,6 +258,11 @@ impl CodexChatGptAuthDocument {
             last_refresh_unix,
         )
     }
+}
+
+/// Legacy workspace-only documents cannot match a verified member.
+pub(crate) fn verified_member(tenant: &str) -> Option<&str> {
+    tenant.starts_with("member-v2:").then_some(tenant)
 }
 
 pub(crate) fn classify_auth_bytes(bytes: &[u8], revision: String) -> CodexNativeAuthState {
@@ -323,6 +336,7 @@ pub(crate) fn classify_auth_bytes(bytes: &[u8], revision: String) -> CodexNative
             }
             CodexNativeAuthState::ChatGptKnown {
                 account_id,
+                member: verified_member(&identity.tenant).map(str::to_owned),
                 revision,
             }
         }
@@ -473,6 +487,7 @@ mod tests {
             state,
             CodexNativeAuthState::ChatGptKnown {
                 account_id: "acct-1".into(),
+                member: None,
                 revision: "mr1:test".into(),
             }
         );

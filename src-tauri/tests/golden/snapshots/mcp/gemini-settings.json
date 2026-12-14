@@ -13,15 +13,14 @@
   },
   "mcpServers": {
     "external-only": {
-      "command": "external",
-      "timeout": 60000
+      "command": "external"
     },
     "http-server": {
-      "timeout": 60000,
+      "httpUrl": "https://mcp.example.com/mcp",
       "headers": {
         "Authorization": "Bearer mcp-header"
       },
-      "httpUrl": "https://mcp.example.com/mcp"
+      "timeout": 60000
     },
     "sse-server": {
       "url": "https://mcp.example.com/sse",

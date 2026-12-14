@@ -28,6 +28,10 @@ interface SplitPanesProps extends SplitSizing {
   className?: string;
   separatorLabels?: string[];
   paneCssVars?: string[];
+  /** Forces vertical single-column stacking without remounting pane children. */
+  forceStacked?: boolean;
+  /** Allow enough room for a multi-row toolbar before the first result. */
+  stackedPaneHeight?: number;
 }
 
 /** Product dimensions and labels wrap the library's pointer/keyboard/ARIA owner.
@@ -41,6 +45,8 @@ export function SplitPanes({
   flexiblePane,
   separatorLabels,
   paneCssVars = NO_ALIASES,
+  forceStacked = false,
+  stackedPaneHeight = 260,
 }: SplitPanesProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const id = useId();
@@ -71,6 +77,7 @@ export function SplitPanes({
     return () => observer.disconnect();
   }, [requiredWidth]);
 
+  const isStacked = forceStacked || stacked;
   const defaultWidth = (index: number) =>
     Math.min(
       maxWidths[index] ?? Infinity,
@@ -83,21 +90,30 @@ export function SplitPanes({
       className={classNames("fy-split-panes", className)}
       data-panes={panes.length}
       data-flexible-pane={flexibleIndex}
-      data-stacked={stacked || !canResize ? "true" : "false"}
+      data-stacked={isStacked || !canResize ? "true" : "false"}
       data-resize-fallback={!canResize ? "static" : undefined}
     >
       {!canResize ? (
         panes.map((pane, index) => (
-          <div key={index} className="fy-split-pane" data-index={index}>
+          <div
+            key={index}
+            className="fy-split-pane"
+            data-index={index}
+            style={{ flexBasis: stackedPaneHeight, height: stackedPaneHeight }}
+          >
             {pane}
           </div>
         ))
       ) : (
         <ResizableGroup
           className="fy-split-group"
-          orientation={stacked ? "vertical" : "horizontal"}
-          disabled={stacked || !hasLayout}
-          style={stacked ? { minHeight: `${panes.length * 260}px` } : undefined}
+          orientation={isStacked ? "vertical" : "horizontal"}
+          disabled={isStacked || !hasLayout}
+          style={
+            isStacked
+              ? { minHeight: `${panes.length * stackedPaneHeight}px` }
+              : undefined
+          }
           resizeTargetMinimumSize={{ fine: SPLIT_GAP, coarse: 28 }}
         >
           {panes.map((pane, index) => (
@@ -109,12 +125,12 @@ export function SplitPanes({
                     separatorLabels?.[index - 1] ?? `调整第 ${index} 栏宽度`
                   }
                   data-index={index - 1}
-                  disabled={stacked || !hasLayout}
+                  disabled={isStacked || !hasLayout}
                   disableDoubleClick
                   onDoubleClick={() => {
                     const resetIndex =
                       index - 1 === flexibleIndex ? index : index - 1;
-                    if (!stacked && hasLayout)
+                    if (!isStacked && hasLayout)
                       panelsRef.current[resetIndex]?.resize(
                         defaultWidth(resetIndex),
                       );
@@ -128,24 +144,24 @@ export function SplitPanes({
                 panelRef={(panel) => {
                   panelsRef.current[index] = panel;
                 }}
-                minSize={stacked ? 220 : (minimums[index] ?? 220)}
-                maxSize={stacked ? undefined : maxWidths[index]}
+                minSize={isStacked ? 220 : (minimums[index] ?? 220)}
+                maxSize={isStacked ? undefined : maxWidths[index]}
                 defaultSize={
-                  stacked
+                  isStacked
                     ? `${100 / panes.length}%`
                     : index !== flexibleIndex
                       ? defaultWidth(index)
                       : undefined
                 }
                 groupResizeBehavior={
-                  !stacked && index !== flexibleIndex
+                  !isStacked && index !== flexibleIndex
                     ? "preserve-pixel-size"
                     : "preserve-relative-size"
                 }
                 onResize={(size) => {
                   // Compatibility styling aliases report library state; they do not
                   // drive another resize loop or store a second layout authority.
-                  if (!stacked && paneCssVars[index])
+                  if (!isStacked && paneCssVars[index])
                     rootRef.current?.style.setProperty(
                       paneCssVars[index],
                       `${size.inPixels}px`,

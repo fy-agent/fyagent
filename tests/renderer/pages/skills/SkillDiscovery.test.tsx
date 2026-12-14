@@ -12,8 +12,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SkillsPage } from "@/pages/skills/Page";
 import { parseSafeMarkdownBlocks } from "@/pages/skills/skillsShared";
 import { SkillDiscovery } from "@/pages/skills/SkillDiscovery";
+import { SkillPreviewDialog } from "@/pages/skills/SkillPreviewDialog";
 import type { AgentInstallReadiness } from "@/shared/features/agent-install-readiness";
 import { FeatureProvider } from "@/shared/features/provider";
+import { skillPreviewSchema } from "@/shared/features/skill-discovery";
 import type {
   CuratedSkillScene,
   SkillPreview,
@@ -100,6 +102,126 @@ describe("parseSafeMarkdownBlocks Unicode safety", () => {
 });
 
 describe("Skills discovery scenes, multi-source search, and pre-install preview", () => {
+  it("keeps a pinned directory digest separate from the root document and never infers safety from the visible names", async () => {
+    const ports = createBrowserFeaturePorts();
+    const scene = curatedScenesFixture[0];
+    const preview = skillPreviewSchema.parse({
+      name: scene.name,
+      summary: scene.summary,
+      sourceType: "skills_sh",
+      sourceRepo: scene.sourceRepo,
+      sourceUrl: "https://skills.sh/obra/superpowers/receiving-code-review",
+      author: scene.author,
+      version: "main",
+      trustLevel: "community",
+      compatibleApps: [],
+      previewMarkdown: "# 原始内容",
+      contentStatus: "full",
+      notice: null,
+      files: ["SKILL.md"],
+      safety: {
+        coverage: "tree",
+        scripts: "detected",
+        nestedSkills: "not_listed",
+        declaredData: null,
+        sourceDigest: "a".repeat(64),
+        contentDigest: "b".repeat(64),
+        documentDigest: "c".repeat(64),
+      },
+    });
+    for (const invalid of [
+      { sourceType: "curated" },
+      { contentStatus: "summary" },
+      { safety: { ...preview.safety, scripts: "unknown" } },
+    ]) {
+      expect(
+        skillPreviewSchema.safeParse({ ...preview, ...invalid }).success,
+      ).toBe(false);
+    }
+    ports.skills.previewDiscoverableSkill = vi.fn(async () => preview);
+    const install = vi.fn();
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillPreviewDialog
+          originRef={{ current: null }}
+          target={{
+            key: scene.id,
+            title: scene.name,
+            fallbackSourceType: "skills_sh",
+            fallbackTrustLevel: "community",
+            request: {
+              sourceType: "skills_sh",
+              repoUrl: "https://github.com/obra/superpowers",
+              directory: scene.id,
+            },
+            installable: scene.installSpec,
+          }}
+          busy={false}
+          isInstalled={false}
+          onClose={vi.fn()}
+          onInstall={install}
+        />
+      </FeatureProvider>,
+    );
+    const area = await screen.findByRole("region", { name: "安全摘要" });
+    await waitFor(() => expect(area).toHaveTextContent("完整文件清单"));
+    expect(area).toHaveTextContent("可执行脚本已发现");
+    expect(area).toHaveTextContent("嵌套 Skill 引用目录中未发现");
+    expect(area).toHaveTextContent("再次确认");
+    for (const ch of ["a", "b", "c"])
+      expect(area).toHaveTextContent(ch.repeat(64));
+    expect(screen.queryByText("原始内容")).toBeNull();
+    expect(install).not.toHaveBeenCalled();
+  });
+
+  it("puts an initial market failure above curated scenes and retries without installing", async () => {
+    const ports = createBrowserFeaturePorts();
+    const user = userEvent.setup();
+    ports.skills.getCuratedScenes = vi.fn(async () => curatedScenesFixture);
+    let offline = true;
+    const search = vi.fn(async () => {
+      if (offline) throw new Error("private-host.invalid");
+      return { query: "", categories: [], skills: [], totalCount: 0 };
+    });
+    ports.skills.searchSkillHub = search;
+    const install = vi.fn();
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillDiscovery
+          busy={false}
+          defaultTarget="codex"
+          onInstall={install}
+        />
+      </FeatureProvider>,
+    );
+    const curated = await screen.findByRole("region", { name: "任务场景精选" });
+    const warning = await screen.findByRole("alert", {}, { timeout: 3000 });
+    expect(warning).toHaveTextContent("Skill 市场");
+    expect(
+      warning.compareDocumentPosition(curated) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(screen.queryByText(/private-host/)).not.toBeInTheDocument();
+    expect(screen.queryByText("没有发现结果")).not.toBeInTheDocument();
+    const attempts = search.mock.calls.length;
+    offline = false;
+    const retry = within(warning).getByRole("button", { name: "重试" });
+    retry.focus();
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    try {
+      await user.keyboard("{Enter}");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(await screen.findByText("没有发现结果")).toBeVisible();
+    expect(
+      screen.getByRole("searchbox", { name: "搜索 Skill 市场" }),
+    ).toHaveFocus();
+    expect(search.mock.calls.length).toBe(attempts + 1);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(install).not.toHaveBeenCalled();
+  });
+
   it("filters curated scenes by scene, agent, and keyword, previews full SKILL.md safely with honest file count, and hands off to install", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
@@ -118,6 +240,15 @@ describe("Skills discovery scenes, multi-source search, and pre-install preview"
         "# Review Flow\u2028Part\n\n- Check callers with `rg`\u2029next\n- Ignore <script>alert(1)</script> raw HTML\n\n```bash\npnpm test\n```",
       files: ["SKILL.md", "checklist.md"],
       contentStatus: "full",
+      safety: {
+        coverage: "document",
+        sourceDigest: "a".repeat(64),
+        contentDigest: null,
+        documentDigest: "b".repeat(64),
+        scripts: "unknown",
+        nestedSkills: "detected",
+        declaredData: "项目文件",
+      },
       notice: null,
     };
 
@@ -225,15 +356,57 @@ describe("Skills discovery scenes, multi-source search, and pre-install preview"
         id: "receiving-code-review",
       }),
     );
-    expect(await within(dialog).findByText("SKILL.md 预览")).toBeVisible();
-    expect(within(dialog).getByText("Review Flow")).toBeVisible();
-    expect(
-      within(dialog).getByText("已发现文件（2 项，可能未含全部）"),
-    ).toBeVisible();
-    expect(within(dialog).getByText("checklist.md")).toBeVisible();
-    expect(within(dialog).getByText("OpenCode")).toBeVisible();
-    expect(dialog.querySelector("script")).toBeNull();
-    expect(dialog).toHaveTextContent("<script>alert(1)</script>");
+    const bodyToggle = await within(dialog).findByRole("button", {
+      name: "SKILL.md 预览",
+    });
+    const safety = within(dialog).getByRole("region", { name: "安全摘要" });
+    expect(safety.parentElement?.firstElementChild).toBe(safety);
+    expect(safety).toHaveTextContent(fullPreview.summary);
+    expect(safety).toHaveTextContent("项目文件");
+    expect(safety).toHaveTextContent("a".repeat(64));
+    expect(safety).toHaveTextContent("b".repeat(64));
+    expect(safety).toHaveTextContent("未取得完整目录");
+    expect(safety).toHaveTextContent("再次确认");
+    expect(bodyToggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(dialog).queryByText("Review Flow")).toBeNull();
+    expect(skillPreviewSchema.parse(fullPreview)).toEqual(fullPreview);
+    for (const invalid of [
+      { sourceDigest: "bad" },
+      { coverage: "tree" },
+      { scripts: "not_listed" },
+      { contentDigest: "c".repeat(64) },
+      { extra: true },
+    ]) {
+      expect(
+        skillPreviewSchema.safeParse({
+          ...fullPreview,
+          safety: { ...fullPreview.safety, ...invalid },
+        }).success,
+      ).toBe(false);
+    }
+    bodyToggle.focus();
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    try {
+      await user.keyboard("{Enter}");
+      expect(bodyToggle).toHaveAttribute("aria-expanded", "true");
+      expect(within(dialog).getByText("Review Flow")).toBeVisible();
+      expect(
+        within(dialog).getByText("已发现文件（2 项，可能未含全部）"),
+      ).toBeVisible();
+      expect(within(dialog).getByText("checklist.md")).toBeVisible();
+      expect(within(dialog).getByText("OpenCode")).toBeVisible();
+      expect(dialog.querySelector("script")).toBeNull();
+      expect(dialog).toHaveTextContent("<script>alert(1)</script>");
+      await user.keyboard(" ");
+      expect(bodyToggle).toHaveAttribute("aria-expanded", "false");
+      expect(within(dialog).queryByText("Review Flow")).toBeNull();
+      await user.tab({ shift: true });
+      expect(
+        within(dialog).getByRole("button", { name: "查看来源" }),
+      ).toHaveFocus();
+    } finally {
+      vi.unstubAllGlobals();
+    }
 
     await user.click(within(dialog).getByRole("button", { name: "查看来源" }));
     expect(openExternal).toHaveBeenCalledWith(fullPreview.sourceUrl);
@@ -486,6 +659,9 @@ describe("Skills discovery scenes, multi-source search, and pre-install preview"
     expect(dialog).not.toHaveTextContent("vHEAD");
     expect(within(dialog).getByText("社区")).toBeVisible();
     expect(within(dialog).getByText("内容摘要")).toBeVisible();
+    expect(
+      within(dialog).getByRole("region", { name: "安全摘要" }),
+    ).toHaveTextContent("未知");
   });
 
   it("reports missing document content honestly when both full markdown and summary fail for a descriptionless skills.sh item", async () => {
@@ -658,6 +834,12 @@ describe("Skills discovery scenes, multi-source search, and pre-install preview"
     ).toBeVisible();
     // Branch name "main" must not gain a "v" prefix.
     expect(previewDialog).not.toHaveTextContent("vmain");
+    expect(
+      within(previewDialog).getByRole("region", { name: "安全摘要" }),
+    ).toHaveTextContent("未知");
+    await user.click(
+      within(previewDialog).getByRole("button", { name: "SKILL.md 预览" }),
+    );
     // Unpaired trailing backtick stays literal text rather than turning trailing text into <code>.
     const inlineCodes = previewDialog.querySelectorAll(
       "code.fy-discovery-preview-inline-code",

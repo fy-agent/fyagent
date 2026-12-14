@@ -3,6 +3,7 @@
 //! 提供 Tauri 命令，供前端在供应商表单中获取可用模型列表。
 
 use crate::services::model_fetch::{self, FetchedModel};
+use crate::services::provider::headers::{self, HeaderContext, HeaderDraft};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -87,12 +88,32 @@ fn parse_opencode_models(output: &str) -> Vec<OpenCodeModelRef> {
         .collect()
 }
 
+// Preserve the public row identifier on header failures. Non-header callers
+// still use the string contract of the existing discovery and probe commands.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ProbeCommandError {
+    Header(headers::HeaderError),
+    Legacy(String),
+}
+
+impl From<String> for ProbeCommandError {
+    fn from(reason: String) -> Self {
+        Self::Legacy(reason)
+    }
+}
+
 /// 获取供应商的可用模型列表
 ///
 /// 使用 OpenAI 兼容的 GET /v1/models 端点。优先使用 `models_url` 精确覆写；
 /// 否则对 baseURL 生成候选列表（含「剥离 Anthropic 兼容子路径」兜底），按序尝试。
 #[tauri::command(rename_all = "camelCase")]
-pub async fn fetch_models_for_config(
+// Existing flat IPC arguments are also used by installed renderers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_models_for_config(
+    state: tauri::State<'_, crate::store::AppState>,
+    request_header_draft: Option<HeaderDraft>,
+    use_session: Option<bool>,
     base_url: String,
     api_key: String,
     is_full_url: Option<bool>,
@@ -100,7 +121,15 @@ pub async fn fetch_models_for_config(
     custom_user_agent: Option<String>,
     api_format: Option<String>,
     request_headers: Option<BTreeMap<String, String>>,
-) -> Result<Vec<FetchedModel>, String> {
+) -> Result<Vec<FetchedModel>, ProbeCommandError> {
+    let api_key = if use_session.unwrap_or(false) {
+        if !api_key.is_empty() || models_url.is_some() {
+            return Err(ProbeCommandError::Legacy("invalid_input".into()));
+        }
+        state.db.credential_stores.session_key(&base_url)?
+    } else {
+        zeroize::Zeroizing::new(api_key)
+    };
     crate::services::provider_api::ensure_generic_api_allowed(&base_url, &api_key)
         .map_err(|error| error.to_string())?;
     if let Some(url) = &models_url {
@@ -111,6 +140,28 @@ pub async fn fetch_models_for_config(
     let user_agent = crate::provider::parse_custom_user_agent(custom_user_agent.as_deref())
         .ok()
         .flatten();
+    if let Some(draft) = request_header_draft {
+        if request_headers.is_some() {
+            return Err(ProbeCommandError::Header(
+                headers::HeaderCode::AmbiguousHeaders.into(),
+            ));
+        }
+        let context = HeaderContext::for_database(&state.db);
+        let resolved =
+            headers::resolve_draft(&state, &context, &draft, &base_url, !api_key.is_empty())
+                .map_err(ProbeCommandError::Header)?;
+        return model_fetch::fetch_models_resolved(
+            &base_url,
+            &api_key,
+            is_full_url.unwrap_or(false),
+            models_url.as_deref(),
+            user_agent,
+            api_format.as_deref(),
+            &resolved,
+        )
+        .await
+        .map_err(ProbeCommandError::Legacy);
+    }
     model_fetch::fetch_models(
         &base_url,
         &api_key,
@@ -121,11 +172,48 @@ pub async fn fetch_models_for_config(
         request_headers.as_ref(),
     )
     .await
+    .map_err(ProbeCommandError::Legacy)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{parse_opencode_models, OpenCodeModelRef};
+
+    #[test]
+    fn headers_502_probe_rejection_exposes_only_a_safe_code_and_row() {
+        use super::{HeaderDraft, ProbeCommandError};
+        use serde_json::json;
+        for (source, code) in [
+            (
+                json!({"kind":"credential","refId":"hc_unavailable"}),
+                "credential_missing",
+            ),
+            (
+                json!({"kind":"env","variable":"FYAGENT_FIXTURE_MISSING_502_1AB46B"}),
+                "environment_missing",
+            ),
+        ] {
+            let draft: HeaderDraft = serde_json::from_value(json!({
+                "target":"codex","providerId":"fixture","expectedVersion":0,
+                "rules":[{"id":"team-1","name":"X-Team-Id","source":source}]
+            }))
+            .unwrap();
+            let error = draft
+                .resolve("https://example.test/v1", None, true, |_, _, _| {
+                    Err(super::headers::HeaderCode::CredentialMissing.into())
+                })
+                .err()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(ProbeCommandError::Header(error)).unwrap(),
+                json!({"code":code,"rowId":"team-1"})
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(ProbeCommandError::from(String::from("invalid_input"))).unwrap(),
+            "invalid_input"
+        );
+    }
 
     #[test]
     fn parses_sorts_and_deduplicates_models() {

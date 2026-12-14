@@ -2499,6 +2499,8 @@ fn codex_proxy_error_json(
 
 fn codex_proxy_error_code(error: &ProxyError) -> &'static str {
     match error {
+        ProxyError::ResultUnknown(_) => "fyagent_result_unknown",
+        ProxyError::NotSent(_) => "fyagent_not_sent",
         ProxyError::ForwardFailed(_) => "fyagent_forward_failed",
         ProxyError::Timeout(_) | ProxyError::StreamIdleTimeout(_) => "fyagent_timeout",
         ProxyError::NoAvailableProvider => "fyagent_no_available_provider",

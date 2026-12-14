@@ -7,7 +7,7 @@ use super::{
     CredentialWithIdentity, ManagedAuthConsumer, ManagedAuthCoreError, ManagedAuthProvider,
     MigrationRecord, NewCredential, RefreshOwner,
 };
-use crate::services::secret::SecretVersion;
+use crate::services::secret::{SecretHandle, SecretVersion};
 
 #[derive(Clone)]
 pub(crate) struct ManagedAuthRepository {
@@ -15,8 +15,24 @@ pub(crate) struct ManagedAuthRepository {
 }
 
 impl ManagedAuthRepository {
+    pub(crate) fn database(&self) -> &Database {
+        &self.db
+    }
+
     pub(crate) fn new(db: Arc<Database>) -> Self {
         Self { db }
+    }
+
+    pub(crate) fn publish_login(
+        &self,
+        current: &CredentialRecord,
+        next: &SecretHandle,
+        authenticated_at: i64,
+        access_expires_at: Option<i64>,
+    ) -> Result<bool, ManagedAuthCoreError> {
+        self.db
+            .managed_auth_publish_login(current, next, authenticated_at, access_expires_at)
+            .map_err(Into::into)
     }
 
     pub(crate) fn begin_provisioning(
@@ -73,6 +89,17 @@ impl ManagedAuthRepository {
                 authenticated_at,
             )
             .map_err(ManagedAuthCoreError::from)
+    }
+
+    pub(super) fn transition_codex_owners(
+        &self,
+        changes: &[(&CredentialRecord, RefreshOwner)],
+        binding: Option<&ConnectionRecord>,
+    ) -> Result<(), ManagedAuthCoreError> {
+        if !self.db.managed_auth_codex_transition(changes, binding)? {
+            return Err(ManagedAuthCoreError::Stale);
+        }
+        Ok(())
     }
 
     pub(crate) fn transfer_refresh_owner(
@@ -186,9 +213,18 @@ impl ManagedAuthRepository {
         purpose: CredentialPurpose,
         consumer: Option<ManagedAuthConsumer>,
     ) -> Result<Option<String>, ManagedAuthCoreError> {
-        self.db
-            .managed_auth_get_default(provider, purpose, consumer)
-            .map_err(ManagedAuthCoreError::from)
+        let id = self
+            .db
+            .managed_auth_get_default(provider, purpose, consumer)?;
+        if let Some(id) = &id {
+            let row = self
+                .get_credential(id)?
+                .ok_or(ManagedAuthCoreError::Conflict)?;
+            if (row.provider, row.purpose, row.consumer) != (provider, purpose, consumer) {
+                return Err(ManagedAuthCoreError::Conflict);
+            }
+        }
+        Ok(id)
     }
 
     pub(crate) fn remove_credential(

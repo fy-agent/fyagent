@@ -497,12 +497,42 @@ impl std::fmt::Debug for NativeCredentialDraft {
     }
 }
 
+/// Attached to one in-memory save plan only. Generic provider imports cannot
+/// request or change the credential destination.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind",
+    deny_unknown_fields
+)]
+pub enum ProviderStorageIntent {
+    LocalVault {
+        revision: u64,
+        plaintext_confirmed: bool,
+    },
+    #[cfg(any(test, target_os = "macos"))]
+    Wrapped {
+        revision: u64,
+        plaintext_confirmed: bool,
+    },
+}
+
 /// 供应商元数据
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProviderMeta {
+    #[serde(skip)]
+    pub(crate) native_storage: Option<ProviderStorageIntent>,
     #[doc(hidden)]
     #[serde(skip)]
     pub native_credential_draft: Option<NativeCredentialDraft>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub native_header_plan: Option<std::sync::Arc<crate::services::provider::headers::HeaderPlan>>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub native_header_projection:
+        Option<std::sync::Arc<crate::services::provider::headers::Projection>>,
     /// 自定义端点列表（按 URL 去重存储）
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub custom_endpoints: HashMap<String, crate::settings::CustomEndpoint>,

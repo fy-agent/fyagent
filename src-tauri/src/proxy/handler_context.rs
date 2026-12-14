@@ -290,6 +290,10 @@ impl RequestContext {
             self.copilot_optimizer_config.clone(),
             max_retries,
         )
+        .with_header_context(
+            state.db.clone(),
+            crate::services::provider::headers::HeaderContext::for_database(&state.db),
+        )
         .stack_request(self.is_stack)
     }
 

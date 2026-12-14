@@ -119,10 +119,9 @@ pub(crate) fn credential_neutral_codex_projection(
             )?;
             if let Some(base_url) = provider_table.get("base_url") {
                 let base_url = base_url.as_str().ok_or(ChangePlanErrorCode::Internal)?;
-                provider_projection.insert(
-                    "base_url_origin".to_string(),
-                    Value::String(url_origin(base_url)?),
-                );
+                let (origin, route) = endpoint_identity(base_url)?;
+                provider_projection.insert("base_url_origin".to_string(), Value::String(origin));
+                provider_projection.insert("routeRevision".to_string(), Value::String(route));
             }
             projection.insert(
                 "active_provider".to_string(),
@@ -165,7 +164,7 @@ fn copy_bool(
     Ok(())
 }
 
-fn url_origin(value: &str) -> Result<String, ChangePlanErrorCode> {
+fn endpoint_identity(value: &str) -> Result<(String, String), ChangePlanErrorCode> {
     let parsed = url::Url::parse(value).map_err(|_| ChangePlanErrorCode::Internal)?;
     if !matches!(parsed.scheme(), "http" | "https")
         || !parsed.username().is_empty()
@@ -179,7 +178,38 @@ fn url_origin(value: &str) -> Result<String, ChangePlanErrorCode> {
         origin.push(':');
         origin.push_str(&port.to_string());
     }
-    Ok(origin)
+    Ok((origin, route_revision(parsed.path())?))
+}
+
+// Keep well-known public API roots comparable across restarts. Custom paths
+// can embed private tenant data. Assign an independent random revision in
+// memory, with no path or path hash in the ledger. On restart or eviction
+// an unprovable custom route requires review. Never reuse a revision.
+fn route_revision(path: &str) -> Result<String, ChangePlanErrorCode> {
+    use ring::hmac;
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+    };
+    use uuid::Uuid;
+    match path {
+        "/" => return Ok("root".into()),
+        "/v1" => return Ok("v1".into()),
+        "/v1/" => return Ok("v1-slash".into()),
+        _ => (),
+    }
+    static KEY: LazyLock<hmac::Key> =
+        LazyLock::new(|| hmac::Key::new(hmac::HMAC_SHA256, Uuid::new_v4().as_bytes()));
+    static ROUTES: LazyLock<Mutex<HashMap<[u8; 32], Uuid>>> = LazyLock::new(Default::default);
+    let slot: [u8; 32] = hmac::sign(&KEY, path.as_bytes())
+        .as_ref()
+        .try_into()
+        .map_err(|_| ChangePlanErrorCode::Internal)?;
+    let mut routes = ROUTES.lock().map_err(|_| ChangePlanErrorCode::Internal)?;
+    if routes.len() >= 4096 && !routes.contains_key(&slot) {
+        routes.clear();
+    }
+    Ok(routes.entry(slot).or_insert_with(Uuid::new_v4).to_string())
 }
 
 fn canonical_json(value: &Value) -> Value {
@@ -234,6 +264,27 @@ mod tests {
             "/v1",
         ] {
             assert!(!serialized.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn codex515_route_revision_hides_custom_path_and_ignores_query_credentials() {
+        let route = |path: &str, secret: &str| {
+            let mut input = settings(secret, "gpt-5");
+            input["config"] = Value::String(
+                input["config"]
+                    .as_str()
+                    .unwrap()
+                    .replace("/v1?", &format!("/{path}/v1?")),
+            );
+            credential_neutral_codex_projection(&input).unwrap()
+        };
+        let first = route("tenant-alpha", "sentinel-one");
+        assert_eq!(first, route("tenant-alpha", "sentinel-two"));
+        assert_ne!(first, route("tenant-beta", "sentinel-one"));
+        let encoded = first.to_string();
+        for literal in ["tenant-alpha", "/v1", "sentinel-one", "token="] {
+            assert!(!encoded.contains(literal));
         }
     }
 

@@ -1,4 +1,4 @@
-//! Narrow Codex `auth.json` swapper with revision CAS and rollback.
+//! Narrow Codex `auth.json` swapper with revision CAS and readback.
 
 use zeroize::Zeroizing;
 
@@ -49,6 +49,11 @@ impl From<CodexAuthSwapError> for ManagedAuthCoreError {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_AFTER_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn swap_codex_chatgpt_auth(
     auth_path: &Path,
     expected_auth_revision: Option<&str>,
@@ -96,76 +101,50 @@ fn swap_codex_chatgpt_auth_locked(
         }
     }
 
-    let preimage = current.clone();
-    let written_revision = revision_for_bytes(&serialized);
-    write_auth_json_0600(auth_path, &serialized).map_err(|_| CodexAuthSwapError::Io)?;
-    match read_auth_bytes(auth_path) {
-        Ok(Some(readback)) if readback.as_slice() == serialized.as_slice() => {
-            let revision = revision_for_bytes(&readback);
-            match classify_auth_bytes(&readback, revision.clone()) {
-                CodexNativeAuthState::ChatGptKnown { account_id, .. }
-                    if account_id == target_account =>
-                {
-                    Ok(CodexAuthSwapReceipt {
-                        revision,
-                        account_id,
-                        changed: true,
-                        pending_restart: !CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN,
-                    })
-                }
-                _ => {
-                    try_restore_preimage(
-                        auth_path,
-                        preimage.as_deref().map(Vec::as_slice),
-                        &written_revision,
-                    )?;
-                    Err(CodexAuthSwapError::IdentityMismatch)
-                }
-            }
-        }
-        Ok(Some(readback)) => {
-            let live_revision = revision_for_bytes(&readback);
-            if live_revision != written_revision {
-                return Err(CodexAuthSwapError::ExternalChange);
-            }
-            try_restore_preimage(
-                auth_path,
-                preimage.as_deref().map(Vec::as_slice),
-                &written_revision,
-            )?;
-            Err(CodexAuthSwapError::Io)
-        }
-        Ok(None) | Err(_) => {
-            try_restore_preimage(
-                auth_path,
-                preimage.as_deref().map(Vec::as_slice),
-                &written_revision,
-            )?;
-            Err(CodexAuthSwapError::Io)
-        }
+    if let Some(parent) = auth_path.parent() {
+        fs::create_dir_all(parent).map_err(|_| CodexAuthSwapError::Io)?;
     }
-}
-
-fn try_restore_preimage(
-    path: &Path,
-    preimage: Option<&[u8]>,
-    written_revision: &str,
-) -> Result<(), CodexAuthSwapError> {
-    let live = read_auth_bytes(path)?;
-    if !live
-        .as_ref()
-        .is_some_and(|bytes| revision_for_bytes(bytes) == written_revision)
-    {
+    let before = current.as_deref().map(Vec::as_slice);
+    if before.is_some_and(|bytes| {
+        matches!(
+            classify_auth_bytes(bytes, revision_for_bytes(bytes)),
+            CodexNativeAuthState::ThirdPartyApiKeyOnly { .. }
+        )
+    }) {
+        // Keep undo for an unrelated API-key-only configuration. Check the
+        // exact observed image under the config lock before archiving it.
+        use sha2::{Digest, Sha256};
+        let expected = before.map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+        let _scope = crate::config::file_restore_scope(vec![(auth_path.to_owned(), expected)])
+            .map_err(|_| CodexAuthSwapError::Stale)?;
+        crate::config::atomic_write_private(auth_path, &serialized)
+            .map_err(|_| CodexAuthSwapError::Io)?;
+    } else {
+        crate::config::try_replace_rotating_auth(auth_path, before, &serialized)
+            .map_err(|_| CodexAuthSwapError::Io)?;
+    }
+    #[cfg(test)]
+    if FAIL_AFTER_REPLACE.take() {
+        return Err(CodexAuthSwapError::Io);
+    }
+    // Once a new grant may be visible we must reconcile from disk. There
+    // is no safe point at which to put back a single-use refresh token.
+    let readback = read_auth_bytes(auth_path)?.ok_or(CodexAuthSwapError::Io)?;
+    if readback.as_slice() != serialized.as_slice() {
         return Err(CodexAuthSwapError::ExternalChange);
     }
-    crate::config::restore_file_preimage(path, preimage).map_err(|_| CodexAuthSwapError::Io)
-}
-
-fn write_auth_json_0600(path: &Path, bytes: &[u8]) -> Result<(), ManagedAuthCoreError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|_| ManagedAuthCoreError::Io)?;
+    let revision = revision_for_bytes(&readback);
+    match classify_auth_bytes(&readback, revision.clone()) {
+        CodexNativeAuthState::ChatGptKnown { account_id, .. } if account_id == target_account => {
+            Ok(CodexAuthSwapReceipt {
+                revision,
+                account_id,
+                changed: true,
+                pending_restart: !CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN,
+            })
+        }
+        _ => Err(CodexAuthSwapError::IdentityMismatch),
     }
-    crate::config::atomic_write_private(path, bytes).map_err(|_| ManagedAuthCoreError::Io)
 }
 
 fn read_auth_bytes(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, CodexAuthSwapError> {

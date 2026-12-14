@@ -10,6 +10,8 @@ pub struct McpServerView {
     #[serde(flatten)]
     pub server: McpServer,
     pub sources: Vec<McpTargetId>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preconfigured_targets: Vec<McpTargetId>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]

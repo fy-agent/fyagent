@@ -32,6 +32,12 @@ pub enum ProxyError {
     #[error("请求转发失败: {0}")]
     ForwardFailed(String),
 
+    #[error("上游连接未建立，请检查网络和来源地址。")]
+    NotSent([u8; 32]),
+
+    #[error("请求结果未知，请先核对来源记录，避免重复提交。核对编号 {0}")]
+    ResultUnknown(String),
+
     #[error("无可用的Provider")]
     NoAvailableProvider,
 
@@ -99,7 +105,7 @@ impl ProxyError {
     pub(super) fn status_code(&self) -> StatusCode {
         match self {
             Self::RequestBodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::AlreadyRunning => StatusCode::CONFLICT,
+            Self::AlreadyRunning | Self::ResultUnknown(_) => StatusCode::CONFLICT,
             Self::NotRunning
             | Self::NoAvailableProvider
             | Self::AllProvidersCircuitOpen
@@ -109,7 +115,9 @@ impl ProxyError {
             Self::UpstreamError { status, .. } => {
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY)
             }
-            Self::ForwardFailed(_) | Self::ResponseBodyTooLarge(_) => StatusCode::BAD_GATEWAY,
+            Self::NotSent(_) | Self::ForwardFailed(_) | Self::ResponseBodyTooLarge(_) => {
+                StatusCode::BAD_GATEWAY
+            }
             Self::ConfigError(_) | Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             Self::TransformError(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Timeout(_) | Self::StreamIdleTimeout(_) => StatusCode::GATEWAY_TIMEOUT,

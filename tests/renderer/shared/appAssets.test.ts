@@ -79,8 +79,8 @@ describe("Supported application assets", () => {
       "claude",
       "opencode",
     ]);
-    expect(SKILL_TARGET_IDS).toBe(MCP_TARGET_IDS);
-    expect(SKILL_TARGETS).toBe(MCP_TARGETS);
+    expect(SKILL_TARGET_IDS).toEqual(MCP_TARGET_IDS);
+    expect(SKILL_TARGETS).toEqual(MCP_TARGETS);
     expect(SUPPORTED_APP_IDS).toEqual(SKILL_TARGET_IDS);
     expect(getSkillTargetIcon("qoderwork")).toMatch(
       /\/src\/shared\/assets\/agents\/qoderwork\.png$/,

@@ -1,4 +1,83 @@
-import type { ChangeJobSnapshot, ChangePlan } from "../change-plans";
+import type {
+  ChangeJobSnapshot,
+  ChangePlan,
+  ChangePlanReceipt,
+} from "../change-plans";
+import type { CredentialChangePlanErrorCode } from "./changePlanErrors";
+
+export type CredentialErrorActionKind =
+  | "retry_credential"
+  | "open_auth"
+  | "focus_configuration"
+  | "focus_api_key"
+  | "recheck_credential";
+
+export type CredentialErrorPresentation = {
+  readonly code: CredentialChangePlanErrorCode;
+  readonly title: string;
+  readonly description: string;
+  readonly statusLabel: string;
+  readonly action: {
+    readonly kind: CredentialErrorActionKind;
+    readonly label: string;
+  };
+  readonly retryLabel: string;
+};
+
+export function describeChangePlanCredentialError(
+  code: string | null | undefined,
+): CredentialErrorPresentation | null {
+  switch (code) {
+    case "credential_read_failed":
+      return {
+        code,
+        title: "无法读取系统凭据",
+        description:
+          "无法读取系统凭据，配置尚未保存。请检查系统凭据库状态后重试。",
+        statusLabel: "凭据读取失败",
+        action: { kind: "retry_credential", label: "检查凭据" },
+        retryLabel: "重新验证",
+      };
+    case "managed_binding_unavailable":
+      return {
+        code,
+        title: "受管账号连接不可用",
+        description: "当前受管账号连接不可用，请前往账号与认证检查。",
+        statusLabel: "需检查账号认证",
+        action: { kind: "open_auth", label: "前往账号与认证" },
+        retryLabel: "重新检查",
+      };
+    case "invalid_configuration":
+      return {
+        code,
+        title: "连接配置格式异常",
+        description: "当前连接配置格式异常，请核对地址或配置项后重试。",
+        statusLabel: "配置格式异常",
+        action: { kind: "focus_configuration", label: "检查地址与配置" },
+        retryLabel: "重试",
+      };
+    case "missing_api_key":
+      return {
+        code,
+        title: "尚未填写 API Key",
+        description: "尚未填写 API Key，请补充后再保存。",
+        statusLabel: "需要 API Key",
+        action: { kind: "focus_api_key", label: "填写 API Key" },
+        retryLabel: "重试",
+      };
+    case "secret_dependency_unavailable":
+      return {
+        code,
+        title: "暂时无法验证凭据",
+        description: "暂时无法验证凭据，请重新检查。",
+        statusLabel: "需重新检查",
+        action: { kind: "recheck_credential", label: "重新检查" },
+        retryLabel: "重新检查",
+      };
+    default:
+      return null;
+  }
+}
 
 export type ApplyTone =
   | "neutral"
@@ -42,6 +121,27 @@ export type ApplyRiskPresentation = {
   readonly key: string;
   readonly label: string;
   readonly levelLabel: string;
+};
+
+export type ChangePlanSummaryRowKey =
+  | "affected_software"
+  | "permission_scope"
+  | "billing_source";
+
+export type ChangePlanSummaryRow = {
+  readonly key: ChangePlanSummaryRowKey;
+  readonly label: string;
+  readonly value: string;
+  readonly verificationStatus?: "unverified";
+};
+
+export type ChangePlanThreeLineSummaryModel = {
+  readonly rows: readonly [
+    ChangePlanSummaryRow,
+    ChangePlanSummaryRow,
+    ChangePlanSummaryRow,
+  ];
+  readonly adoptionNote: string;
 };
 
 export type ApplyPreviewModel = {
@@ -88,6 +188,8 @@ export type ApplyPresentation = {
   readonly resources: readonly ApplyResourcePresentation[];
   readonly canConfirm: boolean;
   readonly canRegenerate: boolean;
+  readonly regenerateLabel: string;
+  readonly credentialAction: CredentialErrorPresentation["action"] | null;
   readonly confirmLabel: string;
 };
 
@@ -100,6 +202,7 @@ export type SaveReconciliation =
     };
 
 type ViewOptions = {
+  readonly admissionUnknown?: boolean;
   readonly reconciliation?: SaveReconciliation;
   readonly busy: boolean;
   readonly error: ApplyWorkspaceError | null;
@@ -180,7 +283,7 @@ function secretCapabilityLabel(value: ChangePlan["secretCapability"]): string {
     case "no_new_credential_material":
       return "不会新增或更改登录凭据";
     case "secret_dependency_unavailable":
-      return "缺少可用凭据，请先返回补充";
+      return "暂时无法验证凭据，请重新检查";
     default:
       return assertNever(value);
   }
@@ -194,8 +297,322 @@ function riskLabel(code: string): string {
       return "保存后会设为当前 Provider";
     case "existing_model_ids_will_be_updated":
       return "同名模型会更新现有设置";
+    case "CODEX_WEBSOCKET_NON_GPT_MODEL":
+      return "当前模型可能与此连接方式不兼容，请确认后使用";
+    case "CODEX_WEBSOCKET_PROXY_MAY_BE_UNSUPPORTED":
+      return "当前网络代理可能影响连接，请确认后使用";
     default:
       return "存在需要留意的配置变化";
+  }
+}
+
+const DISPLAY_LABEL_LIMIT = 80;
+const TOKEN_LIKE_PATTERN =
+  /(?:^|[\s:=/"'([])(?:sk|pk|rk|ak|ghp|gho|github_pat|xox[baprs]|AIza)[-_A-Za-z0-9]{6,}|\bBearer\s+\S+|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password)\s*[:=]\s*\S+|\b[0-9a-f]{32,}\b/iu;
+
+function hasControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasPathSignature(value: string): boolean {
+  return (
+    value.startsWith("/") ||
+    value.startsWith("~/") ||
+    value.startsWith("\\") ||
+    value.startsWith("./") ||
+    value.startsWith("../") ||
+    /^[A-Za-z]:/u.test(value) ||
+    /^file:/iu.test(value) ||
+    value.includes("/") ||
+    value.includes("\\")
+  );
+}
+
+export function sanitizeDisplayLabel(value: string): string | null {
+  const trimmed = value.trim();
+  if (
+    !trimmed ||
+    hasControlChar(trimmed) ||
+    hasPathSignature(trimmed) ||
+    TOKEN_LIKE_PATTERN.test(trimmed)
+  ) {
+    return null;
+  }
+  return Array.from(trimmed).slice(0, DISPLAY_LABEL_LIMIT).join("");
+}
+
+function sanitizeEndpointDisplay(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed || hasControlChar(trimmed) || /^file:/iu.test(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if (!parsed.hostname || TOKEN_LIKE_PATTERN.test(parsed.hostname)) {
+      return null;
+    }
+    const cleanPath = parsed.pathname === "/" ? "" : parsed.pathname;
+    if (cleanPath && TOKEN_LIKE_PATTERN.test(cleanPath)) {
+      return null;
+    }
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizePublicServiceHost(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed || hasControlChar(trimmed) || /^file:/iu.test(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (
+      !hostname ||
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "::1" ||
+      hostname === "[::1]" ||
+      hostname === "0.0.0.0" ||
+      TOKEN_LIKE_PATTERN.test(parsed.host)
+    ) {
+      return null;
+    }
+    return parsed.host;
+  } catch {
+    return null;
+  }
+}
+
+/** Historical evidence is local to this operation and cannot prove current client adoption. */
+export function presentPlanReceipt({
+  operation,
+  targetProviderName,
+  job,
+}: ChangePlanReceipt) {
+  const name =
+    operation === "workbuddy_subscription_save"
+      ? "WorkBuddy 账号订阅"
+      : operation === "workbuddy_models_save"
+        ? (sanitizePublicServiceHost(targetProviderName) ??
+          "WorkBuddy 模型设置")
+        : (sanitizeDisplayLabel(targetProviderName) ?? "Codex 配置");
+  const partial = projectPartialTruth(job);
+  const status = () => {
+    if (job.recoveryState === "recovery_required") return "结果待核对";
+    if (job.status === "planned" || job.status === "running") return "处理中";
+    if (
+      job.status === "cancelled" &&
+      job.resultCode === "cancelled_before_write"
+    )
+      return "保存前已取消";
+    if (confirmedRestoration(job)) return "保存失败，已恢复原配置";
+    if (
+      interruptedBeforeWrite(job) &&
+      !hasUnconfirmedAuthority(job) &&
+      !partial?.unconfirmed &&
+      !partial?.remainingEffects.length
+    )
+      return "本次未写入配置";
+    if (
+      partial?.unconfirmed ||
+      partial?.remainingEffects.length ||
+      !job.resources.length ||
+      job.resources.some((item) => item.status !== "matched")
+    )
+      return "结果待核对";
+    if (
+      job.status === "succeeded" &&
+      (job.resultCode === "applied" ||
+        job.resultCode === "applied_restart_recommended")
+    )
+      return "已保存到本机";
+    if (job.status === "warning" && job.resultCode === "applied_with_warning")
+      return "已保存，请检查当前设置";
+    if (
+      job.status === "warning" &&
+      (job.resultCode === "recovered_target_reached" ||
+        job.resultCode === "writer_error_target_reached")
+    )
+      return "已核对本地配置";
+    return "结果待核对";
+  };
+  return {
+    planId: job.planId,
+    jobId: job.jobId,
+    targetProviderId: job.targetProviderId,
+    revision: job.revision,
+    eventSeq: job.eventSeq,
+    time: new Date(job.createdAt * 1000).toLocaleString("zh-CN", {
+      hour12: false,
+    }),
+    name,
+    status: status(),
+    resources: job.resources.map(resourcePresentation),
+    partial,
+    restart: job.restartRequirement === "recommended",
+  };
+}
+
+function restartGuidanceSuffix(
+  software: "Codex" | "WorkBuddy",
+  restartExpectation: ChangePlan["restartExpectation"],
+): string {
+  switch (restartExpectation) {
+    case "recommended":
+      return `建议重启 ${software} 后核对生效`;
+    case "not_required":
+      return `写入后请在 ${software} 中核对生效`;
+    case "unknown":
+      return `写入后请在 ${software} 中核对是否需要重启及生效情况`;
+    default:
+      return assertNever(restartExpectation);
+  }
+}
+
+export function isAuthoritativeNoChangeError(
+  error: ApplyWorkspaceError | null | undefined,
+): boolean {
+  return error?.code === "target_already_current";
+}
+
+export function buildChangePlanThreeLineSummary(
+  plan: ChangePlan,
+): ChangePlanThreeLineSummaryModel {
+  const secretUnavailable =
+    plan.secretCapability === "secret_dependency_unavailable";
+  const adoptionNote =
+    "写入配置仅更新本机文件，不等于目标软件已采用；完成后请在实际使用时核对。";
+
+  switch (plan.operation) {
+    case "codex_provider_switch": {
+      const safeLabel = sanitizeDisplayLabel(plan.targetProviderName);
+      const billingTarget = safeLabel
+        ? `已保存配置「${safeLabel}」`
+        : "所选已保存配置";
+      return {
+        adoptionNote,
+        rows: [
+          {
+            key: "affected_software",
+            label: "影响哪些软件",
+            value: `Codex（切换已保存配置；仅修改本机配置文件，${restartGuidanceSuffix("Codex", plan.restartExpectation)}）`,
+          },
+          {
+            key: "permission_scope",
+            label: "将开放哪些权限",
+            value: secretUnavailable
+              ? "仅计划更改 Codex 模型来源配置，不额外开放工具、MCP 或系统权限；当前暂时无法验证所需凭据。"
+              : "仅更改 Codex 模型来源配置，不额外开放工具、MCP 或系统权限；不会新增或更改登录凭据。",
+          },
+          {
+            key: "billing_source",
+            label: "将走哪份计费来源",
+            value: `当前计划指向${billingTarget}；无法核实实际付款身份与计费归属，请前往对应服务官方后台核对。`,
+            verificationStatus: "unverified",
+          },
+        ],
+      };
+    }
+    case "codex_provider_upsert_and_switch": {
+      const safeLabel = sanitizeDisplayLabel(plan.targetProviderName);
+      const billingTarget = safeLabel
+        ? `本次保存的配置「${safeLabel}」`
+        : "本次保存的 Codex 配置";
+      return {
+        adoptionNote,
+        rows: [
+          {
+            key: "affected_software",
+            label: "影响哪些软件",
+            value: `Codex（保存并切换为当前配置；仅修改本机配置文件，${restartGuidanceSuffix("Codex", plan.restartExpectation)}）`,
+          },
+          {
+            key: "permission_scope",
+            label: "将开放哪些权限",
+            value: secretUnavailable
+              ? "仅计划写入 Codex 模型来源配置，不额外开放工具、MCP 或系统权限；当前暂时无法验证所需凭据。"
+              : "仅写入 Codex 模型来源配置，不额外开放工具、MCP 或系统权限；不会更改官方账号登录凭据。",
+          },
+          {
+            key: "billing_source",
+            label: "将走哪份计费来源",
+            value: `当前计划指向${billingTarget}；无法核实实际付款身份与计费归属，请前往对应服务官方后台核对。`,
+            verificationStatus: "unverified",
+          },
+        ],
+      };
+    }
+    case "workbuddy_models_save": {
+      const safeHost = sanitizePublicServiceHost(plan.targetProviderName);
+      const billingTarget = safeHost
+        ? `服务 ${safeHost} 的模型配置`
+        : "所配置的 WorkBuddy 模型服务";
+      return {
+        adoptionNote,
+        rows: [
+          {
+            key: "affected_software",
+            label: "影响哪些软件",
+            value: `WorkBuddy（更新模型配置；仅修改本机配置文件，${restartGuidanceSuffix("WorkBuddy", plan.restartExpectation)}）`,
+          },
+          {
+            key: "permission_scope",
+            label: "将开放哪些权限",
+            value: secretUnavailable
+              ? "仅计划更新 WorkBuddy 本地模型配置与备份，不额外开放工具、MCP 或系统权限；当前暂时无法验证所需凭据。"
+              : "仅更新 WorkBuddy 本地模型配置与备份，不额外开放工具、MCP 或系统权限。",
+          },
+          {
+            key: "billing_source",
+            label: "将走哪份计费来源",
+            value: `当前计划指向${billingTarget}；无法核实实际付款身份与计费归属，请前往对应服务官方后台核对。`,
+            verificationStatus: "unverified",
+          },
+        ],
+      };
+    }
+    case "workbuddy_subscription_save":
+      return {
+        adoptionNote,
+        rows: [
+          {
+            key: "affected_software",
+            label: "影响哪些软件",
+            value: `WorkBuddy（更新模型配置与订阅关联；仅修改本机配置文件，${restartGuidanceSuffix("WorkBuddy", plan.restartExpectation)}）`,
+          },
+          {
+            key: "permission_scope",
+            label: "将开放哪些权限",
+            value: secretUnavailable
+              ? "仅计划更新 WorkBuddy 模型配置、备份与订阅关联，不额外开放工具、MCP 或系统权限；当前暂时无法验证所需凭据。"
+              : "仅更新 WorkBuddy 模型配置、备份与订阅关联，不额外开放工具、MCP 或系统权限；使用时需保持 FyAgent 运行。",
+          },
+          {
+            key: "billing_source",
+            label: "将走哪份计费来源",
+            value:
+              "当前计划指向本机已关联的订阅来源；无法核实实际付款身份与计费归属，请前往对应服务官方后台核对。",
+            verificationStatus: "unverified",
+          },
+        ],
+      };
+    default:
+      return assertNever(plan.operation);
   }
 }
 
@@ -218,13 +635,24 @@ function previewValidityLabel(plan: ChangePlan): string {
 }
 
 function createPreviewModel(plan: ChangePlan): ApplyPreviewModel {
-  const summary =
+  let summary: string;
+  if (
     plan.operation === "workbuddy_models_save" ||
     plan.operation === "workbuddy_subscription_save"
-      ? `保存 WorkBuddy 模型设置，服务地址为 ${plan.targetProviderName}。`
-      : plan.operation === "codex_provider_upsert_and_switch"
-        ? `保存 ${plan.targetProviderName} 并设为 Codex 当前 Provider。`
-        : `将 Codex 当前 Provider 切换为 ${plan.targetProviderName}。`;
+  ) {
+    const safeEndpoint = sanitizeEndpointDisplay(plan.targetProviderName);
+    summary = safeEndpoint
+      ? `保存 WorkBuddy 模型设置，服务地址为 ${safeEndpoint}。`
+      : "保存 WorkBuddy 模型设置。";
+  } else if (plan.operation === "codex_provider_upsert_and_switch") {
+    const safeName =
+      sanitizeDisplayLabel(plan.targetProviderName) ?? "所选配置";
+    summary = `保存 ${safeName} 并设为 Codex 当前 Provider。`;
+  } else {
+    const safeName =
+      sanitizeDisplayLabel(plan.targetProviderName) ?? "所选配置";
+    summary = `将 Codex 当前 Provider 切换为 ${safeName}。`;
+  }
   return {
     semantic: { summary },
     risk: {
@@ -238,7 +666,7 @@ function createPreviewModel(plan: ChangePlan): ApplyPreviewModel {
             ].includes(risk.code) || risk.severity !== "notice",
         )
         .map((risk, index) => ({
-          key: `${risk.code}-${String(index)}`,
+          key: `risk-${String(index)}`,
           label: riskLabel(risk.code),
           levelLabel: riskLevelLabel(risk.severity),
         })),
@@ -267,12 +695,31 @@ function createPreviewModel(plan: ChangePlan): ApplyPreviewModel {
   };
 }
 
+function interruptedBeforeWrite(job: ChangeJobSnapshot): boolean {
+  return (
+    job.status === "failed" && job.resultCode === "interrupted_before_write"
+  );
+}
+
+function confirmedRestoration(job: ChangeJobSnapshot): boolean {
+  return (
+    job.status === "failed" &&
+    job.resultCode === "writer_failed_baseline_restored" &&
+    job.recoveryState === "succeeded"
+  );
+}
+
 function projectPartialTruth(
   job: ChangeJobSnapshot | null,
 ): ApplyPartialTruth | null {
   const partial = job?.partialResult;
   if (!job || !partial || job.status === "planned" || job.status === "running")
     return null;
+  const manualActions = partial.manualActions.map(
+    (action) => MANUAL_ACTION_LABELS[action],
+  );
+  if (interruptedBeforeWrite(job) && !manualActions.length)
+    manualActions.push(MANUAL_ACTION_LABELS.review_configuration);
   return {
     succeededCount: partial.succeededSteps.length,
     compensatedCount: partial.compensatedSteps.length,
@@ -282,9 +729,7 @@ function projectPartialTruth(
     remainingEffects: partial.remainingEffects.map(
       (kind) => RESOURCE_LABELS[kind],
     ),
-    manualActions: partial.manualActions.map(
-      (action) => MANUAL_ACTION_LABELS[action],
-    ),
+    manualActions,
   };
 }
 
@@ -374,8 +819,11 @@ function terminalPresentation(
       mode: "recovery",
       tone: "unknown",
       title: "无法确认配置结果",
-      description:
-        "当前设置与预期不一致。为避免覆盖已有配置，FyAgent 已停止继续修改。请重新打开页面并检查当前设置。",
+      description: job.resources.some(
+        (resource) => resource.status === "mismatched",
+      )
+        ? "当前设置与预期不一致。为避免覆盖已有配置，FyAgent 已停止继续修改。请重新打开页面并检查当前设置。"
+        : "为避免覆盖已有配置，FyAgent 已停止继续修改。请重新打开页面并检查当前设置。",
       statusLabel: "需要检查",
     };
   }
@@ -441,7 +889,7 @@ function terminalPresentation(
         return {
           mode: "warning",
           tone: "warning",
-          title: "配置已生效",
+          title: "已核对本地配置",
           description: "操作中断后已确认目标设置。请重新打开目标应用检查。",
           statusLabel: "已确认",
         };
@@ -454,13 +902,23 @@ function terminalPresentation(
         statusLabel: "需要操作",
       };
     case "failed":
-      if (job.resultCode === "interrupted_before_write") {
+      if (interruptedBeforeWrite(job)) {
         return {
           mode: "failed",
           tone: "danger",
-          title: "未修改配置",
-          description: "操作在保存前中断，原设置未变。",
+          title: "本次未写入配置",
+          description:
+            "操作在保存前中断。如需继续，请核对当前配置，重新预览并确认。",
           statusLabel: "未保存",
+        };
+      }
+      if (confirmedRestoration(job)) {
+        return {
+          mode: "failed",
+          tone: "danger",
+          title: "配置未应用",
+          description: "保存失败，已恢复修改前的设置。",
+          statusLabel: "失败",
         };
       }
       return {
@@ -472,29 +930,18 @@ function terminalPresentation(
           job.resultCode === "readback_unavailable"
             ? "recovery"
             : "failed",
-        tone:
-          job.resultCode === "writer_failed_baseline_restored"
-            ? "danger"
-            : "unknown",
-        title:
-          job.resultCode === "writer_failed_baseline_restored"
-            ? "配置未应用"
-            : "无法确认配置结果",
+        tone: "unknown",
+        title: "无法确认配置结果",
         description:
-          job.resultCode === "writer_failed_baseline_restored"
-            ? "保存失败，已恢复修改前的设置。"
-            : "为避免覆盖现有设置，FyAgent 已停止继续修改。请重新打开页面并检查。",
-        statusLabel:
-          job.resultCode === "writer_failed_baseline_restored"
-            ? "失败"
-            : "需要检查",
+          "为避免覆盖现有设置，FyAgent 已停止继续修改。请重新打开页面并检查。",
+        statusLabel: "需要检查",
       };
     case "cancelled":
       return {
         mode: "failed",
         tone: "neutral",
         title: "已取消",
-        description: "配置尚未写入。",
+        description: "本次未写入配置。",
         statusLabel: "未保存",
       };
     default:
@@ -502,17 +949,129 @@ function terminalPresentation(
   }
 }
 
+function fallbackErrorPresentation(
+  code: string,
+): Pick<
+  ApplyPresentation,
+  "mode" | "tone" | "title" | "description" | "statusLabel"
+> {
+  switch (code) {
+    case "target_not_found":
+      return {
+        mode: "unknown",
+        tone: "unknown",
+        title: "未找到目标配置",
+        description: "目标配置可能已被移除或更改，请返回重新选择后再试。",
+        statusLabel: "配置不存在",
+      };
+    case "invalid_target":
+      return {
+        mode: "unknown",
+        tone: "unknown",
+        title: "当前目标无法预览",
+        description: "请检查所选目标配置后重试。",
+        statusLabel: "无法预览",
+      };
+    case "unsupported_operation":
+      return {
+        mode: "unknown",
+        tone: "unknown",
+        title: "暂不支持此项更改",
+        description: "请前往对应配置页完成修改。",
+        statusLabel: "暂不支持",
+      };
+    case "job_not_found":
+      return {
+        mode: "unknown",
+        tone: "unknown",
+        title: "未找到执行记录",
+        description: "请关闭后刷新页面检查当前配置。",
+        statusLabel: "记录不可用",
+      };
+    default:
+      return {
+        mode: "unknown",
+        tone: "unknown",
+        title: "暂时无法继续",
+        description: "请刷新页面后重试。",
+        statusLabel: "暂时不可用",
+      };
+  }
+}
+
+function codexPreviewDrift(plan: ChangePlan | null, code?: string) {
+  if (
+    !plan ||
+    plan.requestHeaderPreview ||
+    (plan.operation !== "codex_provider_switch" &&
+      plan.operation !== "codex_provider_upsert_and_switch")
+  )
+    return null;
+  if (code === "repreview_required")
+    return {
+      title: "配置文件已更新",
+      description: "本次未写入。可保留外部改动，请重新预览并确认。",
+    };
+  if (code === "stale")
+    return {
+      title: "当前配置有冲突",
+      description: "本次未写入。请先核对当前配置，再重新预览并确认。",
+    };
+  return null;
+}
+
+function codexRouteRequired(plan: ChangePlan | null) {
+  const select =
+    "切换已保存的配置，请在“路由”中选“路由到此供应商”，或在“聚合”中选“设为默认供应商”。";
+  const save = "保存快速配置前，请在“直连”中选“回到直连”，再重新预览。";
+  // A refused preview has no plan yet, so show both available paths.
+  const guidance = !plan
+    ? select + save
+    : plan.operation === "codex_provider_switch"
+      ? select
+      : plan.operation === "codex_provider_upsert_and_switch"
+        ? save
+        : null;
+  if (!guidance) return null;
+  return {
+    mode: "blocked" as const,
+    tone: "warning" as const,
+    title: "请先检查 Codex 连接模式",
+    description: "请关闭提示，在“模型”中打开 Codex 的“连接模式”。" + guidance,
+    statusLabel: "未更改",
+  };
+}
+
 export function createApplyViewModel(
   plan: ChangePlan | null,
   job: ChangeJobSnapshot | null,
-  { busy, error, reconciliation, nowMs = Date.now() }: ViewOptions,
+  {
+    busy,
+    error,
+    reconciliation,
+    admissionUnknown = false,
+    nowMs = Date.now(),
+  }: ViewOptions,
 ): ApplyPresentation {
+  const authoritativeNoChange =
+    !admissionUnknown && !job && isAuthoritativeNoChangeError(error);
+  const routeRequired =
+    !job && !admissionUnknown && error?.code === "proxy_route_required"
+      ? codexRouteRequired(plan)
+      : null;
   const expired = plan ? plan.expiresAt * 1000 <= nowMs : false;
+  const drift = codexPreviewDrift(plan, error?.code);
   const mustRegenerate =
-    expired ||
-    plan?.status === "consumed" ||
-    (error ? REGENERATE_ERRORS.has(error.code) : false);
-  const secretBlocked = error?.code === "secret_dependency_unavailable";
+    !authoritativeNoChange &&
+    !routeRequired &&
+    (drift !== null ||
+      expired ||
+      plan?.status === "consumed" ||
+      (error ? REGENERATE_ERRORS.has(error.code) : false));
+  const credentialError = authoritativeNoChange
+    ? null
+    : describeChangePlanCredentialError(error?.code);
+  const secretBlocked = credentialError !== null;
 
   const awaitingReconciliation =
     job &&
@@ -537,37 +1096,39 @@ export function createApplyViewModel(
       }
     : job
       ? terminalPresentation(job)
-      : secretBlocked
+      : authoritativeNoChange
         ? {
-            mode: "blocked" as const,
-            tone: "warning" as const,
-            title: "缺少可用凭据",
-            description: "请返回连接设置补充 API Key 或登录信息，然后重试。",
-            statusLabel: "需要补充凭据",
+            mode: "preview" as const,
+            tone: "neutral" as const,
+            title: "当前配置已一致",
+            description: "当前设置已与目标一致，无需再次写入配置文件。",
+            statusLabel: "无净变化",
           }
-        : mustRegenerate
+        : secretBlocked
           ? {
-              mode: "regenerate" as const,
+              mode: "blocked" as const,
               tone: "warning" as const,
-              title: "预览已过期",
-              description: "请重新生成预览后再确认。",
-              statusLabel: "需要更新预览",
+              title: credentialError.title,
+              description: credentialError.description,
+              statusLabel: credentialError.statusLabel,
             }
-          : error
+          : mustRegenerate
             ? {
-                mode: "unknown" as const,
-                tone: "unknown" as const,
-                title: "暂时无法继续",
-                description: "请刷新页面后重试。",
-                statusLabel: "暂时不可用",
+                mode: "regenerate" as const,
+                tone: "warning" as const,
+                title: drift?.title ?? "预览已过期",
+                description: drift?.description ?? "请重新生成预览后再确认。",
+                statusLabel: "需要更新预览",
               }
-            : {
-                mode: "preview" as const,
-                tone: "neutral" as const,
-                title: "确认配置更改",
-                description: "确认后将自动备份并写入以下设置。",
-                statusLabel: "待确认",
-              };
+            : error
+              ? fallbackErrorPresentation(error.code)
+              : {
+                  mode: "preview" as const,
+                  tone: "neutral" as const,
+                  title: "确认配置更改",
+                  description: "确认后将自动备份并写入以下设置。",
+                  statusLabel: "待确认",
+                };
 
   const steps = (job?.steps ?? []).map((step, index) => ({
     key: `${step.kind}-${String(index)}`,
@@ -579,6 +1140,8 @@ export function createApplyViewModel(
 
   const resources = (job?.resources ?? []).map(resourcePresentation);
   const canConfirm =
+    !admissionUnknown &&
+    !authoritativeNoChange &&
     !!plan &&
     !job &&
     !busy &&
@@ -587,8 +1150,18 @@ export function createApplyViewModel(
     plan.status === "ready" &&
     plan.secretCapability === "no_new_credential_material";
 
+  const switching = plan?.operation === "codex_provider_switch";
+  const unknown = {
+    mode: "unknown" as const,
+    tone: "unknown" as const,
+    title: switching ? "无法确认本次切换是否已开始" : "还没确认保存结果",
+    description: switching
+      ? "已暂停后续更改。请先查看本次结果，再重新打开 FyAgent 检查配置。"
+      : "请先查看本次结果，避免重复保存。",
+    statusLabel: "待确认",
+  };
   return {
-    ...base,
+    ...(admissionUnknown ? unknown : (routeRequired ?? base)),
     usageEvidenceCopy:
       job &&
       (job.status === "succeeded" || job.status === "warning") &&
@@ -596,12 +1169,26 @@ export function createApplyViewModel(
         ? "配置已保存，但尚未在目标应用中测试。请新建会话检查。"
         : null,
     plan,
-    preview: plan ? createPreviewModel(plan) : null,
+    preview:
+      plan && !authoritativeNoChange && !routeRequired
+        ? createPreviewModel(plan)
+        : null,
     partialTruth: projectPartialTruth(job),
     steps,
     resources,
     canConfirm,
-    canRegenerate: !job && (mustRegenerate || secretBlocked),
+    canRegenerate:
+      !admissionUnknown &&
+      !job &&
+      !authoritativeNoChange &&
+      (mustRegenerate || secretBlocked),
+    regenerateLabel: mustRegenerate
+      ? "重新生成预览"
+      : (credentialError?.retryLabel ?? "重新生成预览"),
+    credentialAction:
+      !admissionUnknown && !job && !authoritativeNoChange && credentialError
+        ? credentialError.action
+        : null,
     confirmLabel: busy ? "正在应用…" : "应用更改",
   };
 }

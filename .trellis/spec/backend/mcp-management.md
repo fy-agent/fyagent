@@ -149,16 +149,20 @@ the unified commands.
 
 ### CRUD and assignment ordering
 
-- Single-server operations load the named row through
-  `Database::get_mcp_server(id)`. Catalogue reads and full synchronization use
-  `get_all_mcp_servers`.
-- `upsert_server` acquires all target writer locks in their shared order. It
-  removes assignments being disabled and projects every enabled target, then
-  calls `save_mcp_server` once. All locks cover the final SQLite write and any
-  compensation.
-- `toggle_target` holds the target writer lock while projecting or removing
-  the entry, then calls `update_mcp_server_target_enabled` for that target.
-- Before either operation mutates a live file, capture each affected file's
+- Definition edits use the native config writer. Bind each plan to the
+  complete selected row, import provenance, target preferences, affected
+  files and prior definition revision. Apply the SQLite changes under a
+  compare-and-swap after projection. Keep target locks through compensation.
+- Even preference-only assignment tickets bind each distinct requested
+  server's revision. A retained interruption invalidates earlier tickets when
+  content happens to match. An operation already reserved still uses its own
+  durable receipt. Mark possible mutation durably before the first write.
+- Import and each later projection acquire the assignment lease separately.
+  Read the catalogue under the projection locks. Refuse an affected source
+  import and a blocked Claude collection. Per-entry adapters skip blocked
+  entries, report them and can still project independent siblings.
+  See [recovery](reversible-user-config.md#recovering-interrupted-mcp-and-prompt-writes).
+- Before an operation mutates a live file, capture each affected file's
   actual contents or absence. Reject symlink traversal. On live mutation or
   SQLite write failure, restore changed files in reverse mutation order using
   their exact preimages. This preserves hand-written entries even on a first

@@ -5,7 +5,11 @@ import {
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useState } from "react";
 
-import type { ChangeJobSnapshot, ChangePlansPort } from "../change-plans";
+import {
+  matchesChangeJob,
+  type ChangeJobSnapshot,
+  type ChangePlansPort,
+} from "../change-plans";
 import { featureKeys } from "../queries";
 import { usePersistentVisibility } from "../../ui/PersistentSurface";
 import {
@@ -19,9 +23,13 @@ export function useChangeJob(port: ChangePlansPort, active: boolean) {
   const client = useQueryClient();
   const visible = usePersistentVisibility();
   const enabled = active && visible;
-  const [jobId, setJobId] = useState<string | null>(null);
+  const [seed, setSeed] = useState<ChangeJobSnapshot | null>(null);
+  const jobId = seed?.jobId ?? null;
   const query = useQuery({
     queryKey: featureKeys.changeJob(jobId),
+    // A zero-delay GC may remove the seed before React attaches the observer.
+    // Re-seed only a missing entry. Existing observations retain precedence.
+    initialData: seed ?? undefined,
     queryFn: async ({ signal }) => {
       if (!jobId) throw { code: "job_not_found" };
       try {
@@ -31,9 +39,13 @@ export function useChangeJob(port: ChangePlansPort, active: boolean) {
         const current = client.getQueryData<ChangeJobSnapshot>(
           featureKeys.changeJob(jobId),
         );
-        return current && current.revision > snapshot.revision
-          ? current
-          : snapshot;
+        if (
+          !current ||
+          snapshot.jobId !== jobId ||
+          !matchesChangeJob(snapshot, current)
+        )
+          throw new Error("Change Job is unavailable");
+        return current.revision > snapshot.revision ? current : snapshot;
       } catch (cause) {
         if (signal.aborted) throw new CancelledError();
         throw { code: changePlanErrorCode(cause) };
@@ -65,6 +77,7 @@ export function useChangeJob(port: ChangePlansPort, active: boolean) {
 
   const setJob = useCallback(
     (snapshot: ChangeJobSnapshot | null) => {
+      let next = snapshot;
       if (snapshot) {
         void client.cancelQueries(
           { queryKey: featureKeys.changeJob(snapshot.jobId), exact: true },
@@ -73,16 +86,17 @@ export function useChangeJob(port: ChangePlansPort, active: boolean) {
         // setQueryData creates a query before its observer; GC keeps the longest
         // lifetime ever configured. Set one family default before that first seed.
         client.setQueryDefaults(featureKeys.changeJobs, { gcTime: 0 });
-        client.setQueryData<ChangeJobSnapshot>(
-          featureKeys.changeJob(snapshot.jobId),
-          (current) =>
-            current && current.revision > snapshot.revision
-              ? current
-              : snapshot,
-        );
+        next =
+          client.setQueryData<ChangeJobSnapshot>(
+            featureKeys.changeJob(snapshot.jobId),
+            (current) =>
+              current && current.revision > snapshot.revision
+                ? current
+                : snapshot,
+          ) ?? null;
       }
       // Removing this observer lets Query cancel only when no other consumer remains.
-      setJobId(snapshot?.jobId ?? null);
+      setSeed(next);
     },
     [client],
   );

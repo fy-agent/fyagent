@@ -188,6 +188,11 @@ export function DatabaseRecoveryDialog({
                 恢复前备份：<code>{session.outcome.safetyBackupFilename}</code>
               </p>
             )}
+            {session.outcome.warnings.includes("reauthenticationRequired") && (
+              <p>
+                有些账号的登录状态无法核实，已暂停使用。请到「账号与认证」重新登录。
+              </p>
+            )}
             {session.outcome.warnings.includes("projectionFailed") && (
               <p>数据库已恢复，但部分应用配置写入未完成，请检查各应用配置。</p>
             )}

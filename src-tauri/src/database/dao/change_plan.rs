@@ -1,12 +1,21 @@
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::services::change_plan::{
+    approval_for, ChangeReceipt, ChangeReceiptPage, ChangeReceiptQuery,
+    CHANGE_PLAN_CONTRACT_VERSION, HEADER_CONTRACT,
+};
+use crate::services::change_plan::{
     descriptor_for_operation, enum_json, ApplyChangePlanOutcome, ChangeApplyOutcomeKind,
     ChangeJobEvent, ChangeJobSnapshot, ChangeJobStatus, ChangeJobStep, ChangeOperation, ChangePlan,
     ChangePlanErrorCode, ChangePlanRisk, ChangeResultCode, ChangeStepKind, ChangeStepStatus,
     RestartRequirement, StoredChangePlan,
 };
 use rusqlite::{params, Connection, OptionalExtension};
+
+// Project approvals are only observable through their native project contract.
+const GUI_JOBS: &str = "FROM change_jobs j JOIN change_plans p ON p.plan_id=j.plan_id
+    WHERE p.status='consumed' AND (p.contract_digest=?1
+        OR (p.contract_digest=?2 AND p.operation='codex_provider_upsert_and_switch'))";
 
 impl Database {
     pub(crate) fn insert_change_plan(&self, plan: &StoredChangePlan) -> Result<(), AppError> {
@@ -46,6 +55,13 @@ impl Database {
         plan_id: &str,
     ) -> Result<Option<StoredChangePlan>, AppError> {
         let conn = lock_conn!(self.conn);
+        Self::stored_plan_on(&conn, plan_id)
+    }
+
+    fn stored_plan_on(
+        conn: &Connection,
+        plan_id: &str,
+    ) -> Result<Option<StoredChangePlan>, AppError> {
         conn.query_row(
             "SELECT operation, target_provider_id, target_provider_name, plan_digest,
                     baseline_digest, db_baseline_provider_id, device_baseline_provider_id,
@@ -57,6 +73,7 @@ impl Database {
                 let operation: ChangeOperation = parse_enum(row.get(0)?)?;
                 Ok(StoredChangePlan {
                     public: ChangePlan {
+                        request_header_preview: None,
                         plan_id: plan_id.to_string(),
                         operation,
                         target_provider_id: row.get(1)?,
@@ -231,12 +248,134 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn get_change_job(
         &self,
         job_id: &str,
     ) -> Result<Option<ChangeJobSnapshot>, AppError> {
         let conn = lock_conn!(self.conn);
         Self::get_change_job_on_conn(&conn, job_id)
+    }
+
+    pub(crate) fn get_gui_change_job(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<ChangeJobSnapshot>, AppError> {
+        let conn = lock_conn!(self.conn);
+        let tx = conn.unchecked_transaction()?;
+        let visible: bool = tx.query_row(
+            &format!("SELECT EXISTS(SELECT 1 {GUI_JOBS} AND j.job_id=?3)"),
+            params![CHANGE_PLAN_CONTRACT_VERSION, HEADER_CONTRACT, job_id],
+            |row| row.get(0),
+        )?;
+        let job = if visible {
+            Self::get_change_job_on_conn(&tx, job_id)?
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(job)
+    }
+
+    /// Query only admitted orders from the native project scope. A failed
+    /// preflight cannot hide an earlier receipt. This path never runs a writer.
+    pub(crate) fn palette_receipts(
+        &self,
+        contract: &str,
+    ) -> Result<Vec<ChangeJobSnapshot>, AppError> {
+        let conn = lock_conn!(self.conn);
+        let mut select = conn
+            .prepare(
+                "SELECT j.job_id FROM change_jobs j
+            JOIN change_plans p ON p.plan_id=j.plan_id WHERE p.contract_digest=?1
+            ORDER BY j.created_at DESC, j.rowid DESC LIMIT 10",
+            )
+            .map_err(|_| AppError::Database("palette_receipt_read_failed".into()))?;
+        let mut jobs = Vec::new();
+        for row in select
+            .query_map([contract], |row| row.get::<_, String>(0))
+            .map_err(|_| AppError::Database("palette_receipt_read_failed".into()))?
+        {
+            let id = row.map_err(|_| AppError::Database("palette_receipt_read_failed".into()))?;
+            jobs.push(
+                Self::get_change_job_on_conn(&conn, &id)?
+                    .ok_or_else(|| AppError::Database("palette_receipt_read_failed".into()))?,
+            );
+        }
+        Ok(jobs)
+    }
+
+    // This view is intentionally independent of reconciliation. A read must
+    // not advance a job, mark a receipt as delivered or trigger a second save.
+    pub(crate) fn gui_change_receipts(
+        &self,
+        query: &ChangeReceiptQuery,
+        contract: &str,
+        extra_contract: Option<&str>,
+    ) -> Result<ChangeReceiptPage, AppError> {
+        let conn = lock_conn!(self.conn);
+        let tx = conn.unchecked_transaction()?;
+        let operation = enum_json(query.operation)?;
+        let invalid = || AppError::Database("change_receipt_unavailable".into());
+        const SCOPE: &str = "FROM change_jobs j JOIN change_plans p ON p.plan_id=j.plan_id
+            WHERE p.operation=?1 AND p.contract_digest IN (?2,?3) AND p.status='consumed'";
+        let cursor: Option<(i64, i64)> = query
+            .before_plan_id
+            .as_deref()
+            .map(|id| {
+                tx.query_row(
+                    &format!("SELECT j.created_at,j.rowid {SCOPE} AND p.plan_id=?4"),
+                    params![operation, contract, extra_contract, id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|_| invalid())
+            })
+            .transpose()?;
+        let mut items = Vec::new();
+        let mut next_before_plan_id = None;
+        {
+            let mut select = tx.prepare(&format!(
+                "SELECT j.job_id,p.plan_id,p.target_provider_id,p.target_provider_name {SCOPE}
+                 AND (?4 IS NULL OR p.plan_id=?4)
+                 AND (?5 IS NULL OR (j.created_at,j.rowid) < (?5,?6))
+                 ORDER BY j.created_at DESC,j.rowid DESC LIMIT 11"
+            ))?;
+            let mut rows = select.query(params![
+                operation,
+                contract,
+                extra_contract,
+                query.plan_id,
+                cursor.map(|v| v.0),
+                cursor.map(|v| v.1)
+            ])?;
+            while let Some(row) = rows.next()? {
+                if items.len() == 10 {
+                    next_before_plan_id = items
+                        .last()
+                        .map(|item: &ChangeReceipt| item.job.plan_id.clone());
+                    break;
+                }
+                let job_id: String = row.get(0)?;
+                let job = Self::get_change_job_on_conn(&tx, &job_id)?.ok_or_else(invalid)?;
+                let plan = Self::stored_plan_on(&tx, &job.plan_id)?.ok_or_else(invalid)?;
+                if plan.public.plan_digest != approval_for(&plan.public)
+                    || job.plan_id != row.get::<_, String>(1)?
+                    || job.target_provider_id != row.get::<_, String>(2)?
+                {
+                    return Err(invalid());
+                }
+                items.push(ChangeReceipt {
+                    operation: query.operation,
+                    target_provider_name: row.get(3)?,
+                    job,
+                });
+            }
+        }
+        tx.commit()?;
+        Ok(ChangeReceiptPage {
+            items,
+            next_before_plan_id,
+        })
     }
 
     pub(crate) fn get_change_job_by_plan_id(
@@ -431,14 +570,16 @@ impl Database {
         let ids = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT job_id FROM change_jobs
-                     WHERE status IN ('planned','running')
-                        OR recovery_state = 'recovery_required'
-                     ORDER BY updated_at ASC, job_id ASC",
+                    &format!("SELECT j.job_id {GUI_JOBS}
+                     AND (j.status IN ('planned','running') OR j.recovery_state = 'recovery_required')
+                     ORDER BY j.updated_at ASC, j.job_id ASC"),
                 )
                 .map_err(|error| AppError::Database(error.to_string()))?;
             let ids = stmt
-                .query_map([], |row| row.get::<_, String>(0))
+                .query_map(
+                    params![CHANGE_PLAN_CONTRACT_VERSION, HEADER_CONTRACT],
+                    |row| row.get::<_, String>(0),
+                )
                 .map_err(|error| AppError::Database(error.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| AppError::Database(error.to_string()))?;
@@ -556,6 +697,7 @@ mod tests {
     fn record(now: i64) -> StoredChangePlan {
         StoredChangePlan {
             public: ChangePlan {
+                request_header_preview: None,
                 plan_id: "plan-1".into(),
                 operation: ChangeOperation::CodexProviderSwitch,
                 target_provider_id: "target".into(),
@@ -589,6 +731,270 @@ mod tests {
         let db = Database::memory().expect("database");
         db.create_change_plan_tables_for_tests().unwrap();
         db
+    }
+
+    fn receipt_record(
+        db: &Database,
+        plan_id: &str,
+        operation: ChangeOperation,
+        contract: &str,
+    ) -> ChangeJobSnapshot {
+        let mut plan = record(100);
+        plan.public.plan_id = plan_id.into();
+        plan.public.operation = operation;
+        plan.contract_digest = contract.into();
+        plan.public.adapter = descriptor_for_operation(operation);
+        plan.public.plan_digest = approval_for(&plan.public);
+        db.insert_change_plan(&plan).unwrap();
+        db.admit_change_plan(
+            plan_id,
+            &plan.public.plan_digest,
+            "baseline-digest",
+            &format!("job-{plan_id}"),
+            101,
+        )
+        .unwrap()
+        .job
+        .unwrap()
+    }
+
+    #[test]
+    fn receipt515_gui_recovery_does_not_advance_project_jobs() {
+        use crate::services::change_plan::{
+            palette, ChangeCancelCode, ChangePlanErrorCode, ChangePlanService,
+        };
+        let db = database();
+        let id = uuid::Uuid::nil();
+        let scope = palette::contract(id, id, id);
+        let original = receipt_record(
+            &db,
+            "project-job",
+            ChangeOperation::CodexProviderSwitch,
+            &scope,
+        );
+        let state = crate::store::AppState::new(std::sync::Arc::new(db));
+        let listed =
+            ChangePlanService::list_recoverable_jobs_with_observer(&state, |_| {}).unwrap();
+        assert!(listed.is_empty(), "GUI listed another scope");
+        assert!(matches!(
+            ChangePlanService::get_job(&state, &original.job_id),
+            Err(ChangePlanErrorCode::JobNotFound)
+        ));
+        assert_eq!(
+            ChangePlanService::cancel_job(&state, &original.job_id)
+                .unwrap()
+                .code,
+            ChangeCancelCode::JobNotFound
+        );
+        let observed = state.db.palette_receipts(&scope).unwrap();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].revision, original.revision);
+        assert_eq!(observed[0].events, original.events);
+    }
+
+    #[test]
+    fn receipt515_rejects_mismatched_approval_on_a_known_operation() {
+        use crate::services::change_plan::ChangePlanService;
+        let db = database();
+        let op = ChangeOperation::CodexProviderSwitch;
+        receipt_record(&db, "approval", op, CHANGE_PLAN_CONTRACT_VERSION);
+        let state = crate::store::AppState::new(std::sync::Arc::new(db));
+        let read = || {
+            ChangePlanService::read_receipts(
+                &state,
+                ChangeReceiptQuery {
+                    operation: op,
+                    plan_id: Some("approval".into()),
+                    before_plan_id: None,
+                },
+            )
+        };
+        assert_eq!(read().unwrap().items.len(), 1);
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE change_plans SET plan_digest='unrelated' WHERE plan_id='approval'",
+                [],
+            )
+            .unwrap();
+        assert!(read().is_err());
+    }
+
+    #[test]
+    fn receipt515_rejects_permuted_resource_rows_before_presentation() {
+        use crate::services::change_plan::ChangePlanService;
+        let db = database();
+        let op = ChangeOperation::CodexProviderSwitch;
+        let mut original = receipt_record(&db, "resources", op, CHANGE_PLAN_CONTRACT_VERSION);
+        original.resources.swap(0, 1);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE change_jobs SET resources_json=?1 WHERE plan_id='resources'",
+                params![serde_json::to_string(&original.resources).unwrap()],
+            )
+            .unwrap();
+        let state = crate::store::AppState::new(std::sync::Arc::new(db));
+        assert!(ChangePlanService::read_receipts(
+            &state,
+            ChangeReceiptQuery {
+                operation: op,
+                plan_id: Some("resources".into()),
+                before_plan_id: None
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn receipt515_index_is_exact_ordered_and_never_crosses_the_command_palette() {
+        use crate::services::change_plan::{ChangePlanService, ChangeReceiptQuery};
+        let db = database();
+        let gui = CHANGE_PLAN_CONTRACT_VERSION;
+        let op = ChangeOperation::CodexProviderSwitch;
+        for i in 0..12 {
+            receipt_record(&db, &format!("item-{i}"), op, gui);
+        }
+        receipt_record(
+            &db,
+            "subscription",
+            ChangeOperation::WorkbuddySubscriptionSave,
+            gui,
+        );
+        receipt_record(&db, "palette", op, "palette-scoped-never-gui");
+        let state = crate::store::AppState::new(std::sync::Arc::new(db));
+        let read = |id: Option<&str>, cursor: Option<&str>| {
+            ChangePlanService::read_receipts(
+                &state,
+                ChangeReceiptQuery {
+                    operation: op,
+                    plan_id: id.map(str::to_owned),
+                    before_plan_id: cursor.map(str::to_owned),
+                },
+            )
+        };
+        let page = read(None, None).unwrap();
+        assert_eq!(page.items.len(), 10);
+        assert_eq!(page.items[0].job.plan_id, "item-11");
+        assert_eq!(page.next_before_plan_id.as_deref(), Some("item-2"));
+        let next = read(None, page.next_before_plan_id.as_deref()).unwrap();
+        assert_eq!(next.items.len(), 2);
+        assert_eq!(next.items[1].job.plan_id, "item-0");
+        assert_eq!(next.next_before_plan_id, None);
+        let exact = read(Some("item-0"), None).unwrap();
+        assert_eq!(exact.items.len(), 1);
+        assert_eq!(exact.items[0].job.job_id, "job-item-0");
+        assert!(read(Some("item-0"), Some("item-1")).is_err());
+        assert!(read(Some("../../outside"), None).is_err());
+        for not_here in ["subscription", "palette", "not-found"] {
+            assert!(read(Some(not_here), None).unwrap().items.is_empty());
+            assert!(read(None, Some(not_here)).is_err());
+        }
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE change_jobs SET target_provider_id='unrelated' WHERE plan_id='item-0'",
+                [],
+            )
+            .unwrap();
+        assert!(read(Some("item-0"), None).is_err());
+    }
+
+    #[test]
+    fn receipt515_completed_job_is_readable_in_a_new_process_on_read_only_database() {
+        use crate::services::change_plan::{ChangePlanService, ChangeReceiptQuery};
+        use std::{env, process::Command};
+        const FLAG: &str = "FYAGENT_RECEIPT515_READONLY_DIR";
+        const PREFIX: &str = "fyagent-receipt515-";
+        let op = ChangeOperation::CodexProviderSwitch;
+        if let Some(path) = env::var_os(FLAG) {
+            let dir = std::path::PathBuf::from(path);
+            assert_eq!(dir.parent(), Some(env::temp_dir().as_path()));
+            assert!(dir
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(PREFIX));
+            let mut db = Database::memory().unwrap();
+            let file = dir.join("receipt.db");
+            let connection = rusqlite::Connection::open_with_flags(
+                file,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            db.conn = std::sync::Mutex::new(connection);
+            let state = crate::store::AppState::new(std::sync::Arc::new(db));
+            assert!(state.db.list_recoverable_change_jobs().unwrap().is_empty());
+            for id in [None, Some("original".to_owned())] {
+                let response = ChangePlanService::read_receipts(
+                    &state,
+                    ChangeReceiptQuery {
+                        operation: op,
+                        plan_id: id,
+                        before_plan_id: None,
+                    },
+                )
+                .unwrap();
+                assert_eq!(response.items.len(), 1);
+                let row = &response.items[0].job;
+                assert_eq!(row.idempotency_key, "original");
+                assert_eq!(row.job_id, "job-original");
+                assert_eq!(row.status, ChangeJobStatus::Succeeded);
+                assert_eq!(row.events.len(), 2);
+            }
+            std::fs::write(dir.join("read-complete"), b"yes").unwrap();
+            return;
+        }
+        let temp = tempfile::Builder::new().prefix(PREFIX).tempdir().unwrap();
+        let dir = temp.path();
+        let file = dir.join("receipt.db");
+        let mut db = Database::memory().unwrap();
+        db.conn = std::sync::Mutex::new(rusqlite::Connection::open(&file).unwrap());
+        db.create_change_plan_tables_for_tests().unwrap();
+        let mut job = receipt_record(&db, "original", op, CHANGE_PLAN_CONTRACT_VERSION);
+        job.status = ChangeJobStatus::Succeeded;
+        job.result_code = ChangeResultCode::Applied;
+        job.revision += 1;
+        job.event_seq += 1;
+        let event = ChangeJobEvent {
+            sequence: job.event_seq,
+            phase: ChangeStepKind::Finalize,
+            reason_code: "completed".into(),
+            created_at: 102,
+        };
+        db.save_change_job(&job, &event).unwrap();
+        drop(db);
+        let bytes = std::fs::read(&file).unwrap();
+        let full = concat!(
+            module_path!(),
+            "::receipt515_completed_job_is_readable_in_a_new_process_on_read_only_database"
+        );
+        let name = full.split_once("::").unwrap().1;
+        let result = Command::new(env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .current_dir(dir)
+            .env("FYAGENT_TEST_HOME", dir)
+            .env("HOME", dir)
+            .env("USERPROFILE", dir)
+            .env(FLAG, dir)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(std::fs::read(dir.join("read-complete")).unwrap(), b"yes");
+        assert_eq!(bytes, std::fs::read(file).unwrap());
     }
 
     #[test]

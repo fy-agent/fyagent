@@ -90,6 +90,7 @@ where
     pub(crate) fn apply_grok_connection_action(
         &self,
         request: &crate::services::managed_auth::ManagedAuthConnectionActionRequest,
+        target_revision: Option<&str>,
     ) -> Result<ManagedAuthMutationResult, ManagedAuthErrorDto> {
         match request.action {
             crate::services::managed_auth::ManagedAuthConnectionAction::Refresh => {
@@ -130,6 +131,13 @@ where
                         ManagedAuthReasonCode::NativeProjectionUnavailable,
                     ));
                 };
+                if target_revision
+                    != Some(super::super::service::account_revision(selected).as_str())
+                {
+                    return Err(ManagedAuthErrorDto::with_reason(
+                        ManagedAuthReasonCode::TargetChanged,
+                    ));
+                }
                 let _ = self.upsert_grok_connection_metadata(selected, false);
                 Ok(self.mutation_result(
                     ManagedAuthMutationOutcome::Partial,
@@ -259,30 +267,60 @@ where
                 ManagedAuthReasonCode::Cancelled,
             ));
         }
-        self.set_stage(handle, ManagedAuthLoginStage::SavingAccount, None)?;
+        let issued_at = Utc::now().timestamp();
         let identity = extract_xai_identity(&tokens).map_err(map_xai_reason)?;
         let refresh_token = required_refresh_token(&tokens).map_err(map_xai_reason)?;
         let (purpose, consumer) = purpose_for_xai_login(request);
+        let account = crate::services::managed_auth::core::stable_identity_id(
+            request.provider,
+            &identity.subject,
+            &identity.tenant,
+        );
+        let target = self.login_target(request, &account, purpose, consumer)?;
+        let matches = self
+            .check_login_target(request, &account, purpose, consumer)
+            .is_ok();
+        let review = crate::services::managed_auth::login_review::LoginReview::new(
+            &identity.login,
+            &account,
+            &identity.subject,
+            true,
+            matches,
+            target.is_some(),
+        );
+        self.login_sessions.review(handle, review).await?;
+        self.check_login_target(request, &account, purpose, consumer)?;
         let admitted = tokio::task::block_in_place(|| {
-            self.provision_legacy_credential(LegacyCredentialInput {
-                migration_id: None,
-                provider: ManagedAuthProvider::Xai,
-                purpose,
-                consumer,
-                legacy_account_id: identity.subject.clone(),
-                provider_subject: identity.subject.clone(),
-                provider_tenant: identity.tenant.clone(),
-                login: identity.login.clone(),
-                display_name: None,
-                avatar_url: None,
-                access_token: Some(Zeroizing::new(tokens.access_token.clone())),
-                refresh_token: Some(Zeroizing::new(refresh_token)),
-                id_token: tokens.id_token.clone().map(Zeroizing::new),
-                desired_status: CredentialStatus::Ready,
-                refresh_owner: RefreshOwner::Fyagent,
-                authenticated_at: chrono::Utc::now().timestamp(),
-                make_default: true,
-            })
+            self.provision_confirmed_grant(
+                target.as_ref(),
+                LegacyCredentialInput {
+                    migration_id: None,
+                    provider: ManagedAuthProvider::Xai,
+                    purpose,
+                    consumer,
+                    legacy_account_id: target
+                        .as_ref()
+                        .map(|c| c.legacy_account_id.clone())
+                        .unwrap_or_else(|| identity.subject.clone()),
+                    provider_subject: identity.subject.clone(),
+                    provider_tenant: identity.tenant.clone(),
+                    login: identity.login.clone(),
+                    display_name: None,
+                    avatar_url: None,
+                    access_token: Some(Zeroizing::new(tokens.access_token.clone())),
+                    refresh_token: Some(Zeroizing::new(refresh_token)),
+                    id_token: tokens.id_token.clone().map(Zeroizing::new),
+                    access_expires_at: super::super::service::exchange_expiry(
+                        issued_at,
+                        tokens.expires_in,
+                    ),
+                    desired_status: CredentialStatus::Ready,
+                    refresh_owner: RefreshOwner::Fyagent,
+                    authenticated_at: issued_at,
+                    // Saving a login never authorizes changing the default billing identity.
+                    make_default: false,
+                },
+            )
         })
         .map_err(|error| match error {
             ManagedAuthCoreError::CredentialTooLarge => (
@@ -521,6 +559,11 @@ mod tests {
     ) -> ManagedAuthLoginSessionSnapshot {
         for _ in 0..attempts {
             let snapshot = service.get_login_session(session_id).expect("session");
+            if let Some(review) = &snapshot.review {
+                service
+                    .confirm_login(session_id, &review.confirmation_id)
+                    .unwrap();
+            }
             if snapshot.terminal {
                 return snapshot;
             }
@@ -835,6 +878,8 @@ mod tests {
         let rows = service.repository.list_all_credentials().expect("rows");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].credential.purpose, CredentialPurpose::ProxyUpstream);
+        let expiry = rows[0].credential.access_expires_at.expect("xAI lifetime");
+        assert!((3500..=3600).contains(&(expiry - Utc::now().timestamp())));
         assert_eq!(rows[0].credential.refresh_owner, RefreshOwner::Fyagent);
     }
 }

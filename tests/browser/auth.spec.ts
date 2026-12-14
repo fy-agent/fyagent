@@ -24,6 +24,21 @@ test.beforeEach(async ({ page }, testInfo) => {
 test("renders account identity, software connection and current request source as separate fields", async ({
   page,
 }) => {
+  // The overview has a saved plan. The newer quota reply omits it.
+  // Hold only that reply so both states are observable on every viewport.
+  await page.addInitScript(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const release = new Promise<void>((resolve) =>
+      window.addEventListener("release-account-quota", () => resolve(), {
+        once: true,
+      }),
+    );
+    window.__TAURI_INTERNALS__.invoke = async (command, payload) => {
+      const result = await invoke(command, payload);
+      if (command === "managed_auth_get_account_quota") await release;
+      return result;
+    };
+  });
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/auth");
 
@@ -31,7 +46,19 @@ test("renders account identity, software connection and current request source a
   const accountDetail = page.getByRole("region", {
     name: "browser-fixture@example.com 账号详情",
   });
-  await expect(accountDetail).toContainText("OpenAI · ChatGPT Plus");
+  await expect(
+    accountDetail.getByText("OpenAI · ChatGPT Plus · 成员标识 11111111", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("release-account-quota")),
+  );
+  await expect(accountDetail).toContainText("5 小时剩余 88%");
+  await expect(
+    accountDetail.getByText("OpenAI · 成员标识 11111111", { exact: true }),
+  ).toBeVisible();
+  await expect(accountDetail).not.toContainText("ChatGPT Plus");
   const codexCard = accountDetail
     .getByRole("heading", { name: "Codex", exact: true })
     .locator("xpath=ancestor::article[1]");
@@ -143,7 +170,17 @@ test("summarizes mixed connection states at compact desktop width", async ({
   await page.setViewportSize({ width: 900, height: 600 });
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/auth?view=connections");
-  await expect(page.getByRole("tab", { name: "软件连接 1/6" })).toBeVisible();
+  // The tab counts software, while the Codex card counts its three connection slots.
+  await expect(
+    page.getByRole("tab", { name: "软件连接 1/4", selected: true }),
+  ).toBeVisible();
+  const list = page.getByRole("region", { name: "软件连接列表" });
+  await expect(
+    list.getByText("4 个软件 · 1 个已连接", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    list.locator('[data-testid^="managed-auth-consumer-"]'),
+  ).toHaveCount(4);
   const summary = page.getByTestId("managed-auth-overview-summary");
   await expect(summary).toHaveText("需要重新登录");
 

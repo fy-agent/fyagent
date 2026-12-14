@@ -22,6 +22,11 @@ import type {
 } from "@/shared/features/models";
 import type { FeaturePorts } from "@/shared/features/ports";
 import { FeatureProvider } from "@/shared/features/provider";
+import {
+  WriteReceiptCommandError,
+  type TargetReceipt,
+  type WriteRequest,
+} from "@/shared/features/write-receipts";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import { TooltipProvider } from "@/shared/ui/primitives";
 
@@ -166,15 +171,26 @@ describe("OpenCode saved provider model refresh", () => {
       within(candidates).getByRole("button", { name: "grok-4.7" }),
     ).toHaveAttribute("aria-pressed", "true");
     await save(user);
-    expect(ports.opencodeModels.saveModels).toHaveBeenCalledExactlyOnceWith({
-      providerId: "vibekey-exact",
-      providerName: "VibeKey",
-      baseUrl: "",
-      apiKey: "",
-      selectedModelIds: ["grok-4.7"],
-      removedModelIds: [],
-      expectedRevision: "revision-1",
-    });
+    expect(ports.opencodeModels.saveModels).toHaveBeenCalledExactlyOnceWith(
+      {
+        providerId: "vibekey-exact",
+        providerName: "VibeKey",
+        baseUrl: "",
+        apiKey: "",
+        selectedModelIds: ["grok-4.7"],
+        removedModelIds: [],
+        expectedRevision: "revision-1",
+      },
+      expect.objectContaining({
+        operationId: expect.any(String),
+        requestDigest: expect.any(String),
+        targetId: "opencode",
+        expectedRevision: "revision-1",
+      }),
+    );
+    const firstWrite = vi.mocked(ports.opencodeModels.saveModels).mock
+      .calls[0]?.[1] as WriteRequest;
+    expect(firstWrite.previewId).toBe(firstWrite.operationId);
     expect(await screen.findByText("OpenCode 模型配置已保存")).toBeVisible();
     expect(ports.opencodeModels.getSnapshot).toHaveBeenCalledTimes(2);
     await user.click(
@@ -220,6 +236,10 @@ describe("OpenCode saved provider model refresh", () => {
         baseUrl: "https://replacement.test/v1",
         apiKey: "replacement-key",
       }),
+      expect.objectContaining({
+        targetId: "opencode",
+        expectedRevision: "revision-1",
+      }),
     );
     expect(screen.getByLabelText("服务地址")).toHaveValue("");
     expect(screen.getByLabelText("API Key")).toHaveValue("");
@@ -261,6 +281,10 @@ describe("OpenCode saved provider model refresh", () => {
       expect.objectContaining({
         selectedModelIds: ["manual-model"],
         removedModelIds: [],
+      }),
+      expect.objectContaining({
+        targetId: "opencode",
+        expectedRevision: "revision-1",
       }),
     );
     await user.click(
@@ -396,6 +420,11 @@ describe("OpenCode saved provider model refresh", () => {
     const user = userEvent.setup();
     const ports = setupPorts();
     const snapshotId = "dddddddd-dddd-4ddd-8ddd-ddddddddddd1";
+    let currentRevision = "revision-1";
+    ports.opencodeModels.getSnapshot = vi.fn(async () => ({
+      ...snapshot,
+      revision: currentRevision,
+    }));
     ports.opencodeModels.saveModels = vi
       .fn()
       .mockResolvedValueOnce({
@@ -403,13 +432,16 @@ describe("OpenCode saved provider model refresh", () => {
         token: "overwrite-token-1",
         existingIds: ["grok-4.6"],
       })
-      .mockResolvedValueOnce({
-        state: "saved" as const,
-        snapshotId,
-        revision: "revision-2",
-        modelCount: 1,
-        createdEntries: 0,
-        updatedEntries: 1,
+      .mockImplementationOnce(async () => {
+        currentRevision = "revision-2";
+        return {
+          state: "saved" as const,
+          snapshotId,
+          revision: "revision-2",
+          modelCount: 1,
+          createdEntries: 0,
+          updatedEntries: 1,
+        };
       });
     renderPanel(ports);
     await ready();
@@ -421,7 +453,18 @@ describe("OpenCode saved provider model refresh", () => {
     expect(ports.opencodeModels.saveModels).toHaveBeenCalledTimes(2);
     expect(ports.opencodeModels.saveModels).toHaveBeenLastCalledWith(
       expect.objectContaining({ overwriteToken: "overwrite-token-1" }),
+      expect.objectContaining({
+        targetId: "opencode",
+        expectedRevision: "revision-1",
+        previewId: "overwrite-token-1",
+      }),
     );
+    const firstWrite = vi.mocked(ports.opencodeModels.saveModels).mock
+      .calls[0]?.[1] as WriteRequest;
+    const overwriteWrite = vi.mocked(ports.opencodeModels.saveModels).mock
+      .calls[1]?.[1] as WriteRequest;
+    expect(overwriteWrite.operationId).not.toBe(firstWrite.operationId);
+    expect(overwriteWrite.previewId).toBe("overwrite-token-1");
     expect(getUndoToastsSnapshot()).toEqual([
       expect.objectContaining({
         snapshotId,
@@ -444,5 +487,139 @@ describe("OpenCode saved provider model refresh", () => {
     expect(await screen.findByText("配置已被其他操作修改")).toBeVisible();
     expect(ports.opencodeModels.saveModels).toHaveBeenCalledTimes(1);
     expect(getUndoToastsSnapshot()).toEqual([]);
+  });
+
+  it("starts a fresh operationId on manual retry after not_written/rollback_verified receipts while preserving draft and API key", async () => {
+    const user = userEvent.setup();
+    const ports = setupPorts();
+    const notWrittenReceipt: TargetReceipt = {
+      targetId: "opencode",
+      stage: "Lock",
+      reason: "lock_unavailable",
+      outcome: "not_written",
+      beforeRevision: "revision-1",
+    };
+    const rollbackVerifiedReceipt: TargetReceipt = {
+      targetId: "opencode",
+      stage: "Write",
+      reason: "write_failed",
+      outcome: "rollback_verified",
+      beforeRevision: "revision-1",
+      afterRevision: "revision-1",
+    };
+    let currentRevision = "revision-1";
+    ports.opencodeModels.getSnapshot = vi.fn(async () => ({
+      ...snapshot,
+      revision: currentRevision,
+    }));
+    ports.opencodeModels.saveModels = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new WriteReceiptCommandError({
+          code: "OPENCODE_WRITE_FAILED",
+          receipt: notWrittenReceipt,
+        }),
+      )
+      .mockRejectedValueOnce(
+        new WriteReceiptCommandError({
+          code: "OPENCODE_WRITE_FAILED",
+          receipt: rollbackVerifiedReceipt,
+        }),
+      )
+      .mockImplementationOnce(async () => {
+        currentRevision = "revision-2";
+        return {
+          state: "saved" as const,
+          revision: "revision-2",
+          modelCount: 2,
+          createdEntries: 1,
+          updatedEntries: 0,
+        };
+      });
+
+    const { onBlockWrites } = renderPanel(ports);
+    await ready();
+    await user.type(
+      screen.getByLabelText("服务地址"),
+      "https://retry.example/v1",
+    );
+    await user.type(screen.getByLabelText("API Key"), "oc-retry-secret");
+    await user.type(screen.getByLabelText("自定义模型 ID"), "grok-4.7");
+    await save(user);
+
+    expect(await screen.findByText("本次未写入")).toBeVisible();
+    expect(onBlockWrites).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("API Key")).toHaveValue("oc-retry-secret");
+
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("已验证恢复原配置")).toBeVisible();
+    expect(onBlockWrites).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("API Key")).toHaveValue("oc-retry-secret");
+
+    const firstWrite = vi.mocked(ports.opencodeModels.saveModels).mock
+      .calls[0]?.[1] as WriteRequest;
+    const retryWrite = vi.mocked(ports.opencodeModels.saveModels).mock
+      .calls[1]?.[1] as WriteRequest;
+    expect(retryWrite.operationId).not.toBe(firstWrite.operationId);
+
+    // Editing also starts a fresh operation
+    await user.type(screen.getByLabelText("自定义模型 ID"), "grok-4.8");
+    await save(user);
+    expect(await screen.findByText("OpenCode 模型配置已保存")).toBeVisible();
+    const afterEditWrite = vi.mocked(ports.opencodeModels.saveModels).mock
+      .calls[2]?.[1] as WriteRequest;
+    expect(afterEditWrite.operationId).not.toBe(retryWrite.operationId);
+  });
+
+  it("blocks writes without blind retry on rollback_failed and unknown receipts and hides raw errors", async () => {
+    const user = userEvent.setup();
+    const ports = setupPorts();
+    const rollbackFailedReceipt: TargetReceipt = {
+      targetId: "opencode",
+      stage: "Rollback",
+      reason: "rollback_failed",
+      outcome: "rollback_failed",
+      beforeRevision: "revision-1",
+    };
+    ports.opencodeModels.saveModels = vi.fn().mockRejectedValueOnce(
+      new WriteReceiptCommandError({
+        code: "OPENCODE_WRITE_FAILED",
+        receipt: rollbackFailedReceipt,
+      }),
+    );
+
+    const { onBlockWrites } = renderPanel(ports);
+    await ready();
+    await user.type(screen.getByLabelText("自定义模型 ID"), "grok-4.7");
+    await save(user);
+
+    expect(await screen.findByText("恢复失败")).toBeVisible();
+    expect(screen.getByText("保存失败，且恢复原配置未完成")).toBeVisible();
+    expect(onBlockWrites).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
+    expect(screen.getByRole("button", { name: "重新检查" })).toBeVisible();
+
+    // Unparseable error also blocks writes and never leaks raw text
+    const portsUnknown = setupPorts();
+    portsUnknown.opencodeModels.saveModels = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("RAW-OPENCODE-SECRET-LEAK-777"));
+    const second = renderPanel(portsUnknown);
+    await waitFor(() =>
+      expect(screen.getAllByLabelText("供应商")[1]).toHaveValue(
+        "existing:vibekey-exact",
+      ),
+    );
+    await user.type(
+      screen.getAllByLabelText("自定义模型 ID")[1],
+      "grok-unknown",
+    );
+    await user.click(screen.getAllByRole("button", { name: "保存并应用" })[1]);
+
+    expect(await screen.findByText("结果待确认")).toBeVisible();
+    expect(second.onBlockWrites).toHaveBeenCalledOnce();
+    expect(document.body.textContent).not.toContain(
+      "RAW-OPENCODE-SECRET-LEAK-777",
+    );
   });
 });

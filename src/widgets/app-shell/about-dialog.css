@@ -1,6 +1,36 @@
 .fy-about-content {
   display: grid;
   gap: 20px;
+  width: 100%;
+  min-width: 0;
+}
+
+.fy-about-content .fy-about-update-card,
+.fy-about-content .fy-update-settings,
+.fy-about-content .fy-update-settings > div,
+.fy-about-content .fy-update-preferences,
+.fy-about-content .fy-update-row,
+.fy-about-content .fy-update-source,
+.fy-about-content .fy-update-source-options,
+.fy-about-content .fy-update-mirror {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.fy-about-content .fy-update-disclosure {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  max-width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--fy-radius-control);
+}
+
+.fy-about-content .fy-collapsible-panel {
+  width: 100%;
+  min-width: 0;
 }
 
 .fy-about-links {
@@ -11,7 +41,7 @@
 }
 
 .fy-about-details {
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--fy-divider);
   padding-top: 16px;
 }
 
@@ -20,7 +50,7 @@
 }
 
 .fy-about-details > summary:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--fy-focus);
   outline-offset: 4px;
   border-radius: var(--fy-radius-compact);
 }

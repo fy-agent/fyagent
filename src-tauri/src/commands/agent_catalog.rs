@@ -1,3 +1,6 @@
+mod registry;
+use registry::{Auth, Distribution, Guide, MatrixTier};
+
 use serde::{Deserialize, Serialize};
 
 use crate::services::external_agents::{
@@ -41,6 +44,8 @@ pub struct DeclaredAgentCapability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCatalogEntry {
+    #[serde(skip)]
+    distribution: Distribution,
     pub id: AgentCatalogId,
     pub variant_id: AgentVariantId,
     pub display_name: &'static str,
@@ -835,10 +840,24 @@ const OMP_CAPABILITIES: [DeclaredAgentCapability; 11] = [
     ),
 ];
 
-const AGENT_CATALOG: [AgentCatalogEntry; 8] = [
+const AGENT_REGISTRY: &[AgentCatalogEntry] = &[
     AgentCatalogEntry {
         id: AgentCatalogId::QoderWork,
         variant_id: AgentVariantId::QoderWorkCn,
+        distribution: Distribution {
+            assignment_id: Some("qoderwork"),
+            model_target: "qoderwork",
+            prompt_app_id: None,
+            display_rank: 6,
+            matrix_tier: MatrixTier::Primary,
+            domestic: true,
+            auth: Auth::OfficialDesktop,
+            guide: &[],
+            session: false,
+            usage: false,
+            custom_headers: false,
+            project_rules: false,
+        },
         display_name: "QoderWork CN",
         description: "支持 Skills 同步与 MCP 直接分配。",
         official_links: &QODERWORK_OFFICIAL_LINKS,
@@ -847,6 +866,20 @@ const AGENT_CATALOG: [AgentCatalogEntry; 8] = [
     AgentCatalogEntry {
         id: AgentCatalogId::TraeWork,
         variant_id: AgentVariantId::TraeWorkCn,
+        distribution: Distribution {
+            assignment_id: Some("trae-work"),
+            model_target: "trae",
+            prompt_app_id: None,
+            display_rank: 7,
+            matrix_tier: MatrixTier::Primary,
+            domestic: true,
+            auth: Auth::OfficialDesktop,
+            guide: &[],
+            session: false,
+            usage: false,
+            custom_headers: false,
+            project_rules: false,
+        },
         display_name: "TRAE Work CN",
         description: "支持 Skills 同步与 MCP 直接分配；自定义模型可在 TRAE Work CN 中添加。",
         official_links: &TRAE_WORK_OFFICIAL_LINKS,
@@ -855,6 +888,20 @@ const AGENT_CATALOG: [AgentCatalogEntry; 8] = [
     AgentCatalogEntry {
         id: AgentCatalogId::WorkBuddy,
         variant_id: AgentVariantId::WorkBuddy,
+        distribution: Distribution {
+            assignment_id: Some("workbuddy"),
+            model_target: "workbuddy",
+            prompt_app_id: None,
+            display_rank: 0,
+            matrix_tier: MatrixTier::Primary,
+            domestic: true,
+            auth: Auth::OfficialDesktop,
+            guide: &[Guide::Office, Guide::Both],
+            session: false,
+            usage: false,
+            custom_headers: false,
+            project_rules: false,
+        },
         display_name: "WorkBuddy",
         description: "支持 Skills 同步、模型配置与 MCP 直接分配。",
         official_links: &WORKBUDDY_OFFICIAL_LINKS,
@@ -863,6 +910,20 @@ const AGENT_CATALOG: [AgentCatalogEntry; 8] = [
     AgentCatalogEntry {
         id: AgentCatalogId::GrokBuild,
         variant_id: AgentVariantId::GrokBuild,
+        distribution: Distribution {
+            assignment_id: Some("grokbuild"),
+            model_target: "grokbuild",
+            prompt_app_id: Some("grokbuild"),
+            display_rank: 5,
+            matrix_tier: MatrixTier::Primary,
+            domestic: false,
+            auth: Auth::Managed,
+            guide: &[Guide::Coding],
+            session: true,
+            usage: true,
+            custom_headers: false,
+            project_rules: false,
+        },
         display_name: "Grok Build",
         description: "支持 Skills 同步、模型配置与 MCP 直接分配。",
         official_links: &GROKBUILD_OFFICIAL_LINKS,
@@ -871,6 +932,20 @@ const AGENT_CATALOG: [AgentCatalogEntry; 8] = [
     AgentCatalogEntry {
         id: AgentCatalogId::Codex,
         variant_id: AgentVariantId::Codex,
+        distribution: Distribution {
+            assignment_id: Some("codex"),
+            model_target: "codex",
+            prompt_app_id: Some("codex"),
+            display_rank: 1,
+            matrix_tier: MatrixTier::Primary,
+            domestic: false,
+            auth: Auth::Managed,
+            guide: &[Guide::Coding, Guide::Both],
+            session: true,
+            usage: true,
+            custom_headers: false,
+            project_rules: false,
+        },
         display_name: "Codex",
         description: "支持桌面安装、Skills、模型配置与 MCP。",
         official_links: &CODEX_OFFICIAL_LINKS,
@@ -879,6 +954,20 @@ const AGENT_CATALOG: [AgentCatalogEntry; 8] = [
     AgentCatalogEntry {
         id: AgentCatalogId::ClaudeCode,
         variant_id: AgentVariantId::ClaudeCode,
+        distribution: Distribution {
+            assignment_id: Some("claude"),
+            model_target: "claude",
+            prompt_app_id: Some("claude"),
+            display_rank: 2,
+            matrix_tier: MatrixTier::Primary,
+            domestic: false,
+            auth: Auth::OfficialCli,
+            guide: &[Guide::Coding],
+            session: true,
+            usage: true,
+            custom_headers: false,
+            project_rules: false,
+        },
         display_name: "Claude Code",
         description: "支持 Claude Code CLI 安装、官方登录、Skills、模型配置与 MCP。",
         official_links: &CLAUDE_OFFICIAL_LINKS,
@@ -887,6 +976,20 @@ const AGENT_CATALOG: [AgentCatalogEntry; 8] = [
     AgentCatalogEntry {
         id: AgentCatalogId::OpenCode,
         variant_id: AgentVariantId::OpenCode,
+        distribution: Distribution {
+            assignment_id: Some("opencode"),
+            model_target: "opencode",
+            prompt_app_id: Some("opencode"),
+            display_rank: 3,
+            matrix_tier: MatrixTier::Primary,
+            domestic: false,
+            auth: Auth::Managed,
+            guide: &[Guide::Coding],
+            session: true,
+            usage: true,
+            custom_headers: false,
+            project_rules: false,
+        },
         display_name: "OpenCode",
         description: "支持 Skills、模型配置与 MCP。",
         official_links: &OPENCODE_OFFICIAL_LINKS,
@@ -895,6 +998,20 @@ const AGENT_CATALOG: [AgentCatalogEntry; 8] = [
     AgentCatalogEntry {
         id: AgentCatalogId::Omp,
         variant_id: AgentVariantId::Omp,
+        distribution: Distribution {
+            assignment_id: None,
+            model_target: "omp",
+            prompt_app_id: None,
+            display_rank: 4,
+            matrix_tier: MatrixTier::Extended,
+            domestic: false,
+            auth: Auth::Unavailable,
+            guide: &[Guide::Coding],
+            session: false,
+            usage: false,
+            custom_headers: false,
+            project_rules: false,
+        },
         display_name: "Oh My Pi (omp)",
         description: "支持自定义 API Provider 的模型配置。",
         official_links: &OMP_OFFICIAL_LINKS,
@@ -907,7 +1024,7 @@ pub fn get_agent_catalog() -> AgentCatalogResult {
     AgentCatalogResult {
         contract_version: AGENT_CATALOG_CONTRACT_VERSION,
         reviewed_at: AGENT_CATALOG_REVIEWED_AT,
-        agents: AGENT_CATALOG.to_vec(),
+        agents: AGENT_REGISTRY.to_vec(),
     }
 }
 
@@ -1561,6 +1678,8 @@ mod tests {
             "allow-change-plan",
             "allow-change-snapshots",
             "allow-batch-assignment",
+            "allow-mcp-runtime-check",
+            "allow-experimental-subscriptions",
             "allow-agent-install-readiness",
             "allow-session-migration",
             "allow-model-management-loop",
@@ -1621,6 +1740,8 @@ mod tests {
         for manifest in [
             include_str!("../../permissions/change-snapshots.toml"),
             include_str!("../../permissions/batch-assignment.toml"),
+            include_str!("../../permissions/mcp-runtime-check.toml"),
+            include_str!("../../permissions/experimental-subscriptions.toml"),
             include_str!("../../permissions/config-pack.toml"),
             include_str!("../../permissions/session-migration.toml"),
             include_str!("../../permissions/model-management-loop.toml"),
@@ -1628,6 +1749,8 @@ mod tests {
             include_str!("../../permissions/usage-quota-dashboard.toml"),
             include_str!("../../permissions/skill-discovery-preview.toml"),
             include_str!("../../permissions/allow-app-updater.toml"),
+            include_str!("../../permissions/workbench-project.toml"),
+            include_str!("../../permissions/workbench-task.toml"),
         ] {
             let commands = allowed_commands(manifest);
             assert!(allowed.is_disjoint(&commands));
@@ -1714,14 +1837,41 @@ mod tests {
             "get_usage_quota_channel",
             "get_curated_skill_scenes",
             "preview_discoverable_skill",
+            "managed_auth_confirm_login",
+            "read_change_plan_receipts",
+            "preview_legacy_snapshot_cleanup",
+            "confirm_legacy_snapshot_cleanup",
+            "preview_user_config_write",
+            "get_write_operation_receipt",
+            "get_experimental_subscriptions",
+            "set_experimental_subscriptions_visible",
+            "accept_experimental_subscription",
+            "disconnect_experimental_subscription",
+            "list_experimental_subscription_bindings",
+            "pause_experimental_subscription",
             "list_change_snapshots",
             "undo_change_snapshot",
+            "preview_interrupted_config",
+            "keep_interrupted_config",
+            "preview_assignment_write",
+            "apply_assignment_write",
+            "list_pending_assignments",
+            "acknowledge_assignment",
+            "probe_mcp_runtimes",
             "batch_toggle_skill_app",
             "batch_toggle_mcp_app",
+            "get_provider_header_summary",
+            "retry_provider_headers",
+            "probe_codex_draft",
+            "get_credential_vault_status",
+            "manage_credential_vault",
+            "read_tool_catalog_drift",
+            "observe_workbench_first_use",
+            "read_workbench_first_use_sample",
         ] {
             assert!(registered.contains(command));
         }
-        assert_eq!(registered.len(), 449, "review intentional handler changes");
+        assert_eq!(registered.len(), 526, "review intentional handler changes");
         assert_eq!(
             allowed, registered,
             "every registered application command must be granted exactly once while an app ACL manifest exists"

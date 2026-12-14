@@ -1,0 +1,96 @@
+.fy-task-tool-picker {
+  display: grid;
+  min-width: 0;
+  gap: var(--fy-space-sm);
+  margin: 0;
+  padding: var(--fy-space-sm);
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-item);
+  overflow-wrap: anywhere;
+}
+
+.fy-task-tool-picker-note {
+  margin: 0;
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-caption);
+  line-height: var(--fy-line-body);
+}
+
+.fy-task-tool-list {
+  display: grid;
+  min-width: 0;
+  gap: var(--fy-space-sm);
+}
+
+.fy-task-tool-item {
+  display: grid;
+  min-width: 0;
+  gap: var(--fy-space-xs);
+}
+
+.fy-task-tool-label {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--fy-space-sm);
+  min-width: 0;
+  cursor: pointer;
+}
+
+.fy-task-tool-label:has(input:disabled) {
+  cursor: not-allowed;
+}
+
+.fy-task-tool-summary {
+  min-width: 0;
+  font-size: var(--fy-font-control);
+  line-height: var(--fy-line-body);
+}
+
+.fy-task-tool-title {
+  color: var(--fy-text);
+  font-weight: var(--fy-weight-medium);
+}
+
+.fy-task-tool-meta {
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.fy-task-tool-item[data-expired="true"] .fy-task-tool-meta {
+  color: var(--fy-warning-text);
+}
+
+.fy-task-tool-schema {
+  min-width: 0;
+  margin-left: calc(18px + var(--fy-space-sm));
+}
+
+.fy-task-tool-schema > summary {
+  cursor: pointer;
+  color: var(--fy-accent-text);
+  font-size: var(--fy-font-caption);
+  line-height: var(--fy-line-body);
+  border-radius: var(--fy-radius-compact);
+}
+
+.fy-task-tool-schema > summary:focus-visible {
+  outline: 2px solid var(--fy-focus);
+  outline-offset: 2px;
+}
+
+.fy-task-tool-schema-text {
+  max-height: 220px;
+  margin: var(--fy-space-xs) 0 0;
+  padding: var(--fy-space-sm) var(--fy-space-md);
+  overflow: auto;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-control);
+  background: var(--fy-surface-inset);
+  color: var(--fy-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fy-font-caption);
+  line-height: var(--fy-line-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

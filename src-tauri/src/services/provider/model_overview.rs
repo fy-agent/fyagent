@@ -13,10 +13,11 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::batch_setup::{
-    apply_batch_provider_setup, normalize_batch_api_key, preview_batch_provider_setup,
-    BatchProviderApplyRequest, BatchProviderApplyResult, BatchProviderPreviewItem,
-    BatchProviderPreviewRequest, BatchProviderPreviewResult, BatchSetupTargetId,
-    BatchSetupTargetSpec, BatchTargetOutcome, BatchTargetStatus,
+    apply_batch_provider_setup, apply_bound_preview, issue_bound_preview, normalize_batch_api_key,
+    preview_batch_provider_setup, BatchPreview, BatchProviderApplyRequest,
+    BatchProviderApplyResult, BatchProviderPreviewItem, BatchProviderPreviewRequest,
+    BatchProviderPreviewResult, BatchSetupTargetId, BatchSetupTargetSpec, BatchTargetOutcome,
+    BatchTargetStatus, CloneOrigin,
 };
 use super::{ProviderCredentials, ProviderService};
 use crate::{
@@ -469,7 +470,13 @@ fn inspect_db_provider_target(state: &AppState, target: BatchSetupTargetId) -> N
         BatchSetupTargetId::Grokbuild => AppType::GrokBuild,
         _ => return unconfigured_details(target, None),
     };
-    let Ok(Some(current_id)) = state.db.get_current_provider(app_type.as_str()) else {
+    // Read-only: a stale local choice cannot authorize use of a different
+    // synchronized provider (and this inspection must not repair settings).
+    let selected = crate::settings::snapshot_current_provider(&app_type).and_then(|id| match id {
+        Some(_) => Ok(id),
+        None => state.db.get_current_provider(app_type.as_str()),
+    });
+    let Ok(Some(current_id)) = selected else {
         return unconfigured_details(target, None);
     };
     let Ok(Some(stored)) = state.db.get_provider_by_id(&current_id, app_type.as_str()) else {
@@ -763,9 +770,11 @@ fn default_protocol_for_clone(
 ) -> ApiProtocol {
     match dest_target {
         BatchSetupTargetId::Claude => ApiProtocol::Anthropic,
-        BatchSetupTargetId::Workbuddy | BatchSetupTargetId::Opencode | BatchSetupTargetId::Omp => {
-            ApiProtocol::Chat
-        }
+        BatchSetupTargetId::Workbuddy | BatchSetupTargetId::Opencode => ApiProtocol::Chat,
+        BatchSetupTargetId::Omp => match source_protocol {
+            Some(ApiProtocol::Responses) => ApiProtocol::Responses,
+            _ => ApiProtocol::Chat,
+        },
         BatchSetupTargetId::Codex | BatchSetupTargetId::Grokbuild => match source_protocol {
             Some(ApiProtocol::Chat) => ApiProtocol::Chat,
             _ => ApiProtocol::Responses,
@@ -856,6 +865,9 @@ fn build_clone_specs(
         } else {
             adapt_base_url_for_target(request.source_target, source_base_url, dest)
         };
+        super::headers::require_origin(source_base_url, &base_url).map_err(|_| {
+            "复制已保存的密钥时，只能修改同一服务的路径。要更换服务，请单独配置密钥。"
+        })?;
         let spec = BatchSetupTargetSpec {
             target: dest,
             provider_id: provider_id.clone(),
@@ -874,7 +886,7 @@ fn build_clone_specs(
 pub fn preview_clone_model_config(
     state: &AppState,
     request: CloneModelConfigRequest,
-) -> Result<BatchProviderPreviewResult, String> {
+) -> Result<BatchPreview, String> {
     let (source, planned) = build_clone_specs(state, &request)?;
     if source.api_key.is_none() {
         return Err(
@@ -886,8 +898,12 @@ pub fn preview_clone_model_config(
         .filter_map(|item| item.warning.clone().map(|w| (item.spec.target, w)))
         .collect();
     let specs: Vec<BatchSetupTargetSpec> = planned.into_iter().map(|item| item.spec).collect();
-    let mut preview = preview_batch_provider_setup(BatchProviderPreviewRequest { targets: specs })?;
-    for item in &mut preview.items {
+    let mut preview = issue_bound_preview(
+        state,
+        BatchProviderPreviewRequest { targets: specs },
+        Some(CloneOrigin::bind(&source)?),
+    )?;
+    for item in &mut preview.preview.items {
         if item.warning.is_none() {
             if let Some(extra_warn) = warnings.get(&item.target) {
                 item.warning = Some(extra_warn.clone());
@@ -900,18 +916,22 @@ pub fn preview_clone_model_config(
 pub fn apply_clone_model_config(
     state: &AppState,
     request: CloneModelConfigRequest,
+    preview_id: &str,
 ) -> Result<BatchProviderApplyResult, String> {
     let (source, planned) = build_clone_specs(state, &request)?;
+    let origin = CloneOrigin::bind(&source)?;
     let api_key = source.api_key.ok_or_else(|| {
         "来源应用未保存可直接克隆的 API Key（官方登录或命令密钥不支持克隆）".to_string()
     })?;
     let specs: Vec<BatchSetupTargetSpec> = planned.into_iter().map(|item| item.spec).collect();
-    apply_batch_provider_setup(
+    apply_bound_preview(
         state,
         BatchProviderApplyRequest {
             api_key: api_key.as_str().to_string(),
             targets: specs,
         },
+        preview_id,
+        Some(origin),
     )
 }
 
@@ -974,6 +994,7 @@ pub fn preview_api_key_rotation(
         match build_rotation_spec(&details) {
             Ok(spec) => ready_specs.push(spec),
             Err(reason) => blocked_items.push(BatchProviderPreviewItem {
+                headers: None,
                 target,
                 paths: Vec::new(),
                 base_url: details.snapshot.base_url.unwrap_or_default(),
@@ -987,10 +1008,24 @@ pub fn preview_api_key_rotation(
     let mut items = if ready_specs.is_empty() {
         Vec::new()
     } else {
-        preview_batch_provider_setup(BatchProviderPreviewRequest {
-            targets: ready_specs,
-        })?
-        .items
+        let mut items = preview_batch_provider_setup(
+            state,
+            BatchProviderPreviewRequest {
+                targets: ready_specs.clone(),
+            },
+        )?
+        .items;
+        for (item, spec) in items.iter_mut().zip(&ready_specs) {
+            if !matches!(
+                spec.target,
+                BatchSetupTargetId::Claude
+                    | BatchSetupTargetId::Codex
+                    | BatchSetupTargetId::Grokbuild
+            ) {
+                super::batch_setup::check_rotation_target(state, spec, item);
+            }
+        }
+        items
     };
     items.extend(blocked_items);
     Ok(BatchProviderPreviewResult { items })
@@ -1059,8 +1094,15 @@ fn rotate_db_provider_in_place(
         .map(|list| list.into_iter().map(|t| t.path).collect::<Vec<_>>())
         .unwrap_or_default();
 
+    use crate::services::change_snapshot::receipts::{Outcome, Stage, TargetReceipt};
     let fail = |msg: &str| BatchTargetOutcome {
         target,
+        receipt: TargetReceipt::failure(
+            target.as_str(),
+            Stage::PathPolicy,
+            "invalid_request",
+            Outcome::NotWritten,
+        ),
         status: BatchTargetStatus::Failed,
         message: msg.to_string(),
         paths: paths.clone(),
@@ -1142,11 +1184,20 @@ fn rotate_db_provider_in_place(
     match ProviderService::update(state, app_type, Some(&current_id), updated) {
         Ok(_) => BatchTargetOutcome {
             target,
+            receipt: TargetReceipt::confirmed(target.as_str(), None),
             status: BatchTargetStatus::Applied,
             message: "已原地轮换 API Key 并保留原有高级配置".to_string(),
             paths,
         },
-        Err(_) => fail("轮换写入失败，原配置未改动"),
+        Err(error) => BatchTargetOutcome {
+            receipt: TargetReceipt::from_error(
+                target.as_str(),
+                Stage::Write,
+                &error,
+                Outcome::Unknown,
+            ),
+            ..fail("轮换未完成，请重新检查配置")
+        },
     }
 }
 
@@ -1160,6 +1211,15 @@ pub fn apply_api_key_rotation(
     }
     let normalized_key = normalize_batch_api_key(&request.api_key)?;
 
+    let preview = preview_api_key_rotation(
+        state,
+        ApiKeyRotationPreviewRequest {
+            targets: targets.clone(),
+        },
+    )?;
+    if preview.items.iter().any(|item| !item.ready) {
+        return Err("部分软件暂时无法更新密钥，请重新预览并检查提示。".into());
+    }
     // Validate all selected targets before mutating any of them.
     let mut non_db_specs = Vec::new();
     let mut target_order = Vec::with_capacity(targets.len());
@@ -1347,6 +1407,36 @@ mod tests {
         assert!(warn5.is_none());
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn source512_read_only_overview_respects_the_local_pointer() {
+        super::super::tests::with_test_home(|state, _| {
+            let id = "official-account";
+            let mut provider =
+                Provider::with_id(id.into(), "account".into(), serde_json::json!({}), None);
+            provider.category = Some("official".into());
+            state.db.save_provider_record("codex", &provider).unwrap();
+            state.db.set_current_provider("codex", id).unwrap();
+            assert!(
+                inspect_target(state, BatchSetupTargetId::Codex)
+                    .snapshot
+                    .configured
+            );
+            crate::settings::set_current_provider(&AppType::Codex, Some("missing-local-account"))
+                .unwrap();
+            assert!(
+                !inspect_target(state, BatchSetupTargetId::Codex)
+                    .snapshot
+                    .configured
+            );
+            assert_eq!(
+                crate::settings::snapshot_current_provider(&AppType::Codex)
+                    .unwrap()
+                    .as_deref(),
+                Some("missing-local-account")
+            );
+        });
+    }
     #[test]
     fn codex_bearer_token_rotation_preserves_custom_provider_fields() {
         let original = r#"

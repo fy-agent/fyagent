@@ -4,6 +4,7 @@ import {
   assertManagedAuthAccountId,
   assertManagedAuthAccountMutation,
   assertManagedAuthConnectionActionRequest,
+  assertManagedAuthConnectionPreviewId,
   assertManagedAuthLoginMethod,
   assertManagedAuthRemovalMutation,
   assertManagedAuthSessionId,
@@ -56,6 +57,13 @@ export function createManagedAuthPort(): ManagedAuthPort {
           sessionId: assertManagedAuthSessionId(sessionId),
         }),
       ),
+    confirmLogin: async (sessionId, confirmationId) =>
+      parseManagedAuthLoginSession(
+        await invoke<unknown>("managed_auth_confirm_login", {
+          sessionId: assertManagedAuthSessionId(sessionId),
+          confirmationId: assertManagedAuthSessionId(confirmationId),
+        }),
+      ),
     switchLoginMethod: async (sessionId, method) =>
       parseManagedAuthLoginSession(
         await invoke<unknown>("managed_auth_switch_login_method", {
@@ -104,8 +112,10 @@ export function createManagedAuthPort(): ManagedAuthPort {
       parseManagedAuthMutationResult(
         await invoke<unknown>("managed_auth_apply_connection_action", {
           request: assertManagedAuthConnectionActionRequest(request),
-          previewId:
-            previewId == null ? null : assertManagedAuthSessionId(previewId),
+          previewId: assertManagedAuthConnectionPreviewId(
+            request.action,
+            previewId,
+          ),
         }),
       ),
   };

@@ -10,11 +10,59 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
+pub(crate) mod byok;
+mod config_head;
+pub(crate) use config_head::{mcp_revisions, pending_mcp_heads};
+pub(crate) mod config_write;
+mod file_changes;
+mod legacy_cleanup;
+mod legacy_inspection;
+mod operation_journal;
+pub(crate) use operation_journal::begin_assignment;
+pub(crate) use operation_journal::inbox::{
+    acknowledge as acknowledge_assignment, pending_ids as pending_assignment_ids,
+};
+pub(crate) use storage::lease_busy as assignment_busy;
+mod private_image;
+pub(crate) use legacy_cleanup::{
+    confirm_legacy_cleanup, preview_legacy_cleanup, LegacyCleanupPreview, LegacyCleanupReceipt,
+};
+pub(crate) use private_image::rotating as contains_rotating_authorization;
+pub(crate) mod receipts;
 mod recovery;
+mod registry;
 mod storage;
 mod undo;
-pub(crate) use storage::{business_database_identity, verify_legacy_database_identity};
-pub(crate) use undo::{undo, SnapshotDomain, UndoChangeSnapshotResult};
+pub(crate) mod workbench;
+pub(crate) mod workbuddy;
+pub(crate) use storage::{
+    assignment_lease, business_database_identity, verify_legacy_database_identity,
+};
+pub(crate) use storage::{
+    check_file as check_private_file, lease as private_lease, Lease as PrivateLease,
+};
+pub(crate) use undo::{
+    assignment_current, undo, undo_reviewed, SnapshotDomain, UndoChangeSnapshotResult,
+};
+
+// Explicitly registered by a single test subprocess. Unrelated unit tests
+// keep their own process-local history and in-memory credential backend.
+#[cfg(test)]
+static ASSIGNMENT_TEST_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn register_assignment_test_home(home: &Path) -> std::io::Result<()> {
+    let root = home.canonicalize()?;
+    let tmp = std::env::temp_dir().canonicalize()?;
+    if !home.is_absolute() || !root.is_dir() || root == tmp || !root.starts_with(tmp) {
+        return Err(std::io::Error::other(
+            "expected an isolated process fixture",
+        ));
+    }
+    ASSIGNMENT_TEST_HOME
+        .set(root)
+        .map_err(|_| std::io::Error::other("process fixture already set"))
+}
 
 static TRANSACTION: Mutex<()> = Mutex::new(());
 pub(crate) fn transaction_lock() -> Result<MutexGuard<'static, ()>, AppError> {
@@ -23,15 +71,16 @@ pub(crate) fn transaction_lock() -> Result<MutexGuard<'static, ()>, AppError> {
         .map_err(|_| error("snapshot_lock_unavailable"))
 }
 
-#[cfg(all(target_os = "windows", feature = "test-hooks", debug_assertions))]
+#[cfg(all(feature = "test-hooks", debug_assertions))]
 static SNAPSHOT_TEST_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Bind the integration-test process to the temp home its harness created.
 /// The desktop application never registers a home.
-#[cfg(all(target_os = "windows", feature = "test-hooks", debug_assertions))]
+#[cfg(all(feature = "test-hooks", debug_assertions))]
 pub fn register_snapshot_test_home(home: &Path) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
 
+    #[cfg(target_os = "windows")]
     if crate::windows_runtime::formal_windows_build() {
         return Err(Error::new(
             ErrorKind::PermissionDenied,
@@ -61,6 +110,19 @@ pub fn register_snapshot_test_home(home: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(all(not(test), feature = "test-hooks", debug_assertions))]
+fn registered_test_home() -> bool {
+    let Some(registered) = SNAPSHOT_TEST_HOME.get() else {
+        return false;
+    };
+    let home = crate::config::get_home_dir();
+    home.is_absolute()
+        && home.canonicalize().as_ref().ok() == Some(registered)
+        && std::env::var_os("FYAGENT_TEST_HOME")
+            .map(PathBuf::from)
+            .is_some_and(|p| p.is_absolute() && p.canonicalize().as_ref().ok() == Some(registered))
+}
+
 // Unit-test histories live in TempDir. Integration-test histories require
 // the harness-registered home. Exercise the real Explorer context first.
 #[cfg(all(
@@ -69,21 +131,36 @@ pub fn register_snapshot_test_home(home: &Path) -> std::io::Result<()> {
 ))]
 fn headless_test_store() -> bool {
     #[cfg(not(test))]
-    {
-        let Some(registered) = SNAPSHOT_TEST_HOME.get() else {
-            return false;
-        };
-        let Some(home) = std::env::var_os("FYAGENT_TEST_HOME").map(PathBuf::from) else {
-            return false;
-        };
-        if !home.is_absolute() || home.canonicalize().as_ref().ok() != Some(registered) {
-            return false;
-        }
+    if !registered_test_home() {
+        return false;
     }
     crate::windows_runtime::initialize_windows_user_context().is_err()
 }
 
-fn as_user<R>(operation: impl FnOnce() -> Result<R, AppError>) -> Result<R, AppError> {
+#[cfg(test)]
+thread_local! {
+    static USER_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn assert_user_scope() {
+    assert!(
+        USER_SCOPE.get(),
+        "private file operation outside the snapshot user scope"
+    );
+}
+
+pub(super) fn as_user<R>(operation: impl FnOnce() -> Result<R, AppError>) -> Result<R, AppError> {
+    #[cfg(test)]
+    let _scope = {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                USER_SCOPE.set(self.0);
+            }
+        }
+        Restore(USER_SCOPE.replace(true))
+    };
     #[cfg(target_os = "windows")]
     {
         #[cfg(any(test, all(feature = "test-hooks", debug_assertions)))]
@@ -115,14 +192,25 @@ pub struct ChangeSnapshotSummary {
     pub summary: String,
     pub apps: Vec<String>,
     pub affected_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    file_changes: Vec<file_changes::FileChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<bool>,
     pub can_undo: bool,
     pub undone_at: Option<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_HEADER_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) struct SnapshotDraft {
     info: ChangeSnapshotSummary,
     before: BTreeMap<PathBuf, Zeroizing<Option<Vec<u8>>>>,
+    cipher: private_image::Cipher,
     pending: bool,
+    config: Option<config_head::Checkpoint>,
     _lease: storage::Lease,
 }
 
@@ -144,13 +232,15 @@ impl SnapshotDraft {
         paths: Vec<PathBuf>,
     ) -> Result<Self, AppError> {
         as_user(|| {
-            let info = ChangeSnapshotSummary {
+            let mut info = ChangeSnapshotSummary {
                 snapshot_id: uuid::Uuid::new_v4().to_string(),
                 created_at: now(),
                 action_type: action_type.into(),
                 summary: summary.into(),
                 apps,
                 affected_paths: vec![],
+                file_changes: vec![],
+                interrupted: None,
                 can_undo: true,
                 undone_at: None,
             };
@@ -158,26 +248,52 @@ impl SnapshotDraft {
             let lease = storage::lease(&directory)?;
             let db = storage::writer(&lease)?;
             recovery::recover_orphans(&db)?;
-            db.execute("INSERT INTO history(id,created,action,title,apps,paths,domain) VALUES(?,?,?,?,?,'[]','null')",params![info.snapshot_id,info.created_at,info.action_type,info.summary,serde_json::json!(info.apps).to_string()])?;
+            let cipher = private_image::Cipher::create_or_load(&db)?;
+            let resolved_store = config::resolved_parent(&directory)?;
+            let mut targets = BTreeSet::new();
+            db.execute("INSERT INTO history(id,created,action,title,apps,paths,domain) VALUES(?,?,?,?,?,'[]',?)",
+                params![info.snapshot_id,info.created_at,info.action_type,info.summary,
+                serde_json::json!(info.apps).to_string(),cipher.domain(&info.snapshot_id,&Value::Null,true)?])?;
             for path in paths.into_iter().collect::<BTreeSet<_>>() {
-                if path.starts_with(&directory) {
+                let resolved = config::resolved_parent(
+                    path.parent()
+                        .ok_or_else(|| error("snapshot_path_encoding"))?,
+                )?
+                .join(
+                    path.file_name()
+                        .ok_or_else(|| error("snapshot_path_encoding"))?,
+                );
+                if resolved.starts_with(&resolved_store) || !targets.insert(resolved) {
                     return Err(error("snapshot_recursive_target"));
                 }
                 let name = path
                     .to_str()
                     .ok_or_else(|| error("snapshot_path_encoding"))?;
                 let bytes = Zeroizing::new(config::read_user_file(&path)?);
+                info.can_undo &= !bytes.as_deref().is_some_and(private_image::rotating);
+                let protected = cipher.file(&info.snapshot_id, name, bytes.as_deref())?;
                 db.execute(
                     "INSERT INTO files(id,path,preimage) VALUES(?,?,?)",
-                    params![info.snapshot_id, name, bytes.as_deref()],
+                    params![info.snapshot_id, name, protected],
                 )?;
                 before.insert(path, bytes);
+            }
+            if !info.can_undo {
+                db.execute(
+                    "UPDATE history SET domain=? WHERE id=?",
+                    params![
+                        cipher.domain(&info.snapshot_id, &Value::Null, false)?,
+                        info.snapshot_id
+                    ],
+                )?;
             }
             db.execute_batch("COMMIT")?;
             Ok(Self {
                 info,
+                cipher,
                 before,
                 pending: true,
+                config: None,
                 _lease: lease,
             })
         })
@@ -200,13 +316,18 @@ impl SnapshotDraft {
         self.before.get(path).map(|image| digest(image.as_deref()))
     }
 
+    fn protected_domain(&self, domain: &Value) -> Result<String, AppError> {
+        self.cipher
+            .domain(&self.info.snapshot_id, domain, self.info.can_undo)
+    }
+
     #[cfg(test)]
     fn stage_domain(&mut self, before: &Value) -> Result<(), AppError> {
         as_user(|| {
             let db = storage::writer(&self._lease)?;
             db.execute(
                 "UPDATE history SET domain=? WHERE id=? AND published=0",
-                params![before.to_string(), self.info.snapshot_id],
+                params![self.protected_domain(before)?, self.info.snapshot_id],
             )?;
             db.execute_batch("COMMIT")?;
             Ok(())
@@ -247,13 +368,16 @@ impl SnapshotDraft {
             let updated = db.execute(
                 "UPDATE history SET published=2,domain=?,paths=? WHERE id=? AND published=0",
                 params![
-                    domain.to_string(),
+                    self.protected_domain(domain)?,
                     serde_json::json!(paths).to_string(),
                     self.info.snapshot_id
                 ],
             )?;
             if updated != 1 {
                 return Err(error("snapshot_stage_missing"));
+            }
+            if let Some(checkpoint) = &self.config {
+                checkpoint.stage(&db, &self.cipher, &self.info.snapshot_id)?;
             }
             db.execute_batch("COMMIT")?;
             Ok(())
@@ -275,12 +399,29 @@ impl SnapshotDraft {
         })
     }
 
+    /// Until the header ledger has committed, the owner cannot supply an
+    /// undoable postimage. A crash leaves read-only recovery material.
+    pub(crate) fn stage_unverified_domain(&self, domain: &Value) -> Result<(), AppError> {
+        as_user(|| {
+            let db = storage::writer(&self._lease)?;
+            if db.execute(
+                "UPDATE history SET domain=?,published=0 WHERE id=? AND published=2",
+                params![self.protected_domain(domain)?, self.info.snapshot_id],
+            )? != 1
+            {
+                return Err(error("snapshot_stage_missing"));
+            }
+            db.execute_batch("COMMIT")?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn checkpoint_domain(&self, domain: &Value) -> Result<(), AppError> {
         as_user(|| {
             let db = storage::writer(&self._lease)?;
             if db.execute(
                 "UPDATE history SET domain=? WHERE id=? AND published=2",
-                params![domain.to_string(), self.info.snapshot_id],
+                params![self.protected_domain(domain)?, self.info.snapshot_id],
             )? != 1
             {
                 return Err(error("snapshot_stage_missing"));
@@ -316,6 +457,15 @@ impl SnapshotDraft {
         domain: Value,
         expected: &[(PathBuf, Option<String>)],
     ) -> Result<Option<ChangeSnapshotSummary>, AppError> {
+        self.publish_assignment(domain, expected, None)
+    }
+
+    pub(crate) fn publish_assignment(
+        &mut self,
+        domain: Value,
+        expected: &[(PathBuf, Option<String>)],
+        operation: Option<(&str, &[bool])>,
+    ) -> Result<Option<ChangeSnapshotSummary>, AppError> {
         as_user(|| {
             let known: BTreeMap<_, _> = expected.iter().cloned().collect();
             if known.len() != expected.len()
@@ -345,6 +495,11 @@ impl SnapshotDraft {
                         .get(path)
                         .cloned()
                         .unwrap_or_else(|| digest(before.as_deref()));
+                    if written.contains_key(path)
+                        && current.as_deref().is_some_and(private_image::rotating)
+                    {
+                        self.info.can_undo = false;
+                    }
                     if expected != digest(current.as_deref()) {
                         return Err(AppError::Conflict(config::display_user_path(path)));
                     }
@@ -375,12 +530,49 @@ impl SnapshotDraft {
                 self.info.affected_paths.sort();
                 self.info.affected_paths.dedup();
                 let affected = serde_json::json!(self.info.affected_paths).to_string();
+                let encoded = self.protected_domain(&domain)?;
+                self.info.can_undo &= private_image::available(&encoded);
+                #[cfg(test)]
+                if domain.pointer("/payload/headers/after").is_some()
+                    && FAIL_HEADER_PUBLICATION.replace(false)
+                {
+                    return Err(error("injected_header_publication_failure"));
+                }
                 let updated = db.execute(
-                    "UPDATE history SET published=1,domain=?,paths=? WHERE id=? AND published IN (0,2)",
-                    params![domain.to_string(), affected, self.info.snapshot_id],
+                    "UPDATE history SET published=1,domain=?,paths=?,title=? WHERE id=? AND published IN (0,2)",
+                    params![encoded, affected, self.info.summary, self.info.snapshot_id],
                 )?;
                 if updated != 1 {
                     return Err(error("snapshot_stage_missing"));
+                }
+                // A recovery checkpoint can describe an unchanged target. Record
+                // the net effect only when committing verified postimages.
+                file_changes::record(
+                    &db,
+                    &self.info.snapshot_id,
+                    written.iter().map(|(path, hash)| {
+                        (path.as_path(), self.before[path].is_some(), hash.is_some())
+                    }),
+                )?;
+                if let Some((operation_id, changes)) = operation {
+                    if !self.info.can_undo {
+                        return Err(error("snapshot_receipt_unavailable"));
+                    }
+                    operation_journal::publish_assignment(
+                        &db,
+                        &self.cipher,
+                        operation_id,
+                        changes,
+                        &self.info.snapshot_id,
+                    )?;
+                }
+                if let Some(checkpoint) = &self.config {
+                    checkpoint.finish(
+                        &db,
+                        &self.cipher,
+                        &self.info.snapshot_id,
+                        Some(self.info.can_undo),
+                    )?;
                 }
                 recovery::trim_history(&db)?;
                 db.execute_batch("COMMIT")?;
@@ -394,7 +586,7 @@ impl SnapshotDraft {
                         written.insert(path, hash);
                     }
                 }
-                self.restore_owned(&written)?;
+                self.restore_owned(&written, expected)?;
             }
             result
         })
@@ -411,15 +603,32 @@ impl SnapshotDraft {
         &mut self,
         expected: &[(PathBuf, Option<String>)],
     ) -> Result<(), AppError> {
-        as_user(|| self.restore_owned(&expected.iter().cloned().collect()))
+        let written: BTreeMap<_, _> = expected.iter().cloned().collect();
+        if written.len() != expected.len()
+            || written.keys().any(|path| !self.before.contains_key(path))
+        {
+            return Err(error("snapshot_unplanned_target"));
+        }
+        as_user(|| self.restore_owned(&written, expected))
     }
 
     fn restore_owned(
         &mut self,
         written: &BTreeMap<PathBuf, Option<String>>,
+        expected: &[(PathBuf, Option<String>)],
     ) -> Result<(), AppError> {
         let mut failed = false;
-        for (path, hash) in written.iter().rev() {
+        // A BTreeMap's lexical order is unrelated to the caller's write order.
+        let declared: BTreeSet<_> = expected.iter().map(|(path, _)| path).collect();
+        let reverse = expected
+            .iter()
+            .rev()
+            .filter_map(|(path, _)| written.get(path).map(|hash| (path, hash)));
+        let implicit = written
+            .iter()
+            .rev()
+            .filter(|(path, _)| !declared.contains(path));
+        for (path, hash) in reverse.chain(implicit) {
             let before = self
                 .before
                 .get(path)
@@ -464,6 +673,14 @@ impl Drop for SnapshotDraft {
         if self.pending && !std::thread::panicking() {
             let _ = as_user(|| {
                 let db = storage::writer(&self._lease)?;
+                if let Some(checkpoint) = &self.config {
+                    // Recorded writes only discard their checkpoint after
+                    // explicit verification of the complete preimage.
+                    if checkpoint.recorded() {
+                        return Ok(());
+                    }
+                    checkpoint.finish(&db, &self.cipher, &self.info.snapshot_id, None)?;
+                }
                 db.execute(
                     "DELETE FROM history WHERE id=? AND published IN (0,2)",
                     [&self.info.snapshot_id],
@@ -495,16 +712,41 @@ fn list_at(dir: &Path, limit: Option<usize>) -> Result<Vec<ChangeSnapshotSummary
             Err(err) => return Err(err),
         }
     }
+    let interrupted = "history.id IN (SELECT value FROM json_each(?2))";
+    // Outstanding reviews survive turnover of the ordinary timeline. Small
+    // callers asking only for the newest entry still get exactly that.
     let sql = format!(
-        "SELECT {},published FROM history WHERE published IN (1,-3) ORDER BY seq DESC LIMIT ?",
+        "SELECT {},published,domain,{interrupted} FROM history
+         WHERE published IN (1,-3,-4,-5)
+           AND (seq IN (SELECT seq FROM history WHERE published IN (1,-3,-4,-5) ORDER BY seq DESC LIMIT ?1)
+                OR (?1=30 AND {interrupted})) ORDER BY seq DESC",
         storage::COLUMNS
     );
     let mut stmt = db.prepare(&sql)?;
-    let rows = stmt.query_map([limit.unwrap_or(30).min(30) as i64], |row| {
-        let mut item = storage::summary(row)?;
-        item.can_undo &= row.get::<_, i64>(7)? == 1;
-        Ok(item)
-    })?;
+    let mut files = file_changes::reader(&db)?;
+    let rows = stmt.query_map(
+        params![
+            limit.unwrap_or(30).min(30) as i64,
+            config_head::review_ids(&db)?
+        ],
+        |row| {
+            let mut item = storage::summary(row)?;
+            let published = row.get::<_, i64>(7)?;
+            let available = published == 1 && private_image::available(&row.get::<_, String>(8)?);
+            item.interrupted = row.get::<_, bool>(9)?.then_some(true);
+            item.can_undo &= available && item.interrupted.is_none();
+            if published == 1 {
+                if let Some(files) = files.as_mut() {
+                    item.file_changes = file_changes::list(files, &item)?;
+                }
+            }
+            if matches!(published, -4 | -5) {
+                item.summary = "旧版变更已隔离，不能直接撤销".to_owned();
+                item.affected_paths.clear();
+            }
+            Ok(item)
+        },
+    )?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -518,8 +760,8 @@ fn credential_pinned_at(dir: &Path, id: &str) -> Result<bool, AppError> {
     };
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM history h,json_each(h.domain,'$.credentialPins') p
-            WHERE h.undone IS NULL AND p.value=?)",
-        [id],
+            WHERE h.undone IS NULL AND p.value IN (?1,?2))",
+        params![id, digest(Some(id.as_bytes()))],
         |row| row.get(0),
     )?)
 }

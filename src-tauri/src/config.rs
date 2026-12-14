@@ -8,12 +8,17 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::AppError;
 
+pub(crate) mod legacy;
 mod recovery;
+mod trusted_path;
+pub(crate) use recovery::try_replace_rotating_auth;
+pub(crate) use trusted_path::{resolved_parent, Identity, Parent};
 
 pub(crate) use recovery::{
     file_mutation_expected_hash, file_mutation_scope, file_recovery, file_restore_scope,
-    read_user_file, restore_file_preimage_if_owned, restore_file_recovery, validate_user_file_path,
-    verified_file_recovery, FileRestoreScope,
+    is_reviewed_file, pin_reviewed_file, read_file as read_user_file_limited, read_user_file,
+    restore_file_preimage_if_owned, restore_file_recovery, validate_user_file_path,
+    verified_file_recovery, verify_reviewed_input, FileRestoreScope, ReviewedFileScope,
 };
 
 /// Native-resolved display metadata. It is deliberately Serialize-only: a
@@ -147,11 +152,8 @@ pub fn backup_existing_file_to(
     path: &Path,
     backup_path: &Path,
 ) -> Result<Option<PathBuf>, AppError> {
-    recovery::validate_file_leaf(path)?;
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(AppError::io(path, error)),
+    let Some(bytes) = read_user_file(path)? else {
+        return Ok(None);
     };
     atomic_write_unbacked(backup_path, &bytes, true)?;
 
@@ -199,6 +201,10 @@ pub(crate) fn get_user_roaming_app_data_dir() -> PathBuf {
 /// under the frozen Shell user's LocalAppData instead. macOS retains its
 /// existing process temp behavior.
 pub(crate) fn get_user_temp_dir() -> PathBuf {
+    #[cfg(all(test, target_os = "macos"))]
+    if let Some(home) = test_home_dir() {
+        return home.join("scratch");
+    }
     #[cfg(target_os = "windows")]
     {
         get_user_local_app_data_dir()
@@ -480,11 +486,323 @@ pub(crate) fn write_backup_file(path: &Path, data: &[u8]) -> Result<(), AppError
     atomic_write_unbacked(path, data, true)
 }
 
+/// The locked vault owns a private directory and its own recovery journal.
+/// Validate both file permissions before publishing within that directory.
+pub(crate) fn write_vault_file(
+    path: &Path,
+    data: &[u8],
+    check_private: fn(&Path) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let staged = stage_write(path, data, Some(0o600), true)?;
+    let publish = || {
+        check_private(&staged.tmp)?;
+        check_private(path)?;
+        #[cfg(target_os = "windows")]
+        if staged.original.is_some() {
+            // ReplaceFileW can merge a second ACE into the user-only DACL on
+            // Windows Server 2025. Keep the verified staged file's own ACL.
+            #[cfg(test)]
+            recovery::edit_before_publication(path);
+            staged.verify()?;
+            let target = staged
+                .parent
+                .resolved
+                .join(path.file_name().ok_or_else(invalid_path)?);
+            fs::rename(&staged.tmp, target).map_err(|e| AppError::io(path, e))?;
+            return staged.sync_directory();
+        }
+        staged.publish()
+    };
+    publish().inspect_err(|_| staged.cleanup())
+}
+
+/// Bootstrap an absent private file without adopting an intervening writer's
+/// contents as the preimage. Both the staged check and publication require absence.
+pub(crate) fn create_private_file(path: &Path, data: &[u8]) -> Result<(), AppError> {
+    validate_user_file_path(path)?;
+    let parent = Parent::open(path.parent().ok_or_else(invalid_path)?, true)?;
+    let staged = stage_at(path, data, true, parent, None, None)?;
+    staged.publish().inspect_err(|_| staged.cleanup())
+}
+
 fn atomic_write_unbacked(path: &Path, data: &[u8], private: bool) -> Result<(), AppError> {
     let staged = stage_write(path, data, private.then_some(0o600), true)?;
-    commit_staged_unbacked(&staged.tmp, &staged.path).inspect_err(|_| {
-        let _ = fs::remove_file(&staged.tmp);
-    })
+    staged.publish().inspect_err(|_| staged.cleanup())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ExportFailure {
+    ConfirmationRequired,
+    BeforeReplace,
+    Unknown,
+}
+
+/// A writable directory alone allows replacement on macOS. Honor the
+/// original file's write permission as well, including changes after preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RulePermissions {
+    #[cfg(target_os = "macos")]
+    mode: u32,
+    writable: bool,
+}
+
+impl RulePermissions {
+    fn read(parent: &Parent, path: &Path) -> Result<Self, AppError> {
+        let name = path.file_name().ok_or_else(invalid_path)?;
+        #[cfg(target_os = "macos")]
+        {
+            use rustix::fs::{accessat, statat, Access, AtFlags, FileType};
+            let stat = statat(&parent.handle, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| AppError::io(path, e.into()))?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(invalid_path());
+            }
+            let mode = u32::from(stat.st_mode) & 0o777;
+            let writable = mode & 0o222 != 0
+                && accessat(&parent.handle, name, Access::WRITE_OK, AtFlags::empty()).is_ok();
+            Ok(Self { mode, writable })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_DATA,
+            };
+            let resolved = parent.resolved.join(name);
+            let meta = fs::symlink_metadata(&resolved).map_err(|e| AppError::io(path, e))?;
+            if !meta.is_file() || recovery::is_link(&meta) {
+                return Err(invalid_path());
+            }
+            // A normal file may still deny writes through its ACL or an
+            // outstanding reader. Request access without creating or truncating it.
+            let writable = !meta.permissions().readonly()
+                && fs::OpenOptions::new()
+                    .access_mode(FILE_WRITE_DATA)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(resolved)
+                    .is_ok();
+            Ok(Self { writable })
+        }
+    }
+}
+
+/// Pin the dialog's file (or absence) before serializing the workspace.
+pub(crate) struct ExportDestination {
+    path: PathBuf,
+    parent: Parent,
+    original: Option<Identity>,
+    hash: Option<String>,
+    rule_permissions: Option<RulePermissions>,
+}
+
+impl ExportDestination {
+    /// Pin a single bounded file chosen by the native rules dialog. The
+    /// encrypted rules ledger owns its managed preimage. Do not copy unrelated
+    /// handwritten bytes or withdrawn rules to a sibling backup in the repo.
+    pub(crate) fn capture_rules(
+        path: &Path,
+    ) -> Result<(Self, Identity, Option<Vec<u8>>), AppError> {
+        validate_user_file_path(path)?;
+        let parent = Parent::open(path.parent().ok_or_else(invalid_path)?, false)?;
+        let directory = Identity::of(&parent.handle).map_err(|e| AppError::io(path, e))?;
+        let original = parent.identity(path)?;
+        let bytes = recovery::read_at(&parent, path, 1024 * 1024)?;
+        let rule_permissions = original
+            .map(|_| RulePermissions::read(&parent, path))
+            .transpose()?;
+        if parent.identity(path)? != original || original.is_some() != bytes.is_some() {
+            return Err(invalid_path());
+        }
+        let hash = recovery::digest(bytes.as_deref());
+        Ok((
+            Self {
+                path: path.into(),
+                parent,
+                original,
+                hash,
+                rule_permissions,
+            },
+            directory,
+            bytes,
+        ))
+    }
+
+    pub(crate) fn capture(path: &Path, confirmed: bool) -> Result<Self, ExportFailure> {
+        let capture = || -> Result<Self, AppError> {
+            validate_user_file_path(path)?;
+            let parent = Parent::open(path.parent().ok_or_else(invalid_path)?, false)?;
+            let original = parent.identity(path)?;
+            let hash = pinned_digest(&parent, path)?;
+            if parent.identity(path)? != original || original.is_some() != hash.is_some() {
+                return Err(AppError::Config("config_external_change".into()));
+            }
+            Ok(Self {
+                path: path.into(),
+                parent,
+                original,
+                hash,
+                rule_permissions: None,
+            })
+        };
+        let destination = capture().map_err(export_stage_error)?;
+        if !confirmed && destination.original.is_some() {
+            return Err(ExportFailure::ConfirmationRequired);
+        }
+        Ok(destination)
+    }
+
+    pub(crate) fn file_identity(&self) -> Option<Identity> {
+        self.original
+    }
+
+    pub(crate) fn rule_permissions(&self) -> Option<RulePermissions> {
+        self.rule_permissions
+    }
+
+    pub(crate) fn allows_rule_write(&self) -> bool {
+        match (self.original, self.rule_permissions) {
+            (None, None) => true,
+            (Some(_), Some(permissions)) => permissions.writable,
+            _ => false,
+        }
+    }
+
+    /// Journal the identity of the exclusive staging file before it contains
+    /// any project text. The descriptor stays pinned through publication.
+    pub(crate) fn publish_rules(
+        self,
+        data: &[u8],
+        record: impl FnOnce(RuleStage) -> Result<(), AppError>,
+    ) -> Result<PathBuf, ExportFailure> {
+        self.stage_rules(data, record)?
+            .commit_export(data, StagedWrite::sync_directory)
+    }
+
+    pub(crate) fn stage_rules(
+        self,
+        data: &[u8],
+        record: impl FnOnce(RuleStage) -> Result<(), AppError>,
+    ) -> Result<StagedWrite, ExportFailure> {
+        let original =
+            recovery::read_at(&self.parent, &self.path, 1024 * 1024).map_err(export_stage_error)?;
+        if !self.allows_rule_write() || recovery::digest(original.as_deref()) != self.hash {
+            return Err(export_stage_error(invalid_path()));
+        }
+        if self.rule_permissions.is_some_and(|expected| {
+            RulePermissions::read(&self.parent, &self.path).ok() != Some(expected)
+        }) || self
+            .parent
+            .identity(&self.path)
+            .map_err(export_stage_error)?
+            != self.original
+        {
+            return Err(ExportFailure::ConfirmationRequired);
+        }
+        let patch = StagePatch::between(original.as_deref().unwrap_or_default(), data);
+        stage_recorded(
+            &self.path,
+            data,
+            StageMode::Rules(self.rule_permissions),
+            self.parent,
+            self.original,
+            self.hash,
+            |s| {
+                record(RuleStage {
+                    leaf: s
+                        .tmp
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .ok_or_else(invalid_path)?
+                        .to_owned(),
+                    identity: s.temporary,
+                    patch: Some(patch),
+                    expected: s.temporary_hash.clone().ok_or_else(invalid_path)?,
+                })
+            },
+        )
+        .map_err(export_stage_error)
+    }
+
+    pub(crate) fn clear_rule_stage(&self, stage: &RuleStage) -> Result<(), AppError> {
+        let leaf = Path::new(&stage.leaf);
+        let name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(invalid_path)?;
+        if leaf.file_name() != Some(leaf.as_os_str())
+            || !stage.leaf.starts_with(&format!("{name}.tmp."))
+        {
+            return Err(invalid_path());
+        }
+        let tmp = self.parent.resolved.join(leaf);
+        self.parent
+            .verify(self.path.parent().ok_or_else(invalid_path)?)?;
+        let Some(identity) = self.parent.identity(&tmp)? else {
+            return Ok(());
+        };
+        if identity != stage.identity {
+            return Err(invalid_path());
+        }
+        let partial =
+            recovery::read_at(&self.parent, &tmp, 1024 * 1024)?.ok_or_else(invalid_path)?;
+        let actual = recovery::digest(Some(&partial));
+        if actual.as_deref() != Some(stage.expected.as_str()) {
+            // Crash before write_all returned. Require a strict prefix of the
+            // original intended file; neither identity nor length alone is proof.
+            let patch = stage.patch.as_ref().ok_or_else(invalid_path)?;
+            let original = recovery::read_at(&self.parent, &self.path, 1024 * 1024)?;
+            let intended = patch
+                .restore(original.as_deref().unwrap_or_default())
+                .ok_or_else(invalid_path)?;
+            if partial.len() >= intended.len()
+                || !intended.starts_with(&partial)
+                || recovery::digest(Some(&intended)).as_deref() != Some(stage.expected.as_str())
+            {
+                return Err(invalid_path());
+            }
+        }
+        if pinned_digest(&self.parent, &tmp)? != actual {
+            return Err(invalid_path());
+        }
+        self.parent.remove_checked(&tmp, identity)?;
+        if self.parent.identity(&tmp)?.is_some() {
+            return Err(invalid_path());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publish(self, data: &[u8]) -> Result<PathBuf, ExportFailure> {
+        let staged = stage_at(
+            &self.path,
+            data,
+            true,
+            self.parent,
+            self.original,
+            self.hash,
+        )
+        .map_err(export_stage_error)?;
+        staged.commit_export(data, StagedWrite::sync_directory)
+    }
+}
+
+fn export_stage_error(error: AppError) -> ExportFailure {
+    match error {
+        AppError::Config(code)
+            if matches!(
+                code.as_str(),
+                "config_external_change"
+                    | "config_directory_not_regular"
+                    | "config_file_not_regular"
+            ) =>
+        {
+            ExportFailure::ConfirmationRequired
+        }
+        AppError::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists => {
+            ExportFailure::ConfirmationRequired
+        }
+        _ => ExportFailure::BeforeReplace,
+    }
 }
 
 /// Prepared bytes remain on disk until the engine records and completes its intent.
@@ -492,29 +810,129 @@ fn atomic_write_unbacked(path: &Path, data: &[u8], private: bool) -> Result<(), 
 pub struct StagedWrite {
     tmp: PathBuf,
     path: PathBuf,
+    parent: Parent,
+    original: Option<Identity>,
+    temporary: Identity,
+    original_hash: Option<String>,
+    temporary_hash: Option<String>,
+    rule_permissions: Option<RulePermissions>,
 }
 impl StagedWrite {
     pub fn tmp_path(&self) -> &Path {
         &self.tmp
     }
+
+    fn verify(&self) -> Result<(), AppError> {
+        self.parent
+            .verify(self.path.parent().ok_or_else(invalid_path)?)?;
+        if pinned_digest(&self.parent, &self.tmp)? != self.temporary_hash
+            || pinned_digest(&self.parent, &self.path)? != self.original_hash
+            || self.parent.identity(&self.path)? != self.original
+            || self.parent.identity(&self.tmp)? != Some(self.temporary)
+            || self.rule_permissions.is_some_and(|expected| {
+                RulePermissions::read(&self.parent, &self.path).ok() != Some(expected)
+            })
+        {
+            return Err(AppError::Config("config_external_change".into()));
+        }
+        Ok(())
+    }
+
+    fn cleanup(&self) {
+        self.parent.remove_if_matches(&self.tmp, self.temporary);
+    }
+
+    fn rename(&self) -> Result<(), AppError> {
+        #[cfg(test)]
+        recovery::edit_before_publication(&self.path);
+        self.verify()?;
+        if self.original.is_none() {
+            return publish_new(&self.tmp, &self.path, &self.parent);
+        }
+        rename_staged(&self.tmp, &self.path, &self.parent)
+    }
+
+    fn sync_directory(&self) -> Result<(), AppError> {
+        #[cfg(target_os = "macos")]
+        self.parent
+            .handle
+            .sync_all()
+            .map_err(|e| AppError::io(&self.parent.resolved, e))?;
+        self.parent
+            .verify(self.path.parent().ok_or_else(invalid_path)?)?;
+        if self.parent.identity(&self.path)? != Some(self.temporary) {
+            return Err(AppError::Config("config_external_change".into()));
+        }
+        Ok(())
+    }
+
+    fn publish(&self) -> Result<(), AppError> {
+        self.rename()?;
+        self.sync_directory()
+    }
+
+    fn commit_export(
+        &self,
+        data: &[u8],
+        sync_directory: impl FnOnce(&Self) -> Result<(), AppError>,
+    ) -> Result<PathBuf, ExportFailure> {
+        let matches = |path: &Path| {
+            recovery::read_file(path, data.len() as u64)
+                .is_ok_and(|value| value.as_deref() == Some(data))
+        };
+        if !matches(&self.tmp) {
+            self.cleanup();
+            return Err(ExportFailure::BeforeReplace);
+        }
+        if let Err(error) = self.rename() {
+            self.cleanup();
+            return Err(export_stage_error(error));
+        }
+        if sync_directory(self).is_err() || !matches(&self.path) {
+            return Err(ExportFailure::Unknown);
+        }
+        Ok(self
+            .parent
+            .resolved
+            .join(self.path.file_name().ok_or(ExportFailure::Unknown)?))
+    }
+
+    fn commit_managed(&self) -> Result<(), AppError> {
+        self.verify()?;
+        let bytes = zeroize::Zeroizing::new(read_user_file(&self.tmp)?.ok_or_else(invalid_path)?);
+        recovery::write_with(&self.path, Some(&bytes), |_, _, _, _, _| self.publish())?;
+        // A no-op recovery write intentionally leaves its preimage unchanged.
+        self.cleanup();
+        Ok(())
+    }
+
     pub fn commit(self) -> Result<(), AppError> {
-        commit_staged(&self.tmp, &self.path).inspect_err(|_| {
-            let _ = fs::remove_file(&self.tmp);
-        })
+        self.commit_managed().inspect_err(|_| self.cleanup())
     }
 }
 
-/// Keep FyAgent's rolling preimage/undo receipt when committing engine writes.
+fn invalid_path() -> AppError {
+    AppError::Config("config_file_path_invalid".into())
+}
+
 /// On failure the engine's staged file remains available for startup recovery.
 pub(crate) fn commit_staged(tmp: &Path, path: &Path) -> Result<(), AppError> {
-    recovery::validate_file_leaf(tmp)?;
-    let bytes = fs::read(tmp).map_err(|error| AppError::io(tmp, error))?;
-    recovery::write_with(path, Some(&bytes), |_, _| commit_staged_unbacked(tmp, path))?;
-    // A no-op recovery write intentionally leaves its preimage unchanged.
-    if tmp.exists() {
-        fs::remove_file(tmp).map_err(|error| AppError::io(tmp, error))?;
+    let parent = Parent::open(path.parent().ok_or_else(invalid_path)?, false)?;
+    parent.verify(tmp.parent().ok_or_else(invalid_path)?)?;
+    if tmp.file_name() == path.file_name() {
+        return Err(invalid_path());
     }
-    Ok(())
+    StagedWrite {
+        tmp: tmp.to_path_buf(),
+        path: path.to_path_buf(),
+        original: parent.identity(path)?,
+        temporary: parent.identity(tmp)?.ok_or_else(invalid_path)?,
+        original_hash: pinned_digest(&parent, path)?,
+        temporary_hash: pinned_digest(&parent, tmp)?,
+        rule_permissions: None,
+        parent,
+    }
+    .commit_managed()
 }
 
 pub(crate) fn sorted_json_bytes<T: Serialize>(data: &T) -> Result<Vec<u8>, AppError> {
@@ -528,14 +946,115 @@ pub(crate) fn stage_write(
     _durable: bool,
 ) -> Result<StagedWrite, AppError> {
     let private = unix_mode.is_some();
-    recovery::validate_file_leaf(path)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
-    }
+    validate_user_file_path(path)?;
+    let parent = Parent::open(path.parent().ok_or_else(invalid_path)?, true)?;
+    let original = parent.identity(path)?;
+    let hash = pinned_digest(&parent, path)?;
+    stage_at(path, data, private, parent, original, hash)
+}
 
-    let parent = path
-        .parent()
-        .ok_or_else(|| AppError::Config("无效的路径".to_string()))?;
+fn pinned_digest(parent: &Parent, path: &Path) -> Result<Option<String>, AppError> {
+    let bytes = zeroize::Zeroizing::new(recovery::read_at(parent, path, 100 * 1024 * 1024)?);
+    Ok(recovery::digest(bytes.as_deref()))
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RuleStage {
+    leaf: String,
+    identity: Identity,
+    expected: String,
+    #[serde(default)]
+    patch: Option<StagePatch>,
+}
+
+impl RuleStage {
+    pub(crate) fn temporary_identity(&self) -> Identity {
+        self.identity
+    }
+}
+
+// The encrypted journal holds only the changed managed span, never the
+// surrounding user-authored file. Reconstruction is verified by the full hash.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StagePatch {
+    prefix: usize,
+    suffix: usize,
+    insert: Vec<u8>,
+}
+impl StagePatch {
+    fn between(before: &[u8], after: &[u8]) -> Self {
+        let prefix = before.iter().zip(after).take_while(|(l, r)| l == r).count();
+        let suffix = before[prefix..]
+            .iter()
+            .rev()
+            .zip(after[prefix..].iter().rev())
+            .take_while(|(l, r)| l == r)
+            .count();
+        Self {
+            prefix,
+            suffix,
+            insert: after[prefix..after.len() - suffix].to_vec(),
+        }
+    }
+    fn restore(&self, original: &[u8]) -> Option<Vec<u8>> {
+        let end = original.len().checked_sub(self.suffix)?;
+        if self.prefix > end {
+            return None;
+        }
+        Some(
+            [
+                &original[..self.prefix],
+                self.insert.as_slice(),
+                &original[end..],
+            ]
+            .concat(),
+        )
+    }
+}
+
+fn stage_at(
+    path: &Path,
+    data: &[u8],
+    private: bool,
+    parent: Parent,
+    original: Option<Identity>,
+    original_hash: Option<String>,
+) -> Result<StagedWrite, AppError> {
+    let mode = if private {
+        StageMode::Private
+    } else {
+        StageMode::Preserve
+    };
+    stage_recorded(
+        path,
+        data,
+        mode,
+        parent,
+        original,
+        original_hash,
+        |_| Ok(()),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum StageMode {
+    Private,
+    Preserve,
+    Rules(Option<RulePermissions>),
+}
+
+fn stage_recorded(
+    path: &Path,
+    data: &[u8],
+    mode: StageMode,
+    parent: Parent,
+    original: Option<Identity>,
+    original_hash: Option<String>,
+    record: impl FnOnce(&StagedWrite) -> Result<(), AppError>,
+) -> Result<StagedWrite, AppError> {
+    parent.verify(path.parent().ok_or_else(invalid_path)?)?;
     let file_name = path
         .file_name()
         .ok_or_else(|| AppError::Config("无效的文件名".to_string()))?
@@ -550,18 +1069,32 @@ pub(crate) fn stage_write(
         let mut last_collision = None;
         for _ in 0..16 {
             let counter = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let candidate = parent.join(format!(
+            let candidate = parent.resolved.join(format!(
                 "{file_name}.tmp.{}.{ts}.{counter}",
                 std::process::id()
             ));
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
             #[cfg(target_os = "macos")]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&candidate) {
+            let opened = {
+                use rustix::fs::{openat, Mode, OFlags};
+                openat(
+                    &parent.handle,
+                    candidate.file_name().ok_or_else(invalid_path)?,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR,
+                )
+                .map(fs::File::from)
+                .map_err(std::io::Error::from)
+            };
+            #[cfg(target_os = "windows")]
+            let opened = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate);
+            match opened {
                 Ok(file) => return Ok((candidate, file)),
                 Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
                     last_collision = Some((candidate, source));
@@ -574,44 +1107,96 @@ pub(crate) fn stage_write(
         Err(AppError::io(&candidate, source))
     })()?;
 
-    if let Err(source) = file.write_all(data).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err(AppError::io(&tmp, source));
-    }
-    drop(file);
-
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if private {
-            0o600
-        } else {
-            match fs::metadata(path) {
-                Ok(meta) => meta.permissions().mode(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0o600,
-                Err(error) => {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(AppError::io(path, error));
-                }
-            }
-        };
-        if let Err(error) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(AppError::io(&tmp, error));
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    let _ = private; // Windows replacement retains the destination's ACL.
-
-    Ok(StagedWrite {
+    let temporary = Identity::of(&file).map_err(|e| AppError::io(&tmp, e))?;
+    let staged = StagedWrite {
         tmp,
         path: path.to_path_buf(),
-    })
+        original,
+        original_hash,
+        temporary_hash: recovery::digest(Some(data)),
+        rule_permissions: match mode {
+            StageMode::Rules(permissions) => permissions,
+            _ => None,
+        },
+        temporary,
+        parent,
+    };
+    let write = || -> Result<(), AppError> {
+        record(&staged)?;
+        file.write_all(data)
+            .map_err(|e| AppError::io(&staged.tmp, e))?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bits = match mode {
+                StageMode::Rules(Some(permissions)) => Some(permissions.mode),
+                StageMode::Preserve if original.is_some() => {
+                    let meta = fs::symlink_metadata(path).map_err(|e| AppError::io(path, e))?;
+                    Some(meta.permissions().mode() & 0o777)
+                }
+                _ => None,
+            };
+            if let Some(bits) = bits {
+                file.set_permissions(fs::Permissions::from_mode(bits))
+                    .map_err(|e| AppError::io(&staged.tmp, e))?;
+            }
+        }
+        file.sync_all().map_err(|e| AppError::io(&staged.tmp, e))?;
+        drop(file);
+        staged.verify()
+    };
+    write().inspect_err(|_| staged.cleanup())?;
+    Ok(staged)
 }
 
-fn commit_staged_unbacked(tmp: &Path, path: &Path) -> Result<(), AppError> {
+// Never let a file that appeared after the last verification be replaced.
+fn publish_new(tmp: &Path, path: &Path, parent: &Parent) -> Result<(), AppError> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+        let name = |p: &Path| {
+            std::ffi::CString::new(p.file_name().ok_or_else(invalid_path)?.as_bytes())
+                .map_err(|_| invalid_path())
+        };
+        let old = name(tmp)?;
+        let new = name(path)?;
+        let fd = parent.handle.as_raw_fd();
+        // SAFETY: names are NUL-terminated leaf components relative to a live directory.
+        if unsafe { libc::renameatx_np(fd, old.as_ptr(), fd, new.as_ptr(), libc::RENAME_EXCL) } != 0
+        {
+            return Err(AppError::io(path, std::io::Error::last_os_error()));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |p: &Path| {
+            p.as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        };
+        let old = wide(tmp);
+        let new = wide(
+            &parent
+                .resolved
+                .join(path.file_name().ok_or_else(invalid_path)?),
+        );
+        // SAFETY: both UTF-16 buffers outlive MoveFileW, which never replaces an existing file.
+        if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(old.as_ptr(), new.as_ptr()) }
+            == 0
+        {
+            return Err(AppError::io(path, std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+fn rename_staged(tmp: &Path, path: &Path, parent: &Parent) -> Result<(), AppError> {
+    #[cfg(target_os = "windows")]
+    let path = &parent
+        .resolved
+        .join(path.file_name().ok_or_else(invalid_path)?);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -691,18 +1276,13 @@ fn commit_staged_unbacked(tmp: &Path, path: &Path) -> Result<(), AppError> {
 
     #[cfg(target_os = "macos")]
     {
-        if let Err(source) = fs::rename(tmp, path) {
-            return Err(AppError::IoContext {
-                context: format!("原子替换失败: {} -> {}", tmp.display(), path.display()),
-                source,
-            });
-        }
-        let parent = path
-            .parent()
-            .ok_or_else(|| AppError::Config("无效的路径".into()))?;
-        fs::File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| AppError::io(parent, error))?;
+        rustix::fs::renameat(
+            &parent.handle,
+            tmp.file_name().ok_or_else(invalid_path)?,
+            &parent.handle,
+            path.file_name().ok_or_else(invalid_path)?,
+        )
+        .map_err(|e| AppError::io(path, e.into()))?;
     }
     Ok(())
 }
@@ -710,6 +1290,172 @@ fn commit_staged_unbacked(tmp: &Path, path: &Path) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vault_replacement_rejects_bad_staging_and_late_edits_without_sidecars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("synthetic.json");
+        fs::write(&path, b"first").unwrap();
+        let deny_stage = |candidate: &Path| {
+            assert!(candidate
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(".tmp."));
+            Err(invalid_path())
+        };
+        assert!(write_vault_file(&path, b"next", deny_stage).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        let edit_target = |candidate: &Path| {
+            if candidate.file_name().unwrap() == "synthetic.json" {
+                fs::write(candidate, b"external").unwrap();
+            }
+            Ok(())
+        };
+        assert!(write_vault_file(&path, b"next", edit_target).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn rules_reject_unshared_reader_on_windows_without_recording_and_recover_after_release() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("AGENTS.md");
+        fs::write(&path, b"notes").unwrap();
+        assert!(!fs::metadata(&path).unwrap().permissions().readonly());
+
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+
+        let (dest, _, _) = ExportDestination::capture_rules(&path).unwrap();
+        assert!(!dest.allows_rule_write());
+        let mut recorded = false;
+        let blocked = dest.stage_rules(b"next", |_| {
+            recorded = true;
+            Ok(())
+        });
+        assert_eq!(blocked.unwrap_err(), ExportFailure::BeforeReplace);
+        assert!(!recorded);
+        assert_eq!(fs::read(&path).unwrap(), b"notes");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+
+        drop(held);
+
+        let (dest, _, _) = ExportDestination::capture_rules(&path).unwrap();
+        assert!(dest.allows_rule_write());
+        let staged = dest
+            .stage_rules(b"next", |_| {
+                recorded = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(recorded);
+        assert_eq!(
+            staged
+                .commit_export(b"next", StagedWrite::sync_directory)
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            path.canonicalize().unwrap()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"next");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rules_changed_to_readonly_never_record_a_staging_intent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("CLAUDE.md");
+        fs::write(&path, b"manual").unwrap();
+        let (dest, _, _) = ExportDestination::capture_rules(&path).unwrap();
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&path, locked).unwrap();
+        let mut recorded = false;
+        let outcome = dest.stage_rules(b"next", |_| {
+            recorded = true;
+            Ok(())
+        });
+        fs::set_permissions(&path, original).unwrap();
+        assert!(outcome.is_err());
+        assert!(!recorded);
+        assert_eq!(fs::read(&path).unwrap(), b"manual");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rules_recheck_readonly_before_replacement_without_changing_user_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("AGENTS.md");
+        fs::write(&path, b"notes").unwrap();
+        let (dest, _, _) = ExportDestination::capture_rules(&path).unwrap();
+        let staged = dest.stage_rules(b"next", |_| Ok(())).unwrap();
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&path, locked).unwrap();
+        let outcome = staged.commit_export(b"next", StagedWrite::sync_directory);
+        let preserved = fs::metadata(&path).unwrap().permissions().readonly();
+        fs::set_permissions(&path, original).unwrap();
+        assert!(matches!(outcome, Err(ExportFailure::ConfirmationRequired)));
+        assert!(preserved);
+        assert_eq!(fs::read(&path).unwrap(), b"notes");
+        assert!(!staged.tmp_path().exists());
+    }
+
+    #[test]
+    fn export_corrupt_stage_preserves_previous_archive_and_removes_temporary_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("saved.fyagent-pack");
+        fs::write(&path, b"old archive").unwrap();
+        let stage = stage_write(&path, b"next", Some(0o600), true).unwrap();
+        fs::write(stage.tmp_path(), b"corrupt").unwrap();
+        assert_eq!(
+            stage.commit_export(b"next", StagedWrite::sync_directory),
+            Err(ExportFailure::BeforeReplace)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old archive");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert_eq!(
+            ExportDestination::capture(&path, false).and_then(|d| d.publish(b"next")),
+            Err(ExportFailure::ConfirmationRequired)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old archive");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn export_failed_directory_sync_returns_unknown_and_never_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("saved.fyagent-pack");
+        fs::write(&path, b"old archive").unwrap();
+        let stage = stage_write(&path, b"next", Some(0o600), true).unwrap();
+        assert_eq!(
+            stage.commit_export(b"next", |_| Err(AppError::Config("injected".into()))),
+            Err(ExportFailure::Unknown)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"next");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert_eq!(
+            ExportDestination::capture(&path, true)
+                .unwrap()
+                .publish(b"third")
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            path.canonicalize().unwrap()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"third");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn staged_commit_keeps_fyagent_recovery_preimage() {
@@ -950,4 +1696,23 @@ pub fn get_claude_config_status() -> ConfigStatus {
         exists: path.exists(),
         path: path.to_string_lossy().to_string(),
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_parent_swap_does_not_replace_external_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let dir = root.join("managed");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("config.json");
+    let staged = stage_write(&path, b"mine", Some(0o600), true).unwrap();
+    fs::rename(&dir, root.join("held")).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let foreign = dir.join(staged.tmp.file_name().unwrap());
+    fs::write(&foreign, b"other").unwrap();
+    fs::write(&path, b"third party").unwrap();
+    assert!(staged.commit().is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"third party");
+    assert_eq!(fs::read(foreign).unwrap(), b"other");
 }

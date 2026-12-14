@@ -373,6 +373,20 @@ fn install_dir_from_registered_path_value(value: &str) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
+pub(super) fn configuration_desktop_installed(
+    agent_id: crate::services::external_agents::AgentCatalogId,
+) -> bool {
+    let Some(product) = super::desktop::desktop_product(agent_id) else {
+        return false;
+    };
+    crate::services::tooling::configuration_windows::with_shell_user(|context| {
+        let mut roots = vec![context.user_local_app_data().join("Programs")];
+        roots.extend(crate::windows_runtime::machine_program_files_directories());
+        native::configuration_installed(product, &roots)
+    })
+}
+
+#[cfg(target_os = "windows")]
 mod native {
     use std::{
         collections::HashSet,
@@ -450,6 +464,51 @@ mod native {
             installations,
             complete: registry_complete,
         }
+    }
+
+    pub(super) fn configuration_installed(product: &DesktopProduct, roots: &[PathBuf]) -> bool {
+        use crate::services::tooling::configuration_windows::LocalFile;
+        let (mut hints, complete) = registry_hints(product);
+        if !complete {
+            return false;
+        }
+        hints.extend(known_path_hints(product, roots));
+        let policy = super::product_policy(product);
+        let mut seen = HashSet::new();
+        let mut installed = None;
+        for hint in hints {
+            // Registry icons can also point to uninstallers. Only inspect
+            // reviewed executable names, even at a custom install location.
+            if !product.windows_relative_exes.iter().any(|relative| {
+                Path::new(relative)
+                    .file_name()
+                    .zip(hint.path.file_name())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            }) || !seen.insert(hint.path.clone())
+            {
+                continue;
+            }
+            let Some(path) = executable_path_for(hint.path, true) else {
+                return false;
+            };
+            let _guard = match LocalFile::open(&path) {
+                Ok(guard) => guard,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return false,
+            };
+            let Ok(inspection) = inspect_executable(&path, &policy, true) else {
+                return false;
+            };
+            if !super::installed_application_machine_admitted(inspection.machine)
+                || installed
+                    .as_ref()
+                    .is_some_and(|id| id != &inspection.stable_file_key)
+            {
+                return false;
+            }
+            installed = Some(inspection.stable_file_key);
+        }
+        installed.is_some()
     }
 
     fn known_path_hints(product: &DesktopProduct, roots: &[PathBuf]) -> Vec<WindowsPathHint> {
@@ -718,7 +777,13 @@ mod native {
     }
 
     fn validate_executable_path(path: PathBuf) -> Option<PathBuf> {
+        executable_path_for(path, false)
+    }
+
+    fn executable_path_for(path: PathBuf, configuration: bool) -> Option<PathBuf> {
         if path.is_absolute()
+            && (!configuration
+                || crate::services::tooling::configuration_windows::local_path(&path))
             && path
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
@@ -745,9 +810,10 @@ mod native {
     fn inspect_executable(
         path: &Path,
         policy: &WindowsProductPolicy,
+        configuration: bool,
     ) -> Result<InspectedWindowsExecutable, WindowsInspectionFailure> {
         let before = file_identity(path)?;
-        let version = version_resource(path)?;
+        let version = version_resource(path, configuration)?;
         if !policy
             .product_names
             .iter()
@@ -757,10 +823,9 @@ mod native {
         }
         let machine = pe_machine(path)?;
         let wide = wide_path(path)?;
-        if !verify_authenticode(&wide, None) {
+        if !verify_authenticode(&wide, None, configuration.then_some(policy.signer_subjects)) {
             return Err(WindowsInspectionFailure::SignatureInvalid);
         }
-        let _ = policy.signer_subjects;
         Ok(InspectedWindowsExecutable {
             stable_file_key: format!(
                 "windows-file:{:08x}:{:016x}",
@@ -775,7 +840,7 @@ mod native {
         path: &Path,
         policy: &WindowsProductPolicy,
     ) -> Result<InspectedWindowsExecutable, WindowsInspectionFailure> {
-        let inspection = inspect_executable(path, policy)?;
+        let inspection = inspect_executable(path, policy, false)?;
         if !super::installed_application_machine_admitted(inspection.machine) {
             return Err(WindowsInspectionFailure::ArchitectureUnsupported);
         }
@@ -787,7 +852,7 @@ mod native {
         policy: &WindowsProductPolicy,
         architecture: AgentArch,
     ) -> Result<InspectedWindowsExecutable, WindowsInspectionFailure> {
-        let inspection = inspect_executable(path, policy)?;
+        let inspection = inspect_executable(path, policy, false)?;
         if !super::vendor_installer_machine_admitted(architecture, inspection.machine) {
             return Err(WindowsInspectionFailure::ArchitectureUnsupported);
         }
@@ -851,15 +916,31 @@ mod native {
         product_version: Option<String>,
     }
 
-    fn version_resource(path: &Path) -> Result<VersionResource, WindowsInspectionFailure> {
+    fn version_resource(
+        path: &Path,
+        configuration: bool,
+    ) -> Result<VersionResource, WindowsInspectionFailure> {
+        use windows::Win32::Storage::FileSystem::{
+            GetFileVersionInfoExW, GetFileVersionInfoSizeExW, FILE_VER_GET_NEUTRAL,
+        };
         let wide = wide_path(path)?;
-        let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), None) };
+        let file = PCWSTR(wide.as_ptr());
+        // Configuration identity must come from the protected executable,
+        // never a separately resolved language resource.
+        let size = if configuration {
+            unsafe { GetFileVersionInfoSizeExW(FILE_VER_GET_NEUTRAL, file, ptr::null_mut()) }
+        } else {
+            unsafe { GetFileVersionInfoSizeW(file, None) }
+        };
         if size == 0 || size > 16 * 1024 * 1024 {
             return Err(WindowsInspectionFailure::ProductIdentityMismatch);
         }
         let mut bytes = vec![0_u8; size as usize];
-        unsafe {
-            GetFileVersionInfoW(PCWSTR(wide.as_ptr()), None, size, bytes.as_mut_ptr().cast())
+        let output = bytes.as_mut_ptr().cast();
+        if configuration {
+            unsafe { GetFileVersionInfoExW(FILE_VER_GET_NEUTRAL, file, None, size, output) }
+        } else {
+            unsafe { GetFileVersionInfoW(file, None, size, output) }
         }
         .map_err(|_| WindowsInspectionFailure::ProductIdentityMismatch)?;
         let translations = query_translation(&bytes).unwrap_or(vec![(0x0409, 0x04b0)]);
@@ -962,7 +1043,26 @@ mod native {
         Ok(u16::from_le_bytes([header[4], header[5]]))
     }
 
-    fn verify_authenticode(wide_path: &[u16], expected_certificate: Option<&str>) -> bool {
+    fn trust_flags(
+        configuration: bool,
+    ) -> windows::Win32::Security::WinTrust::WINTRUST_DATA_PROVIDER_FLAGS {
+        use windows::Win32::Security::WinTrust::{
+            WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_LIFETIME_SIGNING_FLAG,
+        };
+        if configuration {
+            WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+                | WTD_CACHE_ONLY_URL_RETRIEVAL
+                | WTD_LIFETIME_SIGNING_FLAG
+        } else {
+            WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+        }
+    }
+
+    fn verify_authenticode(
+        wide_path: &[u16],
+        expected_certificate: Option<&str>,
+        configuration_signers: Option<&[&str]>,
+    ) -> bool {
         let mut file = WINTRUST_FILE_INFO {
             cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
             pcwszFilePath: PCWSTR(wide_path.as_ptr()),
@@ -980,7 +1080,7 @@ mod native {
             dwStateAction: WTD_STATEACTION_VERIFY,
             hWVTStateData: HANDLE::default(),
             pwszURLReference: PWSTR::null(),
-            dwProvFlags: WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+            dwProvFlags: trust_flags(configuration_signers.is_some()),
             dwUIContext: WTD_UICONTEXT_EXECUTE,
             pSignatureSettings: ptr::null_mut(),
         };
@@ -993,9 +1093,11 @@ mod native {
             )
         };
         let trusted = status == 0
-            && expected_certificate.is_none_or(|expected| {
-                trusted_leaf_hash(data.hWVTStateData).as_deref() == Some(expected)
-            });
+            && match (expected_certificate, configuration_signers) {
+                (None, None) => true,
+                (expected, signers) => trusted_leaf_hash(data.hWVTStateData, signers)
+                    .is_some_and(|hash| expected.is_none_or(|value| hash == value)),
+            };
         data.dwStateAction = WTD_STATEACTION_CLOSE;
         let _ = unsafe {
             WinVerifyTrust(
@@ -1007,7 +1109,7 @@ mod native {
         trusted
     }
 
-    fn trusted_leaf_hash(state: HANDLE) -> Option<String> {
+    fn trusted_leaf_hash(state: HANDLE, configuration_signers: Option<&[&str]>) -> Option<String> {
         use windows::Win32::Security::WinTrust::{
             WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain,
             WTHelperProvDataFromStateData,
@@ -1017,8 +1119,22 @@ mod native {
             let provider = WTHelperProvDataFromStateData(state).as_mut()?;
             let signer = WTHelperGetProvSignerFromChain(provider, 0, false, 0).as_mut()?;
             let leaf = WTHelperGetProvCertFromChain(signer, 0).as_ref()?;
-            certificate_hash(leaf.pCert.as_ref()?)
+            let context = leaf.pCert.as_ref()?;
+            if let Some(signers) = configuration_signers {
+                if !currently_valid(context)
+                    || !signers.contains(&certificate_simple_name(context).ok()?.as_str())
+                {
+                    return None;
+                }
+            }
+            certificate_hash(context)
         }
+    }
+
+    fn currently_valid(context: &CERT_CONTEXT) -> bool {
+        use windows::Win32::Security::Cryptography::CertVerifyTimeValidity;
+        !context.pCertInfo.is_null()
+            && unsafe { CertVerifyTimeValidity(None, context.pCertInfo) } == 0
     }
 
     fn certificate_hash(context: &CERT_CONTEXT) -> Option<String> {
@@ -1038,7 +1154,7 @@ mod native {
         certificate_sha256: &str,
     ) -> Result<(), WindowsInspectionFailure> {
         let wide = wide_path(path)?;
-        if !verify_authenticode(&wide, Some(certificate_sha256)) {
+        if !verify_authenticode(&wide, Some(certificate_sha256), None) {
             return Err(WindowsInspectionFailure::SignatureInvalid);
         }
         let signer = embedded_signer(&wide)?;
@@ -1172,6 +1288,54 @@ mod native {
         }
         wide.push(0);
         Ok(wide)
+    }
+
+    #[test]
+    fn configuration_windows_trust_uses_only_cached_revocation_without_relaxing_policy() {
+        use windows::Win32::Security::WinTrust::{
+            WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_LIFETIME_SIGNING_FLAG,
+        };
+        assert_eq!(trust_flags(false), WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT);
+        let offline = trust_flags(true);
+        for flag in [
+            WTD_CACHE_ONLY_URL_RETRIEVAL,
+            WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+            WTD_LIFETIME_SIGNING_FLAG,
+        ] {
+            assert_eq!(offline.0 & flag.0, flag.0);
+        }
+    }
+
+    #[test]
+    fn configuration_windows_rejects_unsigned_files_and_expired_leaf_certificates() {
+        use windows::Win32::Security::Cryptography::CERT_INFO;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("WorkBuddy.exe");
+        std::fs::write(&path, b"MZ").unwrap();
+        assert!(!verify_authenticode(
+            &wide_path(&path).unwrap(),
+            None,
+            Some(&["test"])
+        ));
+        assert!(!currently_valid(&CERT_CONTEXT::default()));
+        let mut expired = CERT_INFO::default();
+        assert!(!currently_valid(&CERT_CONTEXT {
+            pCertInfo: &mut expired,
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn configuration_windows_rejects_remote_or_ambiguous_path_before_opening() {
+        for untrusted in [
+            r"\\example.invalid\share\WorkBuddy.exe",
+            r"\\?\UNC\example.invalid\share\WorkBuddy.exe",
+            r"\\.\C:\WorkBuddy.exe",
+            r"C:\Programs\..\app.exe",
+            r"C:\Programs\app.exe:alias.exe",
+        ] {
+            assert!(executable_path_for(untrusted.into(), true).is_none());
+        }
     }
 
     fn wide_string(value: &str) -> Vec<u16> {

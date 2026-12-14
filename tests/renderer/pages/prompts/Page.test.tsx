@@ -534,7 +534,7 @@ describe("PromptsPage native business management", () => {
       screen.getByRole("searchbox", { name: "搜索提示词" }),
       "Codex",
     );
-    await user.click(screen.getByRole("tab", { name: /FDE 预设/u }));
+    await user.click(screen.getByRole("tab", { name: "项目交付模板" }));
 
     await act(() => router.navigate("/agents?target=claude"));
     expect(screen.getByTestId("prompt-app-codex")).toHaveAttribute(
@@ -546,7 +546,7 @@ describe("PromptsPage native business management", () => {
       "aria-current",
       "true",
     );
-    expect(screen.getByRole("tab", { name: /FDE 预设/u })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: "项目交付模板" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
@@ -556,7 +556,7 @@ describe("PromptsPage native business management", () => {
       "aria-current",
       "true",
     );
-    expect(screen.getByRole("tab", { name: /FDE 预设/u })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: "项目交付模板" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
@@ -579,7 +579,7 @@ describe("PromptsPage native business management", () => {
       const user = userEvent.setup();
       renderPrompts(ports);
       await screen.findByText("Claude Code 还没有提示词");
-      await user.click(screen.getByRole("tab", { name: /FDE 预设/u }));
+      await user.click(screen.getByRole("tab", { name: "项目交付模板" }));
       await user.click(screen.getByRole("button", { name: "使用此预设" }));
       const dialog = await screen.findByRole("dialog", {
         name: "新建 Claude Code 提示词",
@@ -608,7 +608,7 @@ describe("PromptsPage native business management", () => {
     await screen.findByRole("heading", { name: "Active" });
     const preset = FDE_PROMPT_PRESETS[0];
     for (let copy = 0; copy < 2; copy += 1) {
-      await user.click(screen.getByRole("tab", { name: /FDE 预设/u }));
+      await user.click(screen.getByRole("tab", { name: "项目交付模板" }));
       expect(screen.getByRole("textbox", { name: "预设内容" })).toHaveValue(
         preset.content,
       );
@@ -647,7 +647,7 @@ describe("PromptsPage native business management", () => {
       renderPrompts(ports);
       await screen.findByText("Claude Code 还没有提示词");
       await user.click(screen.getByTestId(`prompt-app-${app}`));
-      await user.click(screen.getByRole("tab", { name: /FDE 预设/u }));
+      await user.click(screen.getByRole("tab", { name: "项目交付模板" }));
       await waitFor(() =>
         expect(
           screen.getByRole("button", { name: "使用此预设" }),
@@ -676,24 +676,24 @@ describe("PromptsPage native business management", () => {
     await screen.findByText("请使用 FyAgent 桌面应用", undefined, {
       timeout: 5_000,
     });
-    await user.click(screen.getByRole("tab", { name: /FDE 预设/u }));
+    await user.click(screen.getByRole("tab", { name: "项目交付模板" }));
     expect(screen.getByRole("button", { name: "使用此预设" })).toBeDisabled();
     await user.selectOptions(
       screen.getByRole("combobox", { name: "预设领域" }),
       "public",
     );
     await user.type(
-      screen.getByRole("searchbox", { name: "搜索 FDE 预设" }),
+      screen.getByRole("searchbox", { name: "搜索项目交付模板" }),
       "环保",
     );
     expect(
       screen.getByRole("heading", { name: "FDE · 环保监测与验收材料" }),
     ).toBeVisible();
     await user.type(
-      screen.getByRole("searchbox", { name: "搜索 FDE 预设" }),
+      screen.getByRole("searchbox", { name: "搜索项目交付模板" }),
       " absent",
     );
-    expect(screen.getByText("没有匹配的 FDE 预设")).toBeVisible();
+    expect(screen.getByText("没有匹配的项目交付模板")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "清空筛选" }));
     expect(screen.getByText("领域预设 · 30")).toBeVisible();
     expect(upsert).not.toHaveBeenCalled();
@@ -1459,7 +1459,27 @@ describe("PromptsPage native business management", () => {
     expect(screen.queryByText("database unavailable")).not.toBeInTheDocument();
   });
 
-  it("blocks enabling a prompt with empty body via button, Enter, and Ctrl+Enter while still allowing draft save (P1-5)", async () => {
+  it("preserves an untouched multi-line description when the body changes", async () => {
+    const original = { ...prompt("rule", "Rule"), description: "一行\n两行" };
+    const { ports, stores } = statefulPorts({ claude: [original] });
+    const user = userEvent.setup();
+    renderPrompts(ports);
+    await user.click(await screen.findByRole("button", { name: "编辑" }));
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "编辑 Rule" }),
+    );
+    expect(dialog.getByRole("textbox", { name: "描述" })).toHaveValue(
+      "一行 两行",
+    );
+    await user.type(dialog.getByRole("textbox", { name: "内容" }), " updated");
+    await user.click(dialog.getByRole("button", { name: "仅保存草稿" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    expect(stores.claude[0].description).toBe(original.description);
+  });
+
+  it("blocks enabling a prompt with empty body via button, Enter, and Ctrl+Enter and blocks saving empty drafts", async () => {
     const { ports } = statefulPorts({
       claude: [prompt("active", "Active prompt", true)],
     });
@@ -1481,8 +1501,20 @@ describe("PromptsPage native business management", () => {
       name: "仅保存草稿",
     });
     expect(enableBtn).toBeDisabled();
-    expect(draftBtn).toBeEnabled();
-    expect(within(dialog).getByText(/正文为空时不能启用/)).toBeVisible();
+    expect(draftBtn).toBeDisabled();
+    const body = within(dialog).getByRole("textbox", { name: "内容" });
+    expect(body).toHaveAccessibleDescription(/请填写正文/);
+    expect(
+      within(dialog).getByRole("textbox", { name: "描述" }),
+    ).toBeInstanceOf(HTMLInputElement);
+    expect(enableBtn).toHaveAccessibleDescription(/覆盖.*不.*追加/);
+    expect(draftBtn).toHaveAccessibleDescription(/草稿.*不.*当前/);
+    const selectAll = within(dialog).getByRole("button", { name: "全选" });
+    await user.click(selectAll);
+    expect(
+      within(dialog).getByRole("button", { name: "仅保留当前" }),
+    ).toHaveFocus();
+    await user.click(selectAll);
 
     // Pressing Enter in Name or Ctrl+Enter must NOT enable the empty prompt
     await user.type(nameInput, "{Enter}");
@@ -1490,7 +1522,16 @@ describe("PromptsPage native business management", () => {
     expect(ports.prompts.upsert).not.toHaveBeenCalled();
     expect(ports.prompts.enable).not.toHaveBeenCalled();
 
-    // Saving as draft is still allowed
+    expect(body).toHaveFocus();
+    fireEvent.change(body, { target: { value: "  \n\t" } });
+    await user.click(draftBtn);
+    await user.keyboard("{Meta>}{Enter}{/Meta}");
+    expect(ports.prompts.upsert).not.toHaveBeenCalled();
+    expect(draftBtn).toBeDisabled();
+    fireEvent.change(body, { target: { value: "有效内容" } });
+    fireEvent.keyDown(body, { key: "Enter", ctrlKey: true, isComposing: true });
+    expect(ports.prompts.upsert).not.toHaveBeenCalled();
+    expect(draftBtn).toBeEnabled();
     await user.click(draftBtn);
     await waitFor(() =>
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
@@ -1499,7 +1540,7 @@ describe("PromptsPage native business management", () => {
       "claude",
       expect.objectContaining({
         name: "只有名称没有正文",
-        content: "",
+        content: "有效内容",
         enabled: false,
       }),
     );

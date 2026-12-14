@@ -6,22 +6,25 @@ mod observation;
 mod project;
 mod swap;
 
-pub(crate) use auth_document::{CodexChatGptAuthDocument, CodexNativeAuthState};
+pub(crate) use auth_document::{verified_member, CodexChatGptAuthDocument, CodexNativeAuthState};
+pub(crate) use delta::{plan_codex_managed_auth_delta, CodexManagedAuthDelta};
 pub(crate) use observation::{
-    auth_matches_account, live_chatgpt_account_id, observe_managed_auth,
+    auth_matches_account, live_chatgpt_account_id, observe_managed_auth, revision_for_bytes,
     CodexManagedAuthObservation,
 };
 pub(crate) use project::{
-    live_codex_requires_restart_for_app, materialize_from_bundle, project_codex_official_account,
-    restore_unofficial_codex_selector,
+    live_codex_requires_restart_for_app, materialize_from_bundle, project_under_guard,
+    restore_unofficial_codex_selector, CodexProjectionOutcome,
 };
+#[cfg(test)]
+pub(crate) use swap::FAIL_AFTER_REPLACE;
 pub(crate) use swap::{auth_path_in, capture_auth_preimage};
 
 use crate::services::managed_auth::{
     stable_connection_id, ConnectionRecord, CredentialPurpose, CredentialStatus,
     CredentialWithIdentity, ManagedAuthConnectionAction, ManagedAuthConnectionState,
     ManagedAuthConnectionSummary, ManagedAuthConsumer, ManagedAuthCredentialManager,
-    ManagedAuthProvider, ManagedAuthReasonCode,
+    ManagedAuthProvider, ManagedAuthReasonCode, RefreshOwner,
 };
 
 pub(crate) fn file_projection_enabled() -> bool {
@@ -41,7 +44,32 @@ pub(crate) fn connection_summary(
     all_accounts: &[CredentialWithIdentity],
     checked_at: String,
 ) -> ManagedAuthConnectionSummary {
-    let store_ready = observation.effective_store.allows_native_file_projection();
+    let connection_id = connection
+        .map(|row| row.connection_id.clone())
+        .unwrap_or_else(|| stable_connection_id(ManagedAuthConsumer::Codex, "", "openai"));
+    let revision = observation.connection_revision();
+
+    if !observation.effective_store.allows_native_file_projection() {
+        return ManagedAuthConnectionSummary {
+            connection_id,
+            revision,
+            consumer: ManagedAuthConsumer::Codex,
+            target_id: None,
+            target_label: None,
+            provider: Some(ManagedAuthProvider::Openai),
+            account_id: None,
+            auth_status: ManagedAuthConnectionState::Unavailable,
+            credential_manager: ManagedAuthCredentialManager::Unavailable,
+            request_mode: observation.request_mode,
+            request_provider_label: observation.request_provider_label.clone(),
+            official_session_preserved: None,
+            pending_restart: false,
+            allowed_actions: vec![ManagedAuthConnectionAction::Refresh],
+            checked_at,
+            reason_codes: vec![ManagedAuthReasonCode::NativeProjectionUnavailable],
+        };
+    }
+
     let bound = connection
         .and_then(|row| row.credential_id.as_ref())
         .and_then(|credential_id| {
@@ -63,79 +91,134 @@ pub(crate) fn connection_summary(
     });
 
     let live_matches_bound = bound.is_some_and(|row| {
-        auth_matches_account(&observation.auth_state, &row.identity.provider_subject)
+        auth_matches_account(
+            &observation.auth_state,
+            &row.identity.provider_subject,
+            verified_member(&row.identity.provider_tenant),
+        )
     });
 
     let pending_restart = connection.is_some_and(|row| row.pending_restart);
     let mut reason_codes = Vec::new();
 
-    if !store_ready {
-        reason_codes.push(ManagedAuthReasonCode::NativeProjectionUnavailable);
-    }
-
-    let auth_status = if pending_restart {
+    let frozen = all_accounts.iter().any(|row| {
+        row.credential.purpose == CredentialPurpose::CodexNative
+            && row.credential.refresh_owner == RefreshOwner::Unavailable
+            && row.credential.status == CredentialStatus::Ready
+    });
+    // An external CLI can replace a well-formed grant with a different,
+    // equally well-formed identity. Never attribute it to the previous row.
+    let native_identity = live_chatgpt_account_id(&observation.auth_state);
+    let native_saved = native_identity.is_some_and(|subject| {
+        all_accounts.iter().any(|row| {
+            row.credential.purpose == CredentialPurpose::CodexNative
+                && row.credential.refresh_owner == RefreshOwner::CodexNative
+                && row.credential.status == CredentialStatus::Ready
+                && row.identity.provider_subject == subject
+                && auth_matches_account(
+                    &observation.auth_state,
+                    subject,
+                    verified_member(&row.identity.provider_tenant),
+                )
+        })
+    });
+    let external =
+        !live_matches_bound && (bound.is_some() || (native_identity.is_some() && !native_saved));
+    let resolvable = matches!(
+        observation.auth_state,
+        CodexNativeAuthState::ChatGptKnown { .. } | CodexNativeAuthState::Missing
+    );
+    let accepted = native_identity.is_some()
+        && connection.is_some_and(|c| {
+            c.credential_id.is_none() && c.observed_revision.as_deref() == Some(revision.as_str())
+        });
+    let auth_status = if frozen {
+        reason_codes.push(ManagedAuthReasonCode::OperationConflict);
+        ManagedAuthConnectionState::Unavailable
+    } else if external {
+        reason_codes.push(if accepted {
+            ManagedAuthReasonCode::NativeOnly
+        } else {
+            ManagedAuthReasonCode::ExternalChangeDetected
+        });
+        ManagedAuthConnectionState::Disconnected
+    } else if pending_restart {
         ManagedAuthConnectionState::PendingRestart
+    } else if live_matches_bound
+        && connection
+            .is_some_and(|c| c.status == crate::services::managed_auth::ConnectionStatus::Checking)
+    {
+        ManagedAuthConnectionState::Checking
     } else if live_matches_bound {
         ManagedAuthConnectionState::Connected
     } else {
         ManagedAuthConnectionState::Disconnected
     };
 
-    if matches!(
-        observation.auth_state,
-        CodexNativeAuthState::ChatGptUnmanaged { .. }
-    ) {
+    if !external
+        && matches!(
+            observation.auth_state,
+            CodexNativeAuthState::ChatGptUnmanaged { .. }
+        )
+    {
         reason_codes.push(ManagedAuthReasonCode::ExternalChangeDetected);
     }
-    if matches!(
-        &observation.auth_state,
-        CodexNativeAuthState::Invalid { .. }
-            | CodexNativeAuthState::Unreadable
-            | CodexNativeAuthState::Oversized
-    ) {
+    if !external
+        && matches!(
+            &observation.auth_state,
+            CodexNativeAuthState::Invalid { .. }
+                | CodexNativeAuthState::Unreadable
+                | CodexNativeAuthState::Oversized
+        )
+    {
         reason_codes.push(ManagedAuthReasonCode::ExternalChangeDetected);
     }
 
     let official_session_preserved = matches!(
         &observation.auth_state,
         CodexNativeAuthState::ChatGptKnown { .. }
-    ) && !observation.provider_route.is_official();
+    ) && (accepted || !observation.provider_route.is_official());
 
     let mut allowed_actions = vec![ManagedAuthConnectionAction::Refresh];
     if live_matches_bound {
         allowed_actions.push(ManagedAuthConnectionAction::Disconnect);
-        if store_ready
-            && all_accounts.iter().any(|row| {
-                row.credential.purpose == CredentialPurpose::CodexNative
-                    && row.credential.status == CredentialStatus::Ready
-                    && bound
-                        .is_none_or(|bound| row.identity.identity_id != bound.identity.identity_id)
-            })
-        {
+        if all_accounts.iter().any(|row| {
+            row.credential.purpose == CredentialPurpose::CodexNative
+                && row.credential.status == CredentialStatus::Ready
+                && bound.is_none_or(|bound| row.identity.identity_id != bound.identity.identity_id)
+        }) {
             allowed_actions.push(ManagedAuthConnectionAction::SwitchAccount);
         }
-    } else if account_connectable(ready_saved) && store_ready {
+    } else if account_connectable(ready_saved) {
         allowed_actions.push(ManagedAuthConnectionAction::ConnectAccount);
     }
-    if !live_matches_bound && observation.selector_commented && store_ready {
+    if !live_matches_bound && observation.selector_commented {
         allowed_actions.push(ManagedAuthConnectionAction::Disconnect);
     }
     if pending_restart {
         allowed_actions.push(ManagedAuthConnectionAction::Restart);
     }
 
-    let display_account = if live_matches_bound {
-        bound
-    } else {
-        connection
-            .and(bound)
-            .or(ready_saved.filter(|_| bound.is_none()))
-    };
-
-    let connection_id = connection
-        .map(|row| row.connection_id.clone())
-        .unwrap_or_else(|| stable_connection_id(ManagedAuthConsumer::Codex, "", "openai"));
-    let revision = observation.connection_revision();
+    if external {
+        allowed_actions.truncate(1);
+        if resolvable {
+            if bound.is_some() {
+                allowed_actions.push(ManagedAuthConnectionAction::AdoptExternal);
+            }
+            if all_accounts.iter().any(|row| {
+                row.credential.purpose == CredentialPurpose::CodexNative
+                    && row.credential.refresh_owner == RefreshOwner::Fyagent
+                    && row.credential.status == CredentialStatus::Ready
+            }) {
+                allowed_actions.push(ManagedAuthConnectionAction::ReapplyAccount);
+            }
+        }
+    }
+    if frozen {
+        allowed_actions.retain(|action| *action == ManagedAuthConnectionAction::Refresh);
+    }
+    // A saved fallback may be selectable, never the observed native identity.
+    let display_account = bound.filter(|_| live_matches_bound && !frozen);
 
     ManagedAuthConnectionSummary {
         connection_id,
@@ -146,15 +229,11 @@ pub(crate) fn connection_summary(
         provider: Some(ManagedAuthProvider::Openai),
         account_id: display_account.map(|row| row.identity.identity_id.clone()),
         auth_status,
-        credential_manager: if store_ready {
-            ManagedAuthCredentialManager::Codex
-        } else {
-            ManagedAuthCredentialManager::Unavailable
-        },
+        credential_manager: ManagedAuthCredentialManager::Codex,
         request_mode: observation.request_mode,
         request_provider_label: observation.request_provider_label.clone(),
         official_session_preserved: Some(official_session_preserved),
-        pending_restart,
+        pending_restart: pending_restart && !external && !frozen,
         allowed_actions,
         checked_at,
         reason_codes,
@@ -275,12 +354,16 @@ mod tests {
             std::fs::write(dir.path().join("config.toml"), config).unwrap();
             // Observe real temporary auth/config bytes rather than injecting auth_state.
             let observed = observe_codex_home(dir.path());
-            assert_eq!(live_chatgpt_account_id(&observed.auth_state), Some("fixture-account"));
+            assert_eq!(live_chatgpt_account_id(&observed.auth_state), file_store.then_some("fixture-account"));
             assert_eq!(observed.provider_route.is_official(), official_route);
             assert_eq!(observed.effective_store.allows_native_file_projection(), file_store);
             let summary = connection_summary(&observed, None, None, &[], now_timestamp());
             // Native OAuth presence and an official route do not create a managed binding.
-            assert_eq!(summary.auth_status, ManagedAuthConnectionState::Disconnected);
+            assert_eq!(summary.auth_status, if file_store {
+                ManagedAuthConnectionState::Disconnected
+            } else {
+                ManagedAuthConnectionState::Unavailable
+            });
             assert!(summary.account_id.is_none());
             assert_eq!(summary.request_mode, if official_route {
                 ManagedAuthRequestMode::OfficialSubscription
@@ -292,7 +375,7 @@ mod tests {
             } else {
                 ManagedAuthCredentialManager::Unavailable
             });
-            assert_eq!(summary.official_session_preserved, Some(!official_route));
+            assert_eq!(summary.official_session_preserved, file_store.then_some(!official_route));
             assert_eq!(summary.reason_codes.contains(&ManagedAuthReasonCode::NativeProjectionUnavailable), !file_store);
             assert_eq!(std::fs::read(&auth_path).unwrap(), auth);
         }

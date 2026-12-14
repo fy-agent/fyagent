@@ -61,16 +61,7 @@ impl TomlPatch {
         for (key_path, item) in &self.set {
             let (parent, key) = split(key_path);
             let table = ensure_table_mut(path, root, parent)?;
-            match table.get_mut(key) {
-                Some(slot) => {
-                    let mut replacement = item.clone();
-                    keep_layout(slot, &mut replacement);
-                    *slot = replacement;
-                }
-                None => {
-                    table.insert(key, item.clone());
-                }
-            }
+            put_item(table, key, item);
         }
 
         for (key_path, item) in &self.seed {
@@ -157,6 +148,19 @@ pub fn value_text(value: &Value) -> String {
 /// 值相同就算相同，不看两侧的空白和行尾注释。
 pub fn same_value(left: &Value, right: &Value) -> bool {
     value_text(left) == value_text(right)
+}
+
+pub(crate) fn put_item(table: &mut dyn TableLike, key: &str, item: &Item) {
+    match table.get_mut(key) {
+        Some(slot) => {
+            let mut replacement = item.clone();
+            keep_layout(slot, &mut replacement);
+            *slot = replacement;
+        }
+        None => {
+            table.insert(key, item.clone());
+        }
+    }
 }
 
 /// 原位替换时沿用旧条目的空白、注释和表的位置，替换后这一行（这张表）不挪动。

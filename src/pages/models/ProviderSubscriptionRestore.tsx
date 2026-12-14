@@ -5,7 +5,12 @@ import type {
   ProviderAppId,
   ProviderProxyRestorePreview,
 } from "../../shared/features/models";
+import {
+  ExperimentalSubscriptionBindings,
+  restoreSubscriptionProxy,
+} from "../../shared/features/controls/ExperimentalSubscriptionBindings";
 import { CopyablePath } from "../../shared/features/controls/CopyablePath";
+import { ExperimentalSubscriptionExit } from "../../shared/features/controls/ExperimentalSubscriptionSettings";
 import { useFeatures } from "../../shared/features/provider";
 import { featureKeys } from "../../shared/features/queries";
 import { Button } from "../../shared/ui/Button";
@@ -167,7 +172,9 @@ export function ProviderSubscriptionRestore({
         return;
       }
       attempted = true;
-      await ports.providers.restoreManagedProxy(app);
+      await restoreSubscriptionProxy(queries, app, () =>
+        ports.providers.restoreManagedProxy(app),
+      );
       await confirmRestored();
     } catch {
       if (mounted.current) setNotice(attempted ? "unconfirmed" : "changed");
@@ -197,19 +204,41 @@ export function ProviderSubscriptionRestore({
   const current = preview.isError ? undefined : preview.data;
   const blocked = current?.enabled && !current.canRestore;
   const uncertain = notice === "unconfirmed";
+  const managementDisabled =
+    !active || disabled || busy || preview.isFetching || Boolean(pending);
   return (
     <>
       {current?.enabled && (!uncertain || retryReady) ? (
         <InlineNotice tone={blocked ? "warning" : "info"}>
           <p>
             {labels[app]} 已启用 FyAgent
-            代理配置。退出时将使用接管前保存的配置恢复。
+            代理配置。退出时将使用接管前保存的配置恢复（即使实验开关已关闭、策略已暂停或本机代理已停止，也可直接恢复并保留后续新增的普通第三方模型）。
+          </p>
+          <p className="fy-models-muted">
+            退出仅解除本机转发与配置，不等于在服务商侧撤销账号授权。
           </p>
           {blocked ? (
             <p>
               暂时无法确认这些配置可安全恢复。请先退出相关软件，保留后续修改后重新检查。
             </p>
           ) : null}
+          <ExperimentalSubscriptionBindings
+            key={`management-${app}`}
+            target={app}
+            disabled={managementDisabled}
+          />
+          <ExperimentalSubscriptionExit
+            key={app}
+            target={app}
+            disabled={managementDisabled}
+            onBeginWrite={onBeginWrite}
+            onEndWrite={onEndWrite}
+            onUnconfirmed={onUnconfirmed}
+          >
+            {current.targets.map(({ path }) => (
+              <CopyablePath key={path} label="相关配置" value={path} />
+            ))}
+          </ExperimentalSubscriptionExit>
           <Button
             ref={origin}
             disabled={
@@ -291,6 +320,9 @@ export function ProviderSubscriptionRestore({
           </div>
         ))}
         <p>完成后请重新打开软件或新建会话，让软件读取恢复后的配置。</p>
+        <p className="fy-models-muted">
+          即使实验开关已关闭、策略已暂停或本机代理已停止，也可直接完成恢复；退出仅解除本机转发与配置，不等于在服务商侧撤销账号授权。
+        </p>
       </Dialog>
     </>
   );

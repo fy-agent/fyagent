@@ -22,11 +22,14 @@ pub fn managed_auth_get_overview(state: State<'_, ManagedAuthState>) -> ManagedA
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn managed_auth_get_account_quota(
+    app: tauri::AppHandle,
     account_id: String,
     state: State<'_, ManagedAuthState>,
 ) -> Result<ManagedAuthAccountQuota, ManagedAuthErrorDto> {
     validate_account_id(&account_id)?;
-    state.0.get_account_quota(&account_id).await
+    let result = state.0.get_account_quota(&account_id).await;
+    crate::tray::schedule_tray_refresh(&app);
+    result
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -45,6 +48,17 @@ pub fn managed_auth_get_login_session(
 ) -> Result<ManagedAuthLoginSessionSnapshot, ManagedAuthErrorDto> {
     validate_session_id(&session_id)?;
     state.0.get_login_session(&session_id)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn managed_auth_confirm_login(
+    session_id: String,
+    confirmation_id: String,
+    state: State<'_, ManagedAuthState>,
+) -> Result<ManagedAuthLoginSessionSnapshot, ManagedAuthErrorDto> {
+    validate_session_id(&session_id)?;
+    validate_session_id(&confirmation_id)?;
+    state.0.confirm_login(&session_id, &confirmation_id)
 }
 
 #[tauri::command(rename_all = "camelCase")]

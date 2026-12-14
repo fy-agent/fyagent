@@ -12,6 +12,10 @@ import {
   verifyRouteChunks,
 } from "../../../scripts/verify-route-chunks.mjs";
 
+const experimentalSubscriptions =
+  "shared/platform/tauri/feature-ports/experimentalSubscriptions.ts";
+const guide = "pages/agents/FirstUseGuide.tsx";
+const guideHosts = ["pages/agents/Page.tsx", "pages/agents/WorkbenchHome.tsx"];
 const temporaryDirectories: string[] = [];
 
 async function fixture(
@@ -65,18 +69,22 @@ async function fixture(
   }
   manifest[RENDERER_NESTED_SUBSCRIPTION_PORT.importer].dynamicImports = [
     RENDERER_NESTED_SUBSCRIPTION_PORT.entry,
+    experimentalSubscriptions,
   ];
   const updateSection = "shared/features/app-updater-ui/UpdateSection.tsx";
   manifest[updateSection] = { file: "assets/updates.js", isDynamicEntry: true };
   manifest["widgets/app-shell/AboutDialog.tsx"].dynamicImports = [
     updateSection,
   ];
+  manifest[guide] = { file: "assets/guide.js", isDynamicEntry: true };
+  for (const host of guideHosts) manifest[host].dynamicImports = [guide];
   patch?.(manifest);
   await Promise.all([
     writeFile(path.join(root, "assets/index.js"), "entry"),
     writeFile(path.join(root, "assets/main.js"), "main"),
     writeFile(path.join(root, "assets/vendor.js"), "vendor"),
     writeFile(path.join(root, "assets/main.css"), "css"),
+    writeFile(path.join(root, "assets/guide.js"), "guide"),
     writeFile(path.join(root, ".vite/manifest.json"), JSON.stringify(manifest)),
   ]);
   return root;
@@ -91,13 +99,14 @@ afterEach(async () => {
 });
 
 describe("verifyRouteChunks", () => {
-  it("accepts eight distinct routes and the reviewed deferred ports outside the bounded initial graph", async () => {
+  it("accepts nine distinct routes and the reviewed deferred ports outside the bounded initial graph", async () => {
     const distributionDirectory = await fixture();
     const result = await verifyRouteChunks({ distributionDirectory });
 
-    expect(result.routeChunks).toHaveLength(8);
+    expect(result.routeChunks).toHaveLength(9);
     expect(result.routeChunks.map(({ route }) => route).sort()).toEqual([
       "pages/agents/Page.tsx",
+      "pages/agents/WorkbenchHome.tsx",
       "pages/auth/Page.tsx",
       "pages/mcp/Page.tsx",
       "pages/memory/Page.tsx",
@@ -129,7 +138,7 @@ describe("verifyRouteChunks", () => {
   });
 
   it.each([
-    RENDERER_ROUTE_ENTRIES[0],
+    ...RENDERER_ROUTE_ENTRIES,
     "shared/features/app-updater-ui/UpdateSection.tsx",
     ...RENDERER_DEFERRED_PORT_ENTRIES,
     ...RENDERER_DEFERRED_SHELL_ENTRIES,
@@ -143,23 +152,45 @@ describe("verifyRouteChunks", () => {
   });
 
   it.each([
+    "pages/agents/WorkbenchHome.tsx",
+    experimentalSubscriptions,
+    "shared/platform/tauri/feature-ports/projectHome.ts",
+    "shared/platform/tauri/feature-ports/workbenchTask.ts",
     "shared/platform/tauri/feature-ports/databaseRecovery.ts",
     "shared/features/database-recovery-ui/DatabaseRecoveryDialog.tsx",
     "shared/platform/tauri/feature-ports/changeSnapshots.ts",
     "shared/features/change-snapshots-ui/ChangeHistoryDialog.tsx",
-  ])(
-    "rejects a missing retained recovery or snapshot entry %s",
-    async (entry) => {
+  ])("rejects a missing deferred entry %s", async (entry) => {
+    const distributionDirectory = await fixture((manifest) => {
+      manifest["_main.js"].dynamicImports = (
+        manifest["_main.js"].dynamicImports as string[]
+      ).filter((key) => key !== entry);
+    });
+    await expect(verifyRouteChunks({ distributionDirectory })).rejects.toThrow(
+      "must dynamically import exactly",
+    );
+  });
+
+  it.each(guideHosts)(
+    "rejects eagerly including the guide in %s",
+    async (host) => {
       const distributionDirectory = await fixture((manifest) => {
-        manifest["_main.js"].dynamicImports = (
-          manifest["_main.js"].dynamicImports as string[]
-        ).filter((key) => key !== entry);
+        manifest[host].imports = [guide];
       });
       await expect(
         verifyRouteChunks({ distributionDirectory }),
-      ).rejects.toThrow("must dynamically import exactly");
+      ).rejects.toThrow("lazy-load the first-use guide");
     },
   );
+
+  it.each(guideHosts)("requires the guide on demand from %s", async (host) => {
+    const distributionDirectory = await fixture((manifest) => {
+      manifest[host].dynamicImports = [];
+    });
+    await expect(verifyRouteChunks({ distributionDirectory })).rejects.toThrow(
+      "lazy-load the first-use guide",
+    );
+  });
 
   it("rejects an eager About update card", async () => {
     const distributionDirectory = await fixture((manifest) => {
@@ -183,7 +214,7 @@ describe("verifyRouteChunks", () => {
       ];
     });
     await expect(verifyRouteChunks({ distributionDirectory })).rejects.toThrow(
-      `must dynamically import exactly 8 product pages, ${RENDERER_BOOTSTRAP_DEFERRED_PORT_ENTRIES.length} deferred ports and ${RENDERER_DEFERRED_SHELL_ENTRIES.length} shell dialogs`,
+      `must dynamically import exactly 9 product pages, ${RENDERER_BOOTSTRAP_DEFERRED_PORT_ENTRIES.length} deferred ports and ${RENDERER_DEFERRED_SHELL_ENTRIES.length} shell dialogs`,
     );
   });
 
@@ -208,8 +239,13 @@ describe("verifyRouteChunks", () => {
 
   it.each([
     [],
-    ["unexpected.ts"],
-    [RENDERER_NESTED_SUBSCRIPTION_PORT.entry, "unexpected.ts"],
+    [RENDERER_NESTED_SUBSCRIPTION_PORT.entry],
+    [experimentalSubscriptions],
+    [
+      RENDERER_NESTED_SUBSCRIPTION_PORT.entry,
+      experimentalSubscriptions,
+      "unexpected.ts",
+    ],
   ])(
     "rejects missing or unreviewed nested subscription entries: %j",
     async (...entries) => {
@@ -220,21 +256,22 @@ describe("verifyRouteChunks", () => {
       await expect(
         verifyRouteChunks({ distributionDirectory }),
       ).rejects.toThrow(
-        "Models port must dynamically import only the subscription port",
+        "Models port must dynamically import only the two subscription ports",
       );
     },
   );
 
-  it("rejects moving the subscription port into Models static imports", async () => {
-    const distributionDirectory = await fixture((manifest) => {
-      manifest[RENDERER_NESTED_SUBSCRIPTION_PORT.importer].imports = [
-        RENDERER_NESTED_SUBSCRIPTION_PORT.entry,
-      ];
-    });
-    await expect(verifyRouteChunks({ distributionDirectory })).rejects.toThrow(
-      "subscription port must remain deferred from Models",
-    );
-  });
+  it.each([RENDERER_NESTED_SUBSCRIPTION_PORT.entry, experimentalSubscriptions])(
+    "rejects moving %s into Models static imports",
+    async (port) => {
+      const distributionDirectory = await fixture((manifest) => {
+        manifest[RENDERER_NESTED_SUBSCRIPTION_PORT.importer].imports = [port];
+      });
+      await expect(
+        verifyRouteChunks({ distributionDirectory }),
+      ).rejects.toThrow("subscription port must remain deferred from Models");
+    },
+  );
 
   it("applies the unchanged route chunk budget to the deferred port", async () => {
     const distributionDirectory = await fixture();

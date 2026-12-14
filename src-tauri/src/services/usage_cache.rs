@@ -35,6 +35,7 @@ impl UsageCache {
     }
 
     /// Managed accounts must never share the CLI's app-wide subscription snapshot.
+    #[cfg(test)]
     pub fn with_codex_oauth<R>(
         &self,
         account_id: &str,

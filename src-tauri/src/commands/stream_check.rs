@@ -97,11 +97,58 @@ pub fn stream_check_model_cancel(
 }
 
 #[tauri::command]
-pub async fn probe_saved_model(
+pub(crate) async fn probe_saved_model(
+    request_header_draft: Option<crate::services::provider::headers::HeaderDraft>,
     state: State<'_, AppState>,
     request: crate::services::saved_model_probe::SavedModelProbeRequest,
 ) -> Result<crate::services::saved_model_probe::SavedModelProbeResult, String> {
-    crate::services::saved_model_probe::probe_saved_model(state.inner(), request).await
+    let context = crate::services::provider::headers::HeaderContext::for_database(&state.db);
+    crate::services::saved_model_probe::probe_saved_model_with_headers(
+        state.inner(),
+        request,
+        Some(&context),
+        request_header_draft.as_ref(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn probe_codex_draft(
+    state: State<'_, AppState>,
+    base_url: String,
+    api_key: String,
+    model_id: String,
+    protocol: crate::services::provider_api::ApiProtocol,
+    request_header_draft: crate::services::provider::headers::HeaderDraft,
+    use_session: Option<bool>,
+) -> Result<
+    crate::services::saved_model_probe::SavedModelProbeResult,
+    super::model_fetch::ProbeCommandError,
+> {
+    use super::model_fetch::ProbeCommandError;
+    use crate::services::provider::headers::{resolve_draft, HeaderContext};
+    let api_key = if use_session.unwrap_or(false) {
+        if !api_key.is_empty() {
+            return Err(ProbeCommandError::Legacy("invalid_input".into()));
+        }
+        std::mem::take(&mut *state.db.credential_stores.session_key(&base_url)?)
+    } else {
+        api_key
+    };
+    let context = HeaderContext::for_database(&state.db);
+    let resolved = resolve_draft(
+        &state,
+        &context,
+        &request_header_draft,
+        &base_url,
+        !api_key.is_empty(),
+    )
+    .map_err(ProbeCommandError::Header)?;
+    crate::services::saved_model_probe::probe_codex_draft(
+        &base_url, api_key, model_id, protocol, &resolved,
+    )
+    .await
+    .map_err(ProbeCommandError::Legacy)
 }
 
 /// 批量连通性检查

@@ -18,7 +18,8 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::services::subscription::{
-    CredentialStatus, QuotaTier, SubscriptionQuota, TIER_CREDITS, TIER_MONTHLY, TIER_WEEKLY_LIMIT,
+    CredentialStatus, QuotaDetails, QuotaTier, SubscriptionQuota, TIER_CREDITS, TIER_MONTHLY,
+    TIER_WEEKLY_LIMIT,
 };
 
 const GROK_BILLING_ENDPOINT: &str =
@@ -572,6 +573,21 @@ pub(crate) async fn query_grok_quota(
     tool_label: &str,
     relogin_hint: &str,
 ) -> Result<SubscriptionQuota, String> {
+    query_grok_usage(
+        access_token,
+        tool_label,
+        relogin_hint,
+        &mut QuotaDetails::default(),
+    )
+    .await
+}
+
+pub(crate) async fn query_grok_usage(
+    access_token: &str,
+    tool_label: &str,
+    relogin_hint: &str,
+    details: &mut QuotaDetails,
+) -> Result<SubscriptionQuota, String> {
     let client = crate::proxy::http_client::get();
 
     // 空 gRPC-web 帧：1 字节 flags + 4 字节大端长度 0
@@ -595,6 +611,7 @@ pub(crate) async fn query_grok_quota(
         Err(e) => return Err(format!("Network error: {e}")),
     };
 
+    details.observe_rate_limit(&resp);
     let status = resp.status();
 
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {

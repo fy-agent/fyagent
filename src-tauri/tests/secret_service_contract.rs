@@ -1,4 +1,4 @@
-#[path = "../src/services/secret/mod.rs"]
+#[path = "support/secret.rs"]
 mod secret;
 
 use std::collections::HashSet;
@@ -45,6 +45,8 @@ fn collect_keys(value: &Value, keys: &mut Vec<String>) {
 
 #[test]
 fn generated_refs_are_unique_strict_uuid_v4_identities() {
+    let reserved = SecretRef::authority(&[1; 32]);
+    assert!(SecretRef::parse(reserved.as_str()).is_err());
     let mut refs = HashSet::new();
     for _ in 0..10_000 {
         let secret_ref = SecretRef::generate();

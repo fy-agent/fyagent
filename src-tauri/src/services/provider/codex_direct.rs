@@ -664,6 +664,67 @@ fn contract_of(target: &Target<'_>, config: &CodexConfigPatch, catalog: Option<&
     }
 }
 
+fn stamp_login(
+    config: &mut CodexConfigPatch,
+    stamp: Option<RouteAuth>,
+    config_text: &str,
+    live_auth: Option<&Value>,
+) {
+    // Codex 把登录存在哪由 `cli_auth_credentials_store` 决定：只存 auth.json 时看它；
+    // 存在系统钥匙串（keyring、auto）或认不出时按登录保留处理；
+    // ephemeral 从不落盘，当成没登录。这里仅决定路由表字段，不改原生登录。
+    let login = match codex_config_auth_store_mode(config_text) {
+        CodexAuthStoreMode::File => {
+            live_auth.is_some_and(crate::codex_config::codex_auth_has_openai_account_material)
+        }
+        CodexAuthStoreMode::Ephemeral => false,
+        CodexAuthStoreMode::Keyring | CodexAuthStoreMode::Auto | CodexAuthStoreMode::Unknown => {
+            true
+        }
+    };
+    if let (Some(kind), RouteWrite::Custom(table)) = (stamp, &mut config.route) {
+        if matches!(kind, RouteAuth::Bearer | RouteAuth::EnvKey) {
+            table.insert(
+                "requires_openai_auth",
+                toml_edit::value(requires_openai_auth(kind, login)),
+            );
+        }
+    }
+}
+
+/// Use the same in-memory route and login decision as write_direct. No pending
+/// transaction is settled and no catalog or native login is written on preview.
+pub(super) fn preview_direct(
+    db: &Database,
+    previous: Option<&Provider>,
+    resolved: &Provider,
+    live: &Value,
+) -> Result<Value, AppError> {
+    let owner = previous.map_or(Owner::None, Owner::Provider);
+    let mut planned = plan(
+        db,
+        &owner,
+        &Target::Direct(Some(resolved)),
+        &Prepared::default(),
+    )?;
+    let path = get_codex_config_path();
+    let current = live
+        .get("config")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut doc = crate::live::patch::toml::parse(&path, Some(current.as_bytes()))?;
+    stamp_login(
+        &mut planned.config,
+        planned.stamp,
+        current,
+        live.get("auth"),
+    );
+    planned.config.apply_to(&path, &mut doc)?;
+    let mut preview = live.clone();
+    preview["config"] = Value::String(doc.to_string());
+    Ok(preview)
+}
+
 /// 执行一次 Codex 来源写入：拿写锁，只提交配置和模型目录，最后落定 pending。
 pub(crate) fn run(
     db: &Database,
@@ -714,27 +775,8 @@ pub(crate) fn run_with_edits(
             ));
         }
     }
-    // Codex 把登录存在哪由 `cli_auth_credentials_store` 决定：只存 auth.json 时看它；
-    // 存在系统钥匙串（keyring、auto）或认不出时按登录保留处理；
-    // ephemeral 从不落盘，当成没登录。这里仅决定路由表字段，不改原生登录。
-    let login = match codex_config_auth_store_mode(&config_text) {
-        CodexAuthStoreMode::File => live_auth
-            .as_ref()
-            .is_some_and(crate::codex_config::codex_auth_has_openai_account_material),
-        CodexAuthStoreMode::Ephemeral => false,
-        CodexAuthStoreMode::Keyring | CodexAuthStoreMode::Auto | CodexAuthStoreMode::Unknown => {
-            true
-        }
-    };
     let mut config = planned.config;
-    if let (Some(kind), RouteWrite::Custom(table)) = (planned.stamp, &mut config.route) {
-        if matches!(kind, RouteAuth::Bearer | RouteAuth::EnvKey) {
-            table.insert(
-                "requires_openai_auth",
-                toml_edit::value(requires_openai_auth(kind, login)),
-            );
-        }
-    }
+    stamp_login(&mut config, planned.stamp, &config_text, live_auth.as_ref());
 
     let catalog_patch = planned.catalog.map(WholeFile::Write);
     // 先应用编辑器里的全局改动（有的话），再换关键字段。

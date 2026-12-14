@@ -16,14 +16,15 @@ use tokio::sync::RwLock;
 /// header. Reusing that request against another account card would cross the
 /// account boundary, so these cards must never participate in provider retry.
 pub(crate) fn provider_supports_failover(app_type: &str, provider: &Provider) -> bool {
-    app_type != AppType::Codex.as_str()
-        || !crate::proxy::providers::is_codex_official_provider(provider)
+    !provider.uses_managed_account_auth()
+        && (app_type != AppType::Codex.as_str()
+            || !crate::proxy::providers::is_codex_official_provider(provider))
 }
 
 /// 供应商路由器
 pub struct ProviderRouter {
     /// 数据库连接
-    db: Arc<Database>,
+    pub(super) db: Arc<Database>,
     /// 熔断器管理器 - key 格式: "app_type:provider_id"
     circuit_breakers: Arc<RwLock<HashMap<String, Arc<CircuitBreaker>>>>,
 }
@@ -37,11 +38,8 @@ impl ProviderRouter {
         }
     }
 
-    /// 选择可用的供应商（支持故障转移）
-    ///
-    /// 返回按优先级排序的可用供应商列表：
-    /// - 故障转移关闭时：仅返回当前供应商
-    /// - 故障转移开启时：仅使用故障转移队列，按队列顺序依次尝试（P1 → P2 → ...）
+    /// Resolve the selected identity first. A legacy queue or open breaker
+    /// grants no permission to start a request on another billing identity.
     pub async fn select_providers(&self, app_type: &str) -> Result<Vec<Provider>, AppError> {
         // 代理模式下路由到代理路由那家，和直连指针无关。
         let current_provider = if app_type == AppType::OpenCode.as_str() {
@@ -60,11 +58,23 @@ impl ProviderRouter {
     /// 同 [`Self::select_providers`]，正在用的那家由调用方给出：处理请求时上下文已经读过
     /// 一次（要读 `live-state.json` 和这一行），不用每个请求再读一遍，两处用的也一定是
     /// 同一家。
+    pub(super) fn allows_source(&self, app: &str, provider: &Provider) -> bool {
+        crate::services::experimental_subscriptions::allowed(&self.db, app, provider)
+    }
+
     pub async fn select_providers_with_current(
         &self,
         app_type: &str,
         current_provider: Option<Provider>,
     ) -> Result<Vec<Provider>, AppError> {
+        if current_provider
+            .as_ref()
+            .is_some_and(|p| !self.allows_source(app_type, p))
+        {
+            return Err(AppError::Message(
+                crate::services::experimental_subscriptions::BLOCKED.into(),
+            ));
+        }
         if app_type == "opencode" {
             let config = self.db.get_proxy_config_for_app(app_type).await?;
             return current_provider
@@ -72,85 +82,17 @@ impl ProviderRouter {
                 .map(|provider| vec![provider])
                 .ok_or(AppError::NoProvidersConfigured);
         }
-        let mut result = Vec::new();
-        let mut total_providers = 0usize;
-        let mut circuit_open_count = 0usize;
+        let current = current_provider.ok_or(AppError::NoProvidersConfigured)?;
+        let primary =
+            crate::services::provider::ProviderCredentials::resolve(&self.db, app_type, &current)?;
+        Ok(vec![primary])
+    }
 
-        // 检查该应用的自动故障转移开关是否开启（从 proxy_config 表读取）
-        let auto_failover_enabled = match self.db.get_proxy_config_for_app(app_type).await {
-            Ok(config) => config.auto_failover_enabled,
-            Err(e) => {
-                log::error!("[{app_type}] 读取 proxy_config 失败: {e}，默认禁用故障转移");
-                false
-            }
-        };
-
-        if auto_failover_enabled
-            && current_provider
-                .as_ref()
-                .is_some_and(|provider| !provider_supports_failover(app_type, provider))
-        {
-            // A selected Codex Official account is an explicit account choice.
-            // Keep it as a single route even if an old failover setting remains
-            // enabled; retrying would reuse its inbound token for another card.
-            total_providers = 1;
-            result.push(current_provider.expect("checked above"));
-        } else if auto_failover_enabled {
-            // 故障转移开启：仅按队列顺序依次尝试（P1 → P2 → ...）
-            let all_providers = self.db.get_all_providers(app_type)?;
-
-            // 使用 DAO 返回的排序结果，确保和前端展示一致
-            let ordered_ids: Vec<String> = self
-                .db
-                .get_failover_queue(app_type)?
-                .into_iter()
-                .map(|item| item.provider_id)
-                .collect();
-
-            for provider_id in ordered_ids {
-                let Some(provider) = all_providers.get(&provider_id).cloned() else {
-                    continue;
-                };
-                if !provider_supports_failover(app_type, &provider) {
-                    continue;
-                }
-                total_providers += 1;
-
-                let circuit_key = format!("{app_type}:{}", provider.id);
-                let breaker = self.get_or_create_circuit_breaker(&circuit_key).await;
-
-                if breaker.is_available().await {
-                    result.push(provider);
-                } else {
-                    circuit_open_count += 1;
-                }
-            }
-        } else {
-            // 故障转移关闭：仅使用当前供应商，跳过熔断器检查
-            if let Some(current) = current_provider {
-                total_providers = 1;
-                result.push(current);
-            }
-        }
-
-        if result.is_empty() {
-            if total_providers > 0 && circuit_open_count == total_providers {
-                log::warn!("[{app_type}] [FO-004] 所有供应商均已熔断");
-                return Err(AppError::AllProvidersCircuitOpen);
-            } else {
-                log::warn!("[{app_type}] [FO-005] 未配置供应商");
-                return Err(AppError::NoProvidersConfigured);
-            }
-        }
-
-        result
-            .into_iter()
-            .map(|provider| {
-                crate::services::provider::ProviderCredentials::resolve(
-                    &self.db, app_type, &provider,
-                )
-            })
-            .collect()
+    pub(super) async fn backup_available(&self, id: &str) -> bool {
+        self.get_or_create_circuit_breaker(&format!("codex:{id}"))
+            .await
+            .is_available()
+            .await
     }
 
     /// 请求执行前获取熔断器“放行许可”
@@ -382,42 +324,59 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn opencode_reuses_current_snapshot_without_provider_reads() {
-        let _home = TempHome::new();
-        let db = Arc::new(Database::memory().unwrap());
-        let mut provider = Provider::with_id(
-            "snapshot".to_string(),
-            "Snapshot".to_string(),
-            json!({}),
-            None,
-        );
-        provider.meta = Some(crate::provider::ProviderMeta {
-            provider_type: Some("codex_oauth".to_string()),
-            ..Default::default()
-        });
-        db.save_provider("opencode", &provider).unwrap();
-        db.set_current_provider("opencode", &provider.id).unwrap();
-        let snapshot = crate::mode::current::provider_in_use(&db, &AppType::OpenCode)
-            .unwrap()
-            .unwrap();
-        let mut config = db.get_proxy_config_for_app("opencode").await.unwrap();
-        config.enabled = true;
-        db.update_proxy_config_for_app(config).await.unwrap();
-        db.conn
-            .lock()
-            .unwrap()
-            .execute("DROP TABLE providers", [])
-            .unwrap();
+    fn opencode_reuses_current_snapshot_without_provider_reads() {
+        use crate::provider::{AuthBinding, AuthBindingSource, ProviderMeta};
+        use crate::services::{
+            experimental_subscriptions::grant_for_test,
+            workbuddy::subscription::plan_tests::Fixture,
+        };
+        let fixture = Fixture::new();
+        tauri::async_runtime::block_on(async {
+            let db = fixture.state.db.clone();
+            let mut provider = Provider::with_id(
+                "snapshot".to_string(),
+                "Snapshot".to_string(),
+                json!({}),
+                None,
+            );
+            provider.meta = Some(ProviderMeta {
+                provider_type: Some("codex_oauth".into()),
+                auth_binding: Some(AuthBinding {
+                    source: AuthBindingSource::ManagedAccount,
+                    auth_provider: Some("codex_oauth".into()),
+                    account_id: Some("subscription-plan".into()),
+                }),
+                ..Default::default()
+            });
+            db.save_provider("opencode", &provider).unwrap();
+            db.set_current_provider("opencode", &provider.id).unwrap();
+            let snapshot = crate::mode::current::provider_in_use(&db, &AppType::OpenCode)
+                .unwrap()
+                .unwrap();
+            let mut config = db.get_proxy_config_for_app("opencode").await.unwrap();
+            config.enabled = true;
+            db.update_proxy_config_for_app(config).await.unwrap();
+            db.conn
+                .lock()
+                .unwrap()
+                .execute("DROP TABLE providers", [])
+                .unwrap();
 
-        let selected = ProviderRouter::new(db)
-            .select_providers_with_current("opencode", Some(snapshot.clone()))
-            .await
-            .unwrap();
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].id, snapshot.id);
-        assert_eq!(selected[0].settings_config, snapshot.settings_config);
+            assert!(ProviderRouter::new(db.clone())
+                .select_providers_with_current("opencode", Some(snapshot.clone()))
+                .await
+                .is_err());
+            grant_for_test(&db, &fixture.account_id, "opencode");
+            let selected = ProviderRouter::new(db)
+                .select_providers_with_current("opencode", Some(snapshot.clone()))
+                .await
+                .unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].id, snapshot.id);
+            assert_eq!(selected[0].settings_config, snapshot.settings_config);
+        });
     }
 
     #[tokio::test]
@@ -539,7 +498,7 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn test_failover_enabled_uses_queue_order_ignoring_current() {
+    async fn legacy_queue_order_never_supersedes_the_selected_source() {
         let _home = TempHome::new();
         let db = Arc::new(Database::memory().unwrap());
 
@@ -566,15 +525,13 @@ mod tests {
         let router = ProviderRouter::new(db.clone());
         let providers = router.select_providers("claude").await.unwrap();
 
-        assert_eq!(providers.len(), 2);
-        // 故障转移开启时：仅按队列顺序选择（忽略当前供应商）
-        assert_eq!(providers[0].id, "b");
-        assert_eq!(providers[1].id, "a");
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id, "a");
     }
 
     #[tokio::test]
     #[serial]
-    async fn test_failover_enabled_uses_queue_only_even_if_current_not_in_queue() {
+    async fn legacy_queue_missing_primary_does_not_change_the_billing_identity() {
         let _home = TempHome::new();
         let db = Arc::new(Database::memory().unwrap());
 
@@ -599,7 +556,7 @@ mod tests {
         let providers = router.select_providers("claude").await.unwrap();
 
         assert_eq!(providers.len(), 1);
-        assert_eq!(providers[0].id, "b");
+        assert_eq!(providers[0].id, "a");
     }
 
     #[tokio::test]
@@ -669,7 +626,7 @@ mod tests {
                 .iter()
                 .map(|provider| provider.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["fallback"]
+            vec!["third-party"]
         );
     }
 
@@ -695,6 +652,7 @@ mod tests {
         db.save_provider("claude", &provider_a).unwrap();
         db.save_provider("claude", &provider_b).unwrap();
 
+        db.set_current_provider("claude", "b").unwrap();
         db.add_to_failover_queue("claude", "a").unwrap();
         db.add_to_failover_queue("claude", "b").unwrap();
 
@@ -711,7 +669,8 @@ mod tests {
             .unwrap();
 
         let providers = router.select_providers("claude").await.unwrap();
-        assert_eq!(providers.len(), 2);
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id, "b");
 
         assert!(router.allow_provider_request("b", "claude").await.allowed);
     }

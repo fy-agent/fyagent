@@ -1,0 +1,30 @@
+{
+  "id": "fyagent-0419-0420-505",
+  "name": "fyagent-0419-0420-505",
+  "title": "FyAgent 0.4.19–0.4.20 体验升级与验收规划（#505）",
+  "description": "以 #505 为总控，分批规划 #497–#516 的交付、依赖、跨平台验收与发布边界。",
+  "status": "in_progress",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "codex",
+  "assignee": "codex",
+  "createdAt": "2026-12-12",
+  "completedAt": null,
+  "branch": "codex/fya-0419-core",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-13-fya-503-handoff",
+    "12-13-fya-504-contracts",
+    "12-13-fya-515-preview"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

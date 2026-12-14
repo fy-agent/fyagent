@@ -16,7 +16,7 @@ for (const viewport of [
     await page.setViewportSize(viewport);
     const health = monitorPageHealth(page);
     await openRendererPage(page, "/prompts");
-    await page.getByRole("tab", { name: /FDE 预设/u }).click();
+    await page.getByRole("tab", { name: "项目交付模板" }).click();
     const content = page.getByRole("textbox", { name: "预设内容" });
     await expect(content).toHaveValue(/前线部署工程师/u);
     await expect(content).toHaveAttribute("readonly", "");
@@ -26,7 +26,9 @@ for (const viewport of [
     await page
       .getByRole("combobox", { name: "预设领域" })
       .selectOption("public");
-    await page.getByRole("searchbox", { name: "搜索 FDE 预设" }).fill("环保");
+    await page
+      .getByRole("searchbox", { name: "搜索项目交付模板" })
+      .fill("环保");
     await expect(
       page.getByRole("heading", { name: "FDE · 环保监测与验收材料" }),
     ).toBeVisible();
@@ -36,7 +38,7 @@ for (const viewport of [
         content.evaluate((element) => {
           const box = element.getBoundingClientRect();
           const preview = element
-            .closest('section[aria-label="FDE 预设预览"]')
+            .closest('section[aria-label="项目交付模板预览"]')
             ?.getBoundingClientRect();
           return Boolean(
             preview &&
@@ -54,9 +56,9 @@ for (const viewport of [
       fullPage: true,
     });
     await page
-      .getByRole("searchbox", { name: "搜索 FDE 预设" })
+      .getByRole("searchbox", { name: "搜索项目交付模板" })
       .fill("absent-scenario");
-    await expect(page.getByText("没有匹配的 FDE 预设")).toBeVisible();
+    await expect(page.getByText("没有匹配的项目交付模板")).toBeVisible();
     await page.getByRole("button", { name: "清空筛选" }).click();
     await expect(page.getByText("领域预设 · 30")).toBeVisible();
     await page.getByRole("tab", { name: "我的提示词" }).click();

@@ -35,6 +35,50 @@ import type {
 } from "@/shared/features/types";
 
 const invoke = vi.fn();
+function previewFor(targetId: string) {
+  return {
+    operationId: "04e4085c-e1f8-4835-9ef5-7f800fc37442",
+    previewId: "34ce84c2-7937-4028-9a81-3fbdce3acaec",
+    requestDigest: "a".repeat(64),
+    expectedRevision: "b".repeat(64),
+    targetId,
+  };
+}
+function recordedFor(targetId: string) {
+  const { operationId, previewId, requestDigest } = previewFor(targetId);
+  return {
+    operationId,
+    previewId,
+    requestDigest,
+    targetId,
+    state: "confirmed",
+    submittedCount: 1,
+    confirmedNetChangedCount: 1,
+    pendingVerificationCount: 0,
+    conflictCount: 0,
+    failedCount: 0,
+    items: [{ index: 0, state: "confirmed", committed: true }],
+  };
+}
+function mockConfigWrite(
+  command: string,
+  args?: { request?: { targetId: string }; write?: { targetId: string } },
+) {
+  if (command === "preview_user_config_write" && args?.request)
+    return previewFor(args.request.targetId);
+  if (args?.write) return recordedFor(args.write.targetId);
+}
+function expectedConfigCalls(
+  targetId: string,
+  command: string,
+  args: Record<string, unknown>,
+) {
+  return [
+    ["preview_user_config_write", { request: { targetId, ...args } }],
+    [command, { ...args, write: previewFor(targetId) }],
+  ];
+}
+
 const listen = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen }));
@@ -317,6 +361,34 @@ function catalogFixture(): AgentCatalogResult {
 }
 
 describe("Renderer feature ports", () => {
+  it("keeps backup consent native-only and versioned and rejects malformed readbacks", async () => {
+    const { createTauriFeaturePorts } = await import(
+      "@/shared/platform/tauri/features"
+    );
+    const port = createTauriFeaturePorts().byokBackup;
+    const view = {
+      version: null,
+      policy: null,
+      sources: [],
+      activeId: null,
+      eligible: false,
+      usedUsdMicros: 0,
+      attempts: [],
+    };
+    invoke.mockResolvedValueOnce(view);
+    expect(await port.read()).toEqual(view);
+    expect(invoke).toHaveBeenLastCalledWith("get_byok_backup");
+    const request = { expectedVersion: "current", policy: null };
+    invoke.mockResolvedValueOnce({ ...view, version: "revoked" });
+    expect((await port.update(request)).version).toBe("revoked");
+    expect(invoke).toHaveBeenLastCalledWith("set_byok_backup", { request });
+    invoke.mockResolvedValueOnce({ ...view, attempts: [{ outcome: "???" }] });
+    await expect(port.read()).rejects.toThrow();
+    const demo = createBrowserFeaturePorts().byokBackup;
+    await expect(demo.read()).rejects.toThrow(NATIVE_ONLY_ERROR);
+    await expect(demo.update(request)).rejects.toThrow(NATIVE_ONLY_ERROR);
+  });
+
   it("uses closed Claude preview/apply commands and refuses new apply authority", async () => {
     const { createTauriFeaturePorts } = await import(
       "@/shared/platform/tauri/features"
@@ -479,6 +551,20 @@ describe("Renderer feature ports", () => {
   it("keeps native observations unavailable in browsers and rejects writes", async () => {
     const ports = createBrowserFeaturePorts();
     await expect(ports.catalog.get()).rejects.toThrow(NATIVE_ONLY_ERROR);
+    await expect(ports.experimentalSubscriptions.get()).rejects.toThrow(
+      NATIVE_ONLY_ERROR,
+    );
+    await expect(
+      ports.experimentalSubscriptions.setVisible(true),
+    ).rejects.toThrow(NATIVE_ONLY_ERROR);
+    await expect(
+      ports.experimentalSubscriptions.accept({
+        provider: "openai",
+        target: "codex",
+        accountId: `ma1:${"1".repeat(32)}`,
+        riskVersion: "2026-04-v1",
+      }),
+    ).rejects.toThrow(NATIVE_ONLY_ERROR);
     await expect(ports.agentInstallReadiness.get("codex")).rejects.toThrow(
       NATIVE_ONLY_ERROR,
     );
@@ -519,6 +605,17 @@ describe("Renderer feature ports", () => {
     await expect(ports.changePlans.listRecoverableChangeJobs()).rejects.toThrow(
       NATIVE_ONLY_ERROR,
     );
+    await expect(
+      ports.changePlans.readChangePlanReceipts({
+        operation: "codex_provider_switch",
+      }),
+    ).rejects.toThrow(NATIVE_ONLY_ERROR);
+    await expect(
+      ports.changePlans.readChangePlanReceipts({
+        operation: "workbuddy_models_save",
+        planId: "plan-1",
+      }),
+    ).rejects.toThrow(NATIVE_ONLY_ERROR);
     await expect(ports.externalAgents.getStatus("qoderwork")).resolves.toEqual({
       agentId: "qoderwork",
       detected: null,
@@ -898,6 +995,7 @@ describe("Renderer feature ports", () => {
       }
       if (command === "get_opencode_model_snapshot") {
         return {
+          canEditProviders: true,
           providers: [
             {
               id: "gateway",
@@ -969,6 +1067,7 @@ describe("Renderer feature ports", () => {
       truncated: false,
     });
     await expect(ports.opencodeModels.getSnapshot()).resolves.toEqual({
+      canEditProviders: true,
       providers: [
         {
           id: "gateway",
@@ -1660,29 +1759,33 @@ describe("Renderer feature ports", () => {
     const { createTauriFeaturePorts } = await import(
       "@/shared/platform/tauri/features"
     );
-    invoke.mockImplementation(async (command: string) => {
-      if (command === "get_mcp_servers") return {};
-      if (
-        command === "get_installed_skills" ||
-        command === "scan_unmanaged_skills"
-      )
-        return [];
-      if (command === "import_mcp_from_apps")
-        return {
-          contractVersion: 1,
-          projectionFailed: 0,
-          projectionFailures: [],
-          sources: MCP_IMPORT_SOURCES.map((source) => ({
-            source: source.id,
-            added: 0,
-            assignmentChanged: 0,
-            unchanged: 0,
-            disabledSkipped: 0,
-            failureCode: null,
-          })),
-        };
-      return undefined;
-    });
+    invoke.mockImplementation(
+      async (command: string, args?: Parameters<typeof mockConfigWrite>[1]) => {
+        const result = mockConfigWrite(command, args);
+        if (result) return result;
+        if (command === "get_mcp_servers") return {};
+        if (
+          command === "get_installed_skills" ||
+          command === "scan_unmanaged_skills"
+        )
+          return [];
+        if (command === "import_mcp_from_apps")
+          return {
+            contractVersion: 1,
+            projectionFailed: 0,
+            projectionFailures: [],
+            sources: MCP_IMPORT_SOURCES.map((source) => ({
+              source: source.id,
+              added: 0,
+              assignmentChanged: 0,
+              unchanged: 0,
+              disabledSkipped: 0,
+              failureCode: null,
+            })),
+          };
+        return undefined;
+      },
+    );
     const ports = createTauriFeaturePorts();
     const skill = {
       key: "owner/repo:skill-a",
@@ -1746,7 +1849,8 @@ describe("Renderer feature ports", () => {
     await ports.skills.pickZip();
     await ports.skills.installFromZip("C:/skill.zip", "workbuddy");
     await ports.mcp.getAll();
-    await ports.mcp.upsert(server);
+    const expected = { original: server, retainOnly: [] };
+    await ports.mcp.upsert(server, expected);
     await ports.mcp.delete("server-a");
     await ports.mcp.toggleApp("server-a", "workbuddy", false);
     await ports.mcp.importFromApps();
@@ -1800,8 +1904,13 @@ describe("Renderer feature ports", () => {
         { filePath: "C:/skill.zip", currentApp: "workbuddy" },
       ],
       ["get_mcp_servers"],
-      ["upsert_mcp_server", { server }],
-      ["delete_mcp_server", { id: "server-a" }],
+      ...expectedConfigCalls("mcp.upsert", "upsert_mcp_server", {
+        server,
+        expected,
+      }),
+      ...expectedConfigCalls("mcp.delete", "delete_mcp_server", {
+        id: "server-a",
+      }),
       [
         "toggle_mcp_app",
         { serverId: "server-a", app: "workbuddy", enabled: false },
@@ -1958,12 +2067,16 @@ describe("Renderer feature ports", () => {
       createdAt: 1_700_000_000,
       updatedAt: 1_700_000_100,
     };
-    invoke.mockImplementation(async (command: string) => {
-      if (command === "get_prompts") return { [prompt.id]: prompt };
-      if (command === "get_current_prompt_file_content") return "live prompt";
-      if (command === "import_prompt_from_file") return "imported-1";
-      return undefined;
-    });
+    invoke.mockImplementation(
+      async (command: string, args?: Parameters<typeof mockConfigWrite>[1]) => {
+        const result = mockConfigWrite(command, args);
+        if (result) return result;
+        if (command === "get_prompts") return { [prompt.id]: prompt };
+        if (command === "get_current_prompt_file_content") return "live prompt";
+        if (command === "import_prompt_from_file") return "imported-1";
+        return undefined;
+      },
+    );
 
     const ports = createTauriFeaturePorts();
     for (const app of PROMPT_APP_IDS) {
@@ -1983,9 +2096,19 @@ describe("Renderer feature ports", () => {
       PROMPT_APP_IDS.flatMap((app) => [
         ["get_prompts", { app }],
         ["get_current_prompt_file_content", { app }],
-        ["upsert_prompt", { app, id: prompt.id, prompt }],
-        ["delete_prompt", { app, id: prompt.id }],
-        ["enable_prompt", { app, id: prompt.id }],
+        ...expectedConfigCalls("prompt.upsert", "upsert_prompt", {
+          app,
+          id: prompt.id,
+          prompt,
+        }),
+        ...expectedConfigCalls("prompt.delete", "delete_prompt", {
+          app,
+          id: prompt.id,
+        }),
+        ...expectedConfigCalls("prompt.enable", "enable_prompt", {
+          app,
+          id: prompt.id,
+        }),
         ["import_prompt_from_file", { app }],
       ]),
     );
@@ -2002,12 +2125,16 @@ describe("Renderer feature ports", () => {
       enabled: false,
     };
     const extendedPrompt = { ...prompt, nativeMetadata: { revision: 2 } };
-    invoke.mockResolvedValueOnce({ [prompt.id]: extendedPrompt });
+    invoke
+      .mockResolvedValueOnce({ [prompt.id]: extendedPrompt })
+      .mockResolvedValueOnce(previewFor("prompt.upsert"))
+      .mockResolvedValueOnce(recordedFor("prompt.upsert"));
     const ports = createTauriFeaturePorts();
 
     await expect(ports.prompts.getAll("claude")).resolves.toEqual([prompt]);
     await ports.prompts.upsert("claude", extendedPrompt);
     expect(invoke).toHaveBeenLastCalledWith("upsert_prompt", {
+      write: previewFor("prompt.upsert"),
       app: "claude",
       id: prompt.id,
       prompt,
@@ -2405,4 +2532,62 @@ it("preserves the binding version after API overwrite without claiming an active
     source: null,
   });
   expect(readback.source).toBeNull();
+});
+
+describe("recorded config changes", () => {
+  it("resolves a lost acknowledgement using the original operation, without repeating deletion", async () => {
+    const { createTauriFeaturePorts } = await import(
+      "@/shared/platform/tauri/features"
+    );
+    const write = previewFor("mcp.delete");
+    invoke
+      .mockReset()
+      .mockResolvedValueOnce(write)
+      .mockRejectedValueOnce(new Error("lost"))
+      .mockResolvedValueOnce(recordedFor(write.targetId));
+    await expect(createTauriFeaturePorts().mcp.delete("demo")).resolves.toBe(
+      true,
+    );
+    expect(invoke.mock.calls).toEqual([
+      ...expectedConfigCalls("mcp.delete", "delete_mcp_server", { id: "demo" }),
+      ["get_write_operation_receipt", { operationId: write.operationId }],
+    ]);
+  });
+  it.each([
+    { targetId: "prompt.delete" },
+    { confirmedNetChangedCount: 0 },
+    { items: [{ index: 1, state: "confirmed", committed: true }] },
+    { state: "pending_verification" },
+    { secret: "untrusted" },
+  ])(
+    "rejects malformed or foreign receipts and never repeats the writer",
+    async (change) => {
+      const { createTauriFeaturePorts } = await import(
+        "@/shared/platform/tauri/features"
+      );
+      const receipt = { ...recordedFor("mcp.delete"), ...change };
+      invoke
+        .mockReset()
+        .mockResolvedValueOnce(previewFor("mcp.delete"))
+        .mockResolvedValue(receipt);
+      await expect(
+        createTauriFeaturePorts().mcp.delete("demo"),
+      ).rejects.toThrow();
+      expect(
+        invoke.mock.calls.filter(
+          ([command]) => command === "delete_mcp_server",
+        ),
+      ).toHaveLength(1);
+    },
+  );
+  it("rejects an unrelated preview before writing", async () => {
+    const { createTauriFeaturePorts } = await import(
+      "@/shared/platform/tauri/features"
+    );
+    invoke.mockReset().mockResolvedValueOnce(previewFor("prompt.enable"));
+    await expect(
+      createTauriFeaturePorts().mcp.delete("demo"),
+    ).rejects.toThrow();
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
 });

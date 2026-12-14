@@ -155,9 +155,11 @@ ban, or punctuation-based test of authorship is part of this contract.
 
 ### Confirmation and safety copy
 
-Ordinary model configuration saves apply directly with silent local snapshots
-and a 10-second Undo Toast rather than multi-item pre-write confirmation walls;
-single low-risk Skill/MCP toggles apply directly via ordinary save, while bulk
+Codex and WorkBuddy saves show the affected software, permissions and billing
+source in one plan preview before confirmation, even for notice-only plans.
+Eligible saves retain local snapshots and the 10-second Undo Toast. Other
+target-specific confirmation rules remain unchanged.
+Single low-risk Skill/MCP toggles apply directly via ordinary save, while bulk
 assignments (`预览所选 -> 确认执行` or matrix draft apply) preview the batch
 selection before writing and record an undoable batch snapshot. Claude's Agent
 card may offer the closed CLI installer and official login confirmation, and a

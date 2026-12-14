@@ -331,47 +331,13 @@ fn save_with_history_locked(
         });
     }
 
-    loaded.document.remove_models(&removed_ids);
-    loaded.document.prune_available_models(&removed_ids)?;
-
-    let mut created_entries = 0usize;
-    let mut updated_entries = 0usize;
-
-    if let Some(normalized_url) = normalized_url.as_ref() {
-        let normalized_base_url = normalized_url.base_url.to_string();
-        for target_id in &target_ids {
-            let mut matched_existing = false;
-            for entry in loaded.document.models_mut() {
-                let model = entry
-                    .as_object_mut()
-                    .expect("document validation guarantees model-object entries");
-                let matches_target = model
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| id.trim() == target_id);
-                if matches_target {
-                    patch_existing_connection_fields(model, &normalized_base_url, request);
-                    updated_entries += 1;
-                    matched_existing = true;
-                }
-            }
-            if !matched_existing {
-                loaded
-                    .document
-                    .models_mut()
-                    .push(Value::Object(new_managed_model(
-                        target_id,
-                        &normalized_base_url,
-                        request,
-                    )));
-                created_entries += 1;
-            }
-        }
-    }
-
-    // This runs before backups and the primary write. Therefore a malformed
-    // `availableModels` field cannot produce a partial configuration update.
-    loaded.document.update_available_models(&target_ids)?;
+    let (created_entries, updated_entries) = apply_connection_edits(
+        &mut loaded.document,
+        request,
+        &target_ids,
+        &removed_ids,
+        normalized_url.as_ref().map(|url| url.base_url.as_str()),
+    )?;
     let model_count = loaded.document.unique_model_ids().len();
     let serialized = loaded.document.serialize()?;
 
@@ -512,34 +478,72 @@ fn save_with_history_locked(
     })
 }
 
-/// Project with the same shape-preserving primitives as the API-key writer.
-pub(super) fn project_subscription_file(
+fn apply_connection_edits(
+    document: &mut WorkBuddyDocument,
+    request: &SaveWorkBuddyModelsRequest,
+    target_ids: &[String],
+    removed_ids: &[String],
+    base_url: Option<&str>,
+) -> Result<(usize, usize), WorkBuddyError> {
+    document.remove_models(removed_ids);
+    document.prune_available_models(removed_ids)?;
+
+    let mut created_entries = 0usize;
+    let mut updated_entries = 0usize;
+
+    if let Some(normalized_base_url) = base_url {
+        for target_id in target_ids {
+            let mut matched_existing = false;
+            for entry in document.models_mut() {
+                let model = entry
+                    .as_object_mut()
+                    .expect("document validation guarantees model-object entries");
+                let matches_target = model
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.trim() == target_id);
+                if matches_target {
+                    patch_existing_connection_fields(model, normalized_base_url, request);
+                    updated_entries += 1;
+                    matched_existing = true;
+                }
+            }
+            if !matched_existing {
+                document.models_mut().push(Value::Object(new_managed_model(
+                    target_id,
+                    normalized_base_url,
+                    request,
+                )));
+                created_entries += 1;
+            }
+        }
+    }
+
+    // This runs before backups and the primary write. Therefore a malformed
+    // `availableModels` field cannot produce a partial configuration update.
+    document.update_available_models(target_ids)?;
+    Ok((created_entries, updated_entries))
+}
+
+/// Pure projection. Planning, subscription delivery and writes share one patch.
+pub(crate) fn project_save_file(
     loaded: &LoadedConfig,
     request: &SaveWorkBuddyModelsRequest,
 ) -> Result<Vec<u8>, WorkBuddyError> {
     let mut document = loaded.document.clone();
-    let url = normalize_workbuddy_base_url(&request.base_url)?
-        .base_url
-        .to_string();
+    let url = normalize_workbuddy_base_url(&request.base_url)?;
     let ids = normalized_target_ids(request);
-    for id in &ids {
-        let mut found = false;
-        for entry in document.models_mut() {
-            if entry["id"]
-                .as_str()
-                .is_some_and(|existing| existing.trim() == id)
-            {
-                patch_existing_connection_fields(entry.as_object_mut().unwrap(), &url, request);
-                found = true;
-            }
-        }
-        if !found {
-            document
-                .models_mut()
-                .push(Value::Object(new_managed_model(id, &url, request)));
-        }
+    let removed = normalized_removed_ids(request);
+    if ids.iter().any(|id| removed.contains(id)) {
+        return Err(WorkBuddyError::new(WorkBuddyErrorCode::ConfigInvalidEntry));
     }
-    document.update_available_models(&ids)?;
+    apply_connection_edits(
+        &mut document,
+        request,
+        &ids,
+        &removed,
+        Some(url.base_url.as_str()),
+    )?;
     document.serialize()
 }
 
@@ -665,7 +669,7 @@ fn load_config(path: &Path) -> Result<LoadedConfig, WorkBuddyError> {
     load_config_bytes(bytes)
 }
 
-fn load_config_bytes(bytes: Option<Vec<u8>>) -> Result<LoadedConfig, WorkBuddyError> {
+pub(super) fn load_config_bytes(bytes: Option<Vec<u8>>) -> Result<LoadedConfig, WorkBuddyError> {
     let Some(original_bytes) = bytes else {
         return Ok(LoadedConfig {
             exists: false,

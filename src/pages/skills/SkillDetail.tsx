@@ -1,5 +1,5 @@
 import { CaretDownIcon } from "@phosphor-icons/react/dist/csr/CaretDown";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 
 import { skillInstallPath } from "../../shared/features/helpers";
 import {
@@ -34,6 +34,7 @@ export function SkillDetail({
   onUpdate,
   onUninstall,
   showAssignment,
+  assignmentPanel,
 }: {
   originRef?: DialogOriginRef;
   skill: InstalledSkill;
@@ -43,6 +44,7 @@ export function SkillDetail({
   onUpdate: () => void;
   onUninstall: () => void;
   showAssignment: boolean;
+  assignmentPanel?: ReactNode;
 }) {
   const [installationOpen, setInstallationOpen] = useState(false);
   const repo =
@@ -169,16 +171,18 @@ export function SkillDetail({
       </div>
       {showAssignment && (
         <div className="fy-feature-inline-assignment">
-          <AssignmentPanel
-            apps={skill.apps}
-            disabled={busy}
-            disabledTargets={SKILL_TARGETS.filter((target) =>
-              skill.readOnlyTargets?.includes(target.id),
-            ).map((target) => target.id)}
-            labelSuffix="Skill 分配"
-            onToggle={onToggle}
-            targets={SKILL_TARGETS}
-          />
+          {assignmentPanel ?? (
+            <AssignmentPanel
+              apps={skill.apps}
+              disabled={busy}
+              disabledTargets={SKILL_TARGETS.filter((target) =>
+                skill.readOnlyTargets?.includes(target.id),
+              ).map((target) => target.id)}
+              labelSuffix="Skill 分配"
+              onToggle={onToggle}
+              targets={SKILL_TARGETS}
+            />
+          )}
         </div>
       )}
     </section>

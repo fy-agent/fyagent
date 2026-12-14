@@ -11,7 +11,10 @@ import type {
 import { featureKeys } from "@/shared/features/queries";
 import { PersistentSurface } from "@/shared/ui/PersistentSurface";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
-import { changeJobWire } from "../../../fixtures/changePlans";
+import {
+  changeJobWire,
+  changeJobWorkBuddyWire,
+} from "../../../fixtures/changePlans";
 
 const running: ChangeJobSnapshot = { ...changeJobWire, status: "running" };
 const terminal: ChangeJobSnapshot = {
@@ -77,6 +80,50 @@ describe("Change Job Query lifecycle", () => {
     };
   }
 
+  it("keeps the terminal snapshot if idle cache eviction precedes observer attachment", async () => {
+    const read = vi.fn().mockResolvedValue(terminal);
+    const { result, client, unmount } = harness(read);
+    act(() => result.current.setJob(null));
+    await advance(10);
+    const key = featureKeys.changeJob(terminal.jobId);
+    expect(client.getQueryData(key)).toBeUndefined();
+
+    act(() => {
+      result.current.setJob(terminal);
+      // Let the zero-delay GC timer run before React commits the observer.
+      vi.advanceTimersByTime(10);
+    });
+    await advance(1_001);
+    expect(read).not.toHaveBeenCalled();
+    expect(result.current.job).toEqual(terminal);
+    expect(result.current.error).toBeNull();
+    unmount();
+    await advance(10);
+    expect(client.getQueryData(key)).toBeUndefined();
+  });
+
+  it("checks polling identity even after the initial observer was delayed", async () => {
+    const read = vi.fn().mockResolvedValue({
+      ...terminal,
+      planId: "different-plan",
+      revision: terminal.revision + 1,
+    });
+    const { result } = harness(read);
+    act(() => result.current.setJob(null));
+    await advance(10);
+    act(() => {
+      result.current.setJob(running);
+      vi.advanceTimersByTime(10);
+    });
+    await advance(1);
+    expect(result.current.job).toEqual(running);
+    expect(read).not.toHaveBeenCalled();
+    await advance(1_001);
+    expect(result.current.error).toEqual({ code: "internal" });
+    expect(result.current.job).toEqual(running);
+    expect(read).toHaveBeenCalledExactlyOnceWith(running.jobId);
+  });
+
   it("does not overlap a slow read and stops after a terminal snapshot", async () => {
     const pending = deferred();
     const read = vi.fn(() => pending.promise);
@@ -134,6 +181,31 @@ describe("Change Job Query lifecycle", () => {
     ).not.toContain(secret);
     expect(client.getMutationCache().getAll()).toHaveLength(0);
   });
+
+  it.each([
+    ["execution", { jobId: "other-job", executionId: "other-job" }],
+    ["plan", { planId: "other-plan", idempotencyKey: "other-plan" }],
+    ["target", { targetProviderId: "other-target" }],
+    ["operation", { resources: changeJobWorkBuddyWire.resources }],
+  ] as const)(
+    "rejects a higher revision from another %s while polling",
+    async (_, changes) => {
+      const read = vi.fn(async () => ({
+        ...terminal,
+        ...changes,
+        revision: running.revision + 1,
+      }));
+      const { result, client } = harness(read);
+      await advance(1_001);
+      expect(result.current.error).toEqual({ code: "internal" });
+      expect(result.current.job).toEqual(running);
+      expect(client.getQueryData(featureKeys.changeJob(running.jobId))).toEqual(
+        running,
+      );
+      await advance(5_000);
+      expect(read).toHaveBeenCalledExactlyOnceWith(running.jobId);
+    },
+  );
 
   it("clearing or unmounting rejects a late read and releases the job cache", async () => {
     const pending = deferred();

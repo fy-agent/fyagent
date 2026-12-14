@@ -30,6 +30,22 @@ fn parse_uuid_v4_simple<'a>(value: &'a str, prefix: &str) -> Result<&'a str, Sec
 pub(crate) struct SecretRef(String);
 
 impl SecretRef {
+    pub(super) fn grant_part(&self, bank: u8, index: usize) -> Self {
+        Self(format!("grant_v1_{}_{bank}_{index}", self.as_str()))
+    }
+
+    /// Reserved OS namespace. An untrusted handle parsed from SQLite, a pack
+    /// or an IPC payload cannot address or delete an authority record.
+    pub(crate) fn authority(digest: &[u8; 32]) -> Self {
+        Self(format!(
+            "fence_v1_{}",
+            digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ))
+    }
+
     pub(crate) fn generate() -> Self {
         Self(format!("{SECRET_REF_PREFIX}{}", Uuid::new_v4().simple()))
     }
@@ -145,7 +161,11 @@ impl SecretHandle {
 #[serde(rename_all = "camelCase")]
 pub(crate) enum SecretPurpose {
     CodexApiKey,
+    CustomHeaderSecret,
+    NativeWrappingKey,
     ManagedOAuthCredential,
+    SnapshotEncryptionKey,
+    AuthorizationFence,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

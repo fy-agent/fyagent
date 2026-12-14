@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/security-review.md", "reason": "审查授权、敏感信息和边界条件"}
+{"file": ".trellis/spec/backend/database-persistence.md", "reason": "验证旧库、热日志、恢复及事务行为"}
+{"file": ".trellis/spec/frontend/quality-guidelines.md", "reason": "校验渲染层测试和真实桌面证据"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "检查跨层回读和状态一致性"}

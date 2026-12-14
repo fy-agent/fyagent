@@ -4,6 +4,8 @@
 mod auth_actions;
 mod auth_sessions;
 mod cli;
+#[cfg(target_os = "macos")]
+pub(crate) mod configuration_macos;
 mod desktop;
 mod diagnostics;
 mod fetch;
@@ -28,6 +30,8 @@ pub use auth_sessions::{
 };
 pub use inventory::{inventory_for, AgentInstallationInventoryStore};
 pub use jobs::AgentActionJobStore;
+#[cfg(test)]
+pub(crate) use lifecycle_policy::{default_surface, lifecycle_policy as directory_lifecycle};
 #[cfg(target_os = "macos")]
 pub(crate) use preflight::directory_writable;
 pub(crate) use preflight::{display_user_path, existing_directory};
@@ -87,6 +91,78 @@ fn desktop_versions_equivalent(local: &str, remote: &str) -> bool {
     shared > 0
         && local_parts[..shared] == remote_parts[..shared]
         && local_parts.len() != remote_parts.len()
+}
+
+#[cfg(test)]
+type ConfigurationProbe = Box<dyn Fn(AgentCatalogId) -> InstallationInventoryState>;
+
+#[cfg(test)]
+thread_local! {
+    static CONFIGURATION_PROBE: std::cell::RefCell<Option<ConfigurationProbe>> =
+        std::cell::RefCell::new(Some(Box::new(|_| InstallationInventoryState::Unknown)));
+}
+
+#[cfg(test)]
+pub(crate) fn mock_configuration_targets(
+    probe: impl Fn(AgentCatalogId) -> InstallationInventoryState + 'static,
+) -> impl Drop {
+    struct Restore(Option<ConfigurationProbe>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONFIGURATION_PROBE.set(self.0.take());
+        }
+    }
+    Restore(CONFIGURATION_PROBE.replace(Some(Box::new(probe))))
+}
+
+/// Fresh, local evidence only. A config path, install destination or update
+/// check is not proof that this application is installed.
+pub(crate) fn configuration_target_installed(agent_id: AgentCatalogId, state: &AppState) -> bool {
+    #[cfg(test)]
+    if let Some(observed) =
+        CONFIGURATION_PROBE.with_borrow(|p| p.as_ref().map(|probe| probe(agent_id)))
+    {
+        return observed == InstallationInventoryState::Single;
+    }
+    #[cfg(target_os = "macos")]
+    if !matches!(
+        agent_id,
+        AgentCatalogId::ClaudeCode | AgentCatalogId::GrokBuild | AgentCatalogId::Omp
+    ) {
+        return configuration_macos::desktop_installed(agent_id);
+    }
+    wait_for_local_probe(async {
+        match agent_id {
+            // The regular CLI inventory also checks for remote updates.
+            AgentCatalogId::ClaudeCode | AgentCatalogId::GrokBuild | AgentCatalogId::Omp => {
+                crate::services::tooling::configuration_cli_installed(agent_id).await
+            }
+            #[cfg(target_os = "windows")]
+            AgentCatalogId::OpenCode
+            | AgentCatalogId::QoderWork
+            | AgentCatalogId::TraeWork
+            | AgentCatalogId::WorkBuddy => windows::configuration_desktop_installed(agent_id),
+            _ => {
+                inventory_readiness_projection(agent_id, state).await.state
+                    == InstallationInventoryState::Single
+            }
+        }
+    })
+}
+
+// Synchronous writers may already be inside the runtime. Keep the local
+// observer (including its blocking helper tasks) independent of that pool.
+fn wait_for_local_probe(probe: impl std::future::Future<Output = bool> + Send) -> bool {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .is_ok_and(|runtime| runtime.block_on(probe))
+            })
+            .is_ok_and(|worker| worker.join().unwrap_or(false))
+    })
 }
 
 pub async fn readiness_for(agent_id: AgentCatalogId, state: &AppState) -> AgentInstallReadinessDto {
@@ -1314,6 +1390,37 @@ mod tests {
         AgentCatalogId::OpenCode,
         AgentCatalogId::Omp,
     ];
+
+    #[tokio::test]
+    async fn configuration_probe_works_inside_a_runtime_without_nesting_it() {
+        assert!(wait_for_local_probe(async {
+            tokio::task::spawn_blocking(|| true).await.unwrap()
+        }));
+        assert!(!wait_for_local_probe(async { false }));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn configuration_probe_is_scoped_to_the_observed_agent_and_fails_closed() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::config::TestHomeGuard::set(home.path());
+        let state = AppState::new(Arc::new(crate::database::Database::memory().unwrap()));
+        let installed = |id| configuration_target_installed(id, &state);
+        assert!(!installed(AgentCatalogId::Omp));
+        {
+            let _observed = mock_configuration_targets(|id| match id {
+                AgentCatalogId::Omp => InstallationInventoryState::Single,
+                AgentCatalogId::ClaudeCode => InstallationInventoryState::Multiple,
+                AgentCatalogId::GrokBuild => InstallationInventoryState::NotObserved,
+                AgentCatalogId::WorkBuddy => InstallationInventoryState::Unsupported,
+                _ => InstallationInventoryState::Unknown,
+            });
+            for id in IDS {
+                assert_eq!(installed(id), id == AgentCatalogId::Omp);
+            }
+        }
+        assert!(!installed(AgentCatalogId::Omp));
+    }
 
     fn dto_keys() -> &'static [&'static str] {
         &[

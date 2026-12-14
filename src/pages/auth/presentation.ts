@@ -1,7 +1,9 @@
 import { errorMessage } from "../../shared/features/helpers";
 import {
   MANAGED_AUTH_QUOTA_WINDOW_IDS,
+  codexExternalLogin,
   parseManagedAuthCommandError,
+  type ManagedAuthAccountQuota,
   type ManagedAuthAccountSummary,
   type ManagedAuthConnectionAction,
   type ManagedAuthConnectionState,
@@ -45,6 +47,18 @@ const managerLabels: Record<ManagedAuthCredentialManager, string> = {
 const reasonCopies: Record<ManagedAuthReasonCode, string> = {
   native_only: "此状态只能在 FyAgent 桌面应用中读取。",
   observer_unavailable: "暂时无法读取最新状态，请稍后重试。",
+  opencode_store_busy: "登录数据正被占用。请关闭 OpenCode 后重试。",
+  opencode_store_read_only: "登录数据只读。请检查 OpenCode 的文件权限后重试。",
+  opencode_store_unsupported:
+    "暂不支持此版本的登录数据。请在 OpenCode 中管理登录。",
+  opencode_store_corrupt:
+    "无法识别登录数据。请在 OpenCode 中检查账号后再刷新。",
+  opencode_store_ambiguous:
+    "无法确定要使用的登录记录。请先在 OpenCode 中确认账号。",
+  refresh_outcome_unknown:
+    "还无法确认上次续期的结果，已暂停重试。请先核对账号，必要时重新登录。",
+  refresh_paused: "未能连接服务，稍后会再试。网络恢复后也可以解除本地暂停。",
+  refresh_rate_limited: "服务暂时限制了请求频率，请稍后再试。",
   operation_conflict: "已有账号操作正在进行，请先完成或取消。",
   requires_reauth: "登录凭据已失效，需要重新登录。",
   migration_blocked: "旧账号数据尚未完成安全迁移。",
@@ -56,6 +70,7 @@ const reasonCopies: Record<ManagedAuthReasonCode, string> = {
   target_selection_required: "检测到多个安装实例，请先选择要管理的软件。",
   target_changed: "软件安装状态已变化，请刷新后重试。",
   pending_restart: "凭据已更新，软件需要重新启动后才能使用。",
+  codex_exit_required: "请先完全退出 Codex，账号尚未切换。退出后重新预览。",
   external_change_detected:
     "检测到软件在 FyAgent 外部修改了登录信息，请刷新确认。",
   provider_not_supported: "此官方账号暂时不能连接到目标软件。",
@@ -133,12 +148,27 @@ export function accountHealthPresentation(health: ManagedAuthHealth): {
 export function connectionStatusPresentation(
   state: ManagedAuthConnectionState,
   reasonCodes: readonly ManagedAuthReasonCode[] = [],
+  accountId?: string | null,
 ): { label: string; tone: AuthTone } {
-  if (
-    state === "connected" &&
-    reasonCodes.includes("native_projection_unavailable")
-  ) {
-    return { label: "账号已保存", tone: "warning" };
+  if (reasonCodes.includes("native_projection_unavailable")) {
+    if (state === "requires_reauth") {
+      return { label: "需要重新登录", tone: "warning" };
+    }
+    if (state === "pending_restart") {
+      return { label: "等待重启", tone: "warning" };
+    }
+    if (state === "unavailable") {
+      return { label: "状态不可用", tone: "warning" };
+    }
+    if (state === "checking") {
+      return { label: "正在确认", tone: "neutral" };
+    }
+    if (accountId === null) {
+      return { label: "未连接", tone: "neutral" };
+    }
+    if (state === "connected") {
+      return { label: "账号已保存", tone: "warning" };
+    }
   }
   switch (state) {
     case "connected":
@@ -156,12 +186,30 @@ export function connectionStatusPresentation(
   }
 }
 
+export function normalizeManagedAuthProviderDisplayName(label: string): string {
+  const normalized = label.trim().toLowerCase();
+  switch (normalized) {
+    case "openai":
+      return providerLabels.openai;
+    case "xai":
+      return providerLabels.xai;
+    case "github_copilot":
+    case "github-copilot":
+    case "github copilot":
+      return providerLabels.github_copilot;
+    default:
+      return label;
+  }
+}
+
 export function requestModeLabel(
   mode: ManagedAuthRequestMode,
   providerLabel: string | null,
 ): string {
   if (mode === "unknown") return "暂时无法确认";
-  if (providerLabel) return providerLabel;
+  if (providerLabel) {
+    return normalizeManagedAuthProviderDisplayName(providerLabel);
+  }
   switch (mode) {
     case "official_subscription":
       return "官方订阅";
@@ -264,6 +312,48 @@ export function formatManagedAuthQuotaWindow(
   return `${managedAuthQuotaWindowLabel(window.windowId)}剩余 ${window.remainingPercent}%${reset}`;
 }
 
+export function accountQuotaCopy({
+  quota,
+  pending,
+  reason,
+  compact = false,
+}: {
+  quota: ManagedAuthAccountQuota | null;
+  pending: boolean;
+  reason: ManagedAuthReasonCode | null;
+  compact?: boolean;
+}): string {
+  if (quota?.status === "available" || quota?.status === "stale") {
+    const stale =
+      quota.status === "stale" ||
+      reason !== null ||
+      Date.now() - Date.parse(quota.checkedAt) >= 900_000;
+    const windows = compact
+      ? quota.windows
+          .slice(0, 3)
+          .map((window) =>
+            formatManagedAuthQuotaWindow({ ...window, resetsAt: null }),
+          )
+          .join(" · ")
+      : quota.windows.map(formatManagedAuthQuotaWindow).join("；");
+    return stale ? `已过时 · ${windows}` : windows;
+  }
+  if (quota?.status === "native_refresh_required") {
+    return "请重新登录以读取额度";
+  }
+  if (quota?.status === "requires_reauth" || reason === "requires_reauth") {
+    return "登录已失效，请重新登录。";
+  }
+  if (pending && quota === null) return "正在读取额度";
+  if (
+    quota?.reasonCode === "refresh_rate_limited" ||
+    reason === "refresh_rate_limited"
+  ) {
+    return "查询频繁，请稍后再试";
+  }
+  return "暂不可查";
+}
+
 const accountHealthRank: Record<ManagedAuthHealth, number> = {
   requires_reauth: 0,
   migration_blocked: 1,
@@ -332,6 +422,11 @@ export function loginStagePresentation(stage: ManagedAuthLoginStage): {
       return {
         title: "正在确认官方登录",
       };
+    case "awaiting_confirmation":
+      return {
+        title: "请核对登录账号",
+        description: "请在 3 分钟内确认，超时后需要重新登录。",
+      };
     case "saving_account":
       return {
         title: "正在保存账号",
@@ -371,20 +466,43 @@ export function loginStagePresentation(stage: ManagedAuthLoginStage): {
   }
 }
 
-export function connectionPhaseCopy(connection: ManagedAuthConnectionSummary): {
+export function connectionPhaseCopy(
+  connection: ManagedAuthConnectionSummary,
+  account?: ManagedAuthAccountSummary | null,
+): {
   title: string;
   next: string;
+  explainedReason?: ManagedAuthReasonCode;
 } {
+  const storeIssue = connection.reasonCodes.find((reason) =>
+    reason.startsWith("opencode_store_"),
+  );
+  if (connection.consumer === "opencode" && storeIssue) {
+    return {
+      title: "暂时无法确认 OpenCode 登录状态",
+      next: reasonCopies[storeIssue],
+    };
+  }
   const name = managedAuthConsumerLabel(connection.consumer);
   const nativeOfficial = connection.requestMode === "official_subscription";
   const forwarded =
     connection.requestMode === "third_party_api" ||
     connection.requestMode === "provider_connections";
-  const source = connection.requestProviderLabel ?? "第三方 API";
-  if (connection.reasonCodes.includes("native_projection_unavailable")) {
+  const source = connection.requestProviderLabel
+    ? normalizeManagedAuthProviderDisplayName(connection.requestProviderLabel)
+    : "第三方 API";
+  const nativeProjectionUnavailable = connection.reasonCodes.includes(
+    "native_projection_unavailable",
+  );
+
+  // Five-dimensional independent evaluation:
+  // 1) connection/account credential health, 2) pending restart,
+  // 3) checking/unavailable, 4) account presence + native projection capability,
+  // 5) live connection.
+  if (connection.authStatus === "requires_reauth") {
     return {
-      title: "账号已登录，尚未连接",
-      next: `请在 ${name} 应用内完成官方登录；当前账号仅保存在 FyAgent 中。`,
+      title: "需要重新登录",
+      next: "请重新登录此账号后刷新连接。",
     };
   }
   if (
@@ -406,6 +524,55 @@ export function connectionPhaseCopy(connection: ManagedAuthConnectionSummary): {
     return {
       title: "配置已写入，等待重启",
       next: `请完全退出并重新打开 ${name} 使配置生效。`,
+    };
+  }
+  if (connection.authStatus === "checking") {
+    return {
+      title: "正在读取连接",
+      next: "正在读取连接状态…",
+    };
+  }
+  if (connection.authStatus === "unavailable") {
+    return {
+      title: "状态不可用",
+      next: "点击「刷新状态」重新核验连接。",
+    };
+  }
+  if (nativeProjectionUnavailable) {
+    if (connection.accountId === null) {
+      return {
+        title: "未连接",
+        next: `请在 ${name} 应用内完成官方登录。`,
+      };
+    }
+    if (account?.health === "requires_reauth") {
+      return {
+        title: "需要重新登录",
+        next: "此账号的登录凭据已失效，请重新登录。",
+      };
+    }
+    if (account?.health === "migration_blocked") {
+      return {
+        title: "需要完成迁移",
+        next: "旧账号数据尚未完成安全迁移，请先完成迁移。",
+      };
+    }
+    if (account?.health === "checking") {
+      return {
+        title: "正在确认",
+        next: "正在读取账号状态…",
+      };
+    }
+    if (account?.health === "unavailable") {
+      return {
+        title: "状态待核对",
+        next: "点击「刷新状态」重新检查账号与连接状态。",
+      };
+    }
+    return {
+      title: "已保存账号，暂不支持自动同步",
+      explainedReason: "native_projection_unavailable",
+      next: `请在 ${name} 应用内完成官方登录；当前账号仅保存在 FyAgent 中。`,
     };
   }
   if (connection.authStatus === "connected") {
@@ -435,50 +602,79 @@ export function connectionPhaseCopy(connection: ManagedAuthConnectionSummary): {
     };
   }
   if (connection.authStatus === "disconnected") {
+    const external = codexExternalLogin(connection);
+    if (external === "retained") {
+      return {
+        title: "当前登录仅保留在 Codex 中",
+        next: connection.allowedActions.includes("reapply_account")
+          ? "FyAgent 未导入该账号。你仍可改用已保存的账号。"
+          : "",
+        explainedReason: "native_only",
+      };
+    }
+    if (external === "changed") {
+      return {
+        title: "Codex 登录已在外部变更",
+        next: "请核对当前登录，再决定是否更改关联。",
+        explainedReason: "external_change_detected",
+      };
+    }
+    if (
+      connection.accountId !== null &&
+      account?.health === "requires_reauth"
+    ) {
+      return {
+        title: "需要重新登录",
+        next: "此账号的登录凭据已失效，请重新登录。",
+      };
+    }
     return {
-      title: connection.accountId ? "账号已登录，尚未连接" : "尚未连接",
+      title: connection.accountId ? "账号已保存，尚未连接" : "尚未连接",
       next: connection.accountId
         ? `点击「连接账号」即可绑定到 ${name}。`
         : `请先登录官方账号，再连接到 ${name}。`,
     };
   }
-  if (connection.authStatus === "requires_reauth") {
-    return {
-      title: "需要重新登录",
-      next: "请重新登录此账号后刷新连接。",
-    };
-  }
-  if (connection.authStatus === "checking") {
-    return {
-      title: "正在读取连接",
-      next: "正在读取连接状态…",
-    };
-  }
   return {
-    title: "状态不可用",
+    title: "状态待核对",
     next: "点击「刷新状态」重新核验连接。",
   };
 }
 
 export function connectionActionLabel(
   action: ManagedAuthConnectionAction,
-  connection?: Pick<ManagedAuthConnectionSummary, "authStatus">,
+  connection?: Partial<
+    Pick<
+      ManagedAuthConnectionSummary,
+      "authStatus" | "consumer" | "accountId" | "reasonCodes"
+    >
+  >,
 ): string {
   switch (action) {
     case "connect_account":
       return "连接账号";
     case "switch_account":
       return "切换账号";
+    case "adopt_external":
+      return "采用外部登录";
+    case "reapply_account":
+      return "重新应用所选账号";
     case "disconnect":
       return connection?.authStatus === "disconnected"
         ? "恢复第三方模型来源"
         : "断开";
     case "refresh":
-      return "刷新状态";
+      return connection?.reasonCodes?.includes("refresh_paused")
+        ? "解除本地暂停"
+        : "刷新状态";
     case "restart":
       return "立即重启";
     case "open_consumer":
-      return "打开软件";
+      return connection?.consumer === "grokbuild" &&
+        connection.accountId === null &&
+        connection.reasonCodes?.includes("native_projection_unavailable")
+        ? "打开 Grok Build"
+        : "打开软件";
     case "switch_to_official":
       return "切回官方";
   }
@@ -579,6 +775,7 @@ export function loginRequiredConnectionsForAccount(
   return connections.filter((connection) => {
     if (connection.provider !== account.provider) return false;
     if (!provider.consumers.includes(connection.consumer)) return false;
+    if (codexExternalLogin(connection)) return false;
     if (
       connection.authStatus !== "disconnected" ||
       connection.reasonCodes.some(
@@ -595,10 +792,118 @@ export function loginRequiredConnectionsForAccount(
   });
 }
 
+export type LoginOverviewVerificationState =
+  | { status: "idle" }
+  | { status: "checking" }
+  | { status: "confirmed"; accountId: string }
+  | { status: "pending_verification"; accountId: string; message?: string };
+
+export function loginSessionHeading(
+  session: ManagedAuthLoginSessionSnapshot,
+  verificationState: LoginOverviewVerificationState = { status: "idle" },
+): {
+  title: string;
+  description?: string;
+} {
+  if (session.stage === "completed" || session.stage === "partial") {
+    if (verificationState.status === "checking") {
+      return {
+        title: "正在核验账号状态",
+        description: "正在检查账号列表，确认本次登录结果…",
+      };
+    }
+    if (verificationState.status === "confirmed") {
+      return loginStagePresentation(session.stage);
+    }
+    return {
+      title: "账号状态待核验",
+      description:
+        verificationState.status === "pending_verification" &&
+        verificationState.message
+          ? verificationState.message
+          : "登录流程已结束，但暂未在账号列表中确认此账号。请点击「重新核验」刷新状态。",
+    };
+  }
+  return loginStagePresentation(session.stage);
+}
+
+export function loginSessionTargetCopy(
+  session: ManagedAuthLoginSessionSnapshot,
+  verificationState: LoginOverviewVerificationState = { status: "idle" },
+): string {
+  const consumerName = session.consumer
+    ? managedAuthConsumerLabel(session.consumer)
+    : null;
+
+  if (session.review)
+    return consumerName ? `登录用途为 ${consumerName}` : "仅保存账号";
+  if (session.purpose === "reauthenticate") {
+    if (!session.terminal) {
+      return "正在更新原账号的登录凭据";
+    }
+    if (session.stage === "cancelled") {
+      return "已取消重新登录，原账号未更改";
+    }
+    if (session.stage === "failed" || session.stage === "expired") {
+      return "重新登录结果待核对，请刷新账号列表。";
+    }
+    if (verificationState.status === "checking") {
+      return "正在核验原账号更新结果";
+    }
+    if (verificationState.status === "confirmed") {
+      return "原账号凭据已更新";
+    }
+    return "原账号状态待核验，不会自动更改软件连接";
+  }
+
+  if (consumerName) {
+    if (!session.terminal) {
+      return `将用于 ${consumerName}；授权完成后需单独确认文件更改`;
+    }
+    if (session.stage === "cancelled") {
+      return `已取消登录，未保存用于 ${consumerName} 的账号`;
+    }
+    if (session.stage === "failed") {
+      return `暂时无法确认 ${consumerName} 的账号是否已保存，请刷新账号列表。`;
+    }
+    if (session.stage === "expired") {
+      return `登录已过期，未保存用于 ${consumerName} 的账号`;
+    }
+    if (verificationState.status === "checking") {
+      return `正在核验用于 ${consumerName} 的账号保存结果`;
+    }
+    if (verificationState.status === "confirmed") {
+      return `已保存用于 ${consumerName} 的账号；连接前需在确认窗口检查更改`;
+    }
+    return `账号待核验，不会自动应用到 ${consumerName}`;
+  }
+
+  if (!session.terminal) {
+    return "仅保存账号";
+  }
+  if (session.stage === "cancelled") {
+    return "已取消登录，未保存账号";
+  }
+  if (session.stage === "failed") {
+    return "暂时无法确认账号是否已保存，请刷新账号列表。";
+  }
+  if (session.stage === "expired") {
+    return "登录已过期，未保存账号";
+  }
+  if (verificationState.status === "checking") {
+    return "正在核验账号保存结果";
+  }
+  if (verificationState.status === "confirmed") {
+    return "仅保存账号";
+  }
+  return "账号状态待核验";
+}
+
 export function sessionSummary(
   session: ManagedAuthLoginSessionSnapshot,
+  verificationState?: LoginOverviewVerificationState,
 ): string {
-  const stage = loginStagePresentation(session.stage);
+  const stage = loginSessionHeading(session, verificationState);
   const reason = managedAuthReasonCopy(session.reasonCode);
   return reason ? `${stage.title}：${reason}` : stage.title;
 }

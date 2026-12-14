@@ -246,6 +246,6 @@ test("keeps the complete legacy memory editor reachable as an auxiliary entry", 
   const memory = page.getByRole("link", { name: /记忆模块/u }).last();
   await expect(memory).toBeVisible();
   await memory.click();
-  await expect(page).toHaveURL(/#\/memory$/u);
+  await expect(page).toHaveURL(/#\/knowledge\/memory$/u);
   await expect(page.getByTestId("memory-page")).toBeVisible();
 });

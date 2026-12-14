@@ -19,7 +19,38 @@ describe("Desktop preset templates", () => {
       openrouter: "OpenRouter",
     };
 
+    const directClaudeTargets = {
+      anthropic: {
+        baseUrl: "https://api.anthropic.com",
+        modelId: "claude-sonnet-4-6",
+        protocol: "anthropic",
+      },
+      ollama: {
+        baseUrl: "http://127.0.0.1:11434",
+        modelId: "qwen2.5-coder:14b",
+        protocol: "anthropic",
+      },
+    };
+    const withoutClaude = ["openai", "gemini", "xai"];
+    expect(DESKTOP_PRESET_TEMPLATES.map(({ id }) => id).sort()).toEqual(
+      [
+        ...Object.keys(claudeNameMap),
+        ...Object.keys(directClaudeTargets),
+        ...withoutClaude,
+      ].sort(),
+    );
     for (const template of DESKTOP_PRESET_TEMPLATES) {
+      expect(template.apiKeyUrl).toMatch(/^https:\/\//u);
+      if (template.id === "anthropic" || template.id === "ollama") {
+        expect(template.targets.claude).toEqual(
+          directClaudeTargets[template.id],
+        );
+        continue;
+      }
+      if (withoutClaude.includes(template.id)) {
+        expect(template.targets.claude, template.id).toBeUndefined();
+        continue;
+      }
       const claudePreset = providerPresets.find(
         (p) => p.name === claudeNameMap[template.id],
       );
@@ -33,7 +64,6 @@ describe("Desktop preset templates", () => {
       expect(template.targets.claude?.modelId, template.id).toBe(
         env.ANTHROPIC_MODEL,
       );
-      expect(template.apiKeyUrl).toMatch(/^https:\/\//u);
     }
   });
 

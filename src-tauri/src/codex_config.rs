@@ -30,8 +30,7 @@ pub(crate) use model_provider_line::{
     uncomment_top_level_model_provider,
 };
 pub(crate) use source_switch::{
-    patch_source as patch_codex_source_config, project_source as project_codex_source_config,
-    validate_source as validate_codex_source_config,
+    patch_source as patch_codex_source_config, validate_source as validate_codex_source_config,
 };
 
 pub(crate) use auth::codex_auth_has_credential_login_material;
@@ -2162,9 +2161,18 @@ pub fn patch_codex_quick_setup_live_config(
             AppError::Message("Codex quick setup provider table is missing".to_string())
         })?;
 
-    target["model_provider"] = toml_edit::value(&provider_id);
+    use crate::live::patch::toml::put_item;
+    put_item(
+        target.as_table_mut(),
+        "model_provider",
+        &toml_edit::value(&provider_id),
+    );
     if let Some(desired_model) = desired.get("model").and_then(Item::as_str) {
-        target["model"] = toml_edit::value(desired_model);
+        put_item(
+            target.as_table_mut(),
+            "model",
+            &toml_edit::value(desired_model),
+        );
     }
 
     if target.get("model_providers").is_none() {
@@ -2188,7 +2196,7 @@ pub fn patch_codex_quick_setup_live_config(
 
     for key in ["name", "base_url", "wire_api", "requires_openai_auth"] {
         if let Some(item) = desired_provider.get(key) {
-            target_provider.insert(key, item.clone());
+            put_item(target_provider, key, item);
         }
     }
 
@@ -2214,7 +2222,11 @@ pub fn patch_codex_quick_setup_live_config(
             .and_then(Item::as_bool)
             == Some(true)
         {
-            target_provider.insert("supports_websockets", toml_edit::value(true));
+            put_item(
+                target_provider,
+                "supports_websockets",
+                &toml_edit::value(true),
+            );
         } else {
             target_provider.remove("supports_websockets");
         }
@@ -2223,7 +2235,11 @@ pub fn patch_codex_quick_setup_live_config(
             .get("experimental_bearer_token")
             .and_then(Item::as_str)
         {
-            target_provider.insert("experimental_bearer_token", toml_edit::value(token));
+            put_item(
+                target_provider,
+                "experimental_bearer_token",
+                &toml_edit::value(token),
+            );
         } else {
             target_provider.remove("experimental_bearer_token");
         }
@@ -7039,6 +7055,36 @@ model_catalog_json = "fyagent-model-catalog.json"
             parsed.get("model_catalog_json").is_none(),
             "None arm should remove relative FyAgent-owned field"
         );
+    }
+
+    #[test]
+    fn quick_setup515_preserves_inline_comments_when_patching_approved_fields() {
+        let old = r#"model_provider = 'custom' # target
+model = 'old' # UI hint
+[model_providers.custom]
+name = 'Original' # local label
+base_url = 'https://old.test/v1' # local route
+wire_api = 'responses' # protocol
+"#;
+        let desired = r#"model_provider = "custom"
+model = "new"
+[model_providers.custom]
+name = "New"
+base_url = "https://new.test/v1"
+wire_api = "responses"
+"#;
+        let written = patch_codex_quick_setup_live_config(old, desired).unwrap();
+        let actual: toml::Value = toml::from_str(&written).unwrap();
+        assert_eq!(actual, toml::from_str::<toml::Value>(desired).unwrap());
+        for comment in [
+            "# UI hint",
+            "# local route",
+            "# local label",
+            "# protocol",
+            "# target",
+        ] {
+            assert_eq!(written.matches(comment).count(), 1, "lost {comment}");
+        }
     }
 
     #[test]

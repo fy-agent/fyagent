@@ -378,14 +378,22 @@ fn failed_publication_preserves_external_edits_and_one_private_recovery_stage() 
     assert_eq!(fs::read(&path).unwrap(), b"external");
     assert!(list_at(&dir, None).unwrap().is_empty());
     let db = storage::reader(&dir).unwrap().unwrap();
-    let bytes: Vec<u8> = db
+    let (id, bytes): (String, Vec<u8>) = db
         .query_row(
-            "SELECT preimage FROM files JOIN history USING(id) WHERE published=-1",
+            "SELECT id,preimage FROM files JOIN history USING(id) WHERE published=-1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(bytes, b"baseline");
+    assert_ne!(bytes, b"baseline");
+    let cipher = private_image::Cipher::load(&db).unwrap();
+    assert_eq!(
+        cipher
+            .open_file(&id, path.to_str().unwrap(), &bytes)
+            .unwrap()
+            .as_deref(),
+        Some(b"baseline".as_slice())
+    );
 }
 
 #[test]
@@ -560,4 +568,328 @@ fn reader_recovers_hot_rollback_journal_for_list_and_undo() {
     assert_eq!(undone.status, "undone");
     assert_eq!(fs::read(&file).unwrap(), b"original");
     assert!(!journal_path.exists());
+}
+
+#[test]
+#[serial_test::parallel]
+fn snapshot_v2_hides_secret_preimages_and_disallows_rotating_authorization() {
+    let (_temp, root, history) = fixture();
+    let path = root.join("auth.json");
+    let secret = "SYNTHETIC-ROTATING-CREDENTIAL";
+    fs::write(
+        &path,
+        format!(r#"{{"tokens":{{"refresh_token":"{secret}"}}}}"#),
+    )
+    .unwrap();
+    let entry = save(&history, &[(path.clone(), br#"{"changed":true}"#)]);
+    let db = fs::read(history.join("history.sqlite3")).unwrap();
+    assert!(
+        !db.windows(secret.len()).any(|v| v == secret.as_bytes()),
+        "raw authorization in history database"
+    );
+    assert!(!entry.can_undo);
+    assert!(!list_at(&history, None).unwrap()[0].can_undo);
+    assert!(undo::undo_at(&history, &entry.snapshot_id, true, None, &NoDomain).is_err());
+    assert_eq!(fs::read(path).unwrap(), br#"{"changed":true}"#);
+}
+
+#[test]
+#[serial_test::parallel]
+fn snapshot_v2_keeps_exact_non_rotating_configuration_private_on_disk() {
+    let (_temp, root, history) = fixture();
+    let path = root.join("config.json");
+    let secret = "SYNTHETIC-TEST-API-KEY";
+    let original = format!(r#"{{ "options": {{ "apiKey": "{secret}" }}, "user": true }}"#);
+    fs::write(&path, &original).unwrap();
+    let entry = save(&history, &[(path.clone(), br#"{"changed":true}"#)]);
+    assert!(entry.can_undo);
+    let db = fs::read(history.join("history.sqlite3")).unwrap();
+    assert!(
+        !db.windows(secret.len()).any(|v| v == secret.as_bytes()),
+        "raw API key in history database"
+    );
+    assert_eq!(
+        undo::undo_at(&history, &entry.snapshot_id, false, None, &NoDomain)
+            .unwrap()
+            .status,
+        "undone"
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[test]
+#[serial_test::parallel]
+fn legacy_raw_preimage_cannot_be_restored_even_by_forced_undo() {
+    let (_temp, root, history) = fixture();
+    let path = root.join("config.json");
+    let entry = save(&history, &[(path.clone(), b"written")]);
+    let lease = storage::lease(&history).unwrap();
+    let db = storage::writer(&lease).unwrap();
+    db.execute(
+        "UPDATE history SET domain='null' WHERE id=?",
+        [&entry.snapshot_id],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE files SET preimage=? WHERE id=?",
+        params![b"legacy raw".as_slice(), entry.snapshot_id],
+    )
+    .unwrap();
+    db.execute_batch("COMMIT").unwrap();
+    drop(db);
+    drop(lease);
+    assert!(!list_at(&history, None).unwrap()[0].can_undo);
+    assert!(undo::undo_at(&history, &entry.snapshot_id, true, None, &NoDomain).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"written");
+}
+
+#[test]
+#[serial_test::parallel]
+fn snapshot_v2_binds_file_identity_and_rejects_swapped_envelopes() {
+    let (_temp, root, history) = fixture();
+    let a = root.join("first.json");
+    let b = root.join("second.json");
+    fs::write(&a, b"original a").unwrap();
+    fs::write(&b, b"original b").unwrap();
+    let entry = save(
+        &history,
+        &[(a.clone(), b"after a"), (b.clone(), b"after b")],
+    );
+    let lease = storage::lease(&history).unwrap();
+    let db = storage::writer(&lease).unwrap();
+    db.execute("UPDATE files SET preimage=(SELECT preimage FROM files WHERE id=?1 AND path=?2) WHERE id=?1 AND path=?3",
+        params![entry.snapshot_id,b.to_str(),a.to_str()]).unwrap();
+    db.execute_batch("COMMIT").unwrap();
+    drop(db);
+    drop(lease);
+    assert!(undo::undo_at(&history, &entry.snapshot_id, true, None, &NoDomain).is_err());
+    assert_eq!(fs::read(a).unwrap(), b"after a");
+    assert_eq!(fs::read(b).unwrap(), b"after b");
+}
+
+#[test]
+#[serial_test::parallel]
+fn snapshot_v2_credential_values_are_distinct_sealed_fields() {
+    let (_temp, root, history) = fixture();
+    let path = root.join("config.toml");
+    let raw = b"model = 'test'\napi_key = 'private-synthetic-value'\n";
+    fs::write(&path, raw).unwrap();
+    let entry = save(&history, &[(path.clone(), b"next")]);
+    let db = storage::reader(&history).unwrap().unwrap();
+    let blob: Vec<u8> = db
+        .query_row(
+            "SELECT preimage FROM files WHERE id=?",
+            [&entry.snapshot_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let image: Value = serde_json::from_slice(&blob).unwrap();
+    assert_eq!(image["snapshotVersion"], 2);
+    assert_eq!(image["fields"][1]["kind"], "static_credential");
+    assert!(!image.to_string().contains("private-synthetic-value"));
+    drop(db);
+    undo::undo_at(&history, &entry.snapshot_id, false, None, &NoDomain).unwrap();
+    assert_eq!(fs::read(path).unwrap(), raw);
+}
+
+#[test]
+#[serial_test::parallel]
+fn snapshot_v2_excludes_authorization_from_domain_and_plaintext_from_disk() {
+    let (_temp, _, history) = fixture();
+    let secret = "synthetic-rotating-test-value";
+    let domain = serde_json::json!({"kind":"provider","refreshToken":secret});
+    let entry = draft(&history, vec![]).commit(domain).unwrap().unwrap();
+    let db = storage::reader(&history).unwrap().unwrap();
+    let encoded: String = db
+        .query_row(
+            "SELECT domain FROM history WHERE id=?",
+            [&entry.snapshot_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let image: Value = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(image["state"], "authorization_excluded");
+    assert_eq!(image["fields"].as_array().unwrap().len(), 0);
+    assert!(!encoded.contains(secret));
+    assert!(!entry.can_undo);
+    assert!(private_image::rotating(
+        br#"{"refre\u0073h_token":"synthetic"}"#
+    ));
+}
+
+#[test]
+#[serial_test::parallel]
+fn snapshot_v2_missing_key_fails_closed_and_leaves_live_target_untouched() {
+    let (_temp, root, history) = fixture();
+    let path = root.join("config.json");
+    fs::write(&path, b"baseline").unwrap();
+    let entry = save(&history, &[(path.clone(), b"after")]);
+    let lease = storage::lease(&history).unwrap();
+    let db = storage::writer(&lease).unwrap();
+    db.execute("UPDATE image_key SET handle='{}'", []).unwrap();
+    db.execute_batch("COMMIT").unwrap();
+    drop(db);
+    drop(lease);
+    assert!(undo::undo_at(&history, &entry.snapshot_id, false, None, &NoDomain).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"after");
+    assert!(SnapshotDraft::capture_at(history, "save", "s", vec![], vec![path]).is_err());
+}
+
+#[test]
+#[serial_test::serial]
+fn cleanup_entrypoints_reject_unknown_tickets_without_deleting_anything() {
+    let before: LegacyCleanupPreview = preview_legacy_cleanup().unwrap();
+    let result: LegacyCleanupReceipt = confirm_legacy_cleanup("unissued-ticket").unwrap();
+    assert_eq!(result.status, "stale");
+    let after = preview_legacy_cleanup().unwrap();
+    assert_eq!(before.legacy_snapshots, after.legacy_snapshots);
+    assert_eq!(before.affected_files, after.affected_files);
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_library_changes_are_reversible_and_do_not_record_same_value_writes() {
+    use crate::app_config::{AppType, McpServer};
+    use crate::prompt::Prompt;
+    use crate::services::{snapshot_domains::ManagedSnapshotDomain, McpService, PromptService};
+    let (_temp, root, _) = fixture();
+    let _guard = crate::config::TestHomeGuard::set(&root);
+    let state = crate::store::AppState::new(std::sync::Arc::new(
+        crate::database::Database::memory().unwrap(),
+    ));
+    let latest = || {
+        list(Some(1))
+            .unwrap()
+            .first()
+            .map(|v| v.snapshot_id.clone())
+    };
+    let start = latest();
+    let server = McpServer {
+        id: "mcp508".into(),
+        name: "mcp508".into(),
+        server: serde_json::json!({"command":"synthetic","env":{"TEST_SECRET":"PRIVATE-SENTINEL"}}),
+        apps: Default::default(),
+        description: None,
+        homepage: None,
+        docs: None,
+        tags: vec![],
+    };
+    McpService::upsert_server(&state, server.clone()).unwrap();
+    let mcp = latest();
+    McpService::upsert_server(&state, server).unwrap();
+    assert_eq!(latest(), mcp);
+    let prompt = Prompt {
+        id: "prompt508".into(),
+        name: "synthetic".into(),
+        content: "PRIVATE-SENTINEL".into(),
+        description: None,
+        enabled: false,
+        created_at: Some(11),
+        updated_at: Some(11),
+    };
+    PromptService::upsert_prompt(&state, AppType::Claude, "prompt508", prompt.clone()).unwrap();
+    let prompt_id = latest();
+    PromptService::upsert_prompt(&state, AppType::Claude, "prompt508", prompt).unwrap();
+    assert_eq!(latest(), prompt_id);
+    assert_ne!(mcp, start, "MCP create needs a new snapshot");
+    assert_ne!(prompt_id, mcp, "Prompt create needs a new snapshot");
+    for id in [prompt_id.unwrap(), mcp.unwrap()] {
+        let result = undo(&id, false, None, &ManagedSnapshotDomain(&state)).unwrap();
+        assert_eq!(result.status, "undone");
+    }
+    assert!(state.db.get_mcp_server("mcp508").unwrap().is_none());
+    assert!(state.db.get_prompts("claude").unwrap().is_empty());
+    let bytes = fs::read(storage::directory().join("history.sqlite3")).unwrap();
+    assert!(!bytes
+        .windows(b"PRIVATE-SENTINEL".len())
+        .any(|s| s == b"PRIVATE-SENTINEL"));
+}
+
+#[test]
+#[serial_test::parallel]
+fn diff508_lists_verified_file_changes_without_reading_live_contents_or_exporting_values() {
+    let (_temp, root, history) = fixture();
+    let add = root.join("a.json");
+    let edit = root.join("b.json");
+    let remove = root.join("c.json");
+    let same = root.join("d.json");
+    fs::write(&edit, br#"{"apiKey":"synthetic-before"}"#).unwrap();
+    fs::write(&remove, b"synthetic-removed").unwrap();
+    fs::write(&same, b"same").unwrap();
+    let pending = draft(
+        &history,
+        vec![edit.clone(), remove.clone(), same.clone(), add.clone()],
+    );
+    fs::write(&add, b"synthetic-added").unwrap();
+    fs::write(&edit, b"synthetic-after").unwrap();
+    fs::remove_file(&remove).unwrap();
+    let changes = [
+        (add.clone(), digest(Some(b"synthetic-added"))),
+        (edit.clone(), digest(Some(b"synthetic-after"))),
+        (remove.clone(), None),
+        (same, digest(Some(b"same"))),
+    ];
+    pending
+        .commit_expected(Value::Null, &changes)
+        .unwrap()
+        .unwrap();
+    // The timeline describes a past commit even after a manual edit.
+    fs::remove_file(&add).unwrap();
+    fs::write(&remove, b"outside").unwrap();
+    let listed = serde_json::to_value(list_at(&history, None).unwrap()).unwrap();
+    assert!(!listed.to_string().contains("synthetic-"));
+    assert_eq!(
+        listed[0]["fileChanges"],
+        serde_json::json!([
+            {"path":config::display_user_path(&add),"kind":"created"},
+            {"path":config::display_user_path(&edit),"kind":"updated"},
+            {"path":config::display_user_path(&remove),"kind":"removed"}
+        ])
+    );
+    assert_eq!(fs::read(&remove).unwrap(), b"outside");
+    assert!(!add.exists());
+}
+
+#[test]
+#[serial_test::parallel]
+fn diff508_unfinished_stage_is_not_evidence_that_an_existing_file_changed() {
+    let (_temp, root, history) = fixture();
+    let file = root.join("unmodified.json");
+    fs::write(&file, b"same").unwrap();
+    let mut pending = draft(&history, vec![file.clone()]);
+    pending.stage_recovery(&Value::Null).unwrap();
+    pending.preserve_staged();
+    drop(pending);
+    let listed = serde_json::to_value(list_at(&history, None).unwrap()).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert!(listed[0].get("fileChanges").is_none());
+    assert_eq!(fs::read(file).unwrap(), b"same");
+}
+
+#[test]
+#[serial_test::parallel]
+fn diff508_metadata_follows_retention_and_old_readers_need_no_schema_write() {
+    let (_temp, root, history) = fixture();
+    let saved = save(&history, &[(root.join("file"), b"new")]);
+    let lease = storage::lease(&history).unwrap();
+    let db = storage::writer(&lease).unwrap();
+    let count = || {
+        db.query_row("SELECT count(*) FROM snapshot_file_changes", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(), 1);
+    db.execute("DELETE FROM history WHERE id=?", [&saved.snapshot_id])
+        .unwrap();
+    assert_eq!(count(), 0);
+    db.execute_batch("ROLLBACK; DROP TABLE snapshot_file_changes")
+        .unwrap();
+    drop(db);
+    drop(lease);
+    let listed = list_at(&history, None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].file_changes.is_empty());
+    let db = storage::reader(&history).unwrap().unwrap();
+    assert!(file_changes::reader(&db).unwrap().is_none());
 }

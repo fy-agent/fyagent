@@ -23,7 +23,70 @@ pub struct SshConnectionTestResult {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_home: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<SshFailureReason>,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshFailureReason {
+    ConnectionRefused,
+    Timeout,
+    AuthenticationFailed,
+    HostKeyVerificationFailed,
+    RemotePrerequisiteMissing,
+    ConnectionFailed,
+}
+
+impl SshFailureReason {
+    fn from_exit(code: i32, stderr: &str) -> Self {
+        // Exit 255 alone covers DNS, network, host-key, authentication and other failures.
+        // Remote programs may print similar text and exit with their own error codes.
+        if code != 255 {
+            return Self::ConnectionFailed;
+        }
+        for line in stderr.lines().rev().take(32) {
+            let detail = line.trim().to_ascii_lowercase();
+            if detail.contains("host key verification failed")
+                || detail.contains("remote host identification has changed")
+            {
+                return Self::HostKeyVerificationFailed;
+            }
+            if detail.contains("connection refused") || detail.contains("连接被拒绝") {
+                return Self::ConnectionRefused;
+            }
+            if detail.contains("timed out")
+                || detail.contains("connection timeout")
+                || detail.contains("operation timeout")
+                || detail.contains("连接超时")
+            {
+                return Self::Timeout;
+            }
+            if detail.contains("permission denied (")
+                || detail.contains("authentication failed")
+                || detail.contains("too many authentication failures")
+                || detail.contains("no supported authentication methods")
+                || detail.contains("身份验证失败")
+            {
+                return Self::AuthenticationFailed;
+            }
+        }
+        Self::ConnectionFailed
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::ConnectionRefused => {
+                "主机拒绝了 SSH 连接，请核对端口并检查远端 SSH 服务是否已启动。"
+            }
+            Self::Timeout => "SSH 连接超时，请检查网络、主机地址和端口后重试。",
+            Self::AuthenticationFailed => "SSH 身份验证失败，请核对用户名、私钥和远端公钥授权。",
+            Self::HostKeyVerificationFailed => "无法验证远端主机身份，请先向管理员核对主机指纹。",
+            Self::RemotePrerequisiteMissing => "远端缺少 base64 命令，请安装后重试。",
+            Self::ConnectionFailed => "未能确认 SSH 连接，请检查本机 SSH 客户端和主机配置后重试。",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -210,44 +273,38 @@ if ! command -v base64 >/dev/null 2>&1; then
 fi
 printf 'FY_SSH_OK:%s\n' "$HOME"
 "#;
-    match run_ssh_stdin(target, probe_script) {
+    connection_result(run_ssh_stdin(target, probe_script))
+}
+
+fn connection_result(result: Result<(i32, String, String), String>) -> SshConnectionTestResult {
+    let reason = match result {
         Ok((0, stdout, _)) => {
-            let remote_home = stdout
+            if let Some(home) = stdout
                 .lines()
                 .find_map(|line| line.strip_prefix("FY_SSH_OK:"))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            SshConnectionTestResult {
-                ok: true,
-                remote_home,
-                message: "SSH 连通正常，远端支持无客户端直接写入配置".to_string(),
-            }
-        }
-        Ok((_, stdout, _stderr)) if stdout.contains("FY_SSH_NO_BASE64") => {
-            SshConnectionTestResult {
-                ok: false,
-                remote_home: None,
-                message: "远端主机缺少 base64 命令，无法安全传输配置文件".to_string(),
-            }
-        }
-        Ok((code, _, stderr)) => {
-            let hint = stderr
-                .lines()
-                .next()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("请确认 SSH 公钥已授权（BatchMode 免密登录）");
-            SshConnectionTestResult {
-                ok: false,
-                remote_home: None,
-                message: format!("SSH 连接失败（退出码 {code}）：{hint}"),
+                .filter(|s| s.starts_with('/') && !s.chars().any(char::is_control))
+            {
+                return SshConnectionTestResult {
+                    ok: true,
+                    remote_home: Some(home.to_owned()),
+                    reason: None,
+                    message: "SSH 已连接，可以向远端写入配置。".into(),
+                };
             }
+            SshFailureReason::ConnectionFailed
         }
-        Err(err) => SshConnectionTestResult {
-            ok: false,
-            remote_home: None,
-            message: err,
-        },
+        Ok((2, stdout, _)) if stdout.lines().any(|line| line.trim() == "FY_SSH_NO_BASE64") => {
+            SshFailureReason::RemotePrerequisiteMissing
+        }
+        Ok((code, _, stderr)) => SshFailureReason::from_exit(code, &stderr),
+        Err(_) => SshFailureReason::ConnectionFailed,
+    };
+    SshConnectionTestResult {
+        ok: false,
+        remote_home: None,
+        reason: Some(reason),
+        message: reason.message().into(),
     }
 }
 
@@ -260,13 +317,7 @@ pub fn probe_remote_existing_paths_at(
     let script = build_probe_existing_script(rel_paths, target_root);
     let (code, stdout, stderr) = run_ssh_stdin(target, &script)?;
     if code != 0 {
-        let hint = stderr
-            .lines()
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("SSH 探测失败");
-        return Err(format!("无法探测远端文件状态：{hint}"));
+        return Err(SshFailureReason::from_exit(code, &stderr).message().into());
     }
 
     Ok(parse_probe_output(&stdout))
@@ -459,10 +510,15 @@ pub fn apply_ssh_push_at(
     let script =
         build_atomic_push_script_at(".fyagent-remote-backups", &backup_stamp, target_root, files);
     let (code, stdout, stderr) = run_ssh_stdin(target, &script)?;
+    let safe_hint = if code == 255 {
+        SshFailureReason::from_exit(code, &stderr).message()
+    } else {
+        "远端写入未完成，请核对文件和备份后重试。"
+    };
     Ok(parse_push_apply_output(
         code,
         &stdout,
-        &stderr,
+        safe_hint,
         format!("~/.fyagent-remote-backups/{backup_stamp}"),
         display_prefix,
         files,
@@ -474,6 +530,70 @@ pub fn apply_ssh_push_at(
 mod tests {
     use super::*;
     use zeroize::Zeroizing;
+
+    #[test]
+    fn review501_ssh_uses_bounded_reasons_without_exposing_diagnostics() {
+        let cases = [
+            (
+                "ssh: connect to host private.example port 2022: Connection refused",
+                "connection_refused",
+            ),
+            (
+                "ssh: connect to host private.example port 2222: Connection timed out",
+                "timeout",
+            ),
+            (
+                "private@example: Permission denied (publickey).",
+                "authentication_failed",
+            ),
+            (
+                "Host key verification failed.",
+                "host_key_verification_failed",
+            ),
+            (
+                "ssh: Could not resolve hostname private.example",
+                "connection_failed",
+            ),
+            ("", "connection_failed"),
+        ];
+        let actual: Vec<_> = cases
+            .iter()
+            .map(|(raw, _)| {
+                let result =
+                    connection_result(Ok((255, String::new(), format!("secret-canary\n{raw}"))));
+                let encoded = serde_json::to_value(&result).unwrap();
+                (
+                    encoded["reason"].clone(),
+                    result.message.contains("secret-canary"),
+                )
+            })
+            .collect();
+        let wanted: Vec<_> = cases
+            .iter()
+            .map(|(_, reason)| (serde_json::json!(reason), false))
+            .collect();
+        assert_eq!(actual, wanted);
+    }
+
+    #[test]
+    fn review501_ssh_requires_handshake_and_never_echoes_local_errors() {
+        let good = connection_result(Ok((0, "FY_SSH_OK:/Users/fixture".into(), String::new())));
+        assert!(good.ok);
+        assert!(serde_json::to_value(good).unwrap().get("reason").is_none());
+        assert_eq!(
+            connection_result(Ok((2, "FY_SSH_NO_BASE64".into(), String::new()))).reason,
+            Some(SshFailureReason::RemotePrerequisiteMissing)
+        );
+        for result in [
+            Ok((0, "banner".into(), String::new())),
+            Ok((1, String::new(), "Permission denied (publickey)".into())),
+            Err("private-canary".into()),
+        ] {
+            let failure = connection_result(result);
+            assert_eq!(failure.reason, Some(SshFailureReason::ConnectionFailed));
+            assert!(!failure.message.contains("private-canary"));
+        }
+    }
 
     #[test]
     fn atomic_push_script_encodes_secrets_in_heredoc_and_sets_600_mode() {

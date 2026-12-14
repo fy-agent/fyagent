@@ -7,9 +7,15 @@ import {
   type AgentCatalogId,
 } from "../../shared/features/types";
 
-import { committedAgentDirectoryOrderIds } from "./agentDirectoryOrder";
+import {
+  buildCommittedAgentDirectoryLayout,
+  initialCommittedAgentDirectoryLayout,
+  type CommittedAgentDirectoryLayout,
+} from "./agentDirectoryOrder";
 
 type ScanStatus = "idle" | "scanning" | "complete";
+
+export type AgentDirectoryScanTrigger = "auto" | "manual";
 
 export type AgentDirectoryScanState = {
   status: ScanStatus;
@@ -20,10 +26,16 @@ export type AgentDirectoryScanState = {
   results: Partial<Record<AgentCatalogId, AgentInstallReadiness>>;
   lastSuccessfulScanAt: number | null;
   committedOrderIds?: AgentCatalogId[] | null;
+  committedLayout?: CommittedAgentDirectoryLayout | null;
+  pendingReorderOnFinish?: boolean;
 };
 
 export type AgentDirectoryScanAction =
-  | { type: "start"; requestId: number }
+  | {
+      type: "start";
+      requestId: number;
+      trigger?: AgentDirectoryScanTrigger;
+    }
   | {
       type: "settled";
       requestId: number;
@@ -53,6 +65,8 @@ const initialScanState: AgentDirectoryScanState = {
   results: {},
   lastSuccessfulScanAt: null,
   committedOrderIds: null,
+  committedLayout: initialCommittedAgentDirectoryLayout(),
+  pendingReorderOnFinish: false,
 };
 
 function appendUnique<T>(items: readonly T[], item: T): T[] {
@@ -71,6 +85,7 @@ export function scanReducer(
       settledIds: [],
       currentSuccessIds: [],
       currentFailureIds: [],
+      pendingReorderOnFinish: action.trigger === "manual",
     };
   }
   if (action.type === "applyReadiness") {
@@ -85,15 +100,12 @@ export function scanReducer(
       state.currentSuccessIds,
       action.agentId,
     );
-    const next = {
+    // Update the single row in place without shifting its group or position.
+    return {
       ...state,
       results,
       currentFailureIds,
       currentSuccessIds,
-    };
-    return {
-      ...next,
-      committedOrderIds: committedAgentDirectoryOrderIds(next),
     };
   }
   if (action.requestId !== state.requestId) return state;
@@ -119,17 +131,27 @@ export function scanReducer(
       currentFailureIds: appendUnique(state.currentFailureIds, action.agentId),
     };
   }
-  const completed = {
+  const completed: AgentDirectoryScanState = {
     ...state,
-    status: "complete" as const,
+    status: "complete",
     lastSuccessfulScanAt:
       state.currentSuccessIds.length > 0
         ? action.finishedAt
         : state.lastSuccessfulScanAt,
+    pendingReorderOnFinish: false,
   };
+  const shouldCommitLayout =
+    Boolean(state.pendingReorderOnFinish) &&
+    (state.currentSuccessIds.length > 0 ||
+      Object.keys(state.results).length === 0);
+  if (!shouldCommitLayout) {
+    return completed;
+  }
+  const committedLayout = buildCommittedAgentDirectoryLayout(completed);
   return {
     ...completed,
-    committedOrderIds: committedAgentDirectoryOrderIds(completed),
+    committedLayout,
+    committedOrderIds: committedLayout.orderIds,
   };
 }
 
@@ -187,7 +209,7 @@ export function useAgentDirectoryScan(options?: UseAgentDirectoryScanOptions) {
     activeRef.current = active;
   });
 
-  const start = useCallback(() => {
+  const beginScan = useCallback((trigger: AgentDirectoryScanTrigger) => {
     if (!mountedRef.current || stateRef.current.status === "scanning") return;
     const requestId = stateRef.current.requestId + 1;
     pendingRef.current = { requestId, settled: [], finishedAt: null };
@@ -198,8 +220,9 @@ export function useAgentDirectoryScan(options?: UseAgentDirectoryScanOptions) {
       settledIds: [],
       currentSuccessIds: [],
       currentFailureIds: [],
+      pendingReorderOnFinish: trigger === "manual",
     };
-    dispatch({ type: "start", requestId });
+    dispatch({ type: "start", requestId, trigger });
     void Promise.all(
       AGENT_CATALOG_IDS.map(async (agentId) => {
         try {
@@ -241,6 +264,10 @@ export function useAgentDirectoryScan(options?: UseAgentDirectoryScanOptions) {
     });
   }, []);
 
+  const start = useCallback(() => {
+    beginScan("manual");
+  }, [beginScan]);
+
   const applyReadiness = useCallback(
     (agentId: AgentCatalogId, data: AgentInstallReadiness) => {
       if (!mountedRef.current) return;
@@ -276,8 +303,8 @@ export function useAgentDirectoryScan(options?: UseAgentDirectoryScanOptions) {
   useEffect(() => {
     if (!autoStart || !active) return;
     if (stateRef.current.status !== "idle") return;
-    start();
-  }, [autoStart, active, start]);
+    beginScan("auto");
+  }, [autoStart, active, beginScan]);
 
   return { state, start, applyReadiness };
 }

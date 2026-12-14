@@ -7,6 +7,7 @@ import {
   openRendererPage,
 } from "./support";
 import {
+  expectSingleAssignment,
   featureFixtureCalls,
   installRichTauriFeatureFixture,
 } from "./support/features";
@@ -202,14 +203,10 @@ test("Skill assignment invokes the command and refreshes authoritative data", as
         .length;
     })
     .toBeGreaterThanOrEqual(2);
-  const calls = await featureFixtureCalls(page);
-  expect(calls).toContainEqual({
-    command: "toggle_skill_app",
-    payload: {
-      id: "fixture-review",
-      app: "codex",
-      enabled: true,
-    },
+  await expectSingleAssignment(page, "skill.bulk", {
+    id: "fixture-review",
+    target: "codex",
+    enabled: true,
   });
   await expectHealthyPage(page, health);
 });

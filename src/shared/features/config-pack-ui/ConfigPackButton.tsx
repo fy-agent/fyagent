@@ -1,4 +1,4 @@
-import { lazy, Suspense, useRef } from "react";
+import { lazy, Suspense, useRef, type RefObject } from "react";
 import { Button } from "../../ui/Button";
 import { Spinner } from "../../ui/primitives";
 import { useDialogState } from "../../ui/useDialogState";
@@ -11,25 +11,46 @@ const ConfigPackDialog = lazy(() =>
 
 export function ConfigPackButton({
   onFillModelForm,
+  open: controlledOpen,
+  onOpenChange,
+  originRef,
+  hideTrigger = false,
 }: {
   onFillModelForm?: ConfigPackFormFill;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  originRef?: RefObject<HTMLElement | null>;
+  hideTrigger?: boolean;
 }) {
-  const [open, setOpen, session] = useDialogState<boolean>();
-  const origin = useRef<HTMLElement | null>(null);
+  const [uncontrolledOpen, setUncontrolledOpen, session] =
+    useDialogState<boolean>();
+  const internalOrigin = useRef<HTMLElement | null>(null);
   const visible = usePersistentVisibility();
+  const isControlled = controlledOpen !== undefined;
+  const isOpen = isControlled ? controlledOpen : Boolean(uncontrolledOpen);
+  const resolvedOrigin = originRef ?? internalOrigin;
+  const setOpen = (next: boolean) => {
+    if (isControlled) {
+      onOpenChange?.(next);
+    } else {
+      setUncontrolledOpen(next ? true : null);
+    }
+  };
   return (
     <>
-      <Button dialogOriginRef={origin} onClick={() => setOpen(true)}>
-        导入 / 导出连接
-      </Button>
-      {open && visible && (
+      {!hideTrigger ? (
+        <Button dialogOriginRef={resolvedOrigin} onClick={() => setOpen(true)}>
+          导入 / 导出连接
+        </Button>
+      ) : null}
+      {isOpen && visible && (
         <Suspense fallback={<Spinner label="正在打开配置迁移" />}>
           <ConfigPackDialog
-            key={session}
-            open={!!open}
-            originRef={origin}
+            key={isControlled ? "controlled" : session}
+            open={isOpen}
+            originRef={resolvedOrigin}
             onFillModelForm={onFillModelForm}
-            onClose={() => setOpen(null)}
+            onClose={() => setOpen(false)}
           />
         </Suspense>
       )}

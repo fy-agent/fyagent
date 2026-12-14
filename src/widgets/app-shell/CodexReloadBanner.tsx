@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { useFeatures } from "../../shared/features/provider";
 import { featureKeys } from "../../shared/features/queries";
@@ -7,61 +7,38 @@ import { formatQuitAppHint } from "../../shared/platform/shortcuts";
 import { Button } from "../../shared/ui/Button";
 import "./codex-reload-banner.css";
 
-function isCodexMutationKey(queryKey: readonly unknown[]): boolean {
-  if (queryKey[0] !== "fyagent") return false;
-  if (queryKey[1] === "providers" && queryKey[2] === "codex") return true;
-  if (
-    (queryKey[1] === "provider-mode" ||
-      queryKey[1] === "provider-stack" ||
-      queryKey[1] === "provider-list") &&
-    queryKey[2] === "codex"
-  ) {
-    return true;
-  }
-  if (queryKey[1] === "change-plans" && queryKey[2] === "job") return true;
-  return false;
-}
-
 export default function CodexReloadBanner() {
   const { ports } = useFeatures();
   const queryClient = useQueryClient();
-  const [dismissed, setDismissed] = useState(false);
+  const [dismissedAt, setDismissedAt] = useState<number | null>(null);
   const [restarting, setRestarting] = useState(false);
-  const [feedback, setFeedback] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{
+    text: string;
+    checkedAt: number;
+  } | null>(null);
 
   const statusQuery = useQuery({
     queryKey: featureKeys.codexReloadStatus,
-    queryFn: async () => {
-      try {
-        return await ports.providers.getCodexReloadStatus();
-      } catch {
-        return null;
-      }
-    },
+    queryFn: () => ports.providers.getCodexReloadStatus(),
     retry: false,
     refetchOnWindowFocus: true,
   });
 
-  useEffect(() => {
-    const cache = queryClient.getQueryCache();
-    return cache.subscribe((event) => {
-      const codexCacheMutated =
-        (event.type === "added" && event.query.state.status === "success") ||
-        (event.type === "updated" &&
-          (event.action.type === "success" ||
-            event.action.type === "invalidate" ||
-            event.action.type === "setState"));
-      if (codexCacheMutated && isCodexMutationKey(event.query.queryKey)) {
-        setDismissed(false);
-        setFeedback(null);
-        void queryClient.invalidateQueries({
-          queryKey: featureKeys.codexReloadStatus,
-        });
-      }
-    });
-  }, [queryClient]);
-
-  const status = statusQuery.data;
+  const status = statusQuery.isError ? null : statusQuery.data;
+  const feedback =
+    notice?.checkedAt === statusQuery.dataUpdatedAt ? notice.text : null;
+  const setFeedback = (text: string | null) =>
+    setNotice(
+      text === null
+        ? null
+        : {
+            text,
+            checkedAt:
+              queryClient.getQueryState(featureKeys.codexReloadStatus)
+                ?.dataUpdatedAt ?? 0,
+          },
+    );
+  const dismissed = dismissedAt === statusQuery.dataUpdatedAt;
   const hasStale = Boolean(status && (status.daemon || status.others));
   if ((!hasStale && !feedback) || dismissed) return null;
 
@@ -120,7 +97,7 @@ export default function CodexReloadBanner() {
         ) : null}
         <Button
           onClick={() => {
-            setDismissed(true);
+            setDismissedAt(statusQuery.dataUpdatedAt);
             setFeedback(null);
           }}
         >

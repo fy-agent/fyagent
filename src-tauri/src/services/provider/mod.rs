@@ -21,6 +21,7 @@ pub(crate) mod gemini_direct;
 mod gemini_editor;
 pub(crate) mod grok_direct;
 mod grok_editor;
+pub(crate) mod headers;
 mod live;
 mod managed_proxy;
 pub(crate) mod model_overview;
@@ -29,8 +30,8 @@ mod universal;
 mod usage;
 
 pub use batch_setup::{
-    apply_batch_provider_setup, preview_batch_provider_setup, BatchProviderApplyRequest,
-    BatchProviderApplyResult, BatchProviderPreviewRequest, BatchProviderPreviewResult,
+    BatchPreview, BatchProviderApplyRequest, BatchProviderApplyResult, BatchProviderPreviewRequest,
+    BatchProviderPreviewResult,
 };
 pub use claude_write_projection::{
     ClaudeQuickSetupApplyRequest, ClaudeQuickSetupOutcome, ClaudeQuickSetupPreview,
@@ -139,12 +140,52 @@ pub(crate) fn inspect_codex_switch_environment(
     state.proxy_service.inspect_codex_switch_environment()
 }
 
+/// A command-palette selection patches only the approved model and route,
+/// even for a non-reserved row. A normal switch uses the direct writer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodexSwitchIntent {
+    Provider,
+    ReviewedRoute,
+}
+
+fn validate_switch_source(state: &AppState, provider: &Provider) -> Result<(), AppError> {
+    let settings =
+        build_effective_settings_with_common_config(state.db.as_ref(), &AppType::Codex, provider)?;
+    crate::codex_config::validate_codex_source_config(
+        if codex_direct::is_official(provider) {
+            Some("official")
+        } else {
+            provider.category.as_deref()
+        },
+        settings.get("auth").unwrap_or(&Value::Null),
+        settings
+            .get("config")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    )
+}
+
 pub(crate) fn build_codex_switch_target_live_projection(
     state: &AppState,
     provider: &Provider,
+    previous: Option<&Provider>,
+    intent: CodexSwitchIntent,
     environment: &CodexSwitchEnvironment,
 ) -> Result<Value, AppError> {
-    if environment.should_hot_switch() || provider.uses_subscription_proxy() {
+    let quick = intent == CodexSwitchIntent::ReviewedRoute
+        || is_quick_setup_provider_id(&AppType::Codex, &provider.id);
+    if !quick && !provider.uses_subscription_proxy() {
+        validate_switch_source(state, provider)?;
+    }
+    // Old takeover ownership is proven by a durable backup for ordinary
+    // switches. Quick setup rewrites the proxy file only when it is live.
+    let projects_proxy = provider.uses_subscription_proxy()
+        || if quick {
+            environment.live_taken_over
+        } else {
+            environment.has_live_backup
+        };
+    if projects_proxy {
         return futures::executor::block_on(
             state
                 .proxy_service
@@ -156,44 +197,11 @@ pub(crate) fn build_codex_switch_target_live_projection(
         .map_err(AppError::Message);
     }
 
-    let mut effective_provider = provider.clone();
-    effective_provider.settings_config =
-        build_effective_settings_with_common_config(state.db.as_ref(), &AppType::Codex, provider)?;
-    if is_quick_setup_provider_id(&AppType::Codex, &effective_provider.id) {
-        return build_codex_quick_setup_live_projection(
-            &environment.live_settings,
-            &effective_provider,
-        );
+    let resolved = ProviderCredentials::resolve(state.db.as_ref(), "codex", provider)?;
+    if quick {
+        return build_codex_quick_setup_live_projection(&environment.live_settings, &resolved);
     }
-    let mut effective_settings = effective_provider.settings_config;
-    let snippet = state.db.get_config_snippet(AppType::Codex.as_str())?;
-    let common_snippet =
-        live::provider_uses_common_config(&AppType::Codex, provider, snippet.as_deref())
-            .then_some(snippet)
-            .flatten();
-    let config = crate::codex_config::project_codex_source_config(
-        environment
-            .live_settings
-            .get("config")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-        provider.category.as_deref(),
-        effective_settings.get("auth").unwrap_or(&Value::Null),
-        effective_settings
-            .get("config")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-        &crate::codex_config::get_codex_config_dir(),
-        crate::settings::unify_codex_session_history(),
-        common_snippet.as_deref(),
-    )?;
-    effective_settings["config"] = Value::String(config);
-    effective_settings["auth"] = environment
-        .live_settings
-        .get("auth")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    Ok(effective_settings)
+    codex_direct::preview_direct(&state.db, previous, &resolved, &environment.live_settings)
 }
 
 /// 统一会话开关变更后，立即按新开关状态重写当前官方 Codex 供应商的
@@ -300,6 +308,7 @@ impl EditorSaveKind {
 
 /// Provider business logic service
 pub struct ProviderService;
+use crate::services::change_snapshot::receipts::{Outcome, Stage, TargetReceipt};
 
 const QUICK_SETUP_CLAUDE_PROVIDER_ID: &str = "fyagent-v2-quick-setup-claude";
 pub(crate) const QUICK_SETUP_CODEX_PROVIDER_ID: &str = "fyagent-v2-quick-setup-codex";
@@ -326,18 +335,46 @@ pub enum QuickSetupApplyFailureCode {
 #[derive(Debug)]
 pub struct QuickSetupApplyError {
     pub code: QuickSetupApplyFailureCode,
+    snapshot_id: Option<String>,
+    stage: Stage,
+    reason: &'static str,
+    outcome: Outcome,
 }
 
 impl QuickSetupApplyError {
-    fn rolled_back(_error: impl fmt::Display) -> Self {
+    fn invalid_input() -> Self {
         Self {
+            snapshot_id: None,
             code: QuickSetupApplyFailureCode::ApplyFailedRolledBack,
+            stage: Stage::PathPolicy,
+            reason: "invalid_request",
+            outcome: Outcome::NotWritten,
         }
     }
 
-    fn state_unknown(_primary: impl fmt::Display, _rollback_errors: &[String]) -> Self {
+    fn at(stage: Stage, error: AppError, outcome: Outcome) -> Self {
+        let receipt = TargetReceipt::from_error("", stage, &error, outcome);
         Self {
-            code: QuickSetupApplyFailureCode::RollbackPartialStateUnknown,
+            snapshot_id: None,
+            code: if matches!(receipt.outcome, Outcome::Unknown | Outcome::RollbackFailed) {
+                QuickSetupApplyFailureCode::RollbackPartialStateUnknown
+            } else {
+                QuickSetupApplyFailureCode::ApplyFailedRolledBack
+            },
+            stage: receipt.stage,
+            reason: receipt.reason,
+            outcome: receipt.outcome,
+        }
+    }
+
+    fn before_write(error: AppError) -> Self {
+        Self::at(Stage::PathPolicy, error, Outcome::NotWritten)
+    }
+
+    pub(crate) fn receipt(&self, target: &str) -> TargetReceipt {
+        TargetReceipt {
+            snapshot_id: self.snapshot_id.clone(),
+            ..TargetReceipt::failure(target, self.stage, self.reason, self.outcome)
         }
     }
 }
@@ -383,7 +420,7 @@ fn percent_decode_url_segment(segment: &str) -> Option<String> {
 }
 
 /// Result of a provider switch operation, including any non-fatal warnings
-#[derive(Debug, serde::Serialize, Default)]
+#[derive(Debug, Clone, serde::Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SwitchResult {
     pub warnings: Vec<String>,
@@ -430,11 +467,7 @@ struct QuickSetupFileSnapshot {
 
 impl QuickSetupFileSnapshot {
     fn capture(path: PathBuf) -> Result<Self, AppError> {
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(AppError::io(&path, error)),
-        };
+        let bytes = crate::config::read_user_file(&path)?;
         Ok(Self { path, bytes })
     }
 
@@ -449,7 +482,11 @@ impl QuickSetupFileSnapshot {
     }
 
     fn restore(&self) -> Result<(), AppError> {
-        crate::config::restore_file_preimage(&self.path, self.bytes.as_deref())
+        self.restore_owned()?;
+        if !self.matches_current()? {
+            return Err(AppError::Config("config_recovery_required".into()));
+        }
+        Ok(())
     }
 
     fn matches_current(&self) -> Result<bool, AppError> {
@@ -1040,6 +1077,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn quick_setup_rollback_preserves_edit_after_owned_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, b"original").unwrap();
+        let snapshot = QuickSetupFileSnapshot::capture(path.clone()).unwrap();
+        let _scope = crate::config::file_mutation_scope();
+        crate::config::atomic_write(&path, b"managed").unwrap();
+        fs::write(&path, b"external").unwrap();
+        let result = snapshot.restore();
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+        assert!(result.is_err());
     }
 
     #[test]
@@ -6083,6 +6134,12 @@ wire_api = "responses"
     }
 }
 
+pub(crate) struct PaletteWrite<'a> {
+    pub reuse: bool,
+    pub expected: Option<String>,
+    pub valid: &'a dyn Fn() -> bool,
+}
+
 impl ProviderService {
     #[cfg(test)]
     pub(crate) fn managed_codex_oauth_account_id(provider: &Provider) -> Option<String> {
@@ -6636,13 +6693,19 @@ impl ProviderService {
         app_type: AppType,
         provider: Provider,
     ) -> Result<ProviderMutationResult<SwitchResult>, QuickSetupApplyError> {
+        Self::apply_quick_setup_checked(state, app_type, provider, || true)
+    }
+    fn apply_quick_setup_checked(
+        state: &AppState,
+        app_type: AppType,
+        provider: Provider,
+        admitted: impl FnOnce() -> bool,
+    ) -> Result<ProviderMutationResult<SwitchResult>, QuickSetupApplyError> {
         if !matches!(
             app_type,
             AppType::Claude | AppType::Codex | AppType::GrokBuild
         ) {
-            return Err(QuickSetupApplyError::rolled_back(
-                "Provider quick setup supports only claude, codex, or grokbuild",
-            ));
+            return Err(QuickSetupApplyError::invalid_input());
         }
         let reserved_id = match app_type {
             AppType::Claude => QUICK_SETUP_CLAUDE_PROVIDER_ID,
@@ -6651,19 +6714,32 @@ impl ProviderService {
             _ => unreachable!("quick setup app allowlist was checked above"),
         };
         if provider.id != reserved_id {
-            return Err(QuickSetupApplyError::rolled_back(
-                "Provider quick setup uses an invalid reserved ID",
-            ));
+            return Err(QuickSetupApplyError::invalid_input());
         }
         Self::reject_quick_setup_secret_collisions(&app_type, &provider)
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(QuickSetupApplyError::before_write)?;
         Self::validate_quick_setup_base_url(&app_type, &provider)
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(QuickSetupApplyError::before_write)?;
 
         let _transaction = crate::services::change_snapshot::transaction_lock()
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(|e| QuickSetupApplyError::at(Stage::Lock, e, Outcome::NotWritten))?;
         let _guard =
             futures::executor::block_on(state.proxy_service.lock_switch_for_app(app_type.as_str()));
+        #[cfg(test)]
+        if batch_setup::EDIT_WAITING_TARGET.replace(false) {
+            std::fs::write(
+                crate::codex_config::get_codex_config_path(),
+                "model='later-change'",
+            )
+            .unwrap();
+        }
+        if !admitted() {
+            return Err(QuickSetupApplyError::at(
+                Stage::Readback,
+                AppError::Conflict("配置已变化，请重新预览".into()),
+                Outcome::NotWritten,
+            ));
+        }
         let _scope = crate::config::file_mutation_scope();
         let mut snapshot = snapshot::Capture::start(
             state,
@@ -6674,7 +6750,7 @@ impl ProviderService {
             &[&provider.id],
             false,
         )
-        .map_err(QuickSetupApplyError::rolled_back)?;
+        .map_err(|e| QuickSetupApplyError::at(Stage::Snapshot, e, Outcome::NotWritten))?;
         let mut result = match Self::apply_quick_setup_locked(state, app_type, provider) {
             Ok(result) => result,
             Err(error) => {
@@ -6684,9 +6760,17 @@ impl ProviderService {
                 return Err(error);
             }
         };
-        result.snapshot_id = snapshot
-            .finish(state)
-            .map_err(|e| QuickSetupApplyError::state_unknown(e, &[]))?;
+        let staged_id = snapshot.staged_id();
+        result.snapshot_id = snapshot.finish(state).map_err(|error| {
+            if matches!(&error, AppError::Config(code) if code == "snapshot_observation_failed") {
+                let mut failure =
+                    QuickSetupApplyError::at(Stage::Readback, error, Outcome::Unknown);
+                failure.snapshot_id = Some(staged_id);
+                failure
+            } else {
+                QuickSetupApplyError::at(Stage::Snapshot, error, Outcome::Unknown)
+            }
+        })?;
         Ok(result)
     }
 
@@ -6698,9 +6782,7 @@ impl ProviderService {
         provider: Provider,
     ) -> Result<ProviderMutationResult<SwitchResult>, QuickSetupApplyError> {
         if app_type == AppType::Claude {
-            return Err(QuickSetupApplyError::rolled_back(
-                "Claude requires native preview consent",
-            ));
+            return Err(QuickSetupApplyError::invalid_input());
         }
         Self::apply_quick_setup(state, app_type, provider)
     }
@@ -6725,9 +6807,7 @@ impl ProviderService {
             futures::executor::block_on(state.proxy_service.lock_managed_activation(&app_type))
         });
         if app_type == AppType::OpenCode {
-            return Err(QuickSetupApplyError::rolled_back(
-                "OpenCode requires revisioned managed binding",
-            ));
+            return Err(QuickSetupApplyError::invalid_input());
         }
         Self::apply_provider_activation_transaction_locked(state, app_type, provider)
     }
@@ -6747,64 +6827,88 @@ impl ProviderService {
     fn apply_provider_activation_with_claude_projection_locked(
         state: &AppState,
         app_type: AppType,
-        mut provider: Provider,
+        provider: Provider,
         claude_projection: Option<&claude_write_projection::ClaudeWriteProjection>,
     ) -> Result<ProviderMutationResult<SwitchResult>, QuickSetupApplyError> {
-        provider = ProviderCredentials::merge_edit(&state.db, app_type.as_str(), &provider)
-            .map_err(QuickSetupApplyError::rolled_back)?;
+        Self::apply_activation_locked(state, app_type, provider, claude_projection, None)
+    }
+
+    pub(crate) fn activate_reviewed_codex(
+        state: &AppState,
+        provider: Provider,
+        review: &PaletteWrite<'_>,
+    ) -> Result<ProviderMutationResult<SwitchResult>, QuickSetupApplyError> {
+        Self::apply_activation_locked(state, AppType::Codex, provider, None, Some(review))
+    }
+
+    fn apply_activation_locked(
+        state: &AppState,
+        app_type: AppType,
+        mut provider: Provider,
+        claude_projection: Option<&claude_write_projection::ClaudeWriteProjection>,
+        palette: Option<&PaletteWrite<'_>>,
+    ) -> Result<ProviderMutationResult<SwitchResult>, QuickSetupApplyError> {
+        let reuse = palette.is_some_and(|p| p.reuse);
+        if !reuse {
+            provider = ProviderCredentials::merge_edit(&state.db, app_type.as_str(), &provider)
+                .map_err(QuickSetupApplyError::before_write)?;
+        }
         let _file_scope = crate::config::file_mutation_scope();
         let existing_provider = state
             .db
             .get_provider_by_id(&provider.id, app_type.as_str())
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(QuickSetupApplyError::before_write)?;
         let local_current = crate::settings::get_current_provider(&app_type);
         let db_current = state
             .db
             .get_current_provider(app_type.as_str())
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(QuickSetupApplyError::before_write)?;
         let mut live_snapshots = match claude_projection {
             Some(projection) => projection.snapshots(),
             None => {
-                snapshot_quick_setup_live(&app_type).map_err(QuickSetupApplyError::rolled_back)?
+                snapshot_quick_setup_live(&app_type).map_err(QuickSetupApplyError::before_write)?
             }
         };
         let live_before = matches!(app_type, AppType::Codex)
             .then(read_codex_live_config_bytes)
             .transpose()
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(QuickSetupApplyError::before_write)?;
         let backup_before =
             futures::executor::block_on(state.db.get_live_backup(app_type.as_str()))
-                .map_err(QuickSetupApplyError::rolled_back)?;
+                .map_err(QuickSetupApplyError::before_write)?;
 
-        Self::normalize_provider_if_claude(&app_type, &mut provider);
-        Self::validate_provider_settings(&app_type, &provider)
-            .map_err(QuickSetupApplyError::rolled_back)?;
-        if matches!(app_type, AppType::Codex) {
-            crate::codex_config::prepare_codex_provider_features_for_save(
+        if !reuse {
+            Self::normalize_provider_if_claude(&app_type, &mut provider);
+            Self::validate_provider_settings(&app_type, &provider)
+                .map_err(QuickSetupApplyError::before_write)?;
+            if matches!(app_type, AppType::Codex) {
+                crate::codex_config::prepare_codex_provider_features_for_save(
+                    &mut provider,
+                    existing_provider.is_none(),
+                )
+                .map_err(QuickSetupApplyError::before_write)?;
+            }
+            normalize_provider_common_config_for_storage(
+                state.db.as_ref(),
+                &app_type,
                 &mut provider,
-                existing_provider.is_none(),
             )
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(QuickSetupApplyError::before_write)?;
+            Self::normalize_usage_script_credential_overrides(&app_type, &mut provider);
+            if let Some(existing) = &existing_provider {
+                // The provider DAO intentionally preserves this queue bit on an
+                // update. Make that persistence rule part of the normalized value
+                // verified below instead of treating it as trigger interference.
+                provider.in_failover_queue = existing.in_failover_queue;
+            }
         }
-        normalize_provider_common_config_for_storage(state.db.as_ref(), &app_type, &mut provider)
-            .map_err(QuickSetupApplyError::rolled_back)?;
-        Self::normalize_usage_script_credential_overrides(&app_type, &mut provider);
-        if let Some(existing) = &existing_provider {
-            // The provider DAO intentionally preserves this queue bit on an
-            // update. Make that persistence rule part of the normalized value
-            // verified below instead of treating it as trigger interference.
-            provider.in_failover_queue = existing.in_failover_queue;
-        }
-
         let managed_subscription = provider.uses_subscription_proxy();
         if managed_subscription
             && (!Self::managed_proxy_account_is_ready(state, &provider)
                 || (app_type == AppType::Codex
                     && !Self::managed_proxy_codex_shape_is_valid(&provider)))
         {
-            return Err(QuickSetupApplyError::rolled_back(
-                "Managed subscription account is unavailable",
-            ));
+            return Err(QuickSetupApplyError::invalid_input());
         }
         let managed_runtime = managed_subscription
             .then(|| {
@@ -6815,7 +6919,9 @@ impl ProviderService {
                 )
             })
             .transpose()
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(|e| {
+                QuickSetupApplyError::at(Stage::Snapshot, AppError::Message(e), Outcome::NotWritten)
+            })?;
         let has_live_backup = backup_before.is_some();
         let live_taken_over = state
             .proxy_service
@@ -6827,17 +6933,69 @@ impl ProviderService {
             && !managed_subscription
             && !should_prepare_takeover
             && !McpService::get_all_servers(state)
-                .map_err(QuickSetupApplyError::rolled_back)?
+                .map_err(QuickSetupApplyError::before_write)?
                 .is_empty()
         {
             live_snapshots.push(
                 QuickSetupFileSnapshot::capture(crate::config::get_claude_mcp_path())
-                    .map_err(QuickSetupApplyError::rolled_back)?,
+                    .map_err(QuickSetupApplyError::before_write)?,
             );
         }
 
+        if let Some(review) = palette {
+            if review.reuse != existing_provider.is_some()
+                || managed_subscription
+                || should_prepare_takeover
+                || crate::mode::current::is_proxy(&app_type)
+                || !(review.valid)()
+            {
+                return Err(QuickSetupApplyError::invalid_input());
+            }
+            headers::guard_direct(&provider).map_err(|_| QuickSetupApplyError::invalid_input())?;
+        }
+        let mut header_commit = if app_type == AppType::Codex {
+            if let Some(plan) = provider
+                .meta
+                .as_ref()
+                .and_then(|m| m.native_header_plan.as_ref())
+            {
+                if managed_subscription || should_prepare_takeover {
+                    return Err(QuickSetupApplyError::invalid_input());
+                }
+                let commit = headers::HeaderCommit::begin(state, &provider, plan).map_err(|e| {
+                    QuickSetupApplyError::before_write(AppError::Message(e.safe_code()))
+                })?;
+                provider
+                    .meta
+                    .get_or_insert_with(Default::default)
+                    .native_header_projection = Some(commit.projection.clone());
+                Some(commit)
+            } else {
+                if is_quick_setup_provider_id(&app_type, &provider.id) {
+                    headers::guard_direct(&provider).map_err(|e| {
+                        QuickSetupApplyError::before_write(AppError::Message(e.safe_code()))
+                    })?;
+                }
+                None
+            }
+        } else {
+            None
+        };
+        let mut stage = Stage::Write;
         let mutation = (|| -> Result<(SwitchResult, Option<Vec<u8>>), AppError> {
-            if managed_subscription {
+            if let Some(review) = palette {
+                // Selection must patch the exact reviewed route. A full direct
+                // switch also owns unrelated user model and catalog settings.
+                let projected = ProviderCredentials::resolve(&state.db, "codex", &provider)?;
+                let _scope = crate::config::file_restore_scope(vec![(
+                    crate::codex_config::get_codex_config_path(),
+                    review.expected.clone(),
+                )])?;
+                if !(review.valid)() {
+                    return Err(AppError::Conflict("config_external_change".into()));
+                }
+                live::write_quick_setup_codex_live(&projected)?;
+            } else if managed_subscription {
                 futures::executor::block_on(
                     state
                         .proxy_service
@@ -6845,6 +7003,7 @@ impl ProviderService {
                 )
                 .map_err(AppError::Message)?;
             } else if should_prepare_takeover {
+                stage = Stage::Backup;
                 futures::executor::block_on(
                     state.proxy_service.update_live_backup_from_provider_inner(
                         app_type.as_str(),
@@ -6854,6 +7013,7 @@ impl ProviderService {
                 )
                 .map_err(|error| AppError::Message(format!("更新 Live 备份失败: {error}")))?;
 
+                stage = Stage::Write;
                 if matches!(app_type, AppType::Claude) {
                     if let Some(projection) = claude_projection {
                         projection.write_settings()?;
@@ -6888,18 +7048,30 @@ impl ProviderService {
             // Observe final Codex bytes before logical commit or any runtime
             // projection. A failed observation therefore enters the same
             // compensation path without changing current/provider/router/MCP.
+            stage = Stage::Readback;
             let _precommit_live_observation = read_quick_setup_live_after(&app_type)?;
+            stage = Stage::Write;
 
             // Commit the exact normalized request provider only after every
             // fallible live/backup preparation and observation has succeeded.
-            state.db.save_provider(app_type.as_str(), &provider)?;
+            if !reuse {
+                state.db.save_provider(app_type.as_str(), &provider)?;
+            }
             crate::settings::set_current_provider(&app_type, Some(&provider.id))?;
             state
                 .db
                 .set_current_provider(app_type.as_str(), &provider.id)?;
 
             let mut result = SwitchResult::default();
-            if !should_prepare_takeover && !managed_subscription {
+            // Neither a palette patch nor a reviewed model switch authorizes
+            // replacing user-edited MCP entries from the tool inventory.
+            let reviewed_codex = app_type == AppType::Codex
+                && crate::config::is_reviewed_file(&crate::codex_config::get_codex_config_path());
+            if palette.is_none()
+                && !reviewed_codex
+                && !should_prepare_takeover
+                && !managed_subscription
+            {
                 let mcp_result = match claude_projection {
                     Some(projection) => projection.write_root(),
                     None => McpService::sync_enabled_for_app_inner(state, &app_type),
@@ -6915,6 +7087,7 @@ impl ProviderService {
             // imported SQLite triggers. Success is authoritative only after
             // rereading both the complete Provider row and DB current marker
             // after those trigger-sensitive statements have finished.
+            stage = Stage::Readback;
             let persisted = state
                 .db
                 .get_provider_by_id(&provider.id, app_type.as_str())?
@@ -6938,6 +7111,22 @@ impl ProviderService {
             // mutation result must compare the caller's preimage with the
             // final bytes after that projection, not the intermediate file.
             let live_after = read_quick_setup_live_after(&app_type)?;
+            if let Some(commit) = &mut header_commit {
+                commit
+                    .finish(
+                        state,
+                        &persisted,
+                        live_after.as_deref().ok_or_else(|| {
+                            AppError::Message("header_readback_unavailable".into())
+                        })?,
+                    )
+                    .map_err(|e| AppError::Message(e.safe_code()))?;
+                // Never retain an approved draft or its decrypted values in runtime state.
+                if let Some(meta) = provider.meta.as_mut() {
+                    meta.native_header_projection = None;
+                    meta.native_header_plan = None;
+                }
+            }
             // Runtime target update is intentionally the final, non-fallible
             // projection; no rollback-capable operation follows it.
             futures::executor::block_on(
@@ -6965,6 +7154,7 @@ impl ProviderService {
                     );
                 }
                 let restore_provider = match &existing_provider {
+                    _ if reuse => Ok(()),
                     Some(previous) => state.db.save_provider_record(app_type.as_str(), previous),
                     None => state.db.delete_provider(app_type.as_str(), &provider.id),
                 };
@@ -6985,17 +7175,12 @@ impl ProviderService {
                 }
                 if owns_live {
                     let mut files_restored = true;
-                    for snapshot in live_snapshots.iter().filter(|snapshot| {
+                    for snapshot in live_snapshots.iter().rev().filter(|snapshot| {
                         !(managed_subscription
                             && app_type == AppType::Codex
                             && snapshot.path == crate::codex_config::get_codex_auth_path())
                     }) {
-                        let restored = if managed_subscription || app_type == AppType::Claude {
-                            snapshot.restore_owned()
-                        } else {
-                            snapshot.restore()
-                        };
-                        if let Err(error) = restored {
+                        if let Err(error) = snapshot.restore() {
                             files_restored = false;
                             rollback_errors.push(format!("restore live file: {error}"));
                         }
@@ -7100,12 +7285,22 @@ impl ProviderService {
                             .push(format!("live file rollback verification failed: {error}")),
                     }
                 }
+                if let Some(commit) = &mut header_commit {
+                    if commit.abort(state, !rollback_errors.is_empty()).is_err() {
+                        rollback_errors.push("header_cleanup_pending".to_owned());
+                    }
+                }
                 return if rollback_errors.is_empty() {
-                    Err(QuickSetupApplyError::rolled_back(primary))
-                } else {
-                    Err(QuickSetupApplyError::state_unknown(
+                    Err(QuickSetupApplyError::at(
+                        stage,
                         primary,
-                        &rollback_errors,
+                        Outcome::RollbackVerified,
+                    ))
+                } else {
+                    Err(QuickSetupApplyError::at(
+                        Stage::Rollback,
+                        primary,
+                        Outcome::RollbackFailed,
                     ))
                 };
             }
@@ -8108,6 +8303,16 @@ impl ProviderService {
             .get(id)
             .ok_or_else(|| AppError::Message(format!("供应商 {id} 不存在")))?;
 
+        if !crate::services::experimental_subscriptions::allowed(
+            &state.db,
+            app_type.as_str(),
+            _provider,
+        ) {
+            return Err(AppError::Message(
+                crate::services::experimental_subscriptions::BLOCKED.into(),
+            ));
+        }
+
         // Resolve before backfill/current-provider mutations, including the
         // reserved quick-setup provider whose source validation differs.
         ProviderCredentials::resolve(&state.db, app_type.as_str(), _provider)?;
@@ -8116,23 +8321,7 @@ impl ProviderService {
             && !is_quick_setup_provider_id(&app_type, id)
             && !_provider.uses_subscription_proxy()
         {
-            let settings = build_effective_settings_with_common_config(
-                state.db.as_ref(),
-                &app_type,
-                _provider,
-            )?;
-            crate::codex_config::validate_codex_source_config(
-                if codex_direct::is_official(_provider) {
-                    Some("official")
-                } else {
-                    _provider.category.as_deref()
-                },
-                settings.get("auth").unwrap_or(&Value::Null),
-                settings
-                    .get("config")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            )?;
+            validate_switch_source(state, _provider)?;
         }
 
         if (_provider.uses_subscription_proxy() || is_quick_setup_provider_id(&app_type, id))

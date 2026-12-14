@@ -14,6 +14,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Debug, thiserror::Error)]
+#[error("SKILL_LINK_READ_ONLY")]
+pub(super) struct UnownedProjectionLink;
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum Tree {
     Missing,
@@ -78,12 +82,11 @@ impl Tree {
             Err(err) => return Err(err.into()),
         };
         if skill_metadata_is_link(&metadata) {
-            let target = fs::read_link(path).ok();
+            let target = fs::read_link(path)?;
             ensure!(
                 SkillService::is_current_skill_projection_link(path, source, &metadata),
-                "SKILL_LINK_READ_ONLY"
+                UnownedProjectionLink
             );
-            let target = target.ok_or_else(|| anyhow!("SKILL_LINK_READ_ONLY"))?;
             ensure!(fs::read_link(path)? == target, "Skill 链接已变更");
             return if normalize_projection_link_target(&target)
                 == normalize_projection_link_target(source)

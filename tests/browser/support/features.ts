@@ -1,4 +1,14 @@
-import type { Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
+import type {
+  BatchToggleOperation,
+  PendingAssignment,
+} from "../../../src/shared/features/change-snapshots";
+import type {
+  McpServer,
+  McpServersMap,
+} from "../../../src/shared/features/mcp";
+import type { InstalledSkill } from "../../../src/shared/features/skills";
+import type { WriteRequest } from "../../../src/shared/features/write-receipts";
 import type {
   ProviderAppId,
   ProviderLiveSummary,
@@ -43,6 +53,15 @@ declare global {
   interface Window {
     __FYAGENT_FEATURE_FIXTURE__: {
       calls: FeatureFixtureCall[];
+      assignments: {
+        skills: InstalledSkill[];
+        servers: McpServersMap;
+        failNextCommit?: boolean;
+      };
+      assignmentState: () => {
+        pendingOperationIds: string[];
+        previewOperationIds: string[];
+      };
       releaseProviderWrite: () => void;
       releaseAgentAuth: () => void;
     };
@@ -90,12 +109,11 @@ export async function installRichTauriFeatureFixture(
           "claude",
           "opencode",
         ].map((id) => [id, enabled.includes(id)]),
-      );
-    const skillAssignments = (enabled: string[]): Record<string, boolean> =>
-      mcpAssignments(enabled);
-    const skills = [
+      ) as McpServer["apps"];
+    const skills: InstalledSkill[] = [
       {
         id: "fixture-review",
+        sourceRevision: "1".repeat(64),
         name: "Review Companion",
         description: "Deterministic browser acceptance fixture",
         directory: "review-companion",
@@ -103,22 +121,23 @@ export async function installRichTauriFeatureFixture(
         repoName: "skills",
         repoBranch: "main",
         readmeUrl: "https://example.test/review-companion",
-        apps: skillAssignments(["claude", "opencode"]),
+        apps: mcpAssignments(["claude", "opencode"]),
         installedAt: 1_700_000_000,
         contentHash: "fixture-local-hash",
         updatedAt: 1_700_000_100,
       },
       {
         id: "fixture-notes",
+        sourceRevision: "2".repeat(64),
         name: "Release Notes",
         description: "Second populated list item",
         directory: "release-notes",
-        apps: skillAssignments(["codex"]),
+        apps: mcpAssignments(["codex"]),
         installedAt: 1_700_000_200,
         updatedAt: 1_700_000_300,
       },
     ];
-    const mcpServers = {
+    const mcpServers: McpServersMap = {
       "fixture-context": {
         id: "fixture-context",
         name: "Fixture Context Server",
@@ -152,6 +171,143 @@ export async function installRichTauriFeatureFixture(
         apps: mcpAssignments(["workbuddy"]),
       },
     };
+    // In-page synthetic data only. Preview never changes a resource; the same
+    // request and observed rows must be present when a ticket is consumed.
+    type Assignment = Pick<
+      PendingAssignment,
+      "operationId" | "targetId" | "preconfigureOnly"
+    > & { operations: BatchToggleOperation[] };
+    const writeDigest = async (value: unknown) => {
+      const bytes = new TextEncoder().encode(JSON.stringify(value));
+      return Array.from(
+        new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+        (b) => b.toString(16).padStart(2, "0"),
+      ).join("");
+    };
+    const previews = new Map<string, WriteRequest>();
+    const receipts = new Map<string, ReturnType<typeof recordWrite>>();
+    const inbox = new Map<string, PendingAssignment>();
+    const deliveries = new Map<string, string>();
+    const previewWrite = async (
+      targetId: string,
+      request: unknown,
+      current: unknown,
+      operationId: string = crypto.randomUUID(),
+    ) => {
+      if (receipts.has(operationId) || previews.has(operationId))
+        throw Error("Duplicate fixture operation");
+      const write = {
+        operationId,
+        targetId,
+        previewId: crypto.randomUUID(),
+        requestDigest: await writeDigest(request),
+        expectedRevision: await writeDigest(current),
+      };
+      previews.set(operationId, write);
+      return structuredClone(write);
+    };
+    const consumePreview = async (
+      write: WriteRequest,
+      request: unknown,
+      current: unknown,
+    ) => {
+      const ticket = previews.get(write.operationId);
+      if (
+        !ticket ||
+        ticket.targetId !== write.targetId ||
+        ticket.previewId !== write.previewId ||
+        ticket.requestDigest !== write.requestDigest ||
+        ticket.expectedRevision !== write.expectedRevision ||
+        write.requestDigest !== (await writeDigest(request)) ||
+        write.expectedRevision !== (await writeDigest(current)) ||
+        !previews.delete(write.operationId)
+      )
+        throw Error("Unmatched fixture preview");
+    };
+    function recordWrite(
+      write: WriteRequest,
+      changes: boolean[],
+      failed = false,
+    ) {
+      const { operationId, targetId, requestDigest, previewId } = write;
+      const snapshotId = changes.includes(true)
+        ? crypto.randomUUID()
+        : undefined;
+      const receipt = {
+        operationId,
+        targetId,
+        requestDigest,
+        previewId,
+        submittedCount: changes.length,
+        confirmedNetChangedCount: changes.filter(Boolean).length,
+        pendingVerificationCount: 0,
+        conflictCount: 0,
+        failedCount: failed ? changes.length : 0,
+        ...(snapshotId ? { snapshotId } : {}),
+        state: failed ? "failed" : snapshotId ? "confirmed" : "unchanged",
+        items: changes.map((committed, index) => ({
+          index,
+          committed,
+          state: failed ? "failed" : committed ? "confirmed" : "unchanged",
+          ...(committed ? { snapshotId } : {}),
+        })),
+      };
+      receipts.set(operationId, receipt);
+      return structuredClone(receipt);
+    }
+    function assignmentRows({
+      targetId,
+      operations,
+      preconfigureOnly,
+    }: Assignment) {
+      if (
+        !["mcp.toggle", "mcp.bulk", "skill.bulk"].includes(targetId) ||
+        !operations.length ||
+        (targetId === "mcp.toggle" && operations.length !== 1) ||
+        typeof preconfigureOnly !== "boolean"
+      )
+        throw Error("Invalid fixture assignment");
+      const seen = new Set<string>();
+      const { skills, servers } =
+        window.__FYAGENT_FEATURE_FIXTURE__.assignments;
+      return operations.map(({ id, target, enabled, expectedIdentity }) => {
+        const row =
+          targetId === "skill.bulk"
+            ? skills.find((s) => s.id === id)
+            : servers[id];
+        const cell = JSON.stringify([id, target]);
+        if (
+          !row ||
+          row.id !== id ||
+          (!preconfigureOnly &&
+            Array.isArray(row.readOnlyTargets) &&
+            row.readOnlyTargets.includes(target)) ||
+          seen.has(cell) ||
+          typeof enabled !== "boolean" ||
+          !Object.prototype.hasOwnProperty.call(mcpAssignments([]), target) ||
+          JSON.stringify({
+            ...row,
+            apps: undefined,
+            preconfiguredTargets: undefined,
+            ...(targetId === "skill.bulk"
+              ? { readOnly: undefined, readOnlyTargets: undefined }
+              : {}),
+          }) !== JSON.stringify(expectedIdentity)
+        )
+          throw Error("Stale fixture resource");
+        seen.add(cell);
+        return row;
+      });
+    }
+    function assignmentValue(
+      row: InstalledSkill | McpServer,
+      target: BatchToggleOperation["target"],
+      pref: boolean,
+    ) {
+      return pref
+        ? row.preconfiguredTargets?.some((id) => id === target) === true
+        : row.apps[target] === true;
+    }
     const capabilityIds = [
       "product.open",
       "app.detect",
@@ -718,6 +874,14 @@ export async function installRichTauriFeatureFixture(
         "after_managed_write_before_record",
       ],
     };
+    // Native summaries expose this allowlist only. Do not stash the upsert
+    // request or infer confirmed settings from the selected provider ID.
+    const publicConnection = (request: Record<string, unknown>) => ({
+      baseUrl: String(request.baseUrl).trim(),
+      modelId: String(request.modelId).trim(),
+      protocol: request.protocol,
+    });
+    let codexConnection: ReturnType<typeof publicConnection> | undefined;
     let upsertPlan: Record<string, unknown> | null = null;
     let switchPlan: Record<string, unknown> | null = null;
     let changeJob: Record<string, unknown> | null = null;
@@ -1000,6 +1164,11 @@ export async function installRichTauriFeatureFixture(
           login: "browser-fixture@example.com",
           displayName: "Browser Fixture",
           health: "ready",
+          proxyReady: true,
+          billingIdentity: {
+            workspaceLabel: "1000aaaa",
+            memberTag: managedAuthAccountIds.openai.slice(-8),
+          },
           isDefault: true,
           lastAuthenticatedAt: "2026-09-03T07:30:00Z",
           connectedConsumerCount: 2,
@@ -1015,6 +1184,11 @@ export async function installRichTauriFeatureFixture(
           login: "browser-xai@example.com",
           displayName: null,
           health: "ready",
+          proxyReady: true,
+          billingIdentity: {
+            workspaceLabel: "2000bbbb",
+            memberTag: managedAuthAccountIds.xai.slice(-8),
+          },
           isDefault: true,
           lastAuthenticatedAt: "2026-09-02T20:00:00Z",
           connectedConsumerCount: 2,
@@ -1154,9 +1328,88 @@ export async function installRichTauriFeatureFixture(
       pendingRestartConsumers: [],
       reasonCode: null,
     });
+    const experimentalRiskVersion = "2026-04-v1";
+    const experimentalProviders = ["openai", "xai"] as const;
+    const experimentalTargets = [
+      "codex",
+      "claude",
+      "grokbuild",
+      "opencode",
+      "workbuddy",
+    ] as const;
+    let experimentalSubscriptionsVisible = false;
+    let experimentalConsentSequence = 0;
+    const experimentalConsents = new Map<
+      string,
+      {
+        provider: (typeof experimentalProviders)[number];
+        target: (typeof experimentalTargets)[number];
+        accountId: string;
+        riskVersion: string;
+      }
+    >();
+    const experimentalBindings = new Map<
+      (typeof experimentalTargets)[number],
+      {
+        target: (typeof experimentalTargets)[number];
+        provider: (typeof experimentalProviders)[number];
+        status: "active" | "paused" | "unknown";
+      }
+    >();
+    const experimentalCapabilities = experimentalProviders.flatMap((provider) =>
+      experimentalTargets.map((target) => ({
+        provider,
+        target,
+        policy: "opt_in_with_consent" as const,
+      })),
+    );
+    const experimentalSubscriptionsSnapshot = () => ({
+      visible: experimentalSubscriptionsVisible,
+      riskVersion: experimentalRiskVersion,
+      capabilities: structuredClone(experimentalCapabilities),
+    });
+    const experimentalProviderForAccount = (
+      accountId: unknown,
+    ): (typeof experimentalProviders)[number] | null =>
+      accountId === managedAuthAccountIds.openai
+        ? "openai"
+        : accountId === managedAuthAccountIds.xai
+          ? "xai"
+          : null;
+    const nextExperimentalConsentId = () => {
+      experimentalConsentSequence += 1;
+      return `44444444-4444-4444-8444-${String(experimentalConsentSequence).padStart(12, "0")}`;
+    };
+    const hasValidExperimentalConsent = (
+      consentId: unknown,
+      provider: (typeof experimentalProviders)[number] | null,
+      target: (typeof experimentalTargets)[number],
+      accountId: unknown,
+    ) => {
+      if (
+        !experimentalSubscriptionsVisible ||
+        !provider ||
+        typeof consentId !== "string"
+      ) {
+        return false;
+      }
+      const consent = experimentalConsents.get(consentId);
+      return Boolean(
+        consent &&
+          consent.provider === provider &&
+          consent.target === target &&
+          consent.accountId === accountId &&
+          consent.riskVersion === experimentalRiskVersion,
+      );
+    };
 
     window.__FYAGENT_FEATURE_FIXTURE__ = {
       calls,
+      assignments: { skills, servers: mcpServers },
+      assignmentState: () => ({
+        pendingOperationIds: Array.from(inbox.keys()),
+        previewOperationIds: Array.from(previews.keys()),
+      }),
       releaseProviderWrite,
       releaseAgentAuth: () => {
         agentAuthHeld = false;
@@ -1261,6 +1514,11 @@ export async function installRichTauriFeatureFixture(
             const app = String(payload.appType);
             if (app === "opencode" && payload.enabled === false) {
               openCodeSubscription = null;
+              for (const [id, consent] of experimentalConsents) {
+                if (consent.target === "opencode")
+                  experimentalConsents.delete(id);
+              }
+              experimentalBindings.delete("opencode");
               return null;
             }
             appModes[app] = payload.enabled
@@ -1766,20 +2024,128 @@ export async function installRichTauriFeatureFixture(
               updatedEntries: 0,
             };
           }
-          case "get_xai_oauth_models":
+          case "get_experimental_subscriptions":
+            return experimentalSubscriptionsSnapshot();
+          case "set_experimental_subscriptions_visible": {
+            experimentalSubscriptionsVisible = Boolean(payload.visible);
+            if (!experimentalSubscriptionsVisible) {
+              experimentalConsents.clear();
+              for (const binding of experimentalBindings.values()) {
+                if (binding.status === "active") binding.status = "paused";
+              }
+            }
+            return experimentalSubscriptionsSnapshot();
+          }
+          case "accept_experimental_subscription": {
+            const request = payload.request as {
+              provider: (typeof experimentalProviders)[number];
+              target: (typeof experimentalTargets)[number];
+              accountId: string;
+              riskVersion: string;
+            };
+            if (request.riskVersion !== experimentalRiskVersion) {
+              throw { code: "risk_version_mismatch" };
+            }
+            if (
+              !experimentalSubscriptionsVisible ||
+              !experimentalProviders.includes(request.provider) ||
+              !experimentalTargets.includes(request.target)
+            ) {
+              throw { code: "experimental_subscription_policy_blocked" };
+            }
+            if (
+              experimentalProviderForAccount(request.accountId) !==
+              request.provider
+            ) {
+              throw { code: "account_unavailable" };
+            }
+            for (const [id, consent] of experimentalConsents) {
+              if (consent.target === request.target)
+                experimentalConsents.delete(id);
+            }
+            const consentId = nextExperimentalConsentId();
+            experimentalConsents.set(consentId, {
+              provider: request.provider,
+              target: request.target,
+              accountId: request.accountId,
+              riskVersion: experimentalRiskVersion,
+            });
+            return {
+              consentId,
+              riskVersion: experimentalRiskVersion,
+            };
+          }
+          case "list_experimental_subscription_bindings":
+            return [...experimentalBindings.values()].map((binding) => ({
+              ...binding,
+            }));
+          case "pause_experimental_subscription": {
+            const target = String(
+              payload.target,
+            ) as (typeof experimentalTargets)[number];
+            for (const [id, consent] of experimentalConsents) {
+              if (consent.target === target) experimentalConsents.delete(id);
+            }
+            const existing = experimentalBindings.get(target);
+            if (!existing || existing.status !== "active") {
+              return { paused: false };
+            }
+            existing.status = "paused";
+            return { paused: true };
+          }
+          case "disconnect_experimental_subscription": {
+            const target = String(
+              payload.target,
+            ) as (typeof experimentalTargets)[number];
+            for (const [id, consent] of experimentalConsents) {
+              if (consent.target === target) experimentalConsents.delete(id);
+            }
+            const existed = experimentalBindings.delete(target);
+            if (target === "workbuddy") {
+              workBuddySubscriptionSource = null;
+            } else if (target === "opencode") {
+              openCodeSubscription = null;
+            }
+            return { disconnected: existed, restored: existed };
+          }
+          case "get_xai_oauth_models": {
+            const scope = payload.scope as
+              | {
+                  target?: (typeof experimentalTargets)[number];
+                  consentId?: string;
+                }
+              | undefined;
+            if (
+              !scope?.target ||
+              !hasValidExperimentalConsent(
+                scope.consentId,
+                "xai",
+                scope.target,
+                payload.accountId,
+              )
+            ) {
+              throw { code: "experimental_subscription_policy_blocked" };
+            }
             if (payload.accountId !== managedAuthAccountIds.xai)
               throw { code: "account_unavailable" };
             return [
               { id: "grok-subscription-fixture-1" },
               { id: "grok-subscription-fixture-2" },
             ];
+          }
           case "bind_opencode_managed_proxy": {
             const request = payload.request as Record<string, unknown>;
+            const provider = experimentalProviderForAccount(request.accountId);
             if (
-              fixtureOptions.xaiBindFailure ||
-              (request.accountId !== managedAuthAccountIds.xai &&
-                request.accountId !== managedAuthAccountIds.openai)
+              !hasValidExperimentalConsent(
+                request.consentId,
+                provider,
+                "opencode",
+                request.accountId,
+              )
             )
+              throw { code: "experimental_subscription_policy_blocked" };
+            if (fixtureOptions.xaiBindFailure || !provider)
               throw { code: "account_unavailable" };
             const revision = openCodeSubscription
               ? "fixture-opencode-revision"
@@ -1789,10 +2155,15 @@ export async function installRichTauriFeatureFixture(
             const alreadyBound = openCodeSubscription !== null;
             openCodeSubscription = {
               editable: true,
-              id: "fyagent-openai-opencode-fixture",
+              id: `fyagent-${provider}-opencode-fixture`,
               name: "OpenCode subscription",
               modelIds: [String(request.modelId)],
             };
+            experimentalBindings.set("opencode", {
+              target: "opencode",
+              provider,
+              status: "active",
+            });
             return {
               providerId: openCodeSubscription.id,
               providerName: openCodeSubscription.name,
@@ -1813,6 +2184,25 @@ export async function installRichTauriFeatureFixture(
           case "bind_xai_managed_provider":
           case "bind_managed_proxy_provider": {
             const request = payload.request as Record<string, unknown>;
+            const app = String(request.app);
+            const providerApp = app === "claude-desktop" ? "claude" : app;
+            const provider = experimentalProviderForAccount(request.accountId);
+            const target =
+              providerApp === "claude" ||
+              providerApp === "codex" ||
+              providerApp === "grokbuild"
+                ? providerApp
+                : null;
+            if (
+              !target ||
+              !hasValidExperimentalConsent(
+                request.consentId,
+                provider,
+                target,
+                request.accountId,
+              )
+            )
+              throw { code: "experimental_subscription_policy_blocked" };
             if (
               fixtureOptions.xaiBindFailure ||
               (request.accountId !== managedAuthAccountIds.xai &&
@@ -1820,8 +2210,6 @@ export async function installRichTauriFeatureFixture(
                   request.accountId !== managedAuthAccountIds.openai))
             )
               throw { code: "account_unavailable" };
-            const app = String(request.app);
-            const providerApp = app === "claude-desktop" ? "claude" : app;
             const providerId = `subscription-fixture-${app}`;
             const alreadyBound = Boolean(providers[providerApp]?.[providerId]);
             providers[providerApp] ??= {};
@@ -1830,8 +2218,16 @@ export async function installRichTauriFeatureFixture(
               name: `SuperGrok ${app}`,
               modelId: String(request.modelId),
             };
-            if (app === "claude" || app === "grokbuild")
+            if (app === "claude" || app === "grokbuild") {
               currentProviderIds[app] = providerId;
+              if (provider) {
+                experimentalBindings.set(target, {
+                  target,
+                  provider,
+                  status: "active",
+                });
+              }
+            }
             return {
               providerId,
               providerName: `SuperGrok ${app}`,
@@ -1906,6 +2302,7 @@ export async function installRichTauriFeatureFixture(
             const request = payload.request as
               | Record<string, unknown>
               | undefined;
+            codexConnection = request && publicConnection(request);
             upsertPlan = makeUpsertPlan(String(request?.name ?? "Codex"));
             changeJob = null;
             return structuredClone(upsertPlan);
@@ -1941,9 +2338,19 @@ export async function installRichTauriFeatureFixture(
             };
           }
           case "create_workbuddy_subscription_plan": {
-            workBuddySubscriptionRequest = structuredClone(
-              payload.request as Record<string, unknown>,
-            );
+            const request = payload.request as Record<string, unknown>;
+            const provider = experimentalProviderForAccount(request.accountId);
+            if (
+              !hasValidExperimentalConsent(
+                request.consentId,
+                provider,
+                "workbuddy",
+                request.accountId,
+              )
+            ) {
+              throw { code: "experimental_subscription_policy_blocked" };
+            }
+            workBuddySubscriptionRequest = structuredClone(request);
             workBuddyPlan = {
               ...makeWorkBuddyPlan(true),
               planId: "plan-workbuddy-subscription",
@@ -2001,20 +2408,34 @@ export async function installRichTauriFeatureFixture(
                 workBuddyPlan.operation === "workbuddy_subscription_save" &&
                 workBuddySubscriptionRequest
               ) {
-                if (fixtureOptions.workBuddySubscription === "stale")
-                  return { kind: "rejected", errorCode: "stale" };
                 const request = workBuddySubscriptionRequest;
+                const provider = experimentalProviderForAccount(
+                  request.accountId,
+                );
+                if (
+                  fixtureOptions.workBuddySubscription === "stale" ||
+                  !provider ||
+                  !hasValidExperimentalConsent(
+                    request.consentId,
+                    provider,
+                    "workbuddy",
+                    request.accountId,
+                  )
+                )
+                  return { kind: "rejected", errorCode: "stale" };
                 workBuddySubscriptionSource = {
                   accountId: String(request.accountId),
-                  provider:
-                    request.accountId === `ma1:${"1".repeat(32)}`
-                      ? "openai"
-                      : "xai",
+                  provider,
                   modelId: String(request.modelId),
                   bindingVersion:
                     Number(request.expectedBindingVersion ?? 0) + 1,
                   localBaseUrl: String(workBuddyPlan.targetProviderName),
                 };
+                experimentalBindings.set("workbuddy", {
+                  target: "workbuddy",
+                  provider,
+                  status: "active",
+                });
                 workBuddyRevision = "fixture-revision-subscription";
                 workBuddyModelIds = [
                   ...new Set([...workBuddyModelIds, String(request.modelId)]),
@@ -2075,6 +2496,7 @@ export async function installRichTauriFeatureFixture(
               providers.codex[providerId] = {
                 id: providerId,
                 name: String(upsertPlan.targetProviderName),
+                connection: codexConnection,
               };
               currentProviderIds.codex = providerId;
             }
@@ -2083,6 +2505,65 @@ export async function installRichTauriFeatureFixture(
             return {
               kind: "admitted",
               job: structuredClone(changeJob),
+            };
+          }
+          case "read_change_plan_receipts": {
+            const input = payload.input as Record<string, unknown> | undefined;
+            if (
+              Object.keys(payload).length !== 1 ||
+              !input ||
+              typeof input !== "object" ||
+              Array.isArray(input)
+            )
+              throw new Error("Invalid receipt query");
+            const { operation, planId, beforePlanId } = input;
+            const cursor = planId ?? beforePlanId;
+            const fields = Object.keys(input).sort().join(",");
+            if (
+              typeof operation !== "string" ||
+              ![
+                "codex_provider_switch",
+                "codex_provider_upsert_and_switch",
+                "workbuddy_models_save",
+                "workbuddy_subscription_save",
+              ].includes(operation) ||
+              (fields !== "operation" &&
+                ((fields !== "operation,planId" &&
+                  fields !== "beforePlanId,operation") ||
+                  typeof cursor !== "string" ||
+                  !/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/u.test(cursor)))
+            )
+              throw new Error("Invalid receipt query");
+
+            // This fixture keeps one job and reuses plan IDs. A fresh preview
+            // must never inherit the previous admission for the same ID.
+            const plan = [switchPlan, upsertPlan, workBuddyPlan].find(
+              (candidate) => candidate?.operation === operation,
+            );
+            if (
+              beforePlanId ||
+              !changeJob ||
+              plan?.status !== "consumed" ||
+              changeJob.planId !== plan.planId ||
+              changeJob.targetProviderId !== plan.targetProviderId ||
+              (planId && planId !== plan.planId)
+            )
+              return { items: [], nextBeforePlanId: null };
+
+            const name = String(plan.targetProviderName).trim();
+            const targetProviderName =
+              !name || /[/\\\p{Cc}]|^(?:[A-Za-z]:|file:)/iu.test(name)
+                ? "Provider"
+                : Array.from(name).slice(0, 80).join("");
+            return {
+              items: [
+                {
+                  operation,
+                  targetProviderName,
+                  job: structuredClone(changeJob),
+                },
+              ],
+              nextBeforePlanId: null,
             };
           }
           case "get_change_job":
@@ -2136,6 +2617,7 @@ export async function installRichTauriFeatureFixture(
             providers.claude[providerId] = {
               id: providerId,
               name: String(draft.name),
+              connection: publicConnection(draft),
             };
             currentProviderIds.claude = providerId;
             return {
@@ -2168,6 +2650,7 @@ export async function installRichTauriFeatureFixture(
             providers[app][providerId] = {
               id: providerId,
               name: String(request.name),
+              connection: publicConnection(request),
             };
             currentProviderIds[app] = providerId;
             return {
@@ -2183,6 +2666,118 @@ export async function installRichTauriFeatureFixture(
               throw new Error("fixture external open rejected");
             }
             return undefined;
+          case "list_pending_assignments": {
+            const { kind } = payload;
+            if (kind !== "mcp" && kind !== "skill")
+              throw new Error("unexpected assignment domain");
+            return structuredClone(
+              Array.from(inbox.values()).filter((row) =>
+                row.targetId.startsWith(kind + "."),
+              ),
+            );
+          }
+          case "preview_assignment_write": {
+            const request = payload.request as Assignment;
+            const rows = assignmentRows(request);
+            const { operationId, targetId, operations, preconfigureOnly } =
+              request;
+            if (payload.verifyOnly === true)
+              return {
+                operationId,
+                verified: operations.every(
+                  ({ target, enabled }, i) =>
+                    assignmentValue(rows[i], target, preconfigureOnly) ===
+                    enabled,
+                ),
+              };
+            return previewWrite(targetId, request, rows, operationId);
+          }
+          case "apply_assignment_write": {
+            const request = payload.request as Assignment;
+            const rows = assignmentRows(request);
+            const write = payload.write as WriteRequest;
+            const { operationId, targetId, operations, preconfigureOnly } =
+              request;
+            if (
+              operationId !== write.operationId ||
+              targetId !== write.targetId
+            )
+              throw Error("Unexpected assignment ticket");
+            await consumePreview(write, request, rows);
+            const assignments = window.__FYAGENT_FEATURE_FIXTURE__.assignments;
+            const failed = assignments.failNextCommit === true;
+            assignments.failNextCommit = false;
+            const changes = operations.map(({ target, enabled }, i) => {
+              if (failed) return false;
+              const row = rows[i];
+              if (assignmentValue(row, target, preconfigureOnly) === enabled)
+                return false;
+              if (preconfigureOnly) {
+                const saved = new Set<string>(row.preconfiguredTargets);
+                if (enabled) saved.add(target);
+                else saved.delete(target);
+                row.preconfiguredTargets = Array.from(
+                  saved,
+                ) as McpServer["preconfiguredTargets"];
+              } else row.apps[target] = enabled;
+              return true;
+            });
+            const receipt = recordWrite(write, changes, failed);
+            inbox.set(operationId, {
+              operationId,
+              targetId,
+              preconfigureOnly,
+              operations: operations.map(({ id, target, enabled }) => ({
+                id,
+                target,
+                enabled,
+              })),
+              changedIndices: changes.flatMap((yes, i) => (yes ? [i] : [])),
+              missingCount: 0,
+              state: failed
+                ? "failed"
+                : receipt.snapshotId
+                  ? "confirmed"
+                  : "unchanged",
+              snapshotId: receipt.snapshotId ?? null,
+            });
+            return receipt;
+          }
+          case "get_write_operation_receipt": {
+            const id = String(payload.operationId),
+              receipt = receipts.get(id),
+              row = inbox.get(id);
+            if (payload.resolveAssignment && row)
+              return structuredClone({
+                receipt,
+                ids: row.operations.map((o) => o.id),
+                preconfigureOnly: row.preconfigureOnly,
+              });
+            return structuredClone(receipt ?? null);
+          }
+          case "acknowledge_assignment": {
+            const operationId = String(payload.operationId),
+              record = inbox.get(operationId);
+            if (!record) throw Error("Unknown assignment");
+            const deliveryId = await writeDigest(record);
+            if (payload.deliveryId === undefined) {
+              deliveries.set(operationId, deliveryId);
+              return {
+                operationId,
+                acknowledged: true,
+                deliveryId,
+                record: structuredClone(record),
+              };
+            }
+            if (
+              deliveries.get(operationId) !== deliveryId ||
+              payload.deliveryId !== deliveryId
+            )
+              throw Error("Unmatched assignment delivery");
+            inbox.delete(operationId);
+            deliveries.delete(operationId);
+            return { operationId, deliveryId, delivered: true };
+          }
           case "get_installed_skills":
             return structuredClone(
               skills.map((skill) => ({
@@ -2191,21 +2786,50 @@ export async function installRichTauriFeatureFixture(
                 readOnlyTargets: [],
               })),
             );
+          case "probe_mcp_runtimes":
+            return { node: true, npx: true };
+          case "preview_user_config_write": {
+            const request = payload.request as {
+              targetId: string;
+              createOnly?: boolean;
+              server: McpServer;
+            };
+            if (
+              request.targetId !== "mcp.upsert" ||
+              request.createOnly !== true ||
+              !request.server.id ||
+              request.server.id in mcpServers
+            )
+              throw Error("Expected a new fixture MCP server");
+            return previewWrite(request.targetId, request, mcpServers);
+          }
+          case "upsert_mcp_server": {
+            const { server, createOnly, write } = payload as {
+              server: McpServer;
+              createOnly: boolean;
+              write: WriteRequest;
+            };
+            if (
+              write.targetId !== "mcp.upsert" ||
+              !createOnly ||
+              server.id in mcpServers
+            )
+              throw Error("Unexpected fixture MCP update");
+            await consumePreview(
+              write,
+              { server, createOnly, targetId: write.targetId },
+              mcpServers,
+            );
+            mcpServers[server.id] = structuredClone(server);
+            return recordWrite(write, [true]);
+          }
           case "get_mcp_servers":
             return structuredClone(mcpServers);
-          case "toggle_skill_app": {
-            const skill = skills.find((item) => item.id === payload.id);
-            const app = String(payload.app);
-            if (skill) skill.apps[app] = Boolean(payload.enabled);
-            return Boolean(skill);
-          }
-          case "toggle_mcp_app": {
-            const server =
-              mcpServers[String(payload.serverId) as keyof typeof mcpServers];
-            const app = String(payload.app);
-            if (server) server.apps[app] = Boolean(payload.enabled);
-            return undefined;
-          }
+          case "toggle_skill_app":
+          case "toggle_mcp_app":
+          case "batch_toggle_skill_app":
+          case "batch_toggle_mcp_app":
+            throw new Error(`Unexpected legacy assignment write: ${command}`);
           case "probe_remote_mcp_server": {
             const id = String(payload.id ?? "");
             const server = mcpServers[id as keyof typeof mcpServers];
@@ -2250,6 +2874,41 @@ export async function installRichTauriFeatureFixture(
             };
           case "install_skillhub":
             return [];
+          case "get_agent_installation_inventory": {
+            const agentId = String(payload.agentId);
+            const installed = agentId === "codex";
+            return {
+              contractVersion: 1,
+              inventoryId: `i1:${"a".repeat(32)}`,
+              agentId,
+              state: installed
+                ? "single"
+                : agentId === "opencode"
+                  ? "not_observed"
+                  : "unsupported",
+              candidates: installed
+                ? [
+                    {
+                      candidateId: `c1:${"b".repeat(32)}`,
+                      candidateRevision: `r1:${"c".repeat(64)}`,
+                      agentId,
+                      scope: "current_user",
+                      owner: "vendor_installer",
+                      packageKind: "app_bundle",
+                      localVersion: "1.0.0",
+                      launchEligible: true,
+                      installEligible: false,
+                      updateEligible: false,
+                      reasonCodes: [],
+                      evidenceCodes: ["bundle_identity"],
+                      locationLabel: "当前用户安装",
+                    },
+                  ]
+                : [],
+              freshDestinations: [],
+              reasonCodes: [],
+            };
+          }
           case "get_agent_install_readiness": {
             const agentId = String(payload.agentId);
             const grokCli =
@@ -2505,6 +3164,7 @@ export async function installRichTauriFeatureFixture(
               }>;
             };
             return {
+              previewId: crypto.randomUUID(),
               items: (req.targets ?? []).map((t) => ({
                 target: t.target,
                 paths: [`~/.config/${t.target}/config`],
@@ -2628,6 +3288,7 @@ export async function installRichTauriFeatureFixture(
               modelIdOverride?: string;
             };
             return {
+              previewId: crypto.randomUUID(),
               items: (req.destinationTargets ?? []).map((target) => ({
                 target,
                 paths: [`~/.config/${target}/config`],
@@ -3007,4 +3668,113 @@ export async function featureFixtureCalls(
   page: Page,
 ): Promise<FeatureFixtureCall[]> {
   return page.evaluate(() => window.__FYAGENT_FEATURE_FIXTURE__.calls);
+}
+
+const LEGACY_ASSIGNMENT_COMMANDS = [
+  "toggle_skill_app",
+  "toggle_mcp_app",
+  "batch_toggle_skill_app",
+  "batch_toggle_mcp_app",
+] as const;
+
+/** Prove the actual projected cell, the post-write read and both receipt phases. */
+export async function expectSingleAssignment(
+  page: Page,
+  targetId: "skill.bulk" | "mcp.toggle",
+  operation: BatchToggleOperation,
+  fromIndex = 0,
+): Promise<number> {
+  await expect
+    .poll(() =>
+      page.evaluate((start) => {
+        const fixture = window.__FYAGENT_FEATURE_FIXTURE__;
+        const acks = fixture.calls
+          .slice(start)
+          .filter((c) => c.command === "acknowledge_assignment");
+        const operationId =
+          acks.length === 2 && typeof acks[1].payload.operationId === "string"
+            ? acks[1].payload.operationId
+            : null;
+        const state = fixture.assignmentState();
+        return {
+          ackCount: acks.length,
+          delivered:
+            operationId !== null &&
+            !state.pendingOperationIds.includes(operationId) &&
+            !state.previewOperationIds.includes(operationId),
+        };
+      }, fromIndex),
+    )
+    .toEqual({ ackCount: 2, delivered: true });
+  const allCalls = await featureFixtureCalls(page);
+  const calls = allCalls.slice(fromIndex);
+  const events = calls.filter((c) =>
+    [
+      "preview_assignment_write",
+      "apply_assignment_write",
+      "acknowledge_assignment",
+      ...LEGACY_ASSIGNMENT_COMMANDS,
+    ].includes(c.command),
+  );
+  expect(events.map((e) => e.command)).toEqual([
+    "preview_assignment_write",
+    "apply_assignment_write",
+    "acknowledge_assignment",
+    "acknowledge_assignment",
+  ]);
+  const [preview, apply, ack, delivery] = events;
+  const operationId = ack.payload.operationId;
+  expect(operationId).toEqual(expect.any(String));
+  expect(preview.payload.verifyOnly).toBeUndefined();
+  expect(preview.payload.request).toMatchObject({
+    operationId,
+    targetId,
+    operations: [
+      {
+        ...operation,
+        expectedIdentity: {
+          id: operation.id,
+          ...operation.expectedIdentity,
+        },
+      },
+    ],
+    preconfigureOnly: false,
+  });
+  expect(apply.payload.request).toEqual(preview.payload.request);
+  expect(apply.payload.write).toMatchObject({
+    operationId,
+    targetId,
+    previewId: expect.any(String),
+    requestDigest: expect.stringMatching(/^[0-9a-f]{64}$/u),
+    expectedRevision: expect.stringMatching(/^[0-9a-f]{64}$/u),
+  });
+  const read =
+    targetId === "skill.bulk" ? "get_installed_skills" : "get_mcp_servers";
+  expect(
+    calls.slice(0, calls.indexOf(preview)).some((c) => c.command === read),
+  ).toBe(true);
+  expect(
+    calls
+      .slice(calls.indexOf(apply) + 1, calls.indexOf(ack))
+      .some((c) => c.command === read),
+  ).toBe(true);
+  expect(ack.payload).toEqual({ operationId });
+  expect(delivery.payload).toEqual({
+    operationId,
+    deliveryId: expect.stringMatching(/^[0-9a-f]{64}$/u),
+  });
+  const projected = await page.evaluate(
+    ({ kind, id, target }) => {
+      const { skills, servers } =
+        window.__FYAGENT_FEATURE_FIXTURE__.assignments;
+      const row =
+        kind === "skill.bulk"
+          ? skills.find((skill) => skill.id === id)
+          : servers[id];
+      return row?.apps[target];
+    },
+    { kind: targetId, id: operation.id, target: operation.target },
+  );
+  expect(projected).toBe(operation.enabled);
+  return allCalls.length;
 }

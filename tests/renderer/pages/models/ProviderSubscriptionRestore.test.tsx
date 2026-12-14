@@ -168,12 +168,61 @@ describe("Provider subscription exit", () => {
     expect(dialog).toHaveTextContent("使用接管前保存的配置恢复");
     expect(dialog).not.toHaveTextContent("backup");
     expect(dialog).toHaveTextContent("重新打开软件或新建会话");
+    expect(dialog).toHaveTextContent(
+      "退出仅解除本机转发与配置，不等于在服务商侧撤销账号授权",
+    );
     await user.click(within(dialog).getByRole("button", { name: "取消" }));
     expect(ports.providers.restoreManagedProxy).not.toHaveBeenCalled();
     expect(ports.providers.getSummary).not.toHaveBeenCalled();
     expect(ports.managedAuth.getOverview).not.toHaveBeenCalled();
     expect(onBegin).not.toHaveBeenCalled();
   });
+
+  it.each(["hidden", "paused", "policy-error"] as const)(
+    "keeps restore visible and functional when experimental subscription policy is %s (AC-4/AC-5/AC-6)",
+    async (mode) => {
+      const user = userEvent.setup();
+      const ports = configuredPorts();
+      ports.experimentalSubscriptions.get =
+        mode === "policy-error"
+          ? vi.fn(async () => {
+              throw new Error("SENTINEL-POLICY-ERR");
+            })
+          : vi.fn(async () => ({
+              visible: mode === "paused",
+              riskVersion: "2026-04-v1",
+              capabilities: [
+                {
+                  provider: "openai" as const,
+                  target: "codex" as const,
+                  policy:
+                    mode === "paused"
+                      ? ("paused_by_maintainer" as const)
+                      : ("opt_in_with_consent" as const),
+                },
+              ],
+            }));
+      ports.experimentalSubscriptions.listBindings = vi.fn<
+        typeof ports.experimentalSubscriptions.listBindings
+      >(async () => [
+        {
+          target: "codex",
+          provider: "openai",
+          status: mode === "paused" ? "paused" : "active",
+        },
+      ]);
+      renderRestore(ports, "codex");
+      if (mode === "paused") {
+        await user.click(
+          await screen.findByRole("button", { name: "管理 Codex 订阅" }),
+        );
+        expect(await screen.findByText(/已被暂停并阻断转发/)).toBeVisible();
+      }
+      await confirm(user, "Codex");
+      expect(await screen.findByText(/已退出 Codex 代理并校验/)).toBeVisible();
+      expect(document.body).not.toHaveTextContent("SENTINEL-POLICY-ERR");
+    },
+  );
 
   it.each([
     ["claude", "Claude Code"],
@@ -440,6 +489,22 @@ describe("Provider subscription exit", () => {
   it("uses the independent recovery callbacks without reopening subscription binding on failure", async () => {
     const user = userEvent.setup();
     const ports = configuredPorts();
+    ports.experimentalSubscriptions.get = vi.fn(async () => ({
+      visible: true,
+      riskVersion: "2026-04-v1",
+      capabilities: [
+        {
+          provider: "openai" as const,
+          target: "codex" as const,
+          policy: "opt_in_with_consent" as const,
+        },
+        {
+          provider: "xai" as const,
+          target: "codex" as const,
+          policy: "opt_in_with_consent" as const,
+        },
+      ],
+    }));
     vi.spyOn(ports.providers, "bindManagedProxy");
     const restore = ports.providers.restoreManagedProxy;
     ports.providers.restoreManagedProxy = vi
@@ -475,6 +540,10 @@ describe("Provider subscription exit", () => {
       </MemoryRouter>,
       ports,
     );
+    // Start this recovery test once the surrounding account panel is mounted.
+    expect(
+      await screen.findByRole("button", { name: "管理订阅账号" }),
+    ).toBeEnabled();
     await confirm(user);
     await waitFor(() =>
       expect(
@@ -609,4 +678,114 @@ describe("Provider subscription exit", () => {
       ["grokbuild"],
     ]);
   });
+});
+
+it.each([
+  ["codex", "Codex"],
+  ["claude", "Claude Code"],
+  ["grokbuild", "Grok Build"],
+] as const)(
+  "从 %s 代理区独立退出实验订阅，不能把未识别当作普通代理恢复",
+  async (app, label) => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    ports.experimentalSubscriptions.disconnect = vi.fn(async () => ({
+      disconnected: false,
+      restored: false,
+    }));
+    const { onBegin, onEnd } = renderRestore(ports, app);
+    await user.click(
+      await screen.findByRole("button", { name: `退出 ${label} 实验性订阅` }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "确认退出并恢复" }),
+    );
+    expect(await screen.findByText(/未识别到.*本次未更改/)).toHaveTextContent(
+      label,
+    );
+    expect(
+      ports.experimentalSubscriptions.disconnect,
+    ).toHaveBeenCalledExactlyOnceWith(app);
+    expect(onBegin).toHaveBeenCalledOnce();
+    expect(onEnd).toHaveBeenCalledOnce();
+    expect(ports.providers.restoreManagedProxy).not.toHaveBeenCalled();
+  },
+);
+
+it("代理预览刷新后仍能看到实验订阅的退出结果", async () => {
+  const user = userEvent.setup();
+  const ports = configuredPorts();
+  const response = deferred<{ disconnected: boolean; restored: boolean }>();
+  ports.experimentalSubscriptions.disconnect = vi.fn(() => response.promise);
+  let enabled = true;
+  ports.providers.getProxyRestorePreview = vi.fn(async (app) => ({
+    app,
+    enabled,
+    canRestore: enabled,
+    targets,
+  }));
+  renderWithPorts(
+    <MemoryRouter>
+      <XaiSubscriptionSection
+        app="codex"
+        active
+        disabled={false}
+        writeTargets={[]}
+        onBeginWrite={() => true}
+        onEndWrite={() => {}}
+        onUnconfirmed={() => {}}
+      />
+    </MemoryRouter>,
+    ports,
+  );
+  await user.click(
+    await screen.findByRole("button", { name: "退出 Codex 实验性订阅" }),
+  );
+  await user.click(
+    await screen.findByRole("button", { name: "确认退出并恢复" }),
+  );
+  enabled = false;
+  await act(async () =>
+    response.resolve({ disconnected: true, restored: true }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: "退出 Codex 代理并恢复配置" }),
+    ).toBeNull(),
+  );
+  expect(screen.getByText(/已退出 Codex 实验性订阅并恢复原配置/)).toBeVisible();
+  expect(ports.providers.restoreManagedProxy).not.toHaveBeenCalled();
+  expect(ports.managedAuth.getOverview).not.toHaveBeenCalled();
+});
+
+it("只有另一家服务商暂停时，不误报当前本机连接被阻断", async () => {
+  const user = userEvent.setup();
+  const ports = configuredPorts();
+  ports.experimentalSubscriptions.get = vi.fn(async () => ({
+    visible: true,
+    riskVersion: "v1",
+    capabilities: [
+      {
+        target: "codex" as const,
+        provider: "xai" as const,
+        policy: "paused_by_maintainer" as const,
+      },
+    ],
+  }));
+  ports.experimentalSubscriptions.listBindings = vi.fn<
+    typeof ports.experimentalSubscriptions.listBindings
+  >(async () => [
+    { target: "codex", provider: "openai", status: "active" },
+    { target: "claude", provider: "xai", status: "paused" },
+  ]);
+  renderRestore(ports);
+  await screen.findByRole("button", { name: "退出 Codex 代理并恢复配置" });
+  expect(screen.queryByText(/已被暂停并阻断转发/)).toBeNull();
+  expect(ports.experimentalSubscriptions.listBindings).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "管理 Codex 订阅" }));
+  expect(
+    await screen.findByRole("button", { name: "暂停 Codex 实验性订阅" }),
+  ).toBeVisible();
+  expect(screen.queryByText(/已被暂停并阻断转发/)).toBeNull();
+  expect(document.body).not.toHaveTextContent("Claude Code");
 });

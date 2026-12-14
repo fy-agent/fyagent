@@ -60,10 +60,18 @@ const outcomeSchema = z
     phase: z.enum(DATABASE_RESTORE_PHASES),
     publication: z.enum(["notCommitted", "committed", "unknown"]),
     safetyBackupFilename: z.nullable(filenameSchema),
-    warnings: z.array(z.enum(["retentionFailed", "projectionFailed"])).check(
-      z.maxLength(2),
-      z.refine((warnings) => new Set(warnings).size === warnings.length),
-    ),
+    warnings: z
+      .array(
+        z.enum([
+          "retentionFailed",
+          "projectionFailed",
+          "reauthenticationRequired",
+        ]),
+      )
+      .check(
+        z.maxLength(3),
+        z.refine((warnings) => new Set(warnings).size === warnings.length),
+      ),
     resultCode: z.enum(DATABASE_RESTORE_RESULT_CODES),
   })
   .check(
@@ -74,7 +82,8 @@ const outcomeSchema = z
       )
         return false;
       if (
-        outcome.warnings.includes("projectionFailed") &&
+        (outcome.warnings.includes("projectionFailed") ||
+          outcome.warnings.includes("reauthenticationRequired")) &&
         outcome.publication !== "committed"
       )
         return false;

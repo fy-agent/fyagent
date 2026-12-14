@@ -1,5 +1,6 @@
 //! Keeps the native provider row, device pointer and client files in the same
 //! undo operation. Only changed rows and pointer/runtime fields survive commit.
+use super::headers::history::{Direction, HeaderChange};
 use crate::{
     app_config::AppType,
     database::dao::provider_snapshot::{CaptureScope, Image, RowChanges},
@@ -114,6 +115,8 @@ struct Payload {
     pointer_changed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     database_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    headers: Option<HeaderChange>,
 }
 
 type WrittenFiles = Vec<(PathBuf, Option<String>)>;
@@ -148,6 +151,7 @@ pub(crate) struct Capture {
     track_pointer: bool,
     before: Device,
     database_path: String,
+    headers: Option<HeaderChange>,
 }
 
 pub(crate) enum Mutation<'a> {
@@ -289,6 +293,7 @@ impl Capture {
             after: before.clone(),
             pointer_changed: !database_only && AppType::from_str(app).is_ok(),
             database_path: Some(database_path.clone()),
+            headers: None,
         };
         let mut stage_paths = vec![crate::config::get_app_config_dir().join("fyagent.db")];
         if staged.pointer_changed {
@@ -309,10 +314,37 @@ impl Capture {
             rows,
             before,
             database_path,
+            headers: None,
         })
+    }
+    pub(crate) fn bind_headers(
+        &mut self,
+        provider: &str,
+        preview: &super::headers::HeaderPreview,
+    ) -> Result<(), AppError> {
+        if self.app != "codex" || self.scope.targets.as_slice() != [provider] {
+            return Err(invalid());
+        }
+        let change = HeaderChange::start(provider, preview)?;
+        let staged = Payload {
+            app: self.app.clone(),
+            rows: RowChanges::unverified(self.rows.clone(), self.scope.clone()),
+            before: self.before.clone(),
+            after: self.before.clone(),
+            pointer_changed: self.track_pointer,
+            database_path: Some(self.database_path.clone()),
+            headers: Some(change.clone()),
+        };
+        self.draft
+            .stage_unverified_domain(&domain_document(&staged))?;
+        self.headers = Some(change);
+        Ok(())
     }
     pub(crate) fn preserve_staged(&mut self) {
         self.draft.preserve_staged();
+    }
+    pub(crate) fn staged_id(&self) -> String {
+        self.draft.staged_id()
     }
     pub(crate) fn finish(self, state: &AppState) -> Result<Option<String>, AppError> {
         self.complete(state, true)
@@ -346,6 +378,10 @@ impl Capture {
         // of whether another receipt or the business database is readable.
         let observed_rows = match receipt_error {
             Some(error) => Err(error),
+            #[cfg(test)]
+            None if FAIL_ROWS_AFTER_WRITE.replace(false) => {
+                Err(AppError::Config("injected_postwrite_read_failure".into()))
+            }
             None => state.db.capture_provider_rows(&self.app, &self.scope),
         };
         let rows = match observed_rows {
@@ -356,12 +392,21 @@ impl Capture {
                     self.draft.checkpoint_file(path, hash.as_deref())?;
                 }
                 return if publish {
-                    Ok(Some(self.draft.staged_id()))
+                    Err(AppError::Config("snapshot_observation_failed".into()))
                 } else {
                     Err(error)
                 };
             }
         };
+        if let Some(change) = self.headers.as_mut() {
+            if let Err(error) = change.finish() {
+                self.draft.preserve_staged();
+                for (path, hash) in &written {
+                    self.draft.checkpoint_file(path, hash.as_deref())?;
+                }
+                return Err(error);
+            }
+        }
         let pointer_observation = device(state, &self.app, self.track_pointer, false, false);
         let runtime_observation = device(
             state,
@@ -393,7 +438,12 @@ impl Capture {
             self.draft
                 .add_affected_paths(&[DeviceStore::for_device().file("settings.json")]);
         }
-        let domain = if rows.before.is_empty()
+        if self.headers.is_some() {
+            self.draft
+                .add_affected_paths(&[super::headers::history::ledger_path()]);
+        }
+        let domain = if self.headers.is_none()
+            && rows.before.is_empty()
             && rows.after.is_empty()
             && written.is_empty()
             && !pointer_changed
@@ -408,14 +458,23 @@ impl Capture {
                 after,
                 pointer_changed,
                 database_path: Some(self.database_path),
+                headers: self.headers,
             };
             domain_document(&payload)
         };
         let revert_domain = || -> Result<(), AppError> {
             if !domain.is_null() {
                 let adapter = ProviderDomain(state);
-                let current = adapter.preflight(&domain, &[])?;
-                adapter.restore(&domain, &current)?;
+                let p = payload(&domain)?;
+                adapter.verify_database_path(&p)?;
+                adapter.apply(
+                    &p,
+                    &p.rows.after,
+                    &p.rows.before,
+                    &p.after,
+                    &p.before,
+                    Direction::AbortSave,
+                )?;
             }
             Ok(())
         };
@@ -481,6 +540,7 @@ impl ProviderDomain<'_> {
         rows: &Image,
         from: &Device,
         to: &Device,
+        direction: Direction,
     ) -> Result<(), AppError> {
         let (current, dev) = self.read(p)?;
         if &current != expected || &dev != from {
@@ -520,6 +580,11 @@ impl ProviderDomain<'_> {
             let (actual, dev) = self.read(p)?;
             if actual != *rows || dev != *to {
                 return Err(invalid());
+            }
+            // The ledger is last. Its own compare-and-swap either commits the
+            // complete set or leaves it untouched for the rollback below.
+            if let Some(headers) = &p.headers {
+                headers.apply(self.0, direction)?;
             }
             Ok(())
         })();
@@ -582,8 +647,10 @@ impl SnapshotDomain for ProviderDomain<'_> {
         affected_paths: &[String],
     ) -> Result<(), AppError> {
         let p = payload(domain)?;
-        let touches_database =
-            !p.rows.before.is_empty() || !p.rows.after.is_empty() || !p.after.runtime.is_null();
+        let touches_database = p.headers.is_some()
+            || !p.rows.before.is_empty()
+            || !p.rows.after.is_empty()
+            || !p.after.runtime.is_null();
         if !touches_database {
             return Ok(());
         }
@@ -631,6 +698,9 @@ impl SnapshotDomain for ProviderDomain<'_> {
     fn preflight(&self, domain: &Value, confirmed: &[String]) -> Result<Value, AppError> {
         let p = payload(domain)?;
         self.verify_database_path(&p)?;
+        if let Some(headers) = &p.headers {
+            headers.check_undo(self.0)?;
+        }
         let (rows, dev) = self.read(&p)?;
         if rows != p.rows.after || dev.runtime != p.after.runtime {
             let path = db_path();
@@ -652,18 +722,36 @@ impl SnapshotDomain for ProviderDomain<'_> {
         self.verify_database_path(&p)?;
         let (rows, dev): (Image, Device) =
             serde_json::from_value(current.clone()).map_err(|_| invalid())?;
-        self.apply(&p, &rows, &p.rows.before, &dev, &p.before)
+        self.apply(&p, &rows, &p.rows.before, &dev, &p.before, Direction::Undo)
     }
     fn compensate(&self, domain: &Value, current: &Value) -> Result<(), AppError> {
         let p = payload(domain)?;
         self.verify_database_path(&p)?;
         let (rows, dev): (Image, Device) =
             serde_json::from_value(current.clone()).map_err(|_| invalid())?;
-        if self.read(&p)? == (rows.clone(), dev.clone()) {
+        if self.read(&p)? == (rows.clone(), dev.clone())
+            && p.headers
+                .as_ref()
+                .map(HeaderChange::unchanged)
+                .transpose()?
+                .unwrap_or(true)
+        {
             return Ok(());
         }
-        self.apply(&p, &p.rows.before, &rows, &p.before, &dev)
+        self.apply(
+            &p,
+            &p.rows.before,
+            &rows,
+            &p.before,
+            &dev,
+            Direction::AbortUndo,
+        )
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_ROWS_AFTER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]

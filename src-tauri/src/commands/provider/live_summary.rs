@@ -1,3 +1,5 @@
+mod recovery;
+
 use super::collect_provider_credentials;
 use crate::app_config::AppType;
 use crate::services::provider_api::ApiProtocol;
@@ -23,6 +25,8 @@ struct LiveConnection {
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ProviderLiveSummary {
+    #[serde(skip)]
+    pub(super) recovery: Option<(String, Vec<String>)>,
     target: String,
     state: LiveState,
     exists: Option<bool>,
@@ -33,6 +37,7 @@ impl ProviderLiveSummary {
     pub(super) fn unreadable(app: &AppType, exists: Option<bool>) -> Self {
         Self {
             target: app.as_str().to_string(),
+            recovery: None,
             state: LiveState::Unreadable,
             exists,
             connection: None,
@@ -50,9 +55,15 @@ pub(super) fn observe(
     let [target] = targets else {
         return ProviderLiveSummary::unreadable(app, None);
     };
+    let before = recovery::capture(app, target);
+    let verify = || {
+        let observation = before?;
+        (recovery::capture(app, target)? == observation).then_some(observation)
+    };
     if !target.exists {
         return ProviderLiveSummary {
             target: app.as_str().to_string(),
+            recovery: verify(),
             state: LiveState::Missing,
             exists: Some(false),
             connection: None,
@@ -63,6 +74,7 @@ pub(super) fn observe(
         .and_then(|settings| project(app, &settings, known_credentials));
     match projected {
         Ok(connection) => ProviderLiveSummary {
+            recovery: verify(),
             target: app.as_str().to_string(),
             state: if connection.is_some() {
                 LiveState::Configured

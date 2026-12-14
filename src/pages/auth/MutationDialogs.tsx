@@ -1,5 +1,11 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
+import {
+  connectionActionNeedsAccount,
+  isCodexDriftAction,
+  codexExternalLogin,
+  parseManagedAuthCommandError,
+} from "../../shared/features/managed-auth";
 import type {
   ManagedAuthAccountRemovalPreview,
   ManagedAuthAccountSummary,
@@ -15,6 +21,7 @@ import { ProviderMark } from "./common";
 import { FileWriteDisclosure } from "../../shared/features/controls/FileWriteDisclosure";
 import { useManagedAuthConnectionPreview } from "../../shared/features/queries";
 import {
+  connectionActionLabel,
   managedAuthConsumerLabel,
   managedAuthProviderLabel,
   managedAuthReasonCopy,
@@ -45,10 +52,10 @@ export function RemoveAccountDialog({
     <Dialog
       originRef={originRef}
       open={account !== null}
+      dismissible={!pending}
       initialFocusRef={cancelRef}
       onOpenChange={(next) => !next && !pending && onCancel()}
       title={account ? `移除 ${account.login}？` : "移除账号"}
-      description="将删除 FyAgent 保存的账号凭证及其连接记录。其他软件的认证和配置文件保持不变；重新使用此账号需要再次登录。"
       actions={
         <>
           <Button ref={cancelRef} disabled={pending} onClick={onCancel}>
@@ -64,6 +71,10 @@ export function RemoveAccountDialog({
         </>
       }
     >
+      <p className="fy-control-dialog-body-description">
+        将删除 FyAgent
+        保存的账号凭证及其连接记录。其他软件的认证和配置文件保持不变；重新使用此账号需要再次登录。
+      </p>
       {loading ? (
         <div className="fy-auth-dialog-loading">
           <Spinner label="正在检查账号影响" />
@@ -136,6 +147,18 @@ function connectionActionCopy(
         description:
           "请选择账号，并确认本次认证文件、模型来源和备份位置的影响。",
       };
+    case "adopt_external":
+      return {
+        title: "采用外部登录？",
+        description:
+          "保留 Codex 当前登录状态。FyAgent 不会导入外部账号，也不会修改 Codex 文件。原关联账号需要重新登录。",
+      };
+    case "reapply_account":
+      return {
+        title: "重新应用所选账号？",
+        description:
+          "所选账号将替换 Codex 当前的外部登录。FyAgent 不会导入外部账号。若原有关联，原账号需要重新登录。",
+      };
     case "disconnect":
       return {
         title:
@@ -166,6 +189,14 @@ interface ConnectionActionDialogProps {
   overview: ManagedAuthOverview;
   pending: boolean;
   preferredAccountId?: string | null;
+  driftReview?: "reading" | "ready" | "failed";
+  onReviewDrift?: (accountId: string | null) => void;
+  onChooseDrift?: (
+    connection: ManagedAuthConnectionSummary,
+    action: ManagedAuthConnectionAction,
+    accountId?: string | null,
+  ) => void;
+  overviewUnavailable?: boolean;
   onCancel: () => void;
   onConfirm: (accountId: string | null, previewId: string) => void;
 }
@@ -181,13 +212,31 @@ function ConnectionActionDialogContent({
   overview,
   pending,
   preferredAccountId,
+  driftReview,
+  onReviewDrift,
+  onChooseDrift,
+  overviewUnavailable,
   onCancel,
   onConfirm,
 }: ConnectionActionDialogProps) {
   const open = connection !== null && action !== null;
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const reviewing = driftReview !== undefined;
   const requiresAccount =
-    action === "connect_account" || action === "switch_account";
+    action !== null && connectionActionNeedsAccount(action);
+  const live = overview.connections.find(
+    (item) =>
+      item.connectionId === connection?.connectionId &&
+      item.consumer === connection.consumer &&
+      item.provider === connection.provider,
+  );
+  const allowed = !!(
+    live &&
+    action &&
+    live.revision === connection?.revision &&
+    live.allowedActions.includes(action) &&
+    (!isCodexDriftAction(action) || codexExternalLogin(live))
+  );
   const candidates = connection?.provider
     ? overview.accounts.filter(
         (account) =>
@@ -195,18 +244,31 @@ function ConnectionActionDialogContent({
           account.health === "ready",
       )
     : overview.accounts.filter((account) => account.health === "ready");
-  const initialAccountId = requiresAccount
-    ? (candidates.find((account) => account.accountId === preferredAccountId)
-        ?.accountId ??
-      candidates.find((account) => account.accountId !== connection?.accountId)
-        ?.accountId ??
-      candidates[0]?.accountId ??
-      null)
-    : null;
+  const preferred = candidates.find(
+    (account) => account.accountId === preferredAccountId,
+  );
+  const missingSelection = !!preferredAccountId && !preferred;
+  const selectedSummary = missingSelection ? (
+    <InlineNotice tone="warning">
+      所选账号已不可用。请取消后重新选择或登录。
+    </InlineNotice>
+  ) : preferred ? (
+    <p>所选账号：{preferred.login}</p>
+  ) : null;
+  const initialAccountId = !requiresAccount
+    ? null
+    : preferredAccountId != null || action === "reapply_account"
+      ? (preferred?.accountId ?? null)
+      : (candidates.find(
+          (account) => account.accountId !== connection?.accountId,
+        )?.accountId ??
+        candidates[0]?.accountId ??
+        null);
   const selectionScope = JSON.stringify([
     connection?.connectionId ?? null,
     action,
     preferredAccountId ?? null,
+    reviewing,
   ]);
   const [previousScope, setPreviousScope] = useState(selectionScope);
   const [selectedAccountId, setSelectedAccountId] = useState(initialAccountId);
@@ -216,19 +278,62 @@ function ConnectionActionDialogContent({
     setPreviousScope(selectionScope);
     setSelectedAccountId(initialAccountId);
   }
-  const copy =
-    connection && action
+  const copy = reviewing
+    ? {
+        title: "Codex 登录已在外部变更",
+        description: "原预览已失效。请核对最新登录状态后再选择。",
+      }
+    : connection && action
       ? connectionActionCopy(connection, action)
       : { title: "软件连接", description: "" };
+  const selected = candidates.find(
+    (account) => account.accountId === selectedAccountId,
+  );
+  const ready =
+    open &&
+    !reviewing &&
+    !pending &&
+    !overviewUnavailable &&
+    allowed &&
+    (!requiresAccount || !!selected);
   const preview = useManagedAuthConnectionPreview(
     {
-      connectionId: connection?.connectionId ?? "closed",
+      connectionId: reviewing
+        ? "closed"
+        : (connection?.connectionId ?? "closed"),
       expectedRevision: connection?.revision ?? "0",
       action: action ?? "refresh",
       accountId: selectedAccountId,
     },
-    open && !pending && (!requiresAccount || selectedAccountId !== null),
+    ready,
   );
+  const failure = parseManagedAuthCommandError(preview.error);
+  const reasons = preview.data?.reasonCodes ?? [];
+  const exitRequired =
+    failure === "codex_exit_required" ||
+    reasons.includes("codex_exit_required");
+  const externalLogin =
+    (action === "reapply_account" ||
+      (action === "adopt_external" && reasons.includes("identity_mismatch"))) &&
+    preview.data?.canApply === false &&
+    reasons.includes("external_change_detected");
+  const drifted =
+    !reviewing &&
+    !pending &&
+    connection?.consumer === "codex" &&
+    ((ready &&
+      !preview.isFetching &&
+      (failure === "external_change_detected" ||
+        (reasons.includes("external_change_detected") && !externalLogin))) ||
+      (!allowed && live && codexExternalLogin(live) === "changed"));
+  useEffect(() => {
+    if (drifted) onReviewDrift?.(selectedAccountId);
+  }, [drifted, onReviewDrift, selectedAccountId]);
+  const wasReviewing = useRef(false);
+  useEffect(() => {
+    if (reviewing !== wasReviewing.current) cancelRef.current?.focus();
+    wasReviewing.current = reviewing;
+  }, [reviewing]);
   const [consumedPreviewId, setConsumedPreviewId] = useState<string | null>(
     null,
   );
@@ -236,13 +341,13 @@ function ConnectionActionDialogContent({
   // A preview is single-use across close/reopen too. A fresh native preview,
   // rather than clearing this guard, authorizes another confirmation.
   const canConfirm =
-    open &&
-    !pending &&
+    ready &&
+    !drifted &&
+    !exitRequired &&
     !preview.isError &&
     !preview.isFetching &&
     preview.data?.canApply === true &&
-    preview.data.previewId !== consumedPreviewId &&
-    (!requiresAccount || selectedAccountId !== null);
+    preview.data.previewId !== consumedPreviewId;
   const confirmLabel = pending
     ? "正在处理…"
     : action === "disconnect"
@@ -261,7 +366,11 @@ function ConnectionActionDialogContent({
       title={copy.title}
       description={copy.description || undefined}
       actions={
-        open ? (
+        reviewing ? (
+          <Button ref={cancelRef} onClick={onCancel}>
+            取消并保持现状
+          </Button>
+        ) : open ? (
           <>
             <Button ref={cancelRef} disabled={pending} onClick={onCancel}>
               取消
@@ -289,9 +398,54 @@ function ConnectionActionDialogContent({
         ) : undefined
       }
     >
-      {open && connection && action ? (
+      {reviewing ? (
+        <div className="fy-auth-impact-preview">
+          {driftReview === "reading" ? (
+            <Spinner label="正在重新读取 Codex 登录" />
+          ) : driftReview !== "ready" ||
+            overviewUnavailable ||
+            !live ||
+            !codexExternalLogin(live) ||
+            !live.allowedActions.some(isCodexDriftAction) ? (
+            <>
+              <InlineNotice tone="warning">
+                {driftReview === "failed" || overviewUnavailable
+                  ? "无法读取最新登录，请重新读取。"
+                  : live?.allowedActions.includes("connect_account")
+                    ? "上次选择已失效。请取消后重新连接账号。"
+                    : "当前无法在这里处理登录。请在 Codex 中核对后重新读取。"}
+              </InlineNotice>
+              <Button
+                onClick={() => onReviewDrift?.(preferredAccountId ?? null)}
+              >
+                重新读取连接
+              </Button>
+            </>
+          ) : (
+            <>
+              {selectedSummary}
+              <div className="fy-feature-actions">
+                {live.allowedActions.filter(isCodexDriftAction).map((choice) =>
+                  choice === "reapply_account" && missingSelection ? null : (
+                    <Button
+                      key={choice}
+                      onClick={() =>
+                        onChooseDrift?.(live, choice, preferredAccountId)
+                      }
+                    >
+                      {connectionActionLabel(choice)}
+                    </Button>
+                  ),
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      ) : open && connection && action ? (
         <>
-          {requiresAccount ? (
+          {action === "reapply_account" && preferredAccountId ? (
+            selectedSummary
+          ) : requiresAccount ? (
             candidates.length === 0 ? (
               <InlineNotice tone="warning">
                 没有可用的
@@ -340,7 +494,22 @@ function ConnectionActionDialogContent({
               )}
             </p>
           ) : null}
-          {preview.isFetching ? (
+          {!allowed || overviewUnavailable ? (
+            <InlineNotice tone="warning">
+              连接状态已变化或暂时无法核对。请关闭后刷新状态。
+            </InlineNotice>
+          ) : requiresAccount && !selected ? null : externalLogin ? (
+            <InlineNotice tone="warning">
+              请先在 Codex 中退出当前外部登录，再重新读取连接。
+              <Button onClick={() => onReviewDrift?.(selectedAccountId)}>
+                重新读取连接
+              </Button>
+            </InlineNotice>
+          ) : exitRequired ? (
+            <InlineNotice tone="warning">
+              {managedAuthReasonCopy("codex_exit_required")}
+            </InlineNotice>
+          ) : preview.isFetching ? (
             <div className="fy-auth-dialog-loading">
               <Spinner label="正在检查文件影响" />
               <span>正在检查文件和备份位置</span>
@@ -374,6 +543,11 @@ function ConnectionActionDialogContent({
                 </InlineNotice>
               ) : null}
             </>
+          ) : failure === "requires_reauth" && action === "reapply_account" ? (
+            <InlineNotice tone="warning">
+              无法核对所选账号的登录信息。请重新登录所选账号，或选择其他账号。Codex
+              当前登录未改变。
+            </InlineNotice>
           ) : preview.isError ? (
             <InlineNotice tone="warning">
               无法确认文件影响。请检查账号用途及软件状态，关闭后重新打开；尚未修改任何文件。

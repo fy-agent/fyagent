@@ -1,5 +1,5 @@
 import {
-  QueryClient,
+  type QueryClient,
   QueryClientProvider,
   focusManager,
 } from "@tanstack/react-query";
@@ -14,6 +14,7 @@ import {
   type ReactNode,
 } from "react";
 
+import { FeatureQueryClient } from "./queryReads";
 import { AppUpdaterContext } from "./app-updater";
 import { createAppUpdaterStore } from "./app-updater-store";
 import { createFeaturePorts } from "../platform/features";
@@ -33,6 +34,7 @@ interface FeatureContextValue {
 
 export interface OpenExternalOptions {
   errorTitle?: string;
+  onOpened?: () => void;
 }
 
 interface ExternalOpenContextValue {
@@ -40,19 +42,54 @@ interface ExternalOpenContextValue {
   openingUrl: string | null;
 }
 
+// Track only editor identities. Draft text stays in the editor that owns it.
+const EditingContext = createContext(false);
+const ReportEditingContext = createContext<
+  ((owner: string, active: boolean) => void) | null
+>(null);
+export function useProjectEditing() {
+  return useContext(EditingContext);
+}
+export function useReportProjectEditing(owner: string, active: boolean) {
+  const report = useContext(ReportEditingContext);
+  useEffect(() => {
+    if (!report || !active) return;
+    report(owner, true);
+    return () => report(owner, false);
+  }, [owner, active, report]);
+}
+function ProjectEditingProvider({ children }: { children: ReactNode }) {
+  const [owners, setOwners] = useState<readonly string[]>([]);
+  const report = useCallback((owner: string, active: boolean) => {
+    setOwners((ids) =>
+      active
+        ? ids.includes(owner)
+          ? ids
+          : [...ids, owner]
+        : ids.filter((id) => id !== owner),
+    );
+  }, []);
+  return (
+    <ReportEditingContext.Provider value={report}>
+      <EditingContext.Provider value={owners.length > 0}>
+        {children}
+      </EditingContext.Provider>
+    </ReportEditingContext.Provider>
+  );
+}
 const FeatureContext = createContext<FeatureContextValue | null>(null);
 const ExternalOpenContext = createContext<ExternalOpenContextValue | null>(
   null,
 );
 
-function createFeatureQueryClient(): QueryClient {
+function createFeatureQueryClient(ports: FeaturePorts): QueryClient {
   if (detectRuntime().isNative) {
     // The main WebView stays document.hidden until frontend-ready. TanStack
     // Query otherwise pauses retries on that visibility state and deadlocks
     // the native reveal watchdog.
     focusManager.setFocused(true);
   }
-  return new QueryClient({
+  return new FeatureQueryClient(ports, {
     defaultOptions: {
       queries: { staleTime: 15_000, retry: 1, refetchOnWindowFocus: false },
       mutations: { retry: 0 },
@@ -73,7 +110,7 @@ export function FeatureProvider({
   );
   const updater = useMemo(() => createAppUpdaterStore(ports), [ports]);
   useEffect(() => updater.connect(), [updater]);
-  const [queryClient] = useState(createFeatureQueryClient);
+  const queryClient = useMemo(() => createFeatureQueryClient(ports), [ports]);
   const [installTarget, setInstallTarget] = useState<SkillTargetId>("claude");
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastTimers = useRef(new Map<number, number>());
@@ -122,10 +159,12 @@ export function FeatureProvider({
           title: options?.errorTitle ?? "无法打开链接",
           description: errorMessage(error),
         });
+        return;
       } finally {
         openLock.current = false;
         setOpeningUrl(null);
       }
+      options?.onOpened?.();
     },
     [notify, ports.settings],
   );
@@ -139,7 +178,7 @@ export function FeatureProvider({
       <FeatureContext.Provider value={value}>
         <ExternalOpenContext.Provider value={openValue}>
           <AppUpdaterContext.Provider value={updater}>
-            {children}
+            <ProjectEditingProvider>{children}</ProjectEditingProvider>
           </AppUpdaterContext.Provider>
           <ToastViewport messages={toasts} />
         </ExternalOpenContext.Provider>
@@ -164,4 +203,35 @@ export function useOpenExternal(): ExternalOpenContextValue {
   if (!context)
     throw new Error("useOpenExternal must be used within FeatureProvider");
   return context;
+}
+
+// Only override the task transport. The query client, local notifications
+// and native authority continue to belong to the original feature provider.
+const TaskScope = createContext<string | null>(null);
+export function useTaskScope() {
+  return useContext(TaskScope);
+}
+export function ProjectTaskScope({
+  scope,
+  children,
+}: {
+  scope: string | null;
+  children: ReactNode;
+}) {
+  const features = useFeatures();
+  const value = useMemo(() => {
+    const task = features.ports.workbenchTask;
+    if (!scope) return features;
+    return {
+      ...features,
+      ports: { ...features.ports, workbenchTask: task.forProject(scope) },
+    };
+  }, [features, scope]);
+  return (
+    <TaskScope.Provider value={scope}>
+      <FeatureContext.Provider value={value}>
+        {children}
+      </FeatureContext.Provider>
+    </TaskScope.Provider>
+  );
 }

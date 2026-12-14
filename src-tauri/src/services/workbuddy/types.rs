@@ -211,6 +211,8 @@ mod tests {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SaveWorkBuddySubscriptionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent_id: Option<String>,
     pub account_id: String,
     pub model_id: String,
     pub expected_revision: Option<String>,

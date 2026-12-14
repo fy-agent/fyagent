@@ -6,7 +6,6 @@ use crate::database::FailoverQueueItem;
 use crate::provider::Provider;
 use crate::store::AppState;
 use std::str::FromStr;
-use tauri::Emitter;
 
 fn require_failover_app(app_type: &str) -> Result<(), String> {
     let app = crate::app_config::AppType::from_str(app_type)
@@ -158,17 +157,13 @@ pub async fn get_auto_failover_enabled(
     app_type: String,
 ) -> Result<bool, String> {
     require_failover_app(&app_type)?;
-    state
-        .db
-        .get_proxy_config_for_app(&app_type)
-        .await
-        .map(|config| config.auto_failover_enabled)
-        .map_err(|e| e.to_string())
+    if app_type == "codex" {
+        return Ok(byok_state(&state, None).await?.eligible);
+    }
+    Ok(false)
 }
 
-/// 设置指定应用的自动故障转移开关状态（写入 proxy_config 表）
-///
-/// 注意：关闭故障转移时不会清除队列，队列内容会保留供下次开启时使用
+/// The legacy toggle may revoke the old setting, never select a new payer.
 #[tauri::command]
 pub async fn set_auto_failover_enabled(
     app: tauri::AppHandle,
@@ -177,129 +172,25 @@ pub async fn set_auto_failover_enabled(
     enabled: bool,
 ) -> Result<(), String> {
     require_failover_app(&app_type)?;
-    let app_enum = crate::app_config::AppType::from_str(&app_type)
-        .map_err(|_| format!("无效的应用类型: {app_type}"))?;
-    log::info!(
-        "[Failover] Setting auto_failover_enabled: app_type='{app_type}', enabled={enabled}"
-    );
-
-    // 读取当前配置
+    if enabled {
+        return Err("请先核对主备来源的费用归属、使用范围和有效期。".into());
+    }
+    if app_type == "codex" {
+        if let Some(request) = byok_state(&state, None).await?.revocation() {
+            byok_state(&state, Some(request)).await?;
+        }
+    }
     let mut config = state
         .db
         .get_proxy_config_for_app(&app_type)
         .await
         .map_err(|e| e.to_string())?;
-
-    if enabled && !crate::mode::current::is_proxy(&app_enum) {
-        return Err("需要先让该应用进入路由模式，再开启故障转移".to_string());
-    }
-
-    // 队列为空时把当前供应商自动加入作为 P1，避免用户陷入"必须先加队列才能开启"的死锁
-    let mut auto_added_provider_id: Option<String> = None;
-    let p1_provider_id = if enabled {
-        let all_providers = state
-            .db
-            .get_all_providers(&app_type)
-            .map_err(|e| e.to_string())?;
-        let mut queue = state
-            .db
-            .get_failover_queue(&app_type)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter(|item| {
-                all_providers
-                    .get(&item.provider_id)
-                    .is_some_and(|provider| {
-                        crate::proxy::provider_router::provider_supports_failover(
-                            &app_type, provider,
-                        )
-                    })
-            })
-            .collect::<Vec<_>>();
-
-        if queue.is_empty() {
-            let current_id = crate::mode::current::provider_for(
-                &state.db,
-                &app_enum,
-                crate::mode::current::Purpose::InUse,
-            )
-            .map_err(|e| e.to_string())?;
-
-            let Some(current_id) = current_id else {
-                return Err("故障转移队列为空，且未设置当前供应商，无法开启故障转移".to_string());
-            };
-
-            require_failover_provider(&state.db, &app_type, &current_id)?;
-
-            state
-                .db
-                .add_to_failover_queue(&app_type, &current_id)
-                .map_err(|e| e.to_string())?;
-            auto_added_provider_id = Some(current_id);
-
-            queue = state
-                .db
-                .get_failover_queue(&app_type)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .filter(|item| {
-                    all_providers
-                        .get(&item.provider_id)
-                        .is_some_and(|provider| {
-                            crate::proxy::provider_router::provider_supports_failover(
-                                &app_type, provider,
-                            )
-                        })
-                })
-                .collect();
-        }
-
-        queue
-            .first()
-            .map(|item| item.provider_id.clone())
-            .ok_or_else(|| "故障转移队列为空，无法开启故障转移".to_string())?
-    } else {
-        String::new()
-    };
-
-    // 开启前先切到 P1。只有切换成功后才写入 auto_failover_enabled=true，
-    // 避免 P1 不可切换（例如 official provider）时留下“开关已开但目标未切”的脏状态。
-    // Stack 模式不做故障转移，切换在锁内拒绝（见 `switch_route_for_failover`）。
-    if enabled {
-        if let Err(e) = crate::mode::controller::switch_route_for_failover(
-            state.inner(),
-            &app_enum,
-            &p1_provider_id,
-        )
-        .await
-        {
-            if let Some(provider_id) = auto_added_provider_id {
-                let _ = state.db.remove_from_failover_queue(&app_type, &provider_id);
-            }
-            return Err(e);
-        }
-    }
-
-    // 更新 auto_failover_enabled 字段（enabled 是模式的镜像，保持和模式一致）
-    config.auto_failover_enabled = enabled;
-    config.enabled = crate::mode::current::is_proxy(&app_enum);
-
-    // 写回数据库
+    config.auto_failover_enabled = false;
     state
         .db
         .update_proxy_config_for_app(config)
         .await
         .map_err(|e| e.to_string())?;
-
-    if enabled {
-        // 发射 provider-switched 事件（让前端刷新当前供应商）
-        let event_data = serde_json::json!({
-            "appType": app_type,
-            "providerId": p1_provider_id,
-            "source": "failoverEnabled"
-        });
-        let _ = app.emit("provider-switched", event_data);
-    }
 
     // 刷新托盘菜单，确保状态同步
     if let Ok(new_menu) = crate::tray::create_tray_menu(&app, &state) {
@@ -309,4 +200,35 @@ pub async fn set_auto_failover_enabled(
     }
 
     Ok(())
+}
+
+use crate::services::change_snapshot::byok;
+
+async fn byok_state(
+    state: &AppState,
+    request: Option<byok::Update>,
+) -> Result<byok::Overview, String> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || match request {
+        None => byok::read(&db),
+        Some(change) => byok::update(&db, change),
+    })
+    .await
+    .map_err(|_| "无法确认备用设置的结果，请重新读取。".to_owned())?
+    .map_err(|_| "无法确认备用设置，请重新读取并核对来源和授权。".to_owned())
+}
+
+#[tauri::command]
+pub(crate) async fn get_byok_backup(
+    state: tauri::State<'_, AppState>,
+) -> Result<byok::Overview, String> {
+    byok_state(&state, None).await
+}
+
+#[tauri::command]
+pub(crate) async fn set_byok_backup(
+    state: tauri::State<'_, AppState>,
+    request: byok::Update,
+) -> Result<byok::Overview, String> {
+    byok_state(&state, Some(request)).await
 }

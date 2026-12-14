@@ -273,6 +273,39 @@ export const WINDOWS_SUBSYSTEM_SYNC_ADMISSION_PATHS = Object.freeze([
   "tests/renderer/platform/tauriAclContract.test.ts",
 ]);
 const WINDOWS_SUBSYSTEM_SYNC_CONTENT_RULE_IDS = new Set(["subsystem-bridge"]);
+// The registries describe existing commands. Unlike the bridge itself,
+// they may only mention them in these exact, unique declarations.
+const bridge = SURFACE_MARKERS.subsystem;
+const SUBSYSTEM_REGISTRIES = Object.freeze([
+  Object.freeze({
+    file: "src-tauri/src/services/change_snapshot/registry.rs",
+    blocks: Object.freeze([
+      String.raw`    // Workspace pack, SSH push, ${bridge.toUpperCase()} sync & saved-model probes
+    read_only("pick_workspace_pack_export_path"),`,
+      String.raw`    write("delete_ssh_push_profile", WriteDomain::SettingsPathsAndConnections, UndoTier::Guarded),
+    read_only("list_${bridge}_distros"),
+    write("preview_${bridge}_config_sync", WriteDomain::SettingsPathsAndConnections, UndoTier::AuditOnly),
+    write("apply_${bridge}_config_sync", WriteDomain::SettingsPathsAndConnections, UndoTier::AuditOnly),
+    read_only("get_credential_vault_status"),`,
+    ]),
+  }),
+  Object.freeze({
+    file: "tests/architecture/writeCommandSnapshotRegistry.test.ts",
+    blocks: Object.freeze([
+      String.raw`  {
+    label: "saved-model telemetry write or remote MCP/SSH/${bridge.toUpperCase()} execution probe",
+    pattern:
+      /\b(?:saved_model_probe::probe_saved_model|probe_remote_server|remote_push::test_ssh_target|remote_push::preview_ssh_config_push|remote_push::subsystem::preview_${bridge}_config_sync)\b/u,
+  },
+];`,
+      String.raw`  apply_ssh_config_push:
+    "mutates remote SSH host filesystem over external ssh transport",
+  apply_${bridge}_config_sync:
+    "mutates external ${bridge.toUpperCase()} distro filesystem via ${bridge}.exe child process",
+  delete_daily_memory_file:`,
+    ]),
+  }),
+]);
 const UNSUPPORTED_CFG =
   '#[cfg(not(any(target_os = "windows", target_os = "macos")))]';
 const TESTABLE_UNSUPPORTED_CFG =
@@ -588,9 +621,96 @@ export const RUST_ALLOWANCE_CONTRACT = Object.freeze([
     block:
       '#[cfg(not(any(target_os = "macos", target_os = "windows")))] { Some("Session migration requires a supported desktop platform") }',
   }),
+  Object.freeze({
+    id: "guarded-vault-no-wrap-revision",
+    file: "src-tauri/src/commands/credential_vault.rs",
+    condition: '#[cfg(not(any(test, target_os = "macos")))]',
+    next: "let wrapping_revision = None;",
+    block:
+      '#[cfg(not(any(test, target_os = "macos")))] let wrapping_revision = None;',
+  }),
+  Object.freeze({
+    id: "guarded-config-parent-swap-test",
+    file: "src-tauri/src/config.rs",
+    condition: "#[cfg(unix)]",
+    next: "#[test]",
+    block:
+      '#[cfg(unix)] #[test] fn staged_parent_swap_does_not_replace_external_file() { let tmp = tempfile::tempdir().unwrap(); let root = tmp.path().canonicalize().unwrap(); let dir = root.join("managed"); fs::create_dir(&dir).unwrap(); let path = dir.join("config.json"); let staged = stage_write(&path, b"mine", Some(0o600), true).unwrap(); fs::rename(&dir, root.join("held")).unwrap(); fs::create_dir(&dir).unwrap(); let foreign = dir.join(staged.tmp.file_name().unwrap()); fs::write(&foreign, b"other").unwrap(); fs::write(&path, b"third party").unwrap(); assert!(staged.commit().is_err()); assert_eq!(fs::read(&path).unwrap(), b"third party"); assert_eq!(fs::read(foreign).unwrap(), b"other"); }',
+  }),
+  Object.freeze({
+    id: "guarded-config-alias-test",
+    file: "src-tauri/src/config/recovery.rs",
+    condition: "#[cfg(unix)]",
+    next: "#[test]",
+    block:
+      '#[cfg(unix)] #[test] fn trusted_parent_alias_allows_regular_managed_file() { let dir = tempfile::tempdir().unwrap(); let root = dir.path().canonicalize().unwrap(); let target = root.join("managed"); fs::create_dir(&target).unwrap(); std::os::unix::fs::symlink(&target, root.join("alias")).unwrap(); let file = root.join("alias").join("config.json"); fs::write(&file, b"original").unwrap(); assert_eq!( read_user_file(&file).unwrap().as_deref(), Some(b"original".as_slice()) ); }',
+  }),
+  Object.freeze({
+    id: "guarded-snapshot-journal-mode-test",
+    file: "src-tauri/src/services/change_snapshot/storage.rs",
+    condition: "#[cfg(unix)]",
+    next: "{",
+    block:
+      "#[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap(); }",
+  }),
+  Object.freeze({
+    id: "guarded-codex-home-identity",
+    file: "src-tauri/src/services/managed_auth/codex_handoff_target.rs",
+    condition: "#[cfg(unix)]",
+    next: "{",
+    block:
+      "#[cfg(unix)] { use std::os::unix::fs::MetadataExt; let metadata = real.metadata().map_err(|_| UNKNOWN)?; if !metadata.is_dir() { return Err(STALE); } hash.update(metadata.dev().to_le_bytes()); hash.update(metadata.ino().to_le_bytes()); }",
+  }),
+  Object.freeze({
+    id: "guarded-refresh-read-only-test",
+    file: "src-tauri/src/services/managed_auth/proxy_refresh_tests.rs",
+    condition: "#[cfg(unix)]",
+    next: "#[test]",
+    block:
+      '#[cfg(unix)] #[test] fn read_only_publication_directory_refuses_exchange_before_network() { use std::os::unix::fs::PermissionsExt; let (service, credential, dir) = fixture(); let original = std::fs::metadata(dir.path()).unwrap().permissions(); std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap(); let sent = AtomicUsize::new(0); let result = runtime().block_on(service.resolve_credential_access_with( credential, None, |_, _| async { sent.fetch_add(1, Ordering::SeqCst); Ok(grant("must-not-send")) }, )); std::fs::set_permissions(dir.path(), original).unwrap(); assert_eq!(sent.load(Ordering::SeqCst), 0); assert!(result.is_err()); }',
+  }),
+  Object.freeze({
+    id: "guarded-vault-observer-unused-handle",
+    file: "src-tauri/src/services/secret/lifecycle.rs",
+    condition: '#[cfg(not(target_os = "windows"))]',
+    next: "let _ = app;",
+    block: '#[cfg(not(target_os = "windows"))] let _ = app;',
+  }),
+  Object.freeze({
+    id: "guarded-vault-mode-test",
+    file: "src-tauri/src/services/secret/local_vault/tests.rs",
+    condition: "#[cfg(unix)]",
+    next: "{",
+    block:
+      "#[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600); }",
+  }),
+  Object.freeze({
+    id: "guarded-runtime-executable-mode-test",
+    file: "src-tauri/src/services/tooling/mcp_runtime.rs",
+    condition: "#[cfg(unix)]",
+    next: "{",
+    block:
+      "#[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o644)).unwrap(); assert!(!inspect(&paths).npx); std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o755)).unwrap(); }",
+  }),
+  Object.freeze({
+    id: "guarded-workbuddy-restore-owned",
+    file: "src-tauri/src/services/workbuddy/subscription.rs",
+    condition: '#[cfg(not(target_os = "windows"))]',
+    next: "crate::config::restore_file_preimage_if_owned(&paths.models, output.as_deref(), Some(&hash))",
+    block:
+      '#[cfg(not(target_os = "windows"))] crate::config::restore_file_preimage_if_owned(&paths.models, output.as_deref(), Some(&hash)) .map_err(|_| recovery_required())?; let (after, _) = super::config::load_workbuddy_files(&paths).map_err(|_| recovery_required())?; if after.exists.then_some(after.original_bytes.as_slice()) != output.as_deref() { return Err(recovery_required()); } Ok(()) }',
+  }),
 ]);
 const RUST_CFG_MACRO_CONTRACT = Object.freeze(
   [
+    [
+      "src-tauri/src/services/tooling/mcp_runtime.rs",
+      "cfg!(windows)",
+      2,
+      [
+        '#[cfg(test)] mod tests { use super::*; #[test] fn fixed_mcp_runtime_probe_only_reads_executable_metadata() { let dir = tempfile::tempdir().unwrap(); let paths = vec![dir.path().to_owned()]; assert_eq!( inspect(&paths), Availability { node: false, npx: false } ); let node = dir .path() .join(if cfg!(windows) { "node.exe" } else { "node" }); let npx = dir .path() .join(if cfg!(windows) { "npx.cmd" } else { "npx" }); std::fs::create_dir(&node).unwrap(); let marker = dir.path().join("unexpected"); std::fs::write( &npx, format!("#!/bin/sh\\necho ran > \\"{}\\"\\n", marker.display()), ) .unwrap(); #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o644)).unwrap(); assert!(!inspect(&paths).npx); std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o755)).unwrap(); } assert_eq!( inspect(&paths), Availability { node: false, npx: true } ); assert!(!marker.exists()); } }',
+      ],
+    ],
     [
       "src-tauri/src/lib.rs",
       'cfg!(target_os="macos")',
@@ -901,7 +1021,55 @@ impl Drop for TestHome {
         crate::settings::reload_settings().unwrap();
     }
 }`;
+const TRUSTED_ALIAS_PATH = "src-tauri/src/config/trusted_path.rs";
+const TRUSTED_ALIAS_MACOS = `#[cfg(target_os = "macos")]
+fn trusted_alias(path: &Path, lexical: &Path, link: &fs::Metadata) -> Result<PathBuf, AppError> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let system_alias = matches!(path.to_str(), Some("/tmp" | "/var" | "/etc")) && link.uid() == 0;
+    if !system_alias && link.uid() != uid {
+        return Err(rejected());
+    }
+    // The OS bounds the number of links followed by realpath (including chains
+    // hidden inside an absolute destination) and rejects cycles.
+    let target = fs::canonicalize(path).map_err(|_| rejected())?;
+    let home = super::get_home_dir();
+    let ${SURFACE_MARKERS.directoryConvention} = std::env::var_os("${SURFACE_MARKERS.directoryConvention.toUpperCase()}_CONFIG_HOME").map(PathBuf::from);
+    let designated = [Some(home.as_path()), ${SURFACE_MARKERS.directoryConvention}.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|root| root.is_absolute() && lexical.starts_with(root))
+        .max_by_key(|root| root.components().count());
+    let parent = path.parent().ok_or_else(rejected)?;
+    if !system_alias && designated != Some(lexical) {
+        // An explicit override outside HOME may only use a sibling within
+        // its own private tree. A dotfiles alias within HOME stays in HOME.
+        let boundary = fs::canonicalize(designated.unwrap_or(parent)).map_err(|_| rejected())?;
+        if !target.starts_with(&boundary) || boundary.parent().is_none() {
+            return Err(rejected());
+        }
+    }
+    let checked_parent = fs::canonicalize(parent).map_err(|_| rejected())?;
+    for dir in target.ancestors().chain(checked_parent.ancestors()) {
+        let meta = fs::symlink_metadata(dir).map_err(|_| rejected())?;
+        let sticky_root = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
+        if !meta.is_dir()
+            || (meta.uid() != uid && meta.uid() != 0)
+            || (meta.mode() & 0o022 != 0 && !sticky_root)
+            || (!system_alias && dir == target && meta.uid() != uid)
+        {
+            return Err(rejected());
+        }
+    }
+    Ok(target)
+}`;
 export const MACOS_POSIX_CONTRACT = Object.freeze([
+  Object.freeze({
+    id: "trusted-alias-macos-boundary",
+    file: TRUSTED_ALIAS_PATH,
+    snippet: TRUSTED_ALIAS_MACOS,
+  }),
   Object.freeze({
     id: "session-synthetic-opencode-native-test-module",
     file: SYNTHETIC_OPENCODE_NATIVE_PATH,
@@ -1034,6 +1202,9 @@ const DIRECTORY_IDENTIFIER = SURFACE_MARKERS.directoryConvention;
 const DIRECTORY_MARKER_PATTERN = new RegExp(DIRECTORY_IDENTIFIER, "iu");
 const DIRECTORY_OCCURRENCE_CONTRACT = Object.freeze(
   [
+    ...TRUSTED_ALIAS_MACOS.split("\n")
+      .filter((line) => DIRECTORY_MARKER_PATTERN.test(line))
+      .map((line) => [TRUSTED_ALIAS_PATH, line.trim(), TRUSTED_ALIAS_MACOS]),
     ...SYNTHETIC_OPENCODE_NATIVE_GUARD.split("\n")
       .filter((line) => DIRECTORY_MARKER_PATTERN.test(line))
       .map((line) => [
@@ -2286,6 +2457,35 @@ function vendorNpmMetadataLines(relativePath, source) {
   return lines;
 }
 
+function registryDeclarationLines(relativePath, source, findings) {
+  const registry = SUBSYSTEM_REGISTRIES.find(
+    ({ file }) => file === relativePath,
+  );
+  if (!registry) return undefined;
+  const lines = new Set();
+  const text = "\n" + source.replaceAll("\r\n", "\n") + "\n";
+  for (const block of registry.blocks) {
+    const needle = "\n" + block + "\n";
+    const start = text.indexOf(needle);
+    if (start === -1 || start !== text.lastIndexOf(needle)) {
+      findings.push(
+        finding(
+          relativePath,
+          0,
+          "subsystem-bridge",
+          "registry declaration drift",
+        ),
+      );
+      continue;
+    }
+    const first = text.slice(0, start).split("\n").length - 1;
+    for (const [offset, line] of block.split("\n").entries()) {
+      if (line.toLowerCase().includes(bridge)) lines.add(first + offset);
+    }
+  }
+  return lines;
+}
+
 export function scanText(relativePath, source) {
   normalizeRepositoryPath(relativePath);
   const inspected = relativePath.toLowerCase().endsWith(".svg")
@@ -2293,6 +2493,11 @@ export function scanText(relativePath, source) {
     : source;
   const findings = [];
   const vendorMetadata = vendorNpmMetadataLines(relativePath, inspected);
+  const registryLines = registryDeclarationLines(
+    relativePath,
+    inspected,
+    findings,
+  );
   const skipIds = DEVELOPMENT_HOST_ADMISSION_PATHS.includes(relativePath)
     ? DEVELOPMENT_HOST_CONTENT_RULE_IDS
     : WINDOWS_SUBSYSTEM_SYNC_ADMISSION_PATHS.includes(relativePath)
@@ -2301,6 +2506,7 @@ export function scanText(relativePath, source) {
   for (const [index, line] of inspected.split(/\r?\n/u).entries()) {
     for (const rule of CONTENT_RULES) {
       if (skipIds?.has(rule.id)) continue;
+      if (rule.id === "subsystem-bridge" && registryLines?.has(index)) continue;
       if (rule.id === "retired-kernel" && vendorMetadata.has(index)) continue;
       if (rule.pattern.test(line)) {
         findings.push(finding(relativePath, index + 1, rule.id, line));
