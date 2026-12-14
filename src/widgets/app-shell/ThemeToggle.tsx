@@ -1,11 +1,10 @@
-import { MoonIcon } from "@phosphor-icons/react/dist/csr/Moon";
-import { SunIcon } from "@phosphor-icons/react/dist/csr/Sun";
 import { useAppearance } from "../../shared/features/useAppearance";
 import { Button } from "../../shared/ui/Button";
+import { MoonGlyph, SunGlyph } from "./ShellIcons";
 
 export function ThemeToggle() {
   const { theme, toggle } = useAppearance();
-  const label = theme === "light" ? "切换为雾蓝暗色" : "切换为清亮蓝色";
+  const label = theme === "light" ? "切换为深石墨深色" : "切换为暖纸白浅色";
   return (
     <Button
       className="fy-theme-toggle"
@@ -19,11 +18,7 @@ export function ThemeToggle() {
         )
       }
     >
-      {theme === "light" ? (
-        <MoonIcon size={20} aria-hidden="true" />
-      ) : (
-        <SunIcon size={20} aria-hidden="true" />
-      )}
+      {theme === "light" ? <MoonGlyph size={20} /> : <SunGlyph size={20} />}
     </Button>
   );
 }

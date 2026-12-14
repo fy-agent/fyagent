@@ -65,6 +65,14 @@ async function expectSingleSavePreview(
   await expect(page.getByRole("button", { name: "应用更改" })).toBeVisible();
   await expect(page.getByRole("dialog", { name: "保存前确认" })).toHaveCount(0);
   await expect(page.getByText("将修改")).toBeVisible();
+  await expect(
+    page.getByTestId("change-plan-three-line-summary").locator("dt"),
+  ).toHaveText(["影响哪些软件", "将开放哪些权限", "将走哪份计费来源"]);
+  expect(
+    (await featureFixtureCalls(page)).filter(
+      (call) => call.command === "apply_change_plan",
+    ),
+  ).toHaveLength(0);
 }
 
 test("Agent directory keeps exact native order and accessible configuration entry points", async ({
@@ -144,7 +152,9 @@ test("Agent directory keeps exact native order and accessible configuration entr
   await agentItem(page, "TRAE Work CN")
     .getByRole("button", { name: "进行配置" })
     .click();
-  await expect(page).toHaveURL(/#\/agents\?target=trae-work&section=models$/);
+  await expect(page).toHaveURL(
+    /#\/connections\/software\?target=trae-work&section=models$/,
+  );
   await expect(
     page.getByRole("region", { name: "TRAE Work CN 配置" }),
   ).toBeVisible();
@@ -216,22 +226,25 @@ test("Agent directory and Models keep their responsive 760px boundaries", async 
 
   await openRendererPage(page, "/models?target=opencode");
   await expect(page.getByRole("heading", { name: "OpenCode" })).toBeVisible();
-  const desktopSplit = page.locator(".fy-split-panes");
-  await expect(desktopSplit).toBeVisible();
-  // Split admission uses its actual container, not the window's breakpoint.
-  await expect(desktopSplit).toHaveAttribute("data-stacked", "true");
-
-  await page.setViewportSize({ width: 760, height: 900 });
-  await openRendererPage(page, "/models?target=opencode");
-  const stackedSplit = page.locator(".fy-split-panes");
-  await expect(stackedSplit).toBeVisible();
-  await expect(stackedSplit).toHaveAttribute("data-stacked", "true");
-  await expect(
-    page.getByRole("separator", { name: "调整目录与详情的宽度" }),
-  ).toBeHidden();
+  // The compact model page replaces the rail with a picker. The split
+  // container's internal stack state no longer determines the visible UI.
+  const picker = page.getByRole("combobox", { name: "选择应用" });
+  for (const width of [761, 760, 1024]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect(picker).toBeVisible();
+    await expect(picker).toHaveValue("opencode");
+    await expect(page.getByTestId("model-target-opencode")).toBeHidden();
+    await expect(
+      page.getByRole("separator", { name: "调整目录与详情的宽度" }),
+    ).toBeHidden();
+    await expect(page.getByRole("heading", { name: "OpenCode" })).toBeVisible();
+    await expectNoHorizontalOverflow(page);
+  }
 
   await page.setViewportSize({ width: 1232, height: 900 });
   await openRendererPage(page, "/models?target=opencode");
+  await expect(picker).toBeHidden();
+  await expect(page.getByTestId("model-target-opencode")).toBeVisible();
   await expect(
     page.getByRole("separator", { name: "调整目录与详情的宽度" }),
   ).toBeVisible();
@@ -407,7 +420,20 @@ test("Models keeps eight targets and reads TRAE model IDs natively", async ({
   await expect(modeTabs.getByRole("tab", { name: "路由" })).toBeVisible();
   await expect(modeTabs.getByRole("tab", { name: "聚合" })).toBeVisible();
 
-  await page.getByTestId("model-target-qoderwork").click();
+  async function chooseTarget(target: "qoderwork" | "trae") {
+    if (page.viewportSize()!.width <= 1024) {
+      const picker = modelPage.getByRole("combobox", { name: "选择应用" });
+      await picker.selectOption(target);
+      await expect(picker).toHaveValue(target);
+    } else {
+      await page.getByTestId(`model-target-${target}`).click();
+    }
+    await expect(page.getByTestId(`model-target-${target}`)).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+  }
+  await chooseTarget("qoderwork");
   await expect(modelPage).toContainText("官方不支持第三方模型配置");
   await expect(page.getByRole("button", { name: "管理 MCP" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "打开官方设置" })).toHaveCount(
@@ -416,7 +442,7 @@ test("Models keeps eight targets and reads TRAE model IDs natively", async ({
   await expect(page.getByRole("region", { name: "账号订阅设置" })).toHaveCount(
     0,
   );
-  await page.getByTestId("model-target-trae").click();
+  await chooseTarget("trae");
   await expect(page.getByRole("region", { name: "账号订阅设置" })).toHaveCount(
     0,
   );
@@ -435,7 +461,7 @@ test("Models keeps eight targets and reads TRAE model IDs natively", async ({
   ).toHaveCount(0);
   await page.getByRole("button", { name: /TRAE 当前第三方模型 ID/ }).click();
   await expect(page.getByText("fixture-model")).toBeVisible();
-  await page.getByTestId("model-target-qoderwork").click();
+  await chooseTarget("qoderwork");
   await expect(modelPage).not.toContainText("配置成功");
 
   const calls = await featureFixtureCalls(page);
@@ -561,7 +587,7 @@ test("WorkBuddy save preview uses Change Plan and does not expose overwrite toke
   await expectHealthyPage(page, health);
 });
 
-test("WorkBuddy write failures stay redacted and clear the submitted credential", async ({
+test("WorkBuddy write failures keep the credential in its masked field only", async ({
   page,
 }) => {
   await installRichTauriFeatureFixture(page, { workBuddySave: "failure" });
@@ -573,10 +599,14 @@ test("WorkBuddy write failures stay redacted and clear the submitted credential"
   await page.getByLabel("API Key", { exact: true }).fill(apiKey);
   await page.getByLabel("自定义模型 ID").fill("failure-model");
   await page.getByRole("button", { name: "保存并应用" }).click();
+  await expectSingleSavePreview(page);
+  await page.getByRole("button", { name: "应用更改" }).click();
 
   await expect(page.locator("body")).toContainText("保存失败，已恢复原配置");
   await expect(page.locator("body")).not.toContainText(apiKey);
-  await expect(page.getByLabel("API Key", { exact: true })).toHaveValue("");
+  const retainedKey = page.getByLabel("API Key", { exact: true });
+  await expect(retainedKey).toHaveAttribute("type", "password");
+  await expect(retainedKey).toHaveValue(apiKey);
   const calls = await featureFixtureCalls(page);
   expect(
     calls.filter((call) =>
@@ -610,6 +640,8 @@ test("WorkBuddy concurrent modification rereads authority instead of claiming su
     .fill("browser-conflict-secret");
   await page.getByLabel("自定义模型 ID").fill("conflict-model");
   await page.getByRole("button", { name: "保存并应用" }).click();
+  await expectSingleSavePreview(page);
+  await page.getByRole("button", { name: "应用更改" }).click();
 
   await expect(page.locator("body")).toContainText("预览已过期");
   await expect(page.locator("body")).not.toContainText(
@@ -679,6 +711,8 @@ test("Codex quick setup locks duplicate submission and sends exact provider payl
   await page.evaluate(() =>
     window.__FYAGENT_FEATURE_FIXTURE__.releaseProviderWrite(),
   );
+  await expectSingleSavePreview(page);
+  await page.getByRole("button", { name: "应用更改" }).click();
   await expect(page.getByLabel("API Key", { exact: true })).toHaveValue("");
   await expect(page.locator("body")).toContainText(
     "模型设置已保存并设为当前配置",
@@ -883,6 +917,8 @@ test("Provider atomic failure reports rollback instead of a partial result", asy
   await page.getByLabel("API Key", { exact: true }).fill("partial-secret");
   await page.getByLabel("模型 ID", { exact: true }).fill("partial-model");
   await page.getByRole("button", { name: "保存并设为当前配置" }).click();
+  await expectSingleSavePreview(page);
+  await page.getByRole("button", { name: "应用更改" }).click();
 
   await expect(page.locator("body")).toContainText(
     "未能保存设置，已还原之前的状态",
@@ -905,7 +941,9 @@ test("Provider atomic failure reports rollback instead of a partial result", asy
   expect(
     calls.filter((call) => call.command === "switch_provider_with_result"),
   ).toHaveLength(0);
-  await expect(page.getByLabel("API Key", { exact: true })).toHaveValue("");
+  const retainedKey = page.getByLabel("API Key", { exact: true });
+  await expect(retainedKey).toHaveAttribute("type", "password");
+  await expect(retainedKey).toHaveValue("partial-secret");
   await expectHealthyPage(page, health);
 });
 
@@ -916,14 +954,30 @@ test("Models health overview probes configured clients and saves a reusable cust
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/models?target=codex");
 
-  await page.getByRole("button", { name: "全端体检与克隆" }).click();
-  const healthDialog = page.getByRole("dialog", { name: "全端模型健康体检" });
+  if (page.viewportSize()!.width <= 1024) {
+    await page.getByRole("button", { name: "更多 ▾" }).click();
+    await page.getByRole("menuitem", { name: "全端体检与克隆" }).click();
+  } else {
+    await page.getByRole("button", { name: "全端体检与克隆" }).click();
+  }
+  const healthDialog = page.getByRole("dialog", {
+    name: "全端模型体检（只读）",
+  });
   await expect(healthDialog).toBeVisible();
   await expect(healthDialog).toHaveAttribute("data-motion-settled", "true");
   await expect(healthDialog.getByTestId("health-row-codex")).toBeVisible();
   await expect(healthDialog.getByTestId("health-row-omp")).toBeVisible();
 
   await healthDialog.getByRole("button", { name: "一键全端测速 (2)" }).click();
+  await expect(
+    healthDialog.getByText(/可能产生少量模型用量费用/),
+  ).toBeVisible();
+  expect(
+    (await featureFixtureCalls(page)).filter(
+      (call) => call.command === "probe_saved_model",
+    ),
+  ).toHaveLength(0);
+  await healthDialog.getByRole("button", { name: "确认发起测速 (2)" }).click();
   await expect(
     healthDialog.getByTestId("health-row-codex").getByText("接口连通 · 120 ms"),
   ).toBeVisible();
@@ -951,20 +1005,21 @@ test("Models health overview probes configured clients and saves a reusable cust
   await expect(
     batchDialog.getByRole("radio", { name: /团队内部中转站/ }),
   ).toBeVisible();
-  await batchDialog.getByRole("button", { name: "关闭" }).click();
+  await batchDialog.getByRole("button", { name: "关闭", exact: true }).click();
 
   await expectNoHorizontalOverflow(page);
   await expectHealthyPage(page, health);
 });
 
-test("TopBar migration and SSH push dialog previews <=100 MiB projection pack and agentless remote files", async ({
+test("System settings migration and SSH push dialog previews <=100 MiB projection pack and agentless remote files", async ({
   page,
 }) => {
   await installRichTauriFeatureFixture(page);
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/models?target=codex");
 
-  await page.getByRole("button", { name: "环境迁移与远程推送" }).click();
+  await page.getByRole("button", { name: "系统与安全", exact: true }).click();
+  await page.getByRole("button", { name: "迁移与同步", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "环境迁移与远程推送" });
   await expect(dialog).toBeVisible();
   await expect(dialog).toHaveAttribute("data-motion-settled", "true");
@@ -992,7 +1047,7 @@ test("TopBar migration and SSH push dialog previews <=100 MiB projection pack an
   await expect(wslPreview.getByText("WSL:DevEnv-24")).toBeVisible();
   await expect(wslPreview.getByText("~/.codex/auth.json")).toBeVisible();
 
-  await dialog.getByRole("button", { name: "关闭" }).click();
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
   await expectNoHorizontalOverflow(page);
   await expectHealthyPage(page, health);
 });

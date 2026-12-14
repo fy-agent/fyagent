@@ -78,8 +78,12 @@ pub use mcp::{
 };
 pub use prompt::Prompt;
 pub use provider::{Provider, ProviderMeta};
-#[cfg(all(target_os = "windows", feature = "test-hooks", debug_assertions))]
+#[cfg(all(feature = "test-hooks", debug_assertions))]
 pub use services::change_snapshot::register_snapshot_test_home;
+/// Public adapter contract. Service internals remain crate-scoped.
+pub mod delivery_contract {
+    pub use crate::services::delivery_contract::*;
+}
 pub use services::provider::{EditorSave, EditorView};
 pub use services::{
     profile::{ProfilePayload, ProfileScope, ProfileService},
@@ -103,7 +107,6 @@ pub use windows_runtime::{initialize_windows_user_context, WindowsStartupErrorCo
 
 use std::{
     collections::VecDeque,
-    fmt,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
@@ -134,28 +137,6 @@ fn set_windows_app_user_model_id(app: &tauri::AppHandle) {
     }
 }
 
-pub(crate) struct RedactedUrl<'a> {
-    url: &'a str,
-    known_secrets: &'a [String],
-}
-
-impl fmt::Display for RedactedUrl<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&redact_url_for_log_with_secrets(
-            self.url,
-            self.known_secrets,
-        ))
-    }
-}
-
-/// 为持有确切认证材料的调用方提供优先精确匹配、再启发式兜底的 URL 脱敏。
-pub(crate) fn url_for_log_with_secrets<'a>(
-    url: &'a str,
-    known_secrets: &'a [String],
-) -> RedactedUrl<'a> {
-    RedactedUrl { url, known_secrets }
-}
-
 /// 已知密钥参与子串脱敏的最短长度：过短的值(如 "api")当作子串会误伤无关文本，
 /// 所以只对足够长、几乎不可能是普通词的值做替换。
 const MIN_KNOWN_SECRET_LEN: usize = 8;
@@ -169,6 +150,7 @@ pub(crate) fn redact_known_secrets(text: &str, known_secrets: &[String]) -> Stri
 /// Exact-value redaction for user-visible error text. Unlike URL logging, a
 /// short known credential must still be hidden because the result reaches the
 /// UI rather than a diagnostic-only path.
+#[cfg(test)]
 pub(crate) fn redact_known_secrets_strict(text: &str, known_secrets: &[String]) -> String {
     redact_known_secrets_with_min_length(text, known_secrets, 1)
 }
@@ -1053,6 +1035,16 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         // 拦截窗口关闭：根据设置决定是否最小化到托盘
         .on_window_event(|window, event| {
+            if window.label() == "main"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::Focused(_)
+                        | tauri::WindowEvent::Destroyed
+                        | tauri::WindowEvent::CloseRequested { .. }
+                )
+            {
+                services::workbench::focus_changed();
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 // 数据库版本过新的恢复模式下没有托盘可唤回，关闭即退出，避免应用隐身后台
                 let in_db_recovery = crate::init_status::get_init_error()
@@ -1189,39 +1181,6 @@ pub fn run() {
             let db_path = app_config_dir.join("fyagent.db");
             let json_path = app_config_dir.join("config.json");
 
-            // 检查是否需要从 config.json 迁移到 SQLite
-            let has_json = json_path.exists();
-            let has_db = db_path.exists();
-
-            // 如果需要迁移，先验证 config.json 是否可以加载（在创建数据库之前）
-            // 这样如果加载失败用户选择退出，数据库文件还没被创建，下次可以正常重试
-            let migration_config = if !has_db && has_json {
-                log::info!("检测到旧版配置文件，验证配置文件...");
-
-                // 循环：支持用户重试加载配置文件
-                loop {
-                    match crate::app_config::MultiAppConfig::load() {
-                        Ok(config) => {
-                            log::info!("✓ 配置文件加载成功");
-                            break Some(config);
-                        }
-                        Err(e) => {
-                            log::error!("加载旧配置文件失败: {e}");
-                            // 弹出系统对话框让用户选择
-                            if !show_migration_error_dialog(app.handle(), &e.to_string()) {
-                                // 用户选择退出（此时数据库还没创建，下次启动可以重试）
-                                log::info!("用户选择退出程序");
-                                std::process::exit(1);
-                            }
-                            // 用户选择重试，继续循环
-                            log::info!("用户选择重试加载配置文件");
-                        }
-                    }
-                }
-            } else {
-                None
-            };
-
             // 现在创建数据库（包含 Schema 迁移）
             //
             // 说明：从 v3.8.* 升级的用户通常会走到这里的 SQLite schema 迁移，
@@ -1260,6 +1219,30 @@ pub fn run() {
                 }
             }
 
+            // Publish only a complete, verified migration before Database::init
+            // can create a new file. Never continue with defaults on failure.
+            let publication = loop {
+                match crate::database::Database::import_on_first_open(&app_config_dir) {
+                    Ok(receipt) => {
+                        if let Some(published) = &receipt {
+                            if published.source_changed {
+                                let changed = crate::error::AppError::Conflict("legacy_changed_after_publish".into());
+                                if !show_migration_error_dialog(app.handle(), &changed) {
+                                    std::process::exit(1);
+                                }
+                            }
+                        }
+                        break receipt;
+                    }
+                    Err(e) => {
+                        log::error!("旧配置导入未完成，已停止初始化。");
+                        if !show_migration_error_dialog(app.handle(), &e) {
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            };
+
             // Only absent local data admits the guide. Inaccessible paths and
             // legacy JSON migrations are existing/unknown installs, not new ones.
             let new_data_dir = matches!(db_path.try_exists(), Ok(false))
@@ -1271,16 +1254,19 @@ pub fn run() {
             let mut db_init_attempts = 0;
             let db = loop {
                 db_init_attempts += 1;
-                match crate::database::Database::init() {
-                    Ok(db) => break Arc::new(db),
-                    Err(e) => {
-                        log::error!("Failed to init database: {e}");
-
+                match crate::database::Database::init_after_import(publication.as_ref()) {
+                    Ok(db) => {
+                        if publication.as_ref().is_some_and(|p| !p.source_changed) {
+                            crate::init_status::set_migration_success();
+                        }
+                        break Arc::new(db);
+                    }
+                    Err(_) => {
+                        log::error!("无法打开本机数据，已暂停启动。");
                         let retry_allowed = db_init_attempts < 2;
                         let retry_requested = show_database_init_error_dialog(
                             app.handle(),
-                            &db_path,
-                            &e.to_string(),
+                            publication.is_some(),
                             retry_allowed,
                         );
                         if !retry_allowed || !retry_requested {
@@ -1310,31 +1296,33 @@ pub fn run() {
                 }
             }
 
-            // 如果有预加载的配置，执行迁移
-            if let Some(config) = migration_config {
-                log::info!("开始执行数据迁移...");
-
-                match db.migrate_from_json(&config) {
-                    Ok(_) => {
-                        log::info!("✓ 配置迁移成功");
-                        // 标记迁移成功，供前端显示 Toast
-                        crate::init_status::set_migration_success();
-                        // 归档旧配置文件（重命名而非删除，便于用户恢复）
-                        let archive_path = json_path.with_extension("json.migrated");
-                        if let Err(e) = std::fs::rename(&json_path, &archive_path) {
-                            log::warn!("归档旧配置文件失败: {e}");
-                        } else {
-                            log::info!("✓ 旧配置已归档为 config.json.migrated");
-                        }
-                    }
-                    Err(e) => {
-                        // 配置加载成功但迁移失败的情况极少（磁盘满等），仅记录日志
-                        log::error!("配置迁移失败: {e}，将从现有配置导入");
-                    }
+            let app_config_dir = crate::config::get_app_config_dir();
+            let managed_auth = {
+                use crate::services::managed_auth::ManagedAuthService;
+                use crate::services::secret::{NativeSecretBackend, SecretService};
+                let db = db.clone();
+                let service = Arc::new(ManagedAuthService::new(
+                    db,
+                    SecretService::new(NativeSecretBackend::new()),
+                    app_config_dir.clone(),
+                ));
+                if let Err(error) = service.startup() {
+                    log::warn!("[ManagedAuth] startup failed closed: {error}");
                 }
-            }
+                app.manage(commands::ManagedAuthState(service.clone()));
+                log::info!("✓ ManagedAuthService initialized");
+                service
+            };
 
-            let app_state = AppState::new(db);
+            let codex_oauth_manager = Arc::new(
+                crate::proxy::providers::codex_oauth_auth::CodexOAuthManager::with_store_policy(
+                    app_config_dir.clone(),
+                    managed_auth.legacy_store_sealed(crate::services::managed_auth::CODEX_MIGRATION_ID),
+                ),
+            );
+            let app_state = AppState::new_with_codex_oauth_manager(db, codex_oauth_manager.clone());
+            managed_auth.attach_app_handle(app.handle().clone());
+            app.manage(commands::CodexOAuthState(codex_oauth_manager.clone()));
             crate::mode::operation::recover_on_startup(&app_state.db);
 
             // 设置 AppHandle 用于代理故障转移时的 UI 更新
@@ -1738,6 +1726,9 @@ pub fn run() {
                 log::warn!("Provider credential migration deferred");
             }
             crate::services::provider::ProviderCredentials::settle(&app_state.db);
+            if app_state.db.ensure_route_incarnation().is_err() || commands::recover_provider_headers(&app_state).is_err() {
+                log::warn!("Native request header recovery requires attention");
+            }
 
             // 注册 deep-link URL 处理器（使用正确的 DeepLinkExt API）
             log::info!("=== Registering deep-link URL handler ===");
@@ -1825,9 +1816,25 @@ pub fn run() {
 
             let _tray = tray_builder.build(app)?;
             // 将同一个实例注入到全局状态，避免重复创建导致的不一致
+            app.manage(services::workbench::Host::default());
             app.manage(commands::ConfigPackState::default());
             app_state.app_updater.attach(app.handle());
+            crate::services::secret::lifecycle::install(app.handle(), &app_state.db);
             app.manage(app_state);
+            let recovery_app=app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let host=recovery_app.state::<services::workbench::Host>();
+                let Ok(_project)=host.project_gate.read() else{return;};
+                let Ok(_review)=host.review_gate.lock() else{return;};
+                let db=recovery_app.state::<AppState>().db.clone();
+                if services::workbench::Workspace::open(db).and_then(|ctx|{
+                    let team=ctx.read_team();
+                    ctx.resume_cleanup()?;
+                    team.map(|_|())
+                }).is_err(){
+                    log::warn!("workbench_cleanup_pending");
+                }
+            });
             // The webview may have signalled readiness while native setup was running.
             if with_activation_inbox(|inbox| inbox.renderer_ready) {
                 crate::updater::trigger_one_shot_startup_check(app.handle());
@@ -1839,24 +1846,7 @@ pub fn run() {
             app.manage(services::qoderwork::QoderHooksState::new());
             app.manage(services::traework::TraeEndpointProbeState::default());
 
-            let app_config_dir = crate::config::get_app_config_dir();
-            let managed_auth = {
-                use crate::services::managed_auth::ManagedAuthService;
-                use crate::services::secret::{NativeSecretBackend, SecretService};
-                let db = app.state::<AppState>().db.clone();
-                let service = Arc::new(ManagedAuthService::new(
-                    db,
-                    SecretService::new(NativeSecretBackend::new()),
-                    app_config_dir.clone(),
-                ));
-                service.attach_app_handle(app.handle().clone());
-                if let Err(error) = service.startup() {
-                    log::warn!("[ManagedAuth] startup failed closed: {error}");
-                }
-                app.manage(commands::ManagedAuthState(service.clone()));
-                log::info!("✓ ManagedAuthService initialized");
-                service
-            };
+            codex_oauth_manager.remap_provider_bindings();
 
             // 初始化 CopilotAuthManager
             {
@@ -1865,27 +1855,11 @@ pub fn run() {
                 use commands::CopilotAuthState;
                 use tokio::sync::RwLock;
 
-                let copilot_auth_manager = CopilotAuthManager::new(app_config_dir.clone());
-                if managed_auth.legacy_store_sealed(COPILOT_MIGRATION_ID) {
-                    copilot_auth_manager.seal_json_store();
-                }
+                let copilot_auth_manager = CopilotAuthManager::with_store_policy(
+                    app_config_dir.clone(), managed_auth.legacy_store_sealed(COPILOT_MIGRATION_ID),
+                );
                 app.manage(CopilotAuthState(Arc::new(RwLock::new(copilot_auth_manager))));
                 log::info!("✓ CopilotAuthManager initialized");
-            }
-
-            // 初始化 CodexOAuthManager (ChatGPT Plus/Pro 反代)
-            {
-                use crate::proxy::providers::codex_oauth_auth::CodexOAuthManager;
-                use crate::services::managed_auth::CODEX_MIGRATION_ID;
-                use commands::CodexOAuthState;
-
-                let codex_oauth_manager = CodexOAuthManager::new(app_config_dir.clone());
-                if managed_auth.legacy_store_sealed(CODEX_MIGRATION_ID) {
-                    codex_oauth_manager.seal_json_store();
-                }
-                codex_oauth_manager.remap_provider_bindings();
-                app.manage(CodexOAuthState(Arc::new(codex_oauth_manager)));
-                log::info!("✓ CodexOAuthManager initialized");
             }
 
             // 初始化 xAI OAuthManager (Grok API 反代)
@@ -1895,10 +1869,9 @@ pub fn run() {
                 use commands::XaiOAuthState;
                 use tokio::sync::RwLock;
 
-                let xai_oauth_manager = XaiOAuthManager::new(app_config_dir);
-                if managed_auth.legacy_store_sealed(XAI_MIGRATION_ID) {
-                    xai_oauth_manager.seal_json_store();
-                }
+                let xai_oauth_manager = XaiOAuthManager::with_store_policy(
+                    app_config_dir, managed_auth.legacy_store_sealed(XAI_MIGRATION_ID),
+                );
                 app.manage(XaiOAuthState(Arc::new(RwLock::new(xai_oauth_manager))));
                 log::info!("✓ XaiOAuthManager initialized");
             }
@@ -2095,6 +2068,7 @@ pub fn run() {
             commands::pick_config_pack_file,
             commands::save_config_pack_export,
             commands::get_agent_catalog,
+            commands::read_state_diagnostics,
             commands::get_agent_auth_observation,
             commands::start_agent_auth_session,
             commands::get_agent_auth_session,
@@ -2105,6 +2079,7 @@ pub fn run() {
 
             commands::managed_auth_start_login,
             commands::managed_auth_get_login_session,
+            commands::managed_auth_confirm_login,
             commands::managed_auth_cancel_login,
             commands::managed_auth_reopen_login,
             commands::managed_auth_switch_login_method,
@@ -2125,10 +2100,27 @@ pub fn run() {
             commands::create_workbuddy_subscription_plan,
             commands::apply_change_plan,
             commands::cancel_change_job,
+            commands::read_change_plan_receipts,
             commands::get_change_job,
             commands::list_recoverable_change_jobs,
+            commands::preview_user_config_write,
+            commands::get_write_operation_receipt,
+            commands::get_experimental_subscriptions,
+            commands::set_experimental_subscriptions_visible,
+            commands::accept_experimental_subscription,
+            commands::disconnect_experimental_subscription,
+            commands::list_experimental_subscription_bindings,
+            commands::pause_experimental_subscription,
             commands::list_change_snapshots,
+            commands::preview_interrupted_config,
+            commands::keep_interrupted_config,
+            commands::preview_legacy_snapshot_cleanup,
+            commands::confirm_legacy_snapshot_cleanup,
             commands::undo_change_snapshot,
+            commands::preview_assignment_write,
+            commands::apply_assignment_write,
+            commands::list_pending_assignments,
+            commands::acknowledge_assignment,
             commands::batch_toggle_skill_app,
             commands::batch_toggle_mcp_app,
             commands::get_external_agent_status,
@@ -2244,6 +2236,7 @@ pub fn run() {
             commands::set_mcp_enabled,
             // Unified MCP management
             commands::get_mcp_servers,
+            commands::probe_mcp_runtimes,
             commands::probe_remote_mcp_server,
             commands::upsert_mcp_server,
             commands::delete_mcp_server,
@@ -2302,6 +2295,11 @@ pub fn run() {
             commands::preview_wsl_config_sync,
             commands::apply_wsl_config_sync,
             commands::probe_saved_model,
+            commands::get_provider_header_summary,
+            commands::retry_provider_headers,
+            commands::get_credential_vault_status,
+            commands::manage_credential_vault,
+            commands::probe_codex_draft,
             commands::get_codex_reload_status,
             // ours: endpoint speed test + custom endpoint management
             commands::test_api_endpoints,
@@ -2410,6 +2408,58 @@ pub fn run() {
             commands::get_available_providers_for_failover,
             commands::add_to_failover_queue,
             commands::remove_from_failover_queue,
+            commands::read_workbench_project,
+            commands::read_workbench_history_page,
+            commands::create_workbench_project,
+            commands::select_workbench_project,
+            commands::remove_workbench_index,
+            commands::save_workbench_next_step,
+            commands::read_workbench_outcome,
+            commands::export_workbench_history,
+            commands::get_workbench_source,
+            commands::submit_workbench_task,
+            commands::read_workbench_memory,
+            commands::read_workbench_methods,
+            commands::update_workbench_methods,
+            commands::preview_workbench_method,
+            commands::preview_method_export,
+            commands::export_workbench_method,
+            commands::import_workbench_method,
+            commands::get_palette_receipt,
+            commands::begin_palette_import,
+            commands::preview_palette_import,
+            commands::cancel_palette_import,
+            commands::apply_palette_import,
+            commands::preview_workbench_handoff,
+            commands::prepare_workbench_handoff,
+            commands::read_workbench_team,
+            commands::preview_team_package,
+            commands::accept_team_package,
+            commands::revoke_workbench_team,
+            commands::read_tool_catalog_drift,
+            commands::read_tool_catalog,
+            commands::probe_tool_catalog,
+            commands::update_workbench_memory,
+            commands::preview_workbench_rules,
+            commands::confirm_workbench_rules,
+            commands::inspect_workbench_context,
+            commands::read_workbench_review,
+            commands::acknowledge_workbench_review,
+            commands::get_workbench_result,
+            commands::get_workbench_draft,
+            commands::save_workbench_draft,
+            commands::clear_workbench_draft,
+            commands::observe_workbench_first_use,
+            commands::read_workbench_first_use_sample,
+            commands::record_workbench_metric,
+            commands::get_selection_rewrite,
+            commands::save_selection_rewrite,
+            commands::prepare_selection_rewrite,
+            commands::generate_selection_rewrite,
+            commands::replace_selection_rewrite,
+            commands::undo_selection_rewrite,
+            commands::get_byok_backup,
+            commands::set_byok_backup,
             commands::get_auto_failover_enabled,
             commands::set_auto_failover_enabled,
             // Usage statistics
@@ -2724,6 +2774,9 @@ pub fn run() {
         // macOS ⌘Q、Dock「退出」、注销关机只发 Exit，回调返回后进程就结束。
         // 重启交给 Tauri 默认流程；普通系统退出同步限时恢复直连并停止服务。
         if matches!(event, RunEvent::Exit) {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.db.credential_stores.lock_all();
+            }
             if !RESTART_REQUESTED.load(Ordering::SeqCst) {
                 cleanup_before_system_exit(app_handle);
             }
@@ -3334,116 +3387,102 @@ fn is_chinese_locale() -> bool {
         .unwrap_or(false)
 }
 
-/// 显示迁移错误对话框
-/// 返回 true 表示用户选择重试，false 表示用户选择退出
-fn show_migration_error_dialog(app: &tauri::AppHandle, error: &str) -> bool {
-    let title = if is_chinese_locale() {
-        "配置迁移失败"
-    } else {
-        "Migration Failed"
-    };
+struct MigrationNotice {
+    title: &'static str,
+    message: &'static str,
+    action: &'static str,
+    exit: &'static str,
+}
 
-    let message = if is_chinese_locale() {
-        format!(
-            "从旧版本迁移配置时发生错误：\n\n{error}\n\n\
-            您的数据尚未丢失，旧配置文件仍然保留。\n\
-            建议回退到旧版本 FyAgent 以保护数据。\n\n\
-            点击「重试」重新尝试迁移\n\
-            点击「退出」关闭程序（可回退版本后重新打开）"
-        )
-    } else {
-        format!(
-            "An error occurred while migrating configuration:\n\n{error}\n\n\
-            Your data is NOT lost - the old config file is still preserved.\n\
-            Consider rolling back to an older FyAgent version.\n\n\
-            Click 'Retry' to attempt migration again\n\
-            Click 'Exit' to close the program"
-        )
-    };
+fn migration_notice(e: &crate::error::AppError, zh: bool) -> MigrationNotice {
+    use crate::error::AppError;
+    let exit = if zh { "退出" } else { "Exit" };
+    // The live file is the commit point. Continuing opens it without replaying
+    // the old import, even when archiving the source had to be skipped.
+    if matches!(e, AppError::Conflict(code) if code == "legacy_changed_after_publish") {
+        return MigrationNotice {
+            title: if zh {
+                "请核对旧配置的改动"
+            } else {
+                "Review recent changes"
+            },
+            message: if zh {
+                "新数据库已保存。旧配置随后有变化，最新改动可能没有导入。继续会打开已保存的数据库。请核对旧配置，补上需要的改动。"
+            } else {
+                "The new database was saved. The old configuration changed and the latest edits may be missing. Continue to open the saved database, then review the old configuration and add any missing changes."
+            },
+            action: if zh { "继续" } else { "Continue" },
+            exit,
+        };
+    }
+    let conflict = matches!(e, AppError::Config(s) if s.starts_with("同名工具"));
+    MigrationNotice {
+        title: if zh { "旧配置未能导入" } else { "Could not import settings" },
+        message: match (zh, conflict) {
+            (true, true) => "同名工具的设置或启用状态不一致。请在旧版中核对，给不同的工具改名后重试。",
+            (false, true) => "Tools with the same name have different settings. Review them in the old version, rename distinct tools and retry.",
+            (true, false) => "请检查旧配置是否完整、文件夹是否可写，以及磁盘空间是否充足。处理后重试。",
+            (false, false) => "Check the old configuration, folder permissions and free disk space, then retry.",
+        },
+        action: if zh { "重试" } else { "Retry" },
+        exit,
+    }
+}
 
-    let retry_text = if is_chinese_locale() {
-        "重试"
-    } else {
-        "Retry"
-    };
-    let exit_text = if is_chinese_locale() {
-        "退出"
-    } else {
-        "Exit"
-    };
-
-    // 使用 blocking_show 同步等待用户响应
-    // OkCancelCustom: 第一个按钮（重试）返回 true，第二个按钮（退出）返回 false
+fn show_migration_error_dialog(app: &tauri::AppHandle, e: &crate::error::AppError) -> bool {
+    let MigrationNotice {
+        title,
+        message,
+        action,
+        exit,
+    } = migration_notice(e, is_chinese_locale());
     app.dialog()
-        .message(&message)
+        .message(message)
         .title(title)
         .kind(MessageDialogKind::Error)
         .buttons(MessageDialogButtons::OkCancelCustom(
-            retry_text.to_string(),
-            exit_text.to_string(),
+            action.to_string(),
+            exit.to_string(),
         ))
         .blocking_show()
 }
 
-/// 显示数据库初始化/Schema 迁移失败对话框
-/// 仅首次失败可返回 true；重试用完后展示退出提示并返回 false。
+// A storage error may contain private paths, raw SQL or an internal conflict
+// code. Recovery instructions depend only on the commit point and retry count.
+fn database_init_notice(zh: bool, published: bool, retry_allowed: bool) -> MigrationNotice {
+    let message = match (zh, published, retry_allowed) {
+        (true, true, true) => "刚保存的数据库可能已变动或暂时无法读取。请核对文件后重试。重试只会打开这次保存的数据库，不会重新导入旧配置。",
+        (true, true, false) => "仍无法打开刚保存的数据库。请退出，保留旧配置和数据库，核对文件后再启动。",
+        (true, false, true) => "请保留数据库和备份，检查磁盘空间与文件夹权限。处理后可再试一次。",
+        (true, false, false) => "仍无法打开本机数据。请退出并保留数据库和备份，检查磁盘空间与文件夹权限后再启动。",
+        (false, true, true) => "The saved database may have changed or be unavailable. Check the file and retry. Only the database just saved will be opened. Settings will not be imported again.",
+        (false, true, false) => "The saved database is still unavailable. Exit and keep the old settings and database. Check the files before restarting.",
+        (false, false, true) => "Keep your database and backups. Check free disk space and folder permissions, then retry once.",
+        (false, false, false) => "Local data is still unavailable. Exit and keep the database and backups. Check free disk space and folder permissions before restarting.",
+    };
+    MigrationNotice {
+        title: if zh {
+            "无法打开本机数据"
+        } else {
+            "Cannot open local data"
+        },
+        message,
+        action: if zh { "重试" } else { "Retry" },
+        exit: if zh { "退出" } else { "Exit" },
+    }
+}
+
 fn show_database_init_error_dialog(
     app: &tauri::AppHandle,
-    db_path: &std::path::Path,
-    error: &str,
+    published: bool,
     retry_allowed: bool,
 ) -> bool {
-    let title = if is_chinese_locale() {
-        "数据库初始化失败"
-    } else {
-        "Database Initialization Failed"
-    };
-
-    let next_step = match (is_chinese_locale(), retry_allowed) {
-        (true, true) => {
-            "处理问题后，可点击「重试」再尝试一次；或点击「退出」关闭程序。"
-        }
-        (true, false) => {
-            "本次启动的初始化尝试已用完。请退出并保留数据库与备份，处理问题后重新启动 FyAgent。"
-        }
-        (false, true) => {
-            "After addressing the problem, click 'Retry' to try once more, or 'Exit' to close the program."
-        }
-        (false, false) => {
-            "Initialization attempts for this launch are exhausted. Exit and preserve the database and backups, then restart FyAgent after addressing the problem."
-        }
-    };
-    let message = if is_chinese_locale() {
-        format!(
-            "初始化数据库或迁移数据库结构时发生错误：\n\n{error}\n\n\
-            数据库文件路径：\n{db}\n\n\
-            应用不会自动删除原数据库文件。请保留数据库和备份，先检查磁盘空间和目录权限。\n\
-            数据库版本过新时请升级 FyAgent；不要删除文件或修改版本号。\n\n\
-            {next_step}",
-            db = db_path.display()
-        )
-    } else {
-        format!(
-            "An error occurred while initializing or migrating the database:\n\n{error}\n\n\
-            Database file path:\n{db}\n\n\
-            The app will not automatically delete the original database file. Preserve the database and backups, and check disk space and directory permissions.\n\
-            If the database version is newer, upgrade FyAgent; do not delete the file or change its version number.\n\n\
-            {next_step}",
-            db = db_path.display()
-        )
-    };
-
-    let retry_text = if is_chinese_locale() {
-        "重试"
-    } else {
-        "Retry"
-    };
-    let exit_text = if is_chinese_locale() {
-        "退出"
-    } else {
-        "Exit"
-    };
-
+    let MigrationNotice {
+        title,
+        message,
+        action: retry_text,
+        exit: exit_text,
+    } = database_init_notice(is_chinese_locale(), published, retry_allowed);
     let buttons = if retry_allowed {
         MessageDialogButtons::OkCancelCustom(retry_text.to_string(), exit_text.to_string())
     } else {
@@ -3451,7 +3490,7 @@ fn show_database_init_error_dialog(
     };
     let retry_requested = app
         .dialog()
-        .message(&message)
+        .message(message)
         .title(title)
         .kind(MessageDialogKind::Error)
         .buttons(buttons)
@@ -3672,6 +3711,48 @@ mod tests {
     };
     use crate::codex_desktop::types::JobStage;
     use crate::database::Database;
+
+    #[test]
+    fn migration504_published_database_cannot_be_reimported_by_retrying() {
+        let error = crate::error::AppError::Conflict("legacy_changed_after_publish".into());
+        let zh = super::migration_notice(&error, true);
+        assert!(zh.message.contains("新数据库已保存"));
+        assert!(!zh.message.contains("回退") && !zh.message.contains("重新尝试迁移"));
+        assert_eq!(zh.action, "继续");
+        let en = super::migration_notice(&error, false);
+        assert!(!en.message.contains("rolling back") && !en.message.contains("migration again"));
+        assert_eq!(en.action, "Continue");
+    }
+
+    #[test]
+    fn migration504_only_show_trusted_guidance_before_publish() {
+        for zh in [true, false] {
+            let error = crate::error::AppError::Config("同名工具 /private/DO_NOT_SHOW".into());
+            let notice = super::migration_notice(&error, zh);
+            assert!(!notice.message.contains("DO_NOT_SHOW"));
+            assert_eq!(notice.action, if zh { "重试" } else { "Retry" });
+        }
+    }
+
+    #[test]
+    fn migration504_retry_guidance_is_specific_to_the_published_file() {
+        for zh in [true, false] {
+            let retry = super::database_init_notice(zh, true, true);
+            let exit = super::database_init_notice(zh, true, false);
+            let normal = super::database_init_notice(zh, false, true);
+            assert_ne!(normal.message, retry.message);
+            assert!(retry.message.contains(if zh {
+                "不会重新导入"
+            } else {
+                "not be imported again"
+            }));
+            assert!(!exit.message.contains(retry.action));
+            for notice in [retry, exit, normal] {
+                assert!(!notice.message.contains("legacy_"));
+                assert!(!notice.message.contains("/Users/"));
+            }
+        }
+    }
 
     fn monitor_area(x: i32, width: u32) -> PhysicalMonitorWorkArea {
         PhysicalMonitorWorkArea {

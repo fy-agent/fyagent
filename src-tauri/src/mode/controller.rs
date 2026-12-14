@@ -864,7 +864,11 @@ fn write_direct_for_exit(
 
 /// 没有应用在代理模式、Claude Desktop 也没在用模型映射时，停掉代理服务。
 async fn stop_server_if_unused(state: &AppState) {
+    // Direct-mode exits must not interrupt consumers outside the mode panel.
+    // If the database cannot tell us who still owns the listener, leave it up.
     if current::proxy_flags(PROXY_APPS).contains(&true)
+        || state.db.is_live_takeover_active().await.unwrap_or(true)
+        || crate::services::workbuddy::subscription::needs_listener(&state.db)
         || crate::claude_desktop_config::current_provider_uses_proxy(&state.db)
     {
         return;
@@ -5899,7 +5903,8 @@ model_provider = "c"
             .await
             .expect("routing");
         let ctx = context().await.expect("routing context");
-        assert_eq!(chain(&ctx), vec!["a", "kimi"]);
+        // A legacy queue is not permission to bill a second provider.
+        assert_eq!(chain(&ctx), vec!["a"]);
         assert!(ctx.app_config.auto_failover_enabled);
 
         enter(&state, &AppType::Claude, true)
@@ -5908,8 +5913,23 @@ model_provider = "c"
         let ctx = context().await.expect("stack mode context");
         assert_eq!(chain(&ctx), vec!["a"]);
         assert!(!ctx.app_config.auto_failover_enabled);
-        // 队列留着，回到路由模式恢复。
-        assert_eq!(state.db.get_failover_queue("claude").unwrap().len(), 2);
+        let queued = || {
+            state
+                .db
+                .get_failover_queue("claude")
+                .unwrap()
+                .into_iter()
+                .map(|item| item.provider_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(queued(), ["a", "kimi"]);
+        enter(&state, &AppType::Claude, false)
+            .await
+            .expect("return to routing");
+        let ctx = context().await.expect("restored routing context");
+        assert_eq!(chain(&ctx), vec!["a"]);
+        assert!(ctx.app_config.auto_failover_enabled);
+        assert_eq!(queued(), ["a", "kimi"]);
     }
 
     #[tokio::test]

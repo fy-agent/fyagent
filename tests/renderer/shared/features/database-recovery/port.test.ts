@@ -123,3 +123,29 @@ describe("database recovery native adapter", () => {
     );
   });
 });
+
+it("keeps the reauthentication warning distinct from backup retention or projection failures", async () => {
+  const restored = {
+    ...outcome,
+    resultCode: "restored",
+    warnings: [
+      "reauthenticationRequired",
+      "retentionFailed",
+      "projectionFailed",
+    ],
+  };
+  const invoke = vi.fn().mockResolvedValueOnce(restored);
+  await expect(
+    createDatabaseRecoveryPort(invoke).restore("selected.db"),
+  ).resolves.toEqual(restored);
+  invoke.mockResolvedValueOnce({
+    ...restored,
+    publication: "notCommitted",
+    phase: "precheck",
+    resultCode: "precheckFailed",
+    warnings: ["reauthenticationRequired"],
+  });
+  await expect(
+    createDatabaseRecoveryPort(invoke).restore("selected.db"),
+  ).rejects.toBeInstanceOf(DatabaseRestoreUnconfirmedError);
+});

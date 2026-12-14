@@ -1,5 +1,5 @@
 import { CaretDownIcon } from "@phosphor-icons/react/dist/csr/CaretDown";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { mcpInstallDirectory } from "../../shared/features/helpers";
 import { redactMcpArgs, redactMcpUrl } from "../../shared/features/mcpSecurity";
@@ -27,6 +27,9 @@ import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
 import { CopyablePath } from "../../shared/features/controls/CopyablePath";
 import { ExternalLinkButton } from "../../shared/features/controls/ExternalLinkButton";
 import { findCatalogItem, MCP_PROVENANCE_LABEL } from "./catalog";
+import { useActiveProject } from "../../shared/features/active-project";
+import { usePersistentVisibility } from "../../shared/ui/PersistentSurface";
+import { ToolCatalogPanel } from "./tool-catalog";
 import { transportOf } from "./constants";
 
 const REMOTE_PROBE_LABELS: Readonly<Record<RemoteMcpProbeCategory, string>> = {
@@ -66,22 +69,28 @@ export function ServerDetail({
   originRef,
   server,
   busy,
+  disabledTargets,
   onToggle,
   onEdit,
   onDelete,
   onInspect,
   showAssignment,
+  assignmentPanel,
 }: {
   originRef?: DialogOriginRef;
   server: McpServer;
   busy: boolean;
+  disabledTargets?: readonly McpTargetId[];
   onToggle: (app: McpTargetId, enabled: boolean) => void;
   onEdit: () => void;
   onDelete: () => void;
   onInspect: () => void;
   showAssignment: boolean;
+  assignmentPanel?: ReactNode;
 }) {
   const { ports } = useFeatures();
+  const visible = usePersistentVisibility();
+  const project = useActiveProject(visible);
   const [installationOpen, setInstallationOpen] = useState(false);
   const spec = server.server;
   const transport = transportOf(server);
@@ -425,16 +434,28 @@ export function ServerDetail({
           </section>
         </Collapsible>
       </div>
+      {project.data?.scope && !project.isError && (
+        <ToolCatalogPanel
+          key={project.data.scope + server.id}
+          port={ports.toolCatalog}
+          scope={project.data.scope}
+          serverId={server.id}
+          active={visible && !busy}
+        />
+      )}
       {showAssignment && (
         <div className="fy-feature-inline-assignment">
-          <AssignmentPanel
-            dialogOriginRef={originRef}
-            apps={server.apps}
-            disabled={busy}
-            labelSuffix="MCP 分配"
-            onToggle={onToggle}
-            targets={MCP_TARGETS}
-          />
+          {assignmentPanel ?? (
+            <AssignmentPanel
+              dialogOriginRef={originRef}
+              apps={server.apps}
+              disabled={busy}
+              labelSuffix="MCP 分配"
+              disabledTargets={disabledTargets}
+              onToggle={onToggle}
+              targets={MCP_TARGETS}
+            />
+          )}
         </div>
       )}
     </section>

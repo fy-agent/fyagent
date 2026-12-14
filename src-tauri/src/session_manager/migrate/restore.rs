@@ -815,24 +815,31 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn a_resume_invocation_pins_the_executable_and_the_store() {
         let writer = native::writer_for("codex").expect("codex writer");
-        if native::provider_cli_path("codex").is_none() {
-            // Nothing installed on this machine; the refusal is the subject
-            // of its own test below.
-            return;
-        }
-        let command =
-            resume_invocation(writer, "d48fbc0c-029c-4143-8794-c26891c02bf3").expect("invocation");
-        let executable = native::provider_cli_path("codex").expect("executable");
-        assert!(
-            command.contains(&shell_quote(&executable.to_string_lossy())),
-            "{command}"
-        );
-        assert!(command.contains("CODEX_HOME="), "{command}");
-        assert!(
-            command.ends_with(" resume d48fbc0c-029c-4143-8794-c26891c02bf3"),
-            "{command}"
+        let session_id = "d48fbc0c-029c-4143-8794-c26891c02bf3";
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::config::TestHomeGuard::set(home.path());
+
+        let missing =
+            resume_invocation(writer, session_id).expect_err("must refuse when uninstalled");
+        assert_eq!(missing.code(), "providerNotInstalled");
+
+        // The first installer directory is shared by both desktop platforms.
+        // Only resolve the quoted path here. Never run the fixture.
+        let executable = home.path().join(".local/bin").join("codex");
+        std::fs::create_dir_all(executable.parent().expect("installer dir"))
+            .expect("create installer dir");
+        std::fs::write(&executable, b"").expect("write placeholder launcher");
+
+        let store_dir = home.path().join(".codex");
+        let command = resume_invocation(writer, session_id).expect("invocation");
+        let quoted_executable = shell_quote(&executable.to_string_lossy());
+        let pinned_store = format!("CODEX_HOME={}", shell_quote(&store_dir.to_string_lossy()));
+        assert_eq!(
+            command,
+            format!("{pinned_store} {quoted_executable} resume {session_id}")
         );
         // A bare launcher name would be resolved by the login shell's PATH,
         // which is the installation this feature may never have touched.

@@ -1,8 +1,9 @@
 /* eslint-disable react-refresh/only-export-components */
 import { CheckCircleIcon } from "@phosphor-icons/react/dist/csr/CheckCircle";
 import { WarningCircleIcon } from "@phosphor-icons/react/dist/csr/WarningCircle";
-import { useState, type ReactNode } from "react";
+import { useCallback, useRef, useState, type ReactNode } from "react";
 
+import type { ChangeJobSnapshot } from "../../shared/features/change-plans";
 import { classNames } from "../../shared/design-system/classNames";
 import { InlineNotice } from "../../shared/ui/primitives";
 
@@ -37,6 +38,44 @@ export function useFieldNotices<K extends string>() {
   };
 
   return { notices, setNotices, show, patch, clear, dismiss };
+}
+
+/** The save button is disabled after submission. Keep the live notice separate from focus. */
+export function useSaveReceiptFocus() {
+  const receiptButtonRef = useRef<HTMLButtonElement>(null);
+  const pending = useRef<{ planId: string; button: HTMLButtonElement } | null>(
+    null,
+  );
+  const rememberSave = useCallback((planId?: string) => {
+    const button = receiptButtonRef.current;
+    pending.current = planId && button ? { planId, button } : null;
+  }, []);
+  const focusSavedReceipt = useCallback((job: ChangeJobSnapshot) => {
+    const submitted = pending.current;
+    if (
+      !submitted ||
+      submitted.planId !== job.planId ||
+      job.status !== "succeeded"
+    )
+      return;
+    requestAnimationFrame(() => {
+      if (submitted !== pending.current) return;
+      pending.current = null;
+      const button = submitted.button;
+      if (
+        button !== receiptButtonRef.current ||
+        !button.isConnected ||
+        document.activeElement !== document.body ||
+        button.disabled ||
+        button.closest("[inert], [hidden]")
+      )
+        return;
+      button.focus({ preventScroll: true });
+      // The undo notice leaves the bottom of this pane clear, even when zoomed.
+      button.scrollIntoView?.({ block: "end", inline: "nearest" });
+    });
+  }, []);
+  return { receiptButtonRef, rememberSave, focusSavedReceipt };
 }
 
 export function focusControl(node: HTMLElement | null) {

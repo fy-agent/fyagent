@@ -32,10 +32,12 @@ contract does not redefine native execution authority.
 create_codex_provider_switch_plan(targetProviderId) -> ChangePlan
 create_codex_provider_upsert_plan(request) -> ChangePlan
 create_workbuddy_save_plan(request) -> ChangePlan
+create_workbuddy_subscription_plan(request) -> ChangePlan
 apply_change_plan(planId, planDigest) -> ApplyChangePlanOutcome
 cancel_change_job(jobId) -> CancelChangeJobOutcome
 get_change_job(jobId) -> ChangeJobSnapshot
 list_recoverable_change_jobs() -> ChangeJobSnapshot[]
+read_change_plan_receipts(input: { operation, planId?, beforePlanId? }) -> ChangeReceiptPage
 ```
 
 Apply accepts exactly `planId + planDigest`. Cancel accepts exactly `jobId`.
@@ -127,6 +129,62 @@ faultPoints        = before_managed_write,
 - A different digest is `invalid_digest`; an old contract/adapter is `stale`.
 - Concurrent duplicates converge to one admitted job and one or more
   idempotent replays. They never create a second side effect.
+
+### Match the writer selected during preview
+
+Derive the switch intent from native admission. A normal saved Codex row uses
+the direct in-memory plan, previous row and the same login-dependent route
+stamp as the writer. Do not repair stale device preferences or publish a model
+catalog to obtain a preview. A reviewed palette selection uses the narrow
+quick-setup patch even for an existing non-reserved row. Check the same intent
+again at preflight and readback. Preserve the subscription and takeover
+branches. Do not erase an authentication-mode difference to force a match.
+
+### Bind GUI confirmation to the reviewed Codex file
+
+Keep one bounded, process-private ticket per GUI preview. A ticket owns the
+optional save draft, the file path, the exact byte version including absence,
+and protected structural views of the base and proposal. Protect TOML keys and
+values with a process-only key. Only an opaque random revision participates
+in the durable baseline. Never persist the raw document, credentials or a
+standalone digest of the input file for this comparison. Expire tickets with
+the plan, evict oldest first at capacity and discard the draft with the ticket.
+Header approval also requires its native authorization. Palette approvals
+retain their own project scope and narrower file checks.
+
+Resolve a consumed plan from its receipt first. Claim a valid, unused ticket
+before parsing live inputs, including when parsing fails. A missing ticket or
+conflicting edit requires a new preview. If disjoint edits can be preserved,
+offer a fresh preview based on the current file. An old approval never
+authorizes writing the merged proposal. Never infer array identity by position.
+
+Check the same file version after admission, during writer planning and before
+publication. A reviewed quick setup must preserve unrelated MCP edits and
+comments on existing fields. Do not run tool inventory synchronization as a
+side effect. A separate process can still edit a file after the last check.
+Verify the resulting state and never claim rollback from route equality alone.
+
+### Recovering a missing first response
+
+The first reply may be lost after admission or after finalization. The renderer
+may know only the plan ID, or no volatile identifiers after a restart. Use
+`read_change_plan_receipts` with a closed operation and either an exact plan ID,
+an older-page cursor or neither. Exact lookup and pagination are mutually
+exclusive. The native query joins consumed plans to their admitted jobs,
+including terminal outcomes, in a single read transaction. Present the ten
+newest entries first. Return the last visible plan ID as the cursor only when
+more matching entries exist. Never substitute a different result on a miss.
+
+Scope ordinary application receipts to the current GUI contract. Header
+approvals are visible only for the matching Codex save operation. Project
+command palette receipts retain their separate native scope. Match the job's
+plan, target, operation and resource set before presentation. A history read
+never applies, reconciles, cancels, acknowledges or advances a job. Only the
+existing explicit recovery flow may reconcile pending jobs. Identical
+observations must preserve the event sequence and timestamps. Missing or invalid
+evidence leaves the outcome unknown. Test a discarded response after one real
+isolated write, a read-only database reopened in another process, cross-scope
+lookup, tampered targets and a page boundary with identical timestamps.
 
 ### Cancellation and schema-v20 persistence
 

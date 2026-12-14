@@ -32,6 +32,7 @@ function createPorts(
       deviceLoginSessionFixture({ stage: "cancelled", terminal: true }),
     ),
     reopenLogin: vi.fn(async () => deviceLoginSessionFixture()),
+    confirmLogin: vi.fn(),
     switchLoginMethod: vi.fn(async () => deviceLoginSessionFixture()),
     setDefaultAccount: vi.fn(async () => mutationResultFixture()),
     previewAccountRemoval: vi.fn(async () => removalPreviewFixture()),
@@ -82,9 +83,10 @@ describe("AuthPage honest source, freshness, and stale-result guards (#454)", ()
     expect(within(detail).getByText("暂时无法确认")).toBeVisible();
     expect(within(detail).getByText("来源未知")).toBeVisible();
     expect(within(detail).queryByText("openai")).not.toBeInTheDocument();
-    expect(within(detail).getByText("上次核验")).toBeVisible();
+    expect(within(detail).getByText("核验时间")).toBeVisible();
+    expect(screen.queryByText(/上次核验/)).toBeNull();
     expect(screen.getByTestId("managed-auth-last-verified")).toHaveTextContent(
-      /上次核验：.*\d{2}:\d{2}:\d{2}/,
+      /核验时间：.*\d{2}:\d{2}:\d{2}/,
     );
 
     const repairBtn = within(detail).getByRole("button", { name: "刷新核验" });
@@ -141,7 +143,8 @@ describe("AuthPage honest source, freshness, and stale-result guards (#454)", ()
     const detail = await screen.findByRole("region", {
       name: `${openaiLogin} 账号详情`,
     });
-    expect(within(detail).getByText("上次核验")).toBeVisible();
+    expect(within(detail).getByText("核验时间")).toBeVisible();
+    expect(screen.queryByText(/上次核验/)).toBeNull();
 
     const codexCard = within(detail)
       .getByRole("heading", { name: "Codex" })

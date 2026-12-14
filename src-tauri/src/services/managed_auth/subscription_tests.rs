@@ -62,7 +62,11 @@ fn seed_provider(
             consumer: Some(ManagedAuthConsumer::FyagentProxy),
             legacy_account_id: account.into(),
             provider_subject: account.into(),
-            provider_tenant: String::new(),
+            provider_tenant: if provider == ManagedAuthProvider::Openai {
+                format!("member-v2:{}", "a".repeat(64))
+            } else {
+                String::new()
+            },
             login: format!("{account}@example.test"),
             display_name: None,
             avatar_url: None,
@@ -71,6 +75,7 @@ fn seed_provider(
                 "synthetic-refresh-{account}"
             ))),
             id_token: None,
+            access_expires_at: None,
             desired_status: CredentialStatus::Ready,
             refresh_owner: RefreshOwner::Fyagent,
             authenticated_at: 1_700_000_000,
@@ -106,9 +111,21 @@ fn seed_provider(
 
 fn request(app: &str, identity: &str) -> BindXaiManagedRequest {
     BindXaiManagedRequest {
+        consent_id: None,
         app: app.into(),
         account_id: identity.into(),
         model_id: "grok-build".into(),
+    }
+}
+
+fn grant(state: &AppState, identity: &str, target: &str) -> String {
+    crate::services::experimental_subscriptions::grant_for_test(&state.db, identity, target)
+}
+
+fn consented_request(app: &str, identity: &str, consent_id: &str) -> BindXaiManagedRequest {
+    BindXaiManagedRequest {
+        consent_id: Some(consent_id.into()),
+        ..request(app, identity)
     }
 }
 
@@ -135,18 +152,26 @@ fn fixture() -> (
 #[serial]
 fn subscription_vault_binding_rejects_missing_purpose_and_conflicting_provider() {
     let (_home, _guard, state, auth) = fixture();
+    // Missing accounts cannot receive consent and are blocked by the policy gate before vault lookup.
     assert!(matches!(
         ProviderService::bind_xai_managed(&state, &auth, request("codex", "missing")),
-        Err(BindXaiManagedError::AccountUnavailable)
+        Err(BindXaiManagedError::ExperimentalSubscriptionPolicyBlocked)
     ));
     let credential = seed(&auth, "selected");
-    let bound =
-        ProviderService::bind_xai_managed(&state, &auth, request("codex", &credential.identity_id))
-            .unwrap();
+    let codex_consent = grant(&state, &credential.identity_id, "codex");
+    let bound = ProviderService::bind_xai_managed(
+        &state,
+        &auth,
+        consented_request("codex", &credential.identity_id, &codex_consent),
+    )
+    .unwrap();
     assert!(!bound.activated);
-    let again =
-        ProviderService::bind_xai_managed(&state, &auth, request("codex", &credential.identity_id))
-            .unwrap();
+    let again = ProviderService::bind_xai_managed(
+        &state,
+        &auth,
+        consented_request("codex", &credential.identity_id, &codex_consent),
+    )
+    .unwrap();
     assert!(again.already_bound);
     assert!(bound.snapshot_id.is_some());
     assert!(again.snapshot_id.is_none());
@@ -158,7 +183,11 @@ fn subscription_vault_binding_rejects_missing_purpose_and_conflicting_provider()
     altered.settings_config["config"] = json!("model = \"changed-model\"");
     state.db.save_provider("codex", &altered).unwrap();
     assert!(matches!(
-        ProviderService::bind_xai_managed(&state, &auth, request("codex", &credential.identity_id)),
+        ProviderService::bind_xai_managed(
+            &state,
+            &auth,
+            consented_request("codex", &credential.identity_id, &codex_consent)
+        ),
         Err(BindXaiManagedError::ProviderConflict)
     ));
     assert_eq!(
@@ -200,13 +229,14 @@ fn subscription_vault_binding_rejects_missing_purpose_and_conflicting_provider()
             chrono::Utc::now().timestamp(),
         )
         .unwrap();
+    // Native-owned credentials are ineligible for proxy consent and stop at the policy gate.
     assert!(matches!(
         ProviderService::bind_xai_managed(
             &state,
             &auth,
             request("claude", &credential.identity_id)
         ),
-        Err(BindXaiManagedError::AccountUnavailable)
+        Err(BindXaiManagedError::ExperimentalSubscriptionPolicyBlocked)
     ));
 }
 
@@ -216,15 +246,23 @@ fn subscription_account_names_are_distinct_and_saved_names_are_idempotent() {
     let (_home, _guard, state, auth) = fixture();
     let first = seed(&auth, "selected");
     let second = seed(&auth, "other");
+    let first_consent = grant(&state, &first.identity_id, "codex");
     state.db.conn.lock().unwrap().execute(
         "UPDATE managed_auth_identities SET display_name = 'Shared label' WHERE provider = 'xai'", [],
     ).unwrap();
-    let bound =
-        ProviderService::bind_xai_managed(&state, &auth, request("codex", &first.identity_id))
-            .unwrap();
-    let other =
-        ProviderService::bind_xai_managed(&state, &auth, request("codex", &second.identity_id))
-            .unwrap();
+    let bound = ProviderService::bind_xai_managed(
+        &state,
+        &auth,
+        consented_request("codex", &first.identity_id, &first_consent),
+    )
+    .unwrap();
+    let second_consent = grant(&state, &second.identity_id, "codex");
+    let other = ProviderService::bind_xai_managed(
+        &state,
+        &auth,
+        consented_request("codex", &second.identity_id, &second_consent),
+    )
+    .unwrap();
     assert!(bound.provider_name.contains("Shared label"));
     assert!(other.provider_name.contains("Shared label"));
     assert_ne!(bound.provider_name, other.provider_name);
@@ -239,9 +277,21 @@ fn subscription_account_names_are_distinct_and_saved_names_are_idempotent() {
     state.db.conn.lock().unwrap().execute(
         "UPDATE managed_auth_identities SET display_name = 'New public label' WHERE identity_id = ?1", [&first.identity_id],
     ).unwrap();
-    let repeated =
-        ProviderService::bind_xai_managed(&state, &auth, request("codex", &first.identity_id))
-            .unwrap();
+    assert!(matches!(
+        ProviderService::bind_xai_managed(
+            &state,
+            &auth,
+            consented_request("codex", &first.identity_id, &first_consent)
+        ),
+        Err(BindXaiManagedError::ExperimentalSubscriptionPolicyBlocked)
+    ));
+    let first_consent = grant(&state, &first.identity_id, "codex");
+    let repeated = ProviderService::bind_xai_managed(
+        &state,
+        &auth,
+        consented_request("codex", &first.identity_id, &first_consent),
+    )
+    .unwrap();
     assert!(repeated.already_bound);
     assert_eq!(repeated.provider_name, renamed.name);
     assert_eq!(repeated.provider_id, bound.provider_id);
@@ -255,7 +305,11 @@ fn subscription_account_names_are_distinct_and_saved_names_are_idempotent() {
         .account_id = Some(second.legacy_account_id);
     state.db.save_provider("codex", &renamed).unwrap();
     assert!(matches!(
-        ProviderService::bind_xai_managed(&state, &auth, request("codex", &first.identity_id)),
+        ProviderService::bind_xai_managed(
+            &state,
+            &auth,
+            consented_request("codex", &first.identity_id, &first_consent)
+        ),
         Err(BindXaiManagedError::ProviderConflict)
     ));
 }
@@ -273,6 +327,8 @@ fn check_concurrent_targets(use_change_plan: bool) {
 
     let (_home, _guard, state, auth) = fixture();
     let credential = seed(&auth, "selected");
+    let codex_consent = grant(&state, &credential.identity_id, "codex");
+    let claude_consent = grant(&state, &credential.identity_id, "claude");
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _entered = runtime.enter();
     let mut global = runtime
@@ -302,9 +358,12 @@ fn check_concurrent_targets(use_change_plan: bool) {
     let codex_path = crate::codex_config::get_codex_config_path();
     std::fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
     std::fs::write(&codex_path, "model = \"original\"\n").unwrap();
-    let codex =
-        ProviderService::bind_xai_managed(&state, &auth, request("codex", &credential.identity_id))
-            .unwrap();
+    let codex = ProviderService::bind_xai_managed(
+        &state,
+        &auth,
+        consented_request("codex", &credential.identity_id, &codex_consent),
+    )
+    .unwrap();
     let plan = ChangePlanService::plan_codex_switch(&state, &codex.provider_id).unwrap();
     if !use_change_plan {
         state
@@ -339,7 +398,7 @@ fn check_concurrent_targets(use_change_plan: bool) {
             ProviderService::bind_xai_managed(
                 &state,
                 &auth,
-                request("claude", &credential.identity_id),
+                consented_request("claude", &credential.identity_id, &claude_consent),
             )
         });
         assert_eq!(
@@ -444,6 +503,7 @@ fn check_concurrent_targets(use_change_plan: bool) {
 fn subscription_port_conflict_restores_current_files_flags_and_provider_rows() {
     let (_home, _guard, state, auth) = fixture();
     let credential = seed(&auth, "selected");
+    let claude_consent = grant(&state, &credential.identity_id, "claude");
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _entered = runtime.enter();
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -487,7 +547,7 @@ fn subscription_port_conflict_restores_current_files_flags_and_provider_rows() {
         ProviderService::bind_xai_managed(
             &state,
             &auth,
-            request("claude", &credential.identity_id)
+            consented_request("claude", &credential.identity_id, &claude_consent)
         ),
         Err(BindXaiManagedError::ApplyFailedRolledBack)
     ));
@@ -535,6 +595,7 @@ fn subscription_runtime_rollback_tampering_reports_unknown() {
     ] {
         let (_home, _guard, state, auth) = fixture();
         let credential = seed(&auth, "selected");
+        let claude_consent = grant(&state, &credential.identity_id, "claude");
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
         let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -545,7 +606,7 @@ fn subscription_runtime_rollback_tampering_reports_unknown() {
         global.enable_logging = true;
         runtime.block_on(state.db.update_global_proxy_config(global)).unwrap();
         state.db.conn.lock().unwrap().execute_batch(trigger).unwrap();
-        assert!(matches!(ProviderService::bind_xai_managed(&state, &auth, request("claude", &credential.identity_id)), Err(BindXaiManagedError::RollbackPartialStateUnknown)));
+        assert!(matches!(ProviderService::bind_xai_managed(&state, &auth, consented_request("claude", &credential.identity_id, &claude_consent)), Err(BindXaiManagedError::RollbackPartialStateUnknown)));
         assert!(!runtime.block_on(state.proxy_service.is_running()));
         assert!(state.db.get_all_providers("claude").unwrap().is_empty());
     }
@@ -567,13 +628,16 @@ fn verify_subscription_cli_roundtrip(upstream_provider: ManagedAuthProvider) {
     let (home, _guard, state, auth) = fixture();
     let selected = seed_provider(&auth, "selected", upstream_provider);
     let _other_default = seed_provider(&auth, "other-default", upstream_provider);
+    let claude_consent = grant(&state, &selected.identity_id, "claude");
+    let codex_consent = grant(&state, &selected.identity_id, "codex");
+    let grok_consent = grant(&state, &selected.identity_id, "grokbuild");
     let selected_model = if upstream_provider == ManagedAuthProvider::Xai {
         "grok-build"
     } else {
         "codex-fixture-model"
     };
-    let bind_request = |app| {
-        let mut value = request(app, &selected.identity_id);
+    let bind_request = |app, consent_id| {
+        let mut value = consented_request(app, &selected.identity_id, consent_id);
         value.model_id = selected_model.into();
         value
     };
@@ -614,14 +678,17 @@ fn verify_subscription_cli_roundtrip(upstream_provider: ManagedAuthProvider) {
     let grok_auth_before = b"{\"fixture\":\"preserved-grok-native-login\"}";
     std::fs::write(&grok_auth_path, grok_auth_before).unwrap();
     let claude =
-        ProviderService::bind_managed_proxy(&state, &auth, bind_request("claude")).unwrap();
+        ProviderService::bind_managed_proxy(&state, &auth, bind_request("claude", &claude_consent))
+            .unwrap();
     assert!(claude.activated);
     let port = runtime
         .block_on(state.proxy_service.get_status())
         .unwrap()
         .port;
     assert_ne!(port, 0);
-    let codex = ProviderService::bind_managed_proxy(&state, &auth, bind_request("codex")).unwrap();
+    let codex =
+        ProviderService::bind_managed_proxy(&state, &auth, bind_request("codex", &codex_consent))
+            .unwrap();
     assert!(!codex.activated);
     assert_eq!(
         std::fs::read_to_string(&config_path).unwrap(),
@@ -644,6 +711,8 @@ fn verify_subscription_cli_roundtrip(upstream_provider: ManagedAuthProvider) {
     crate::services::provider::build_codex_switch_target_live_projection(
         &state,
         &saved,
+        None,
+        crate::services::provider::CodexSwitchIntent::Provider,
         &environment,
     )
     .unwrap();
@@ -678,8 +747,12 @@ fn verify_subscription_cli_roundtrip(upstream_provider: ManagedAuthProvider) {
     let claude_live: Value = crate::config::read_json_file(&claude_path).unwrap();
     assert_eq!(claude_live["permissions"], claude_before["permissions"]);
     assert_eq!(claude_live["env"]["CUSTOM"], "kept");
-    let grok =
-        ProviderService::bind_managed_proxy(&state, &auth, bind_request("grokbuild")).unwrap();
+    let grok = ProviderService::bind_managed_proxy(
+        &state,
+        &auth,
+        bind_request("grokbuild", &grok_consent),
+    )
+    .unwrap();
     assert!(grok.activated);
     let grok_live = std::fs::read_to_string(&grok_path).unwrap();
     assert!(grok_live.contains(&format!("127.0.0.1:{port}/grokbuild/v1")));
@@ -831,7 +904,7 @@ fn verify_subscription_cli_roundtrip(upstream_provider: ManagedAuthProvider) {
         + &serde_json::to_string(&claude_live).unwrap();
     assert!(!public.contains("synthetic-access"));
     assert!(!public.contains("synthetic-refresh"));
-    let mut next_request = request("codex", &selected.identity_id);
+    let mut next_request = consented_request("codex", &selected.identity_id, &codex_consent);
     next_request.model_id = "grok-next".into();
     let next = ProviderService::bind_managed_proxy(&state, &auth, next_request).unwrap();
     let next_plan = ChangePlanService::plan_codex_switch(&state, &next.provider_id).unwrap();
@@ -852,7 +925,7 @@ fn verify_subscription_cli_roundtrip(upstream_provider: ManagedAuthProvider) {
     .unwrap();
     assert_eq!(
         rejected.error_code,
-        Some(crate::services::change_plan::ChangePlanErrorCode::SecretDependencyUnavailable)
+        Some(crate::services::change_plan::ChangePlanErrorCode::ManagedBindingUnavailable)
     );
     assert_eq!(
         state.db.get_current_provider("codex").unwrap().as_deref(),

@@ -6,7 +6,7 @@ use crate::{
     error::AppError,
     services::{
         batch_toggle::{check_limit, BatchToggleOperation},
-        change_snapshot::{transaction_lock, SnapshotDomain, SnapshotDraft},
+        change_snapshot::{config_write::proof, transaction_lock, SnapshotDomain, SnapshotDraft},
     },
 };
 use anyhow::{anyhow, ensure, Result};
@@ -169,6 +169,43 @@ fn same_json(left: &Value, right: &Value) -> bool {
     }
 }
 
+// The transfer into managed storage changes timestamps, the stored update
+// hash and path. Bind the remaining identity to the entire observed tree.
+fn source_revision(skill: &InstalledSkill, path: &std::path::Path, digest: &str) -> Result<String> {
+    Ok(proof((
+        "skill-source/v1",
+        &skill.id,
+        &skill.directory,
+        &skill.name,
+        &skill.description,
+        &skill.repo_owner,
+        &skill.repo_name,
+        &skill.repo_branch,
+        &skill.readme_url,
+        path,
+        digest,
+    ))?)
+}
+
+fn content_at(path: &std::path::Path) -> Result<String> {
+    Tree::capture(path, path)?
+        .content_digest()?
+        .ok_or_else(|| anyhow!("Skill 源已变更"))
+}
+
+impl SkillService {
+    /// Only called on paths resolved by the native installer or Skills list.
+    pub(crate) fn assignment_source_revision(skill: &InstalledSkill) -> Result<String> {
+        let path = std::path::Path::new(
+            skill
+                .path
+                .as_ref()
+                .ok_or_else(|| anyhow!("Skill 来源不可用"))?,
+        );
+        source_revision(skill, path, &content_at(path)?)
+    }
+}
+
 fn skill_identity_matches(expected: &Value, skill: &InstalledSkill) -> bool {
     let parsed: Value;
     let expected = if let Some(text) = expected.as_str() {
@@ -191,6 +228,16 @@ fn skill_identity_matches(expected: &Value, skill: &InstalledSkill) -> bool {
         match field.as_str() {
             // Observation-only and assignment fields are excluded from skill identity.
             "apps" | "readOnly" | "readOnlyTargets" => continue,
+            "sourceRevision" => {
+                if !value.as_str().is_some_and(|revision| {
+                    SkillService::assignment_source_revision(skill)
+                        .is_ok_and(|current| current == revision)
+                }) {
+                    return false;
+                }
+                compared = true;
+                continue;
+            }
             "id" | "name" | "description" | "directory" | "repoOwner" | "repoName"
             | "repoBranch" | "readmeUrl" | "installedAt" | "contentHash" | "updatedAt" | "path" => {
             }
@@ -324,7 +371,10 @@ impl Selection {
                 if apps.is_enabled_for_target(&target) == enabled {
                     continue;
                 }
-                ensure!(enabled, "无法停用未受管的 Skill");
+                if !enabled {
+                    SkillService::require_writable_skill_resources(&item.directory)?;
+                    return Err(anyhow!("无法停用未受管的 Skill"));
+                }
                 let source = Resource::resolve(&item.directory, None)?;
                 SkillService::require_writable_skill_path(&source)?;
                 if !adopted_rows.contains_key(id) {
@@ -546,13 +596,212 @@ pub(crate) fn apply_operations(
     operations: &[BatchToggleOperation],
 ) -> Result<Option<String>> {
     check_limit(operations.len())?;
+    let _assignment = crate::services::change_snapshot::assignment_lease()?;
     let _tx = transaction_lock()?;
     let _guard = skill_state_write_guard();
+    let _restore = crate::services::database_restore::restore_mutex()
+        .try_lock()
+        .map_err(|_| AppError::Conflict("正在恢复数据".into()))?;
+    crate::services::batch_toggle::recorded::AssignmentTarget::Cells {
+        skill: true,
+        cells: operations,
+    }
+    .check(db, None)?;
+    project_locked(db, operations, None, None)
+}
+
+type Observation = crate::services::batch_toggle::Observation;
+
+pub(crate) fn observe(
+    db: &Arc<Database>,
+    operations: &[BatchToggleOperation],
+    preconfigure: bool,
+) -> std::result::Result<Observation, AppError> {
+    observe_inner(db, operations, preconfigure, None).map_err(err)
+}
+
+pub(crate) fn observe_after(
+    db: &Arc<Database>,
+    operations: &[BatchToggleOperation],
+    preconfigure: bool,
+    before: &Observation,
+) -> std::result::Result<Observation, AppError> {
+    observe_inner(db, operations, preconfigure, Some(before)).map_err(err)
+}
+
+fn observe_inner(
+    db: &Arc<Database>,
+    operations: &[BatchToggleOperation],
+    preconfigure: bool,
+    before: Option<&Observation>,
+) -> Result<Observation> {
+    let mut view = Observation::default();
+    let mut unmanaged = None;
+    for cell in operations {
+        let target = cell.target.parse::<SkillTargetId>()?;
+        let (skill, adopted, source) = match db.get_installed_skill(&cell.id)? {
+            Some(row) => {
+                let path = Resource::resolve(&row.directory, None)?;
+                (
+                    SkillService::with_skill_file_times(
+                        row,
+                        SkillService::get_ssot_dir().ok().as_deref(),
+                    ),
+                    false,
+                    path,
+                )
+            }
+            None if !preconfigure => {
+                if unmanaged.is_none() {
+                    unmanaged = Some(SkillService::scan_unmanaged_unlocked(db)?);
+                }
+                let Some(raw) = unmanaged
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|s| SkillService::observed_skill_id(&s.directory) == cell.id)
+                else {
+                    view.observe(false, true, None);
+                    continue;
+                };
+                let source = Resource::resolve(&raw.directory, None)?;
+                (
+                    SkillService::installed_from_unmanaged(
+                        raw.clone(),
+                        &super::parse_agents_lock(),
+                    ),
+                    true,
+                    if source.exists() {
+                        source
+                    } else {
+                        PathBuf::from(&raw.path)
+                    },
+                )
+            }
+            None => {
+                view.observe(false, true, None);
+                continue;
+            }
+        };
+        let enabled = skill.apps.is_enabled_for_target(&target);
+        let input = Tree::capture(&source, &source)?.content_digest()?;
+        let key = format!("{}:{}", cell.target, cell.id);
+        let mut drift = input.is_none()
+            && (cell.enabled || before.is_some_and(|prior| prior.skill_sources.contains_key(&key)));
+        let mut verified_adoption = false;
+        if let Some(digest) = &input {
+            let original = skill
+                .path
+                .as_deref()
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow!("Skill 来源不可用"))?;
+            if adopted && original != source && content_at(&original)? != *digest {
+                drift = true;
+            }
+            let binding = |path: &std::path::Path, unmanaged: bool| -> Result<String> {
+                Ok(proof((
+                    cell,
+                    source_revision(&skill, path, digest)?,
+                    unmanaged,
+                ))?)
+            };
+            let current = binding(&original, adopted)?;
+            if let Some(prior) = before {
+                if let Some((old_path, old_binding)) = prior.skill_sources.get(&key) {
+                    if old_binding != &current || old_path != &original {
+                        verified_adoption = !preconfigure
+                            && !adopted
+                            && enabled
+                            && cell.enabled
+                            && prior.drift.get(view.changes.len()) == Some(&false)
+                            && binding(old_path, true)? == *old_binding
+                            && content_at(old_path)? == *digest
+                            && skill.content_hash.as_ref()
+                                == Some(&SkillService::compute_dir_hash(&source)?);
+                        drift |= !verified_adoption;
+                    }
+                } else {
+                    drift = true;
+                }
+            }
+            view.skill_sources.insert(key, (original, current));
+        }
+        if !verified_adoption {
+            drift |= cell
+                .expected_identity
+                .as_ref()
+                .is_some_and(|e| !skill_identity_matches(e, &skill));
+        }
+        if !preconfigure {
+            let dest = Resource::resolve(&skill.directory, Some(target))?;
+            let tree = Tree::capture(&dest, &Resource::resolve(&skill.directory, None)?)?;
+            if !adopted {
+                drift |= if enabled {
+                    match &tree {
+                        Tree::Missing => true,
+                        Tree::ProjectionLink | Tree::ProjectionAlias(_) => {
+                            target.requires_copy() || input.is_none()
+                        }
+                        Tree::Directory(_) => tree.content_digest()? != input,
+                    }
+                } else {
+                    !matches!(
+                        tree,
+                        Tree::Missing | Tree::ProjectionLink | Tree::ProjectionAlias(_)
+                    )
+                };
+            } else if !cell.enabled && enabled {
+                drift = true;
+            }
+            view.files.insert(dest, Some(tree.digest()?));
+        }
+        view.observe(
+            enabled != cell.enabled,
+            drift,
+            Some(proof((&skill, &source, input, adopted))?),
+        );
+    }
+    Ok(view)
+}
+
+pub(crate) fn apply_locked(
+    db: &Arc<Database>,
+    operations: &[BatchToggleOperation],
+    observed: &Observation,
+    publication: Option<(&str, &[bool])>,
+) -> std::result::Result<Option<String>, AppError> {
+    project_locked(db, operations, Some(observed), publication).map_err(err)
+}
+
+fn project_locked(
+    db: &Arc<Database>,
+    operations: &[BatchToggleOperation],
+    observed: Option<&Observation>,
+    publication: Option<(&str, &[bool])>,
+) -> Result<Option<String>> {
     let (selection, steps) = Selection::prepare(db, operations)?;
+    let current = observe(db, operations, false)?;
+    if current.drift.contains(&true)
+        || observed.is_some_and(|view| {
+            view.skill_sources != current.skill_sources
+                || view.files != current.files
+                || view.changes != current.changes
+        })
+    {
+        return Err(AppError::Conflict("Skill 来源或目标已变化，已保留原内容".into()).into());
+    }
     if steps.is_empty() {
         return Ok(None);
     }
     let before = selection.read(db)?;
+    for (path, tree) in selection.paths.iter().zip(&before.trees) {
+        if let Some(digest) = current.files.get(&path.bound) {
+            ensure!(
+                digest.as_deref() == Some(tree.digest()?.as_str()),
+                "Skill 投影已被修改"
+            );
+        }
+    }
     let mut inputs = BTreeMap::new();
     for step in &steps {
         let row = &selection.rows[step.row];
@@ -662,7 +911,7 @@ pub(crate) fn apply_operations(
                         let path = &selection.paths[index];
                         let tree = path.capture()?;
                         ensure!(
-                            tree == before.trees[index]
+                            (step.enabled && tree == before.trees[index])
                                 || step.owns_tree(
                                     path,
                                     &tree,
@@ -694,6 +943,11 @@ pub(crate) fn apply_operations(
 
         let after = selection.read(db)?;
         ensure!(after.flags == flags, "Skill 分配状态已变更");
+        let verified = observe_after(db, operations, false, &current)?;
+        ensure!(
+            !verified.changes.contains(&true) && !verified.drift.contains(&true),
+            "Skill 来源或目标已变化，请重新检查"
+        );
         let mut paths = Vec::new();
         let mut preimages = Vec::new();
         let mut hashes = Vec::new();
@@ -718,7 +972,10 @@ pub(crate) fn apply_operations(
             "after_flags":after.flags,"after_trees":hashes,
             "database_path":db_identity,
         }});
-        Ok(draft.publish(domain)?.map(|item| item.snapshot_id))
+        Ok(draft
+            .publish_assignment(domain, &[], publication)?
+            .filter(|item| item.can_undo)
+            .map(|item| item.snapshot_id))
     })();
 
     #[cfg(test)]
@@ -853,6 +1110,51 @@ impl SkillAssignmentDomain<'_> {
         serde_json::from_value(domain["assignment"].clone())
             .map_err(|_| AppError::InvalidInput("Skill 快照无效".into()))
     }
+    // Skill projections are whole directory trees. They are not regular files
+    // in the snapshot file table, but confirmations must bind to their bytes too.
+    pub(crate) fn observed_trees(
+        document: &Value,
+        current: &Value,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, AppError> {
+        let domain = Self::decode(document)?;
+        let captured = if current.is_null() {
+            None
+        } else {
+            Some(
+                serde_json::from_value::<State>(current.clone())
+                    .map_err(|_| AppError::Config("Skill 快照无效".into()))?,
+            )
+        };
+        domain
+            .selection
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let hash = if let Some(state) = &captured {
+                    state
+                        .trees
+                        .get(i)
+                        .ok_or_else(|| AppError::Config("Skill 快照无效".into()))?
+                        .digest()
+                } else {
+                    // A foreign link is a known conflict, never a hash that a
+                    // caller can approve. Do not classify other read failures.
+                    path.capture()
+                        .map_err(|error| {
+                            if error.is::<super::assignment_tree::UnownedProjectionLink>() {
+                                AppError::Conflict(crate::config::display_user_path(&path.bound))
+                            } else {
+                                err(error)
+                            }
+                        })?
+                        .digest()
+                }
+                .map_err(err)?;
+                Ok((path.bound.clone(), Some(hash)))
+            })
+            .collect()
+    }
     fn verify_database_path(&self, domain: &Domain) -> Result<(), AppError> {
         let Some(recorded) = domain.database_path.as_deref() else {
             return Ok(());
@@ -862,6 +1164,47 @@ impl SkillAssignmentDomain<'_> {
             return Err(AppError::Conflict(
                 "快照所属数据库与当前数据库不一致，已拒绝撤销".into(),
             ));
+        }
+        Ok(())
+    }
+    // A successful disable verified the removed copy against its source.
+    // Its existing preimage therefore supplies a durable content digest even
+    // after restart. Never add the read-only source to the writable paths.
+    fn source_conflicts(domain: &Domain) -> Result<Vec<String>> {
+        let mut conflicts = BTreeSet::new();
+        for (index, resource) in domain.selection.paths.iter().enumerate() {
+            let Some(target) = resource.target else {
+                continue;
+            };
+            if !domain.selection.rows.iter().enumerate().any(|(i, row)| {
+                !row.adopted
+                    && row.directory == resource.directory
+                    && row.target.or(domain.selection.target) == Some(target)
+                    && domain.before.flags.get(i) == Some(&Value::Bool(true))
+            }) {
+                continue;
+            }
+            let source = resource.source()?;
+            let before = domain
+                .before
+                .trees
+                .get(index)
+                .ok_or_else(|| anyhow!("Skill 快照损坏"))?;
+            if let Some(expected) = before.content_digest()? {
+                if content_at(&source).ok().as_ref() != Some(&expected) {
+                    conflicts.insert(crate::config::display_user_path(&source));
+                }
+            }
+        }
+        Ok(conflicts.into_iter().collect())
+    }
+    fn verify_sources(domain: &Domain) -> Result<(), AppError> {
+        if let Some(path) = Self::source_conflicts(domain)
+            .map_err(err)?
+            .into_iter()
+            .next()
+        {
+            return Err(AppError::Conflict(path));
         }
         Ok(())
     }
@@ -908,7 +1251,7 @@ impl SnapshotDomain for SkillAssignmentDomain<'_> {
     fn conflict_paths(&self, domain: &Value) -> Result<Vec<String>, AppError> {
         let domain = Self::decode(domain)?;
         self.verify_database_path(&domain)?;
-        let mut conflicts = Vec::new();
+        let mut conflicts = Self::source_conflicts(&domain).map_err(err)?;
         for (i, path) in domain.selection.paths.iter().enumerate() {
             let current = path.capture().and_then(|tree| tree.digest());
             if current.ok().as_ref() != domain.after_trees.get(i) {
@@ -930,6 +1273,7 @@ impl SnapshotDomain for SkillAssignmentDomain<'_> {
     fn preflight(&self, domain: &Value, confirmed: &[String]) -> Result<Value, AppError> {
         let domain = Self::decode(domain)?;
         self.verify_database_path(&domain)?;
+        Self::verify_sources(&domain)?;
         let current = domain.selection.read(self.0).map_err(err)?;
         // Force may overwrite an ordinary changed copy. A link is removable
         // only when the forward operation itself published that link, or staged
@@ -984,6 +1328,7 @@ impl SnapshotDomain for SkillAssignmentDomain<'_> {
         self.verify_database_path(&domain)?;
         let current = serde_json::from_value(current.clone())
             .map_err(|_| AppError::Config("Skill 快照无效".into()))?;
+        Self::verify_sources(&domain)?;
         domain
             .selection
             .replace(self.0, &current, &domain.before)

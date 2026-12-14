@@ -1,13 +1,26 @@
-import { useId, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  type RefObject,
+  useId,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 import type { ChangeJobSnapshot, ChangePlan } from "../change-plans";
 import type { FileWriteTarget } from "../file-writes";
 import { FileWriteDisclosure } from "../controls/FileWriteDisclosure";
 import { Button } from "../../ui/Button";
+import { ChangePlanReceipts } from "./ChangePlanReceipts";
+import { ChangePlanThreeLineSummary } from "./ChangePlanThreeLineSummary";
 import {
+  buildChangePlanThreeLineSummary,
   createApplyViewModel,
+  isAuthoritativeNoChangeError,
+  sanitizeDisplayLabel,
   type ApplyStepPresentation,
   type ApplyWorkspaceError,
+  type CredentialErrorActionKind,
   type SaveReconciliation,
 } from "./view-model";
 import "./apply-workspace.css";
@@ -18,15 +31,19 @@ export type ConfirmChangePlanInput = {
 };
 
 export type ApplyWorkspaceProps = {
+  readonly previewButtonRef?: RefObject<HTMLButtonElement | null>;
+  readonly saveButtonRef?: RefObject<HTMLButtonElement | null>;
   readonly reconciliation?: SaveReconciliation;
   readonly writeTargets?: readonly FileWriteTarget[];
   readonly plan: ChangePlan | null;
   readonly job: ChangeJobSnapshot | null;
   readonly busy: boolean;
   readonly actionsDisabled?: boolean;
+  readonly offerReceiptLookup?: boolean;
   readonly error: ApplyWorkspaceError | null;
   readonly onConfirm: (input: ConfirmChangePlanInput) => void | Promise<void>;
   readonly onRegenerate: () => void;
+  readonly onCredentialAction?: (kind: CredentialErrorActionKind) => void;
   readonly onClose: () => void;
 };
 
@@ -47,15 +64,19 @@ function ApplyStep({ step }: { readonly step: ApplyStepPresentation }) {
 }
 
 export function ApplyWorkspace({
+  previewButtonRef,
+  saveButtonRef,
   reconciliation,
   writeTargets,
   plan,
   job,
   busy,
   actionsDisabled = false,
+  offerReceiptLookup = false,
   error,
   onConfirm,
   onRegenerate,
+  onCredentialAction,
   onClose,
 }: ApplyWorkspaceProps) {
   const id = useId();
@@ -63,7 +84,114 @@ export function ApplyWorkspace({
   const confirmLockRef = useRef<string | null>(null);
   const [lockedPlanKey, setLockedPlanKey] = useState<string | null>(null);
   const confirmLocked = planKey !== null && lockedPlanKey === planKey;
-  const view = createApplyViewModel(plan, job, { busy, error, reconciliation });
+  const admissionUnknown = offerReceiptLookup && !!plan && !job;
+  const view = createApplyViewModel(plan, job, {
+    busy,
+    error,
+    reconciliation,
+    admissionUnknown,
+  });
+  const authoritativeNoChange =
+    !admissionUnknown && !job && isAuthoritativeNoChangeError(error);
+  const codexPlan =
+    plan?.operation === "codex_provider_switch" ||
+    plan?.operation === "codex_provider_upsert_and_switch";
+  const outdated =
+    !job &&
+    !admissionUnknown &&
+    codexPlan &&
+    !plan.requestHeaderPreview &&
+    view.mode === "regenerate" &&
+    (error?.code === "stale" || error?.code === "repreview_required");
+  const routeRequired =
+    !job &&
+    !admissionUnknown &&
+    (!plan || codexPlan) &&
+    view.mode === "blocked" &&
+    error?.code === "proxy_route_required";
+  const rejected = outdated || routeRequired;
+  // An unresolved switch keeps the writer locked. Its read-only receipt stays reachable.
+  const pendingReceipt = admissionUnknown && codexPlan && confirmLocked;
+  const compactResult = rejected || pendingReceipt;
+  const target =
+    rejected && plan ? sanitizeDisplayLabel(plan.targetProviderName) : null;
+  const showPreview = view.preview && !job && !rejected;
+  const threeLineSummary =
+    plan && showPreview && !authoritativeNoChange
+      ? buildChangePlanThreeLineSummary(plan)
+      : null;
+
+  const workspace = useRef<HTMLElement>(null);
+  const interruptedSave =
+    plan?.operation === "codex_provider_upsert_and_switch" &&
+    job?.planId === plan.planId &&
+    job.status === "failed" &&
+    job.resultCode === "interrupted_before_write" &&
+    view.mode === "failed" &&
+    !error;
+  const showResult = compactResult || (interruptedSave && confirmLocked);
+  const focusId =
+    (busy && !pendingReceipt) || (!showResult && (!saveButtonRef || job))
+      ? null
+      : showResult || error || !threeLineSummary
+        ? id + "-title"
+        : id + "-summary";
+  // The Codex save button follows the preview in DOM order. Its forwarded
+  // ref is attached by a sibling layout effect in this same commit.
+  useEffect(() => {
+    if (!focusId || workspace.current?.closest("[inert], [hidden]")) return;
+    const active = document.activeElement;
+    if (interruptedSave && active !== document.body) return;
+    // A preview may arrive after the user has moved on to a different field.
+    if (
+      active !== document.body &&
+      active !== saveButtonRef?.current &&
+      active !== previewButtonRef?.current &&
+      !workspace.current?.contains(active)
+    )
+      return;
+    const heading = document.getElementById(focusId);
+    heading?.focus({ preventScroll: true });
+    const anchor = showResult ? heading?.closest("header") : heading;
+    const reveal = () => {
+      anchor?.scrollIntoView?.({ block: "start", inline: "nearest" });
+    };
+    if (!compactResult) {
+      reveal();
+      return;
+    }
+    // Releasing the switch lock also changes the controls above this result.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        if (heading?.isConnected && document.activeElement === heading)
+          reveal();
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [
+    compactResult,
+    focusId,
+    interruptedSave,
+    planKey,
+    previewButtonRef,
+    saveButtonRef,
+    showResult,
+  ]);
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (
+      event.key !== "Escape" ||
+      !event.currentTarget.contains(event.target as Node) ||
+      event.defaultPrevented ||
+      event.nativeEvent.isComposing ||
+      busy
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    onClose();
+  };
 
   const handleConfirm = () => {
     if (
@@ -84,30 +212,68 @@ export function ApplyWorkspace({
 
   return (
     <section
+      ref={workspace}
       className="fy-apply-workspace"
       data-mode={view.mode}
+      data-compact-result={routeRequired || pendingReceipt || undefined}
       data-tone={view.tone}
       aria-labelledby={`${id}-title`}
-      aria-busy={busy}
+      aria-busy={busy && !pendingReceipt}
+      onKeyDown={handleKeyDown}
     >
       <header className="fy-apply-header">
         <div>
-          <p className="fy-apply-eyebrow">配置确认</p>
-          <h2 id={`${id}-title`}>{view.title}</h2>
-          <p>{view.description}</p>
+          {!compactResult ? <p className="fy-apply-eyebrow">配置确认</p> : null}
+          <h2
+            id={`${id}-title`}
+            tabIndex={saveButtonRef || showResult ? -1 : undefined}
+            aria-describedby={showResult ? `${id}-description` : undefined}
+          >
+            {view.title}
+          </h2>
+          <p
+            id={`${id}-description`}
+            aria-live={
+              view.mode === "blocked" || error || authoritativeNoChange
+                ? "polite"
+                : undefined
+            }
+          >
+            {target ? <span>目标配置为「{target}」。</span> : null}
+            {view.description}
+          </p>
         </div>
-        <span className="fy-apply-status" data-tone={view.tone}>
-          {view.statusLabel}
-        </span>
+        {!compactResult ? (
+          <span className="fy-apply-status" data-tone={view.tone}>
+            {view.statusLabel}
+          </span>
+        ) : null}
       </header>
+      {offerReceiptLookup && plan ? (
+        <div className="fy-source-switch-notice-actions">
+          <ChangePlanReceipts
+            active
+            operation={plan.operation}
+            current={job ?? plan}
+          />
+        </div>
+      ) : null}
 
-      {view.preview && !job && writeTargets ? (
+      {threeLineSummary ? (
+        <ChangePlanThreeLineSummary
+          headingId={`${id}-summary`}
+          focusableHeading={saveButtonRef !== undefined}
+          summary={threeLineSummary}
+        />
+      ) : null}
+
+      {showPreview && writeTargets ? (
         <section className="fy-apply-pane" aria-label="文件与备份">
           <h3>文件与备份</h3>
           <FileWriteDisclosure targets={writeTargets} />
         </section>
       ) : null}
-      {view.preview && !job ? (
+      {showPreview ? (
         <div className="fy-apply-preview" aria-label="配置更改预览">
           <section className="fy-apply-pane" aria-labelledby={`${id}-semantic`}>
             <h3 id={`${id}-semantic`}>将要更改</h3>
@@ -167,7 +333,11 @@ export function ApplyWorkspace({
             </dl>
           </details>
         </div>
-      ) : !job ? (
+      ) : !job && authoritativeNoChange ? (
+        <p className="fy-apply-empty fy-apply-no-change" role="status">
+          当前配置已与目标一致，没有需要写入的净变化。
+        </p>
+      ) : !job && !rejected ? (
         <p className="fy-apply-empty">还没有可确认的配置预览。</p>
       ) : null}
 
@@ -253,16 +423,30 @@ export function ApplyWorkspace({
         <Button onClick={onClose} disabled={busy}>
           关闭
         </Button>
+        {view.credentialAction &&
+        onCredentialAction &&
+        view.credentialAction.kind !== "recheck_credential" ? (
+          <Button
+            disabled={actionsDisabled}
+            onClick={() => onCredentialAction(view.credentialAction!.kind)}
+          >
+            {view.credentialAction.label}
+          </Button>
+        ) : null}
         {view.canRegenerate ? (
           <Button
             className="fy-control-button-primary"
             disabled={actionsDisabled}
             onClick={onRegenerate}
           >
-            重新生成预览
+            {view.regenerateLabel}
           </Button>
         ) : null}
-        {!job && !view.canRegenerate ? (
+        {!job &&
+        !rejected &&
+        !view.canRegenerate &&
+        !authoritativeNoChange &&
+        plan ? (
           <Button
             className="fy-control-button-primary"
             onClick={handleConfirm}

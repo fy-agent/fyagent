@@ -275,6 +275,9 @@ describe("MemoryPage native business management", () => {
         name: "记忆",
       }),
     ).toBeVisible();
+    expect(
+      within(pageHeader!).getByText(/仅适用于 OpenClaw 和 Hermes/),
+    ).toBeVisible();
     const resources = await screen.findByRole("region", {
       name: "长期记忆资源",
     });
@@ -378,16 +381,24 @@ describe("MemoryPage native business management", () => {
       await screen.findByText("此内容尚未创建。点击“保存”后即可创建。"),
     ).toBeVisible();
     expect(ports.memory.writeDocument).not.toHaveBeenCalled();
-    expect(screen.getByRole("textbox", { name: "记忆内容" })).toHaveValue("");
-
-    await user.click(screen.getByRole("button", { name: "保存" }));
+    const editor = screen.getByRole("textbox", { name: "记忆内容" });
+    expect(editor).toHaveValue("");
+    const save = screen.getByRole("button", { name: "保存" });
+    const copy = screen.getByRole("button", { name: "复制记忆内容" });
+    expect(save).toBeDisabled();
+    expect(copy).toBeDisabled();
+    await user.click(save);
+    expect(ports.memory.writeDocument).not.toHaveBeenCalled();
+    await user.type(editor, "本机记录");
+    expect(copy).toBeEnabled();
+    await user.click(save);
     await waitFor(() =>
       expect(ports.memory.writeDocument).toHaveBeenCalledWith(
         "openclaw-memory",
-        "",
+        "本机记录",
       ),
     );
-    expect(stores.documents["openclaw-memory"]).toBe("");
+    expect(stores.documents["openclaw-memory"]).toBe("本机记录");
     expect(
       await screen.findByText("OpenClaw · MEMORY.md 已保存"),
     ).toBeVisible();
@@ -610,7 +621,7 @@ describe("MemoryPage native business management", () => {
     ).toBeVisible();
     await user.clear(search);
 
-    await user.click(screen.getByRole("button", { name: "创建或打开今天" }));
+    await user.click(screen.getByRole("button", { name: "记录今日内容" }));
     expect(await screen.findByRole("heading", { name: today })).toBeVisible();
     expect(
       screen.getByText("今天的记录尚未创建。点击“保存”后即可创建。"),
@@ -824,7 +835,7 @@ describe("MemoryPage native business management", () => {
     await screen.findByRole("textbox", { name: "记忆内容" });
     await user.click(screen.getByRole("tab", { name: "每日记忆" }));
     await screen.findByText("还没有每日记忆");
-    await user.click(screen.getByRole("button", { name: "创建或打开今天" }));
+    await user.click(screen.getByRole("button", { name: "记录今日内容" }));
     const editor = await screen.findByRole("textbox", { name: "每日记忆内容" });
     await user.type(editor, "local draft");
     stores.daily[filename] = "externally created record";
@@ -1011,13 +1022,33 @@ describe("MemoryPage native business management", () => {
     await screen.findByRole("textbox", { name: "记忆内容" });
     await user.click(screen.getByRole("tab", { name: "每日记忆" }));
     expect(await screen.findByText("还没有每日记忆")).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "创建或打开今天" }));
+    expect(
+      screen.queryByRole("searchbox", { name: "搜索每日记忆" }),
+    ).not.toBeInTheDocument();
+    const record = screen.getByRole("button", { name: "记录今日内容" });
+    record.focus();
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    try {
+      await user.keyboard("{Enter}");
+    } finally {
+      vi.unstubAllGlobals();
+    }
     expect(
       await screen.findByRole("heading", { name: localTodayFilename() }),
     ).toBeVisible();
-    expect(screen.getByRole("textbox", { name: "每日记忆内容" })).toHaveValue(
-      "",
-    );
+    const editor = screen.getByRole("textbox", { name: "每日记忆内容" });
+    expect(editor).toHaveValue("");
+    expect(editor).toHaveFocus();
+    const save = screen.getByRole("button", { name: "保存" });
+    const copy = screen.getByRole("button", { name: "复制每日记忆内容" });
+    expect(save).toBeDisabled();
+    expect(copy).toBeDisabled();
+    await user.type(editor, "记录");
+    expect(save).toBeEnabled();
+    expect(copy).toBeEnabled();
+    await user.clear(editor);
+    expect(copy).toBeDisabled();
+    expect(save).toBeDisabled();
     expect(ports.memory.writeDailyFile).not.toHaveBeenCalled();
   });
 
@@ -1051,4 +1082,33 @@ describe("MemoryPage native business management", () => {
       }),
     ).toBeVisible();
   });
+});
+
+it("loads the workbench inbox for the current project on demand and guards a new capture", async () => {
+  const { ports } = statefulMemoryPorts();
+  const scope = "c0000000-a001-8000-a000-000000000001";
+  const row = { id: "p", name: "当前项目" };
+  ports.projectHome.read = vi.fn(async () => ({
+    scope,
+    current: { ...row, revision: "1", seats: [], items: [] },
+    projects: [row],
+  }));
+  ports.workbenchMemory.read = vi.fn(async () => ({
+    scope,
+    revision: null,
+    captures: [],
+    items: [],
+    cleanupPending: 0,
+  }));
+  renderMemory(ports);
+  const user = userEvent.setup();
+  expect(ports.workbenchMemory.read).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("tab", { name: "工作台记忆" }));
+  const box = await screen.findByRole("textbox", { name: "待审记忆正文" });
+  expect(ports.workbenchMemory.read).toHaveBeenCalledWith(scope);
+  await user.type(box, "排版要求");
+  await user.click(screen.getByRole("tab", { name: "每日记忆" }));
+  expect(await screen.findByText("放弃未保存的更改？")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "取消" }));
+  expect(box).toHaveValue("排版要求");
 });

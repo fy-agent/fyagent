@@ -145,6 +145,9 @@ describe("OpenCode subscription restoration", () => {
     expect(
       within(dialog).getByText(/恢复完成后，请重新打开 OpenCode/),
     ).toBeVisible();
+    expect(dialog).toHaveTextContent(
+      "退出仅解除本机转发与配置，不等于在服务商侧撤销账号授权",
+    );
     await user.click(within(dialog).getByRole("button", { name: "取消" }));
     expect(ports.opencodeModels.restoreManagedProxy).not.toHaveBeenCalled();
     expect(ports.opencodeModels.getSnapshot).not.toHaveBeenCalled();
@@ -338,6 +341,39 @@ describe("OpenCode subscription restoration", () => {
     },
   );
 
+  it.each([false, true])(
+    "allows only ordinary editing with native ownership evidence (existing: %s)",
+    async (existing) => {
+      const ports = configuredPorts();
+      const owner = { ...managedProvider, editable: false };
+      ports.opencodeModels.getSnapshot = vi.fn(async () => ({
+        ...snapshot(existing ? [owner, apiProvider] : [owner]),
+        canEditProviders: true,
+      }));
+      renderWithPorts(
+        <OpenCodeModelsPanel
+          active
+          writesBlocked={false}
+          onBlockWrites={vi.fn()}
+        />,
+        ports,
+      );
+      expect(
+        await screen.findByRole("button", { name: "恢复之前的模型配置" }),
+      ).toBeEnabled();
+      expect(screen.getByRole("button", { name: "保存并应用" })).toBeEnabled();
+      expect(screen.getByLabelText("供应商名称")).toHaveValue(
+        existing ? apiProvider.name : "",
+      );
+      expect(
+        within(screen.getByLabelText("供应商")).queryByRole("option", {
+          name: owner.name,
+        }),
+      ).not.toBeInTheDocument();
+      expect(ports.opencodeModels.restoreManagedProxy).not.toHaveBeenCalled();
+    },
+  );
+
   it("restores subscription ownership before editing an exact API provider while keeping builtin models read-only", async () => {
     const user = userEvent.setup();
     const ports = configuredPorts();
@@ -349,23 +385,34 @@ describe("OpenCode subscription restoration", () => {
     };
     const secondApiProvider = { ...apiProvider, id: "second-api-exact-id" };
     const restoredProviders = [builtinProvider, apiProvider, secondApiProvider];
-    let restored = false;
-    ports.opencodeModels.getSnapshot = vi.fn(async () => ({
-      ...snapshot(
-        restored ? restoredProviders : [managedProvider, ...restoredProviders],
-      ),
-      revision: restored ? "restored-revision" : "managed-revision",
-    }));
+    let current: ReturnType<typeof snapshot> = {
+      ...snapshot([managedProvider, ...restoredProviders]),
+      revision: "managed-revision",
+    };
+    ports.opencodeModels.getSnapshot = vi.fn(async () => current);
     ports.opencodeModels.restoreManagedProxy = vi.fn(async () => {
-      restored = true;
+      current = snapshot(restoredProviders);
     });
-    ports.opencodeModels.saveModels = vi.fn(async () => ({
-      state: "saved" as const,
-      revision: "saved-revision",
-      modelCount: 2,
-      createdEntries: 1,
-      updatedEntries: 0,
-    }));
+    ports.opencodeModels.saveModels = vi.fn(async () => {
+      current = {
+        ...snapshot([
+          builtinProvider,
+          apiProvider,
+          {
+            ...secondApiProvider,
+            modelIds: [...secondApiProvider.modelIds, "new-model"],
+          },
+        ]),
+        revision: "saved-revision",
+      };
+      return {
+        state: "saved" as const,
+        revision: "saved-revision",
+        modelCount: 2,
+        createdEntries: 1,
+        updatedEntries: 0,
+      };
+    });
     const onBlockWrites = vi.fn();
     renderWithPorts(
       <OpenCodeModelsPanel
@@ -415,15 +462,23 @@ describe("OpenCode subscription restoration", () => {
     await user.click(screen.getByRole("button", { name: "填入" }));
     await user.click(screen.getByRole("button", { name: "保存并应用" }));
     await waitFor(() =>
-      expect(ports.opencodeModels.saveModels).toHaveBeenCalledExactlyOnceWith({
-        providerId: secondApiProvider.id,
-        providerName: apiProvider.name,
-        baseUrl: "https://fixture.invalid/v1",
-        apiKey: "fixture-key",
-        selectedModelIds: ["new-model"],
-        removedModelIds: [],
-        expectedRevision: "restored-revision",
-      }),
+      expect(ports.opencodeModels.saveModels).toHaveBeenCalledExactlyOnceWith(
+        {
+          providerId: secondApiProvider.id,
+          providerName: apiProvider.name,
+          baseUrl: "https://fixture.invalid/v1",
+          apiKey: "fixture-key",
+          selectedModelIds: ["new-model"],
+          removedModelIds: [],
+          expectedRevision: "restored-revision",
+        },
+        expect.objectContaining({
+          operationId: expect.any(String),
+          requestDigest: expect.any(String),
+          targetId: "opencode",
+          expectedRevision: "restored-revision",
+        }),
+      ),
     );
     await waitFor(() =>
       expect(screen.getByLabelText("API Key")).toHaveValue(""),
@@ -431,3 +486,130 @@ describe("OpenCode subscription restoration", () => {
     expect(onBlockWrites).not.toHaveBeenCalled();
   });
 });
+
+it("OpenCode 独立退出遇到配置冲突，不尝试整体恢复或覆盖普通模型", async () => {
+  const user = userEvent.setup();
+  const ports = configuredPorts();
+  ports.experimentalSubscriptions.disconnect = vi.fn(async () => ({
+    disconnected: true,
+    restored: false,
+  }));
+  const { onBegin, onEnd, onUnconfirmed, onRestored } = renderRestore(ports);
+  await user.click(
+    await screen.findByRole("button", { name: "退出 OpenCode 实验性订阅" }),
+  );
+  await user.click(
+    await screen.findByRole("button", { name: "确认退出并恢复" }),
+  );
+  expect(await screen.findByText(/已停止.*原配置未恢复/)).toHaveTextContent(
+    "OpenCode",
+  );
+  expect(
+    ports.experimentalSubscriptions.disconnect,
+  ).toHaveBeenCalledExactlyOnceWith("opencode");
+  expect(onBegin).toHaveBeenCalledOnce();
+  expect(onEnd).toHaveBeenCalledOnce();
+  expect(onUnconfirmed).toHaveBeenCalledOnce();
+  expect(onRestored).not.toHaveBeenCalled();
+  expect(ports.opencodeModels.restoreManagedProxy).not.toHaveBeenCalled();
+  expect(ports.opencodeModels.saveModels).not.toHaveBeenCalled();
+});
+
+it("OpenCode 主动查看已绑定条目时可暂停，暂停不调用旧恢复流程", async () => {
+  const user = userEvent.setup();
+  const ports = configuredPorts();
+  let paused = false;
+  ports.experimentalSubscriptions.listBindings = vi.fn<
+    typeof ports.experimentalSubscriptions.listBindings
+  >(async () => [
+    {
+      target: "opencode",
+      provider: "xai",
+      status: paused ? "paused" : "active",
+    },
+  ]);
+  ports.experimentalSubscriptions.pause = vi.fn(async () => {
+    paused = true;
+    return { paused: true };
+  });
+  renderRestore(ports);
+  expect(ports.experimentalSubscriptions.listBindings).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "管理 OpenCode 订阅" }));
+  await user.click(
+    await screen.findByRole("button", { name: "暂停 OpenCode 实验性订阅" }),
+  );
+  expect(await screen.findByText(/OpenCode.*已被暂停并阻断转发/)).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: "退出 OpenCode 实验性订阅" }),
+  ).toBeEnabled();
+  expect(ports.experimentalSubscriptions.pause).toHaveBeenCalledExactlyOnceWith(
+    "opencode",
+  );
+  expect(ports.opencodeModels.restoreManagedProxy).not.toHaveBeenCalled();
+  expect(ports.opencodeModels.saveModels).not.toHaveBeenCalled();
+  expect(ports.managedAuth.getOverview).not.toHaveBeenCalled();
+});
+
+it.each(["success", "read-error"] as const)(
+  "退出成功后刷新当前 OpenCode 页面，读回 %s 均不重发写入",
+  async (mode) => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    let disconnected = false;
+    ports.experimentalSubscriptions.disconnect = vi.fn(async () => {
+      disconnected = true;
+      return { disconnected: true, restored: true };
+    });
+    ports.opencodeModels.getSnapshot = vi.fn(async () => {
+      if (!disconnected)
+        return {
+          ...snapshot([managedProvider, apiProvider]),
+          revision: "managed",
+          canEditProviders: true,
+        };
+      if (mode === "read-error") throw new Error("PRIVATE-READ");
+      return snapshot([apiProvider]);
+    });
+    renderWithPorts(
+      <OpenCodeModelsPanel
+        active
+        writesBlocked={false}
+        onBlockWrites={vi.fn()}
+      />,
+      ports,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "退出 OpenCode 实验性订阅" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "确认退出并恢复" }),
+    );
+    expect(
+      await screen.findByText(/已退出 OpenCode 实验性订阅并恢复原配置/),
+    ).toBeVisible();
+    await waitFor(() =>
+      expect(ports.opencodeModels.getSnapshot).toHaveBeenCalledTimes(2),
+    );
+    if (mode === "success") {
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("button", { name: "退出 OpenCode 实验性订阅" }),
+        ).toBeNull(),
+      );
+      expect(screen.getByLabelText("供应商名称")).toHaveValue(apiProvider.name);
+    } else {
+      expect(
+        await screen.findByText(/暂时无法读取 OpenCode 配置/),
+      ).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "退出 OpenCode 实验性订阅" }),
+      ).toBeDisabled();
+      expect(document.body).not.toHaveTextContent("PRIVATE-READ");
+    }
+    expect(
+      ports.experimentalSubscriptions.disconnect,
+    ).toHaveBeenCalledExactlyOnceWith("opencode");
+    expect(ports.opencodeModels.restoreManagedProxy).not.toHaveBeenCalled();
+    expect(ports.opencodeModels.saveModels).not.toHaveBeenCalled();
+  },
+);

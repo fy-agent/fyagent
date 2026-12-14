@@ -297,13 +297,11 @@ an apply instruction.
   remounting a child Provider panel does not clear the block. An explicit
   subscription exit may clear only its own target after the complete recovery
   readback specified in [Managed Account Subscriptions](./managed-account-subscriptions.md).
-- Codex does not call the legacy direct apply path. It creates a parsed Change
-  Plan through `createCodexProviderUpsertPlan`; when the plan is `ready` without
-  elevated risk (`!hasElevatedPlanRisk(plan)`), it applies only `{planId, planDigest}`
-  immediately and emits the 10-second Undo Toast on completion, surfacing
-  `SavePlanWorkspace` when the admitted job is still queued/running (`planned` /
-  `running`), when the plan carries elevated risk requiring pre-apply review, or
-  when preview/apply enters a recovery state.
+- Codex creates a parsed Change Plan through `createCodexProviderUpsertPlan`.
+  Show the preview even when all risks are informational. Only explicit
+  confirmation submits `{planId, planDigest}` to the plan executor. Keep the
+  separate request-header approval when required. Late uncertain results still
+  reach the parent write guard after a software switch.
 - Codex image-extension and WebSocket choices exist only in the Codex request.
   The page sanitizes returned warning codes against the closed
   `CodexProviderMutationWarning` union.
@@ -385,13 +383,11 @@ keeps its API-key workflow, and a saved source is not live entitlement evidence.
 - Draft IDs preserve order and uniqueness; fetched and manual IDs are split in
   the write request. A model ID containing the submitted API key is rejected
   before save.
-- Normal save captures the current draft revision and native expected revision,
-  creates a WorkBuddy Change Plan, and applies `{planId, planDigest}` directly
-  through `ChangePlansPort` when ready without elevated risk (emitting the
-  10-second Undo Toast on completion), surfacing `SavePlanWorkspace` when the
-  admitted job is queued/running (`planned` / `running`), when elevated risk
-  requires pre-apply review, or when preview/apply enters recovery. A stale plan
-  is regenerated rather than retried with an old digest.
+- Normal save captures the draft and native revisions and opens the WorkBuddy
+  plan in `SavePlanWorkspace`. Closing preserves the draft, editing invalidates
+  an unsubmitted preview, and only explicit confirmation submits
+  `{planId, planDigest}`. Regenerate stale plans before asking again.
+  Subscription setup also needs this confirmation after risk consent.
 - Terminal Change Plan handling rereads both WorkBuddy queries. An unconfirmed
   job keeps writes blocked; success/warning commits the captured draft revision
   only when the job is not an unconfirmed authority state.
@@ -637,8 +633,8 @@ Correct:
 ```ts
 if (target === "codex") {
   const plan = await ports.changePlans.createCodexProviderUpsertPlan(request);
-  // Apply immediately with plan.planId + plan.planDigest when ready without elevated risk;
-  // surface SavePlanWorkspace while a job is queued/running, on elevated risk, or on recovery.
+  // Show this plan in SavePlanWorkspace. Wait for explicit confirmation.
+  setCodexSavePlan(plan);
 } else if (target === "claude") {
   const preview = await ports.providers.previewClaudeQuickSetup(request);
   // Apply the retained preview identity directly and handle per-file outcomes.

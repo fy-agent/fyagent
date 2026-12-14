@@ -55,7 +55,6 @@ const LEGACY_TYPED_TAURI_INVOKE_FIXED_KEYS = [
   "src/shared/platform/tauri/feature-ports/changeSnapshots.ts::batch_toggle_skill_app",
   "src/shared/platform/tauri/feature-ports/changeSnapshots.ts::list_change_snapshots",
   "src/shared/platform/tauri/feature-ports/changeSnapshots.ts::undo_change_snapshot",
-  "src/shared/platform/tauri/feature-ports/models.ts::apply_provider_quick_setup_with_result",
   "src/shared/platform/tauri/feature-ports/models.ts::fetch_workbuddy_models",
   "src/shared/platform/tauri/feature-ports/models.ts::get_workbuddy_model_ids",
   "src/shared/platform/tauri/feature-ports/models.ts::get_workbuddy_status",
@@ -67,7 +66,6 @@ const LEGACY_TYPED_TAURI_INVOKE_FIXED_KEYS = [
   "src/shared/platform/tauri/feature-ports/providerAggregation.ts::update_provider_with_result",
   "src/shared/platform/tauri/feature-ports/simple.ts::add_skill_repo",
   "src/shared/platform/tauri/feature-ports/simple.ts::check_skill_updates",
-  "src/shared/platform/tauri/feature-ports/simple.ts::delete_mcp_server",
   "src/shared/platform/tauri/feature-ports/simple.ts::delete_skill_backup",
   "src/shared/platform/tauri/feature-ports/simple.ts::discover_available_skills_page",
   "src/shared/platform/tauri/feature-ports/simple.ts::get_mcp_servers",
@@ -90,7 +88,6 @@ const LEGACY_TYPED_TAURI_INVOKE_FIXED_KEYS = [
   "src/shared/platform/tauri/feature-ports/workspaceTransfer.ts::apply_ssh_config_push",
   "src/shared/platform/tauri/feature-ports/workspaceTransfer.ts::apply_workspace_pack_import",
   "src/shared/platform/tauri/feature-ports/workspaceTransfer.ts::delete_ssh_push_profile",
-  "src/shared/platform/tauri/feature-ports/workspaceTransfer.ts::export_workspace_pack",
   "src/shared/platform/tauri/feature-ports/workspaceTransfer.ts::inspect_workspace_pack",
   "src/shared/platform/tauri/feature-ports/workspaceTransfer.ts::list_ssh_hosts",
   "src/shared/platform/tauri/feature-ports/workspaceTransfer.ts::list_ssh_push_profiles",
@@ -119,13 +116,6 @@ const LEGACY_INLINE_QUERY_KEY_RATCHET: readonly RatchetEntry[] = [
     trackingIssue: "#440",
   },
   {
-    key: 'src/pages/sessions/Page.tsx::useQuery::["sessions-attempts"]',
-    count: 1,
-    category: "legacy-page-query",
-    reason: "Pending migration of sessions page keys into featureKeys",
-    trackingIssue: "#440",
-  },
-  {
     key: 'src/pages/sessions/Page.tsx::useQuery::["sessions-local-probes"]',
     count: 1,
     category: "legacy-page-query",
@@ -148,20 +138,6 @@ const LEGACY_INLINE_QUERY_KEY_RATCHET: readonly RatchetEntry[] = [
   },
   {
     key: 'src/pages/sessions/Page.tsx::queryClient.invalidateQueries::["session-detail"]',
-    count: 1,
-    category: "legacy-page-query",
-    reason: "Pending migration of sessions page keys into featureKeys",
-    trackingIssue: "#440",
-  },
-  {
-    key: 'src/pages/sessions/Page.tsx::queryClient.cancelQueries::["sessions-attempts"]',
-    count: 1,
-    category: "legacy-page-query",
-    reason: "Pending migration of sessions page keys into featureKeys",
-    trackingIssue: "#440",
-  },
-  {
-    key: 'src/pages/sessions/Page.tsx::queryClient.fetchQuery::["sessions-attempts"]',
     count: 1,
     category: "legacy-page-query",
     reason: "Pending migration of sessions page keys into featureKeys",
@@ -413,6 +389,7 @@ function isTauriInvokeCall(
 function analyzeFrontendTypeCheckerProgram(
   program: ts.Program,
   registeredHandlers: ReadonlySet<string>,
+  sources: readonly ts.SourceFile[] = program.getSourceFiles(),
 ): {
   scannedSrcFiles: string[];
   totalInvokeCalls: number;
@@ -441,7 +418,7 @@ function analyzeFrontendTypeCheckerProgram(
     return cur;
   };
 
-  for (const sourceFile of program.getSourceFiles()) {
+  for (const sourceFile of sources) {
     if (sourceFile.isDeclarationFile) continue;
     const relPath = toRepoPosixPath(sourceFile.fileName);
     if (!relPath || !relPath.startsWith("src/")) continue;
@@ -1036,7 +1013,7 @@ describe("Portable frontend guardrails: ESLint matrix, UserFacingError safety, a
       "LEGACY_TYPED_TAURI_INVOKE_RATCHET",
     );
     expect(invokeRatchetResult.violations).toEqual([]);
-    expect(invokeRatchetResult.observedTotal).toBe(52);
+    expect(invokeRatchetResult.observedTotal).toBe(49);
 
     const queryKeyRatchetResult = auditExactCountRatchet(
       countOccurrences(cleanAudit.observedInlineQueryKeys),
@@ -1044,7 +1021,7 @@ describe("Portable frontend guardrails: ESLint matrix, UserFacingError safety, a
       "LEGACY_INLINE_QUERY_KEY_RATCHET",
     );
     expect(queryKeyRatchetResult.violations).toEqual([]);
-    expect(queryKeyRatchetResult.observedTotal).toBe(15);
+    expect(queryKeyRatchetResult.observedTotal).toBe(12);
 
     // Single batched overlay Program testing all negative & positive TypeChecker probes
     const virtualSources = new Map<string, string>([
@@ -1116,6 +1093,10 @@ describe("Portable frontend guardrails: ESLint matrix, UserFacingError safety, a
       if (hit) {
         return ts.createSourceFile(fileName, hit.text, languageVersion, true);
       }
+      if (!shouldCreateNewSourceFile) {
+        const unchanged = baseProgram.getSourceFile(fileName);
+        if (unchanged) return unchanged;
+      }
       return origGetSourceFile(
         fileName,
         languageVersion,
@@ -1144,10 +1125,14 @@ describe("Portable frontend guardrails: ESLint matrix, UserFacingError safety, a
       baseProgram,
     );
 
-    // Ensure every virtual probe file compiles cleanly with 0 TypeScript semantic errors
+    // The clean audit already visits every production call. The overlay
+    // exercises just the synthetic files with the same scanner and full
+    // type information, without walking the whole application twice.
+    const probes: ts.SourceFile[] = [];
     for (const [rel] of virtualSources.entries()) {
       const sf = mutatedProgram.getSourceFile(path.join(repositoryRoot, rel));
       expect(sf, `overlay loaded ${rel}`).toBeDefined();
+      probes.push(sf!);
       const diags = mutatedProgram.getSemanticDiagnostics(sf!);
       expect(
         diags.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")),
@@ -1158,6 +1143,10 @@ describe("Portable frontend guardrails: ESLint matrix, UserFacingError safety, a
     const mutatedAudit = analyzeFrontendTypeCheckerProgram(
       mutatedProgram,
       registeredHandlers,
+      probes,
+    );
+    expect(mutatedAudit.scannedSrcFiles.sort()).toEqual(
+      [...virtualSources.keys()].sort(),
     );
 
     const observedSet = new Set(mutatedAudit.observedTypedInvokeKeys);

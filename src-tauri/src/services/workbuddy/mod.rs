@@ -7,6 +7,7 @@ pub mod config;
 pub mod document;
 pub mod error;
 pub mod model_fetch;
+pub(crate) mod offline_restore;
 pub mod subscription;
 pub mod types;
 pub mod url;

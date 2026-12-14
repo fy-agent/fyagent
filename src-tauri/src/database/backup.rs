@@ -2,6 +2,8 @@
 //!
 //! 提供 SQL 导出/导入和二进制快照备份功能。
 
+mod upgrade;
+
 use super::{lock_conn, open_existing_database, Database};
 use crate::config::get_app_config_dir;
 use crate::error::AppError;
@@ -14,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use tempfile::{Builder, NamedTempFile};
 
+mod authorization;
 pub(crate) mod recovery_outcome;
 use recovery_outcome::{DatabaseRestoreOutcome, RestorePhase, RestoreTracker};
 
@@ -183,20 +186,23 @@ pub struct BackupEntry {
     pub created_at: String, // ISO 8601
 }
 
+// A restored database must not turn a prior confirmation into a second write.
+const EXECUTION_TABLES: &[&str] = &["change_plans", "change_jobs", "change_job_events"];
+
 impl Database {
     /// 导出为 SQLite 兼容的 SQL 文本（内存字符串，完整导出）
     pub fn export_sql_string(&self) -> Result<String, AppError> {
         let snapshot = self.snapshot_to_memory()?;
         Self::sanitize_provider_export(&snapshot)?;
-        Self::dump_sql(
-            &snapshot,
-            &[
-                "provider_credentials",
-                "proxy_live_backup",
-                "session_restore_attempts",
-                "usage_source_sync",
-            ],
-        )
+        let mut excluded = vec![
+            "provider_credentials",
+            "proxy_live_backup",
+            "session_restore_attempts",
+            "usage_source_sync",
+        ];
+        excluded.extend_from_slice(authorization::LOCAL);
+        excluded.extend_from_slice(EXECUTION_TABLES);
+        Self::dump_sql(&snapshot, &excluded)
     }
 
     // Ordinary SQL exports are portable configuration, unlike private binary
@@ -209,6 +215,12 @@ impl Database {
             false,
         )
         .map_err(|_| AppError::Database("provider_export_failed".into()))?;
+        Self::project_provider_routes(conn, true)
+    }
+
+    // In private recovery keep the original non-credential configuration. A
+    // bound route or legacy key can only come from the current device.
+    fn project_provider_routes(conn: &Connection, portable: bool) -> Result<(), AppError> {
         let mut statement = conn
             .prepare("SELECT id, app_type, name, settings_config, meta, notes, website_url FROM providers")
             .map_err(|_| AppError::Database("provider_export_failed".into()))?;
@@ -228,18 +240,20 @@ impl Database {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|_| AppError::Database("provider_export_failed".into()))?;
         drop(statement);
-        // These snapshot containers can embed full historical Provider copies
-        // and arbitrary user scripts. They are private recovery data, not a
-        // safe ordinary-export surface. Keep their local originals untouched.
-        conn.execute("DELETE FROM provider_endpoints", [])
-            .map_err(|_| AppError::Database("provider_export_failed".into()))?;
-        conn.execute("DELETE FROM profiles", [])
-            .map_err(|_| AppError::Database("provider_export_failed".into()))?;
-        conn.execute(
-            "DELETE FROM settings WHERE key IN ('universal_providers', 'proxy_access_key') OR key LIKE 'common_config_%'",
-            [],
+        if portable {
+            // These snapshot containers can embed full historical Provider copies
+            // and arbitrary user scripts. They are private recovery data, not a
+            // safe ordinary-export surface. Keep their local originals untouched.
+            conn.execute("DELETE FROM provider_endpoints", [])
+                .map_err(|_| AppError::Database("provider_export_failed".into()))?;
+            conn.execute("DELETE FROM profiles", [])
+                .map_err(|_| AppError::Database("provider_export_failed".into()))?;
+            conn.execute(
+            "DELETE FROM settings WHERE key IN ('universal_providers', 'proxy_access_key', ?1) OR key LIKE 'common_config_%'",
+            [Self::ROUTE_INCARNATION],
         )
         .map_err(|_| AppError::Database("provider_export_failed".into()))?;
+        }
         for (id, app, name, settings, meta, notes, website) in rows {
             let mut provider = crate::provider::Provider::with_id(
                 id.clone(),
@@ -250,6 +264,15 @@ impl Database {
             provider.meta = serde_json::from_str(&meta).ok();
             provider.notes = notes;
             provider.website_url = website;
+            if !portable {
+                if !crate::provider::provider_contains_credentials(&provider) {
+                    continue;
+                }
+                conn.execute(
+                    "DELETE FROM provider_endpoints WHERE provider_id=?1 AND app_type=?2",
+                    [&id, &app],
+                )?;
+            }
             let clean = crate::provider::portable_provider_for_export(&provider);
             if clean.id != id {
                 return Err(AppError::Database(
@@ -370,14 +393,20 @@ impl Database {
         // Preserve writes that arrived while the SQL was being staged. Keep
         // the same live connection locked through preservation, safety backup
         // and replacement so the backup represents exactly the replaced state.
+        // SQL is portable configuration. Neither remote nor previous local
+        // proxy file preimages apply to the imported environment.
+        temp_conn.execute("DELETE FROM proxy_live_backup", [])?;
+        let proof = authorization::prepare(self)?;
         let backup_file_guard = BackupDirectoryLease::acquire();
         let mut main_conn = lock_conn!(self.conn);
         Self::restore_tables(&main_conn, &temp_conn, preserve_tables)?;
-        Self::restore_tables(&main_conn, &temp_conn, &["provider_credentials"])?;
-        Self::restore_local_provider_credentials(&main_conn, &temp_conn)?;
         let backup_path =
             Self::backup_database_file_from_conn(&backup_file_guard, &main_conn, &[])?;
-        Self::replace_from_candidate_preserving_receipts_locked(&mut main_conn, &temp_conn)?;
+        Self::replace_from_candidate_preserving_receipts_locked(
+            &mut main_conn,
+            &temp_conn,
+            &proof,
+        )?;
 
         let backup_id = backup_path
             .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
@@ -672,14 +701,17 @@ impl Database {
         &self,
         candidate: &Connection,
     ) -> Result<(), AppError> {
+        let proof = authorization::prepare(self)?;
         let mut main_conn = lock_conn!(self.conn);
-        Self::replace_from_candidate_preserving_receipts_locked(&mut main_conn, candidate)
+        Self::replace_from_candidate_preserving_receipts_locked(&mut main_conn, candidate, &proof)
+            .map(|_| ())
     }
 
     fn replace_from_candidate_preserving_receipts_locked(
         main_conn: &mut Connection,
         candidate: &Connection,
-    ) -> Result<(), AppError> {
+        proof: &authorization::Proof,
+    ) -> Result<bool, AppError> {
         // Rotation uses this same connection lock; restore never revives a backed-up LAN key.
         let local_key: Option<String> = main_conn
             .query_row(
@@ -703,12 +735,34 @@ impl Database {
             }
         }
         Self::restore_tables(main_conn, candidate, LOCAL_ONLY_RECEIPT_TABLES)?;
+        // Never attach a surviving reference to a candidate endpoint. Restore
+        // the complete *live* route with its ledger, not just its secret ID.
+        Self::project_provider_routes(candidate, false)?;
+        Self::restore_tables(main_conn, candidate, &["provider_credentials"])?;
+        Self::restore_local_provider_credentials(main_conn, candidate)?;
+        // Foreign keys may be enabled in a validated SQL candidate. Remove
+        // children first, then copy parents first. No unused preview survives
+        // replacement, even one issued on this machine moments earlier.
+        candidate.execute_batch(
+            "DELETE FROM change_job_events; DELETE FROM change_jobs; DELETE FROM change_plans;",
+        )?;
+        Self::restore_tables(main_conn, candidate, EXECUTION_TABLES)?;
+        candidate.execute("DELETE FROM change_plans WHERE status='ready' AND NOT EXISTS(SELECT 1 FROM change_jobs j WHERE j.plan_id=change_plans.plan_id)",[])?;
+
         // A foreign scan cannot establish readability of logs on this machine.
         // Re-observe after replacement, against the new DB and local filesystem.
         candidate.execute("DELETE FROM usage_source_sync", [])?;
+        let reauthenticate = authorization::retain_local(main_conn, candidate, proof)?;
+        // Stored request headers live outside this backup. A restored route,
+        // even on the original machine, must never adopt their old binding.
+        candidate.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            [Self::ROUTE_INCARNATION, &uuid::Uuid::new_v4().to_string()],
+        )?;
         let backup =
             Backup::new(candidate, main_conn).map_err(|e| AppError::Database(e.to_string()))?;
-        Self::complete_backup(&backup, "替换数据库")
+        Self::complete_backup(&backup, "替换数据库")?;
+        Ok(reauthenticate)
     }
 
     fn restore_tables(
@@ -934,6 +988,7 @@ impl Database {
         Ok(snapshot)
     }
 
+    #[cfg(test)]
     pub(crate) fn create_validated_binary_backup(&self) -> Result<Option<PathBuf>, AppError> {
         let lifecycle = BackupDirectoryLease::acquire();
         let conn = lock_conn!(self.conn);
@@ -1065,7 +1120,55 @@ impl Database {
         Ok(())
     }
 
-    fn verify_binary_snapshot(path: &Path, expected_version: i32) -> Result<(), AppError> {
+    // Bind the already-verified SQLite image to the final recovery point.
+    // A different healthy database can pass integrity_check and schema version.
+    // Hash incrementally: a live database can exceed the config-file size limit.
+    fn safety_image(path: &Path) -> Result<(crate::config::Identity, [u8; 32]), AppError> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let invalid = || AppError::Database("database_safety_backup_invalid".into());
+        let directory = path.parent().ok_or_else(invalid)?;
+        Self::validate_backup_directory(directory)?;
+        let parent = crate::config::Parent::open(directory, false)?;
+        let identity = parent.identity(path)?.ok_or_else(invalid)?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        let mut file = options.open(path).map_err(|e| AppError::io(path, e))?;
+        if crate::config::Identity::of(&file).map_err(|e| AppError::io(path, e))? != identity {
+            return Err(invalid());
+        }
+        let mut digest = Sha256::new();
+        let mut buffer = zeroize::Zeroizing::new(vec![0u8; 64 * 1024]);
+        loop {
+            let n = file.read(&mut buffer).map_err(|e| AppError::io(path, e))?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buffer[..n]);
+        }
+        parent.verify(directory)?;
+        if parent.identity(path)? != Some(identity) {
+            return Err(invalid());
+        }
+        Ok((identity, digest.finalize().into()))
+    }
+
+    pub(super) fn verify_binary_snapshot(
+        path: &Path,
+        expected_version: i32,
+    ) -> Result<(), AppError> {
         #[cfg(test)]
         recovery_test_fault(RecoveryTestFault::SafetyVerification)?;
         let verify = open_existing_database(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -1628,6 +1731,10 @@ impl Database {
             ));
         }
 
+        let _credential_guard = self
+            .provider_secret_guard
+            .lock()
+            .map_err(|_| AppError::Database("provider_import_failed".into()))?;
         let lifecycle = BackupDirectoryLease::acquire();
 
         let backup_dir = get_app_config_dir().join("backups");
@@ -1673,26 +1780,44 @@ impl Database {
         self.archive_retired_customer_project_data_before_replace()?;
 
         tracker.phase(RestorePhase::SafetyBackup);
+        let proof = authorization::prepare(self)?;
         let mut main_conn = lock_conn!(self.conn);
+        let mut expected_image = None;
         let safety_backup = Self::backup_database_file_from_conn_with_hook(
             &lifecycle,
             &main_conn,
             &[backup_path.as_path()],
-            |_, _| Ok(()),
+            |temp_path, _| {
+                expected_image = Some(Self::safety_image(temp_path)?);
+                Ok(())
+            },
         )?
         .ok_or_else(|| AppError::Database("database_safety_backup_missing".into()))?;
         before_replace(Some(&safety_backup))?;
+        if Some(Self::safety_image(&safety_backup)?) != expected_image {
+            return Err(AppError::Database("database_safety_backup_invalid".into()));
+        }
         let safety_filename = safety_backup
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| AppError::Database("database_safety_backup_invalid".into()))?
             .to_string();
         tracker.safety_backup(safety_filename);
+        // The file currently managed by this installation may still need
+        // its local preimage. A backup cannot describe its current owner.
+        Self::restore_tables(&main_conn, &candidate, &["proxy_live_backup"])?;
         tracker.begin_publish();
         #[cfg(test)]
         recovery_test_checkpoint(RestorePhase::Publish);
-        Self::replace_from_candidate_preserving_receipts_locked(&mut main_conn, &candidate)?;
+        let reauthenticate = Self::replace_from_candidate_preserving_receipts_locked(
+            &mut main_conn,
+            &candidate,
+            &proof,
+        )?;
         tracker.committed();
+        if reauthenticate {
+            tracker.reauthentication_warning();
+        }
         drop(main_conn);
 
         tracker.phase(RestorePhase::Readback);
@@ -1829,6 +1954,7 @@ mod tests {
     }
     mod upgrade_backup_tests {
         include!("backup/upgrade_backup_tests.rs");
+        include!("backup/upgrade_atomic_tests.rs");
     }
     mod fde_restore_tests {
         include!("fde_restore_tests.rs");
@@ -4058,7 +4184,8 @@ mod tests {
 
     #[test]
     #[serial]
-    fn sql_roundtrips_all_change_plan_ledger_rows() -> Result<(), AppError> {
+    fn sql_never_reinstates_foreign_write_authority_or_displaces_local_receipts(
+    ) -> Result<(), AppError> {
         let _test_home = TestHomeGuard::new();
         fn insert_ledger(db: &Database, suffix: &str) -> Result<(), AppError> {
             let conn = crate::database::lock_conn!(db.conn);
@@ -4110,12 +4237,30 @@ mod tests {
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        assert_eq!(exported_counts, (1, 1, 1));
+        assert_eq!(exported_counts, (0, 0, 0));
+        // Old exports can still carry ledger rows. The authority boundary
+        // must be enforced on import regardless of the exporting version.
+        let sql = {
+            let conn = crate::database::lock_conn!(remote.conn);
+            Database::dump_sql(&conn, &[])?
+        };
 
         let local = Database::memory()?;
         insert_ledger(&local, "local")?;
+        {
+            let conn = crate::database::lock_conn!(local.conn);
+            conn.execute("INSERT INTO change_plans SELECT 'unused',operation,target_provider_id,target_provider_name,
+                plan_digest,baseline_digest,db_baseline_provider_id,device_baseline_provider_id,
+                target_definition_digest,live_baseline_digest,target_projection_digest,contract_digest,
+                secret_capability,created_at,expires_at,'ready',NULL FROM change_plans LIMIT 1",[])?;
+        }
         local.import_sql_string(&sql)?;
         let conn = crate::database::lock_conn!(local.conn);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM change_plans", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
         let preserved: (String, String, String) = conn.query_row(
             "SELECT
                 (SELECT plan_id FROM change_plans),
@@ -4126,11 +4271,7 @@ mod tests {
         )?;
         assert_eq!(
             preserved,
-            (
-                "plan-remote".into(),
-                "job-remote".into(),
-                "job-remote".into()
-            )
+            ("plan-local".into(), "job-local".into(), "job-local".into())
         );
         Ok(())
     }
@@ -4151,7 +4292,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn sql_roundtrips_managed_auth_metadata_without_token_columns() -> Result<(), AppError> {
+    fn sql_excludes_login_rows_and_preserves_local_metadata_on_restore() -> Result<(), AppError> {
         let _test_home = TestHomeGuard::new();
         fn insert_managed_auth(db: &Database, suffix: &str) -> Result<(), AppError> {
             let conn = crate::database::lock_conn!(db.conn);
@@ -4214,7 +4355,9 @@ mod tests {
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        assert_eq!(exported_counts, (1, 1, 1));
+        assert_eq!(exported_counts, (0, 0, 0));
+        assert!(!sql.contains("legacy-remote"));
+        assert!(!sql.contains("person@example.com"));
 
         let local = Database::memory()?;
         insert_managed_auth(&local, "local")?;
@@ -4229,7 +4372,7 @@ mod tests {
         )?;
         assert_eq!(
             preserved,
-            ("person@example.com".into(), "legacy-remote".into())
+            ("person@example.com".into(), "legacy-local".into())
         );
         Ok(())
     }

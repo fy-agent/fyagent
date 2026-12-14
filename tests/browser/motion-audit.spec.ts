@@ -287,12 +287,24 @@ test("a conditional editor gets a fresh form on programmatic rapid reopen while 
   await dialog.getByRole("button", { name: "取消", exact: true }).click();
   const exiting = page.locator('.fy-control-dialog[data-motion-phase="exit"]');
   await expect(exiting).toHaveCount(1);
+  // Inspect the outgoing layer and reopen in the same turn. Waiting for the
+  // inert title-bar button to disappear first would miss the entire exit.
+  const retired = await exiting.evaluate((layer) => {
+    const fields = layer.querySelectorAll(
+      "input, textarea, select, .fy-control-dialog-actions",
+    ).length;
+    const active = Array.from(layer.querySelectorAll("button")).some(
+      (node) => !node.closest("[inert][aria-hidden='true']"),
+    );
+    const leaked = layer.innerHTML.includes("discarded draft value");
+    const source = document.querySelector<HTMLButtonElement>(
+      '[data-test-reopen-source="true"]',
+    )!;
+    source.click();
+    return { fields, active, leaked };
+  });
+  expect(retired).toEqual({ fields: 0, active: false, leaked: false });
   await expect(exiting.locator("input, textarea, button")).toHaveCount(0);
-  // Controller-level reopen: physical outside clicks stay blocked while
-  // Radix still owns the old modal's decorative exit.
-  await page
-    .locator('[data-test-reopen-source="true"]')
-    .evaluate((node) => (node as HTMLButtonElement).click());
   await expect(dialog.getByLabel("名称", { exact: true })).toHaveValue("");
   expect(
     await page
@@ -307,11 +319,16 @@ test("a conditional editor gets a fresh form on programmatic rapid reopen while 
   await expect(
     page.locator('.fy-control-dialog[data-motion-phase="exit"]'),
   ).toHaveCount(0);
-  await dialog.getByRole("button", { name: "取消", exact: true }).click();
+  await dialog.getByLabel("名称", { exact: true }).fill("second draft");
+  await page.keyboard.press("Escape");
+  await expect(exiting).toHaveCount(1);
+  await expect(exiting.getByRole("button")).toHaveCount(0);
+  await expect(exiting.locator("input, textarea, button")).toHaveCount(0);
   await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(trigger).toBeFocused();
   expect(
     (await featureFixtureCalls(page)).filter((call) =>
-      /^(upsert|delete)_mcp/.test(call.command),
+      /^(create|upsert|delete)_mcp/.test(call.command),
     ),
   ).toEqual([]);
   await expectHealthyPage(page, health);
@@ -367,12 +384,18 @@ test("a dirty-page confirmation uses the actual sidebar source without changing 
     };
   });
   const navigation = page.getByRole("navigation", { name: "主导航" });
-  await navigation.getByRole("link", { name: "记忆模块", exact: true }).click();
+  await navigation
+    .getByRole("link", { name: "资料与记忆", exact: true })
+    .click();
+  await page
+    .getByRole("navigation", { name: "资料与记忆分区" })
+    .getByRole("link", { name: "高级资料", exact: true })
+    .click();
   const editor = page.getByRole("textbox", { name: "记忆内容", exact: true });
   await expect(editor).toHaveValue("Saved fixture memory");
   await editor.fill("Unsaved fixture memory");
   const destination = navigation.getByRole("link", {
-    name: "账号与认证",
+    name: "连接与能力",
     exact: true,
   });
   await destination.click();
@@ -380,12 +403,18 @@ test("a dirty-page confirmation uses the actual sidebar source without changing 
   await expect(dialog).toHaveAttribute("data-motion-origin", "trigger");
   await dialog.getByRole("button", { name: "取消", exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(page).toHaveURL(/#\/memory$/);
+  await expect(page).toHaveURL(/#\/knowledge\/memory$/);
   await expect(editor).toHaveValue("Unsaved fixture memory");
   await expect(destination).toBeFocused();
   await destination.click();
   await dialog.getByRole("button", { name: "确认", exact: true }).click();
-  await expect(page).toHaveURL(/#\/auth$/);
+  await expect(page).toHaveURL(/#\/connections\/software$/);
+  await page
+    .getByRole("navigation", { name: "连接与能力分区" })
+    .getByRole("link", { name: "来源与账号", exact: true })
+    .click();
+  await expect(page).toHaveURL(/#\/connections\/sources\/auth$/);
+  await expect(page.getByTestId("auth-page")).toBeVisible();
   await expect(
     page.locator(".fy-control-dialog, .fy-control-dialog-overlay"),
   ).toHaveCount(0);

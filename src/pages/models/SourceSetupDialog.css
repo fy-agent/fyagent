@@ -1,0 +1,205 @@
+.fy-source-setup-body {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding-bottom: 4px;
+}
+
+.fy-source-setup-kind-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.fy-source-setup-kind-card,
+.fy-source-setup-mode-card {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--fy-border-control);
+  border-radius: var(--fy-radius-item);
+  background: var(--fy-surface-soft);
+  color: var(--fy-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fy-source-setup-kind-card:hover,
+.fy-source-setup-mode-card:hover {
+  background: var(--fy-surface-hover);
+}
+
+.fy-source-setup-kind-card:focus-visible,
+.fy-source-setup-mode-card:focus-visible,
+.fy-source-setup-choice-chip:focus-visible {
+  outline: 2px solid var(--fy-accent-text);
+  outline-offset: 2px;
+}
+
+.fy-source-setup-kind-card[data-selected="true"],
+.fy-source-setup-mode-card[data-selected="true"],
+.fy-source-setup-choice-chip[data-selected="true"] {
+  border-color: var(--fy-selected-border);
+  background: var(--fy-selected-bg);
+  box-shadow: var(--fy-selected-shadow);
+}
+
+.fy-source-setup-kind-card strong,
+.fy-source-setup-mode-card strong {
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.fy-source-setup-kind-card span,
+.fy-source-setup-mode-card span {
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-caption);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.fy-source-setup-panel {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fy-source-setup-section {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-item);
+  background: var(--fy-surface-inset);
+}
+
+.fy-source-setup-section-title {
+  color: var(--fy-text);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.fy-source-setup-sublabel {
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-caption);
+  font-weight: 500;
+}
+
+.fy-source-setup-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.fy-source-setup-target-picker {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding-top: 4px;
+}
+
+.fy-source-setup-choice-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.fy-source-setup-choice-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--fy-border-control);
+  border-radius: var(--fy-radius-control);
+  background: var(--fy-surface-soft);
+  color: var(--fy-text);
+  font: inherit;
+  font-size: var(--fy-font-control);
+  cursor: pointer;
+}
+
+.fy-source-setup-choice-chip:hover {
+  background: var(--fy-surface-hover);
+}
+
+.fy-source-setup-hint {
+  margin: 0;
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-caption);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.fy-source-setup-filtered {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-item);
+  background: var(--fy-surface-soft);
+}
+
+.fy-source-setup-filtered-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.fy-source-setup-filtered-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--fy-border-subtle);
+  border-radius: var(--fy-radius-control);
+  background: var(--fy-surface-inset);
+}
+
+.fy-source-setup-filtered-copy {
+  display: grid;
+  gap: 3px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.fy-source-setup-filtered-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.fy-source-setup-filtered-title strong {
+  font-size: 13px;
+}
+
+.fy-source-setup-filtered-copy > span {
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-caption);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.fy-source-setup-filtered-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+@media (max-width: 680px) {
+  .fy-source-setup-kind-grid,
+  .fy-source-setup-mode-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

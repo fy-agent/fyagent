@@ -90,18 +90,18 @@ export function resolveModelVendorIcon(
   modelId: string,
   ownedBy?: string | null,
 ): string {
-  const owned = ownedBy?.trim();
-  if (owned) {
-    for (const { pattern, url } of OWNER_ALIASES) {
-      if (pattern.test(owned) && !isRemoteUrl(url)) return url;
-    }
-  }
-
   const trimmed = modelId.trim();
   const leaf = modelLeaf(trimmed);
   for (const { pattern, url } of ID_PREFIXES) {
     if ((pattern.test(leaf) || pattern.test(trimmed)) && !isRemoteUrl(url)) {
       return url;
+    }
+  }
+
+  const owned = ownedBy?.trim();
+  if (owned) {
+    for (const { pattern, url } of OWNER_ALIASES) {
+      if (pattern.test(owned) && !isRemoteUrl(url)) return url;
     }
   }
 

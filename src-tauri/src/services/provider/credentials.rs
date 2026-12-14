@@ -15,12 +15,19 @@ use crate::services::secret::{
 };
 
 mod material;
+mod storage;
 use material::CredentialMaterial;
 
 const REF_KEY: &str = "credentialRef";
 const PURPOSE: SecretPurpose = SecretPurpose::CodexApiKey;
 
 pub(crate) struct ProviderCredentials;
+
+#[derive(Clone, Copy, PartialEq)]
+enum SaveTarget {
+    Provider,
+    InactiveCopy,
+}
 
 pub(crate) struct AdmittedUsageTest {
     pub api_key: String,
@@ -200,21 +207,14 @@ fn strip_key(provider: &mut Provider, secret: &str) -> Result<(), AppError> {
     fn has_other_secret(value: &Value) -> bool {
         match value {
             Value::Object(m) => m.iter().any(|(name, value)| {
-                // This exact built-in feature marker carries no credential.
-                // Other header values still fail closed, including a changed
-                // value under the same header name or an additional header.
-                if name == "http_headers"
-                    && value.as_object().is_some_and(|headers| {
-                        headers.len() == 1
-                            && headers.iter().all(|(header, value)| {
-                                header.eq_ignore_ascii_case(
-                                    crate::codex_config::CODEX_IMAGE_EXTENSION_HEADER,
-                                ) && value.as_str()
-                                    == Some(crate::codex_config::CODEX_IMAGE_EXTENSION_VALUE)
-                            })
-                    })
-                {
-                    return false;
+                // Only strictly public IDs and the exact built-in marker may
+                // remain in a saved provider. Environment bindings never do.
+                if name.eq_ignore_ascii_case("env_http_headers") {
+                    return has_material(value);
+                }
+                if name.eq_ignore_ascii_case("http_headers") {
+                    return name != "http_headers"
+                        || !super::headers::public_provider_headers(value);
                 }
                 name != REF_KEY
                     && ((crate::provider::is_sensitive_config_key(name) && has_material(value))
@@ -519,13 +519,7 @@ impl ProviderCredentials {
         db: &Database,
         record: &ProviderCredentialRecord,
     ) -> Result<CredentialMaterial, AppError> {
-        db.provider_secrets
-            .with_material(
-                &record.handle,
-                PURPOSE,
-                DecodeSecret::new(CredentialMaterial::decode),
-            )
-            .map_err(secret_error)?
+        storage::with_material(db, record, DecodeSecret::new(CredentialMaterial::decode))?
     }
 
     fn matches(
@@ -533,13 +527,11 @@ impl ProviderCredentials {
         record: &ProviderCredentialRecord,
         material: &CredentialMaterial,
     ) -> Result<bool, AppError> {
-        db.provider_secrets
-            .with_material(
-                &record.handle,
-                PURPOSE,
-                DecodeSecret::new(|bytes: &[u8]| material.matches(bytes)),
-            )
-            .map_err(secret_error)?
+        storage::with_material(
+            db,
+            record,
+            DecodeSecret::new(|bytes: &[u8]| material.matches(bytes)),
+        )?
     }
     fn record(db: &Database, provider: &Provider) -> Result<ProviderCredentialRecord, AppError> {
         let id = binding(provider).ok_or_else(invalid)?;
@@ -812,13 +804,82 @@ impl ProviderCredentials {
         ))
     }
 
+    /// This path has no client writer. It can only create a new, non-current
+    /// Codex row or verify a matching reply lost after the original commit.
+    pub(crate) fn save_inactive_copy(
+        db: &Database,
+        mut provider: Provider,
+        id: uuid::Uuid,
+        revision: u64,
+    ) -> Result<(), AppError> {
+        provider.id = format!("local-{id}");
+        if !is_api_provider(&provider, "codex")
+            || key(&provider)
+                .as_deref()
+                .is_none_or(|k| blank_or_masked(k) || provider.id.contains(k.as_str()))
+        {
+            return Err(invalid());
+        }
+        provider
+            .meta
+            .get_or_insert_with(Default::default)
+            .native_storage = Some(crate::provider::ProviderStorageIntent::LocalVault {
+            revision,
+            plaintext_confirmed: false,
+        });
+        Self::save_to(db, "codex", &provider, SaveTarget::InactiveCopy)
+    }
+
     fn save(db: &Database, app: &str, provider: &Provider) -> Result<(), AppError> {
+        Self::save_to(db, app, provider, SaveTarget::Provider)
+    }
+
+    fn save_to(
+        db: &Database,
+        app: &str,
+        provider: &Provider,
+        target: SaveTarget,
+    ) -> Result<(), AppError> {
         if !is_api_provider(provider, app) {
             return db.save_provider_record(app, provider);
         }
         let _guard = db.provider_secret_guard.lock().map_err(|_| invalid())?;
         let existing = db.get_provider_by_id(&provider.id, app)?;
+        if target == SaveTarget::InactiveCopy {
+            if db.get_current_provider(app)?.as_deref() == Some(&provider.id) {
+                return Err(invalid());
+            }
+            if let Some(previous) = &existing {
+                if previous.name != provider.name
+                    || !matches!(
+                        Self::record(db, previous)?.storage,
+                        Some(crate::database::CredentialStorage::Local(_))
+                    )
+                    || !Self::stored_contents_match(
+                        previous,
+                        &Self::comparison(db, provider, previous)?,
+                    )?
+                {
+                    return Err(invalid());
+                }
+                return Ok(());
+            }
+            if let Some(quick) = db.get_provider_by_id("fyagent-v2-quick-setup-codex", app)? {
+                if key(&quick).is_some()
+                    || (binding(&quick).is_some()
+                        && !matches!(
+                            Self::record(db, &quick)?.storage,
+                            Some(crate::database::CredentialStorage::Local(_))
+                        ))
+                {
+                    return Err(invalid());
+                }
+            }
+        }
         let (material, _) = Self::capture_edit(db, provider, existing.as_ref())?;
+        if target == SaveTarget::InactiveCopy && (material.is_empty() || !material.api_key_only()) {
+            return Err(invalid());
+        }
         let mut stored = provider.clone();
         strip_material(&mut stored, &material)?;
         if material.is_empty() {
@@ -844,13 +905,18 @@ impl ProviderCredentials {
             }
         }
 
+        let choice = storage::selected(db, provider, existing.as_ref(), &material, target)?;
         // Resume an admitted create whose native write completed but whose
         // readback/DB cutover did not. Compare the freshly supplied material;
         // a handle alone never proves ownership of an uncertain native item.
         for pending in db
             .provider_credential_records()?
             .into_iter()
-            .filter(|record| record.provider_id == provider.id && record.status == "pending")
+            .filter(|record| {
+                record.provider_id == provider.id
+                    && record.status == "pending"
+                    && storage::can_resume(record, choice)
+            })
         {
             match Self::matches(db, &pending, &material) {
                 Ok(true) => {
@@ -866,21 +932,7 @@ impl ProviderCredentials {
             }
         }
 
-        let encoded = material.encode()?;
-        let native_material =
-            SecretMaterial::from_native_input(encoded.to_vec(), PURPOSE).map_err(secret_error)?;
-        let record = ProviderCredentialRecord {
-            id: format!("pc_{}", uuid::Uuid::new_v4().simple()),
-            provider_id: provider.id.clone(),
-            handle: db.provider_secrets.reserve(),
-            status: "pending".into(),
-        };
-        // Admission precedes native create, including a create whose readback
-        // is uncertain. Failure leaves both this record and old config intact.
-        db.admit_provider_credential(&record)?;
-        db.provider_secrets
-            .create_reserved(&record.handle, native_material, PURPOSE)
-            .map_err(secret_error)?;
+        let record = storage::create(db, provider, &material, choice)?;
         let verified = Self::matches(db, &record, &material)?;
         if !verified {
             return Err(secret_error(SecretServiceError::verify_failed()));
@@ -932,13 +984,8 @@ impl ProviderCredentials {
                 continue;
             }
             db.set_provider_credential_status(&record.id, "revoked")?;
-            match db.provider_secrets.delete(&record.handle) {
-                Ok(_) => db.set_provider_credential_status(&record.id, "deleted")?,
-                Err(error) if error.code() == SecretErrorCode::Missing => {
-                    db.set_provider_credential_status(&record.id, "deleted")?
-                }
-                Err(error) => return Err(secret_error(error)),
-            }
+            storage::remove(db, &record)?;
+            db.set_provider_credential_status(&record.id, "deleted")?;
         }
         Ok(())
     }

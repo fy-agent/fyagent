@@ -1,4 +1,12 @@
-import { render, screen } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const overlayState = vi.hoisted(() => ({ show: false }));
@@ -22,12 +30,12 @@ function renderTopBar() {
   );
 }
 
-describe("TopBar macOS Overlay drag strip", () => {
+describe("TopBar minimal 3-element strip and macOS Overlay drag strip", () => {
   beforeEach(() => {
     overlayState.show = false;
   });
 
-  it("keeps the browser shell free of a drag region", () => {
+  it("exposes Brand, project switcher, and safe command bar without anomaly clutter when healthy", () => {
     overlayState.show = false;
     renderTopBar();
 
@@ -36,20 +44,32 @@ describe("TopBar macOS Overlay drag strip", () => {
     ).not.toBeInTheDocument();
     expect(document.querySelector("[data-tauri-drag-region]")).toBeNull();
     expect(screen.getByTestId("brand")).toBeVisible();
+    expect(screen.getByTestId("project-switcher")).toBeVisible();
+    expect(screen.getByTestId("command-palette-trigger")).toBeVisible();
+    expect(screen.queryByTestId("anomaly-capsule")).not.toBeInTheDocument();
     expect(screen.queryByTestId("tool-cluster")).not.toBeInTheDocument();
     for (const name of ["搜索", "设置", "账户"]) {
       expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
     }
     expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
-    expect(
-      Array.from(
-        screen
-          .getByTestId("top-bar")
-          .querySelectorAll(
-            '[data-testid="brand"], [data-testid="tool-cluster"]',
-          ),
-      ).map((element) => element.getAttribute("data-testid")),
-    ).toEqual(["brand"]);
+  });
+
+  it("shows the anomaly micro-capsule only when an anomaly signal is active", () => {
+    render(
+      <TooltipProvider delayDuration={250} skipDelayDuration={100}>
+        <TopBar
+          anomalySignal={{
+            id: "quota-warn",
+            label: "额度临近阈值",
+            tone: "warning",
+            onActivate: () => {},
+          }}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.getByTestId("anomaly-capsule")).toHaveTextContent(
+      "额度临近阈值",
+    );
   });
 
   it("places an inert drag strip above the chrome row on native macOS", () => {
@@ -70,5 +90,66 @@ describe("TopBar macOS Overlay drag strip", () => {
     expect(
       screen.queryByRole("button", { name: "关闭" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("opens System & Safety from standalone compact-menu drawer and blocks Cmd/Ctrl+K when an alertdialog is open", async () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches:
+        query.includes("max-width: 640px") ||
+        query.includes("max-width: 1023px"),
+      media: query,
+      onchange: null,
+      addEventListener() {},
+      removeEventListener() {},
+      addListener() {},
+      removeListener() {},
+      dispatchEvent() {
+        return false;
+      },
+    })) as typeof window.matchMedia;
+
+    try {
+      const user = userEvent.setup();
+      render(
+        <MemoryRouter initialEntries={["/workbench"]}>
+          <TooltipProvider delayDuration={0}>
+            <TopBar />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+
+      // Alertdialog open blocks Ctrl+K shortcut
+      const fakeAlertDialog = document.createElement("div");
+      fakeAlertDialog.setAttribute("role", "alertdialog");
+      fakeAlertDialog.setAttribute("data-state", "open");
+      document.body.appendChild(fakeAlertDialog);
+      try {
+        fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+        expect(
+          screen.queryByRole("dialog", { name: "全局导航与命令" }),
+        ).not.toBeInTheDocument();
+      } finally {
+        fakeAlertDialog.remove();
+      }
+
+      // Standalone TopBar compact-menu -> System & Safety works without ShellProvider
+      const menuTrigger = screen.getByTestId("compact-nav-menu-trigger");
+      await user.click(menuTrigger);
+      const navDrawer = await screen.findByRole("dialog", { name: "主导航" });
+      await user.click(
+        within(navDrawer).getByTestId("compact-system-safety-trigger"),
+      );
+      expect(
+        await screen.findByRole("dialog", { name: "系统与安全" }),
+      ).toBeVisible();
+      await waitFor(() => {
+        expect(
+          screen.queryByRole("dialog", { name: "主导航" }),
+        ).not.toBeInTheDocument();
+      });
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
   });
 });

@@ -33,7 +33,7 @@ mod schema;
 mod tests;
 
 // DAO 类型导出供外部使用
-pub(crate) use dao::provider_credentials::ProviderCredentialRecord;
+pub(crate) use dao::provider_credentials::{CredentialStorage, ProviderCredentialRecord};
 pub(crate) use dao::providers_seed::{
     is_official_seed_id, CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID, CODEX_OFFICIAL_PROVIDER_ID,
     GROKBUILD_OFFICIAL_PROVIDER_ID,
@@ -55,7 +55,7 @@ use std::sync::Mutex;
 
 /// 当前 Schema 版本号
 /// 每次修改表结构时递增，并在 schema.rs 中添加相应的迁移逻辑
-pub(crate) const SCHEMA_VERSION: i32 = 29;
+pub(crate) const SCHEMA_VERSION: i32 = 30;
 
 /// 安全地序列化 JSON，避免 unwrap panic
 pub(crate) fn to_json_string<T: Serialize>(value: &T) -> Result<String, AppError> {
@@ -159,6 +159,7 @@ pub struct Database {
     pub(crate) provider_secrets:
         crate::services::secret::SecretService<Box<dyn crate::services::secret::SecretBackend>>,
     pub(crate) provider_secret_guard: Mutex<()>,
+    pub(crate) credential_stores: crate::services::secret::CredentialStores,
 }
 
 impl Database {
@@ -208,32 +209,54 @@ impl Database {
         self.save_provider_record(app, provider)
     }
 
+    pub(crate) fn init_after_import(
+        publication: Option<&migration::Publication>,
+    ) -> Result<Self, AppError> {
+        Self::init_with_import(
+            Box::new(crate::services::secret::NativeSecretBackend::new()),
+            publication,
+        )
+    }
+
     fn init_with_provider_secrets(
         backend: Box<dyn crate::services::secret::SecretBackend>,
     ) -> Result<Self, AppError> {
+        Self::init_with_import(backend, None)
+    }
+
+    fn init_with_import(
+        backend: Box<dyn crate::services::secret::SecretBackend>,
+        publication: Option<&migration::Publication>,
+    ) -> Result<Self, AppError> {
         let db_path = get_app_config_dir().join("fyagent.db");
 
-        // 确保父目录存在
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
-        }
-
-        #[cfg(target_os = "macos")]
-        let db_exists = match create_database_file(&db_path) {
-            Ok(()) => false,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                restrict_database_file(&db_path)?;
-                true
+        let (db_exists, conn) = if let Some(published) = publication {
+            (true, published.open(&db_path)?)
+        } else {
+            // 确保父目录存在
+            if let Some(parent) = db_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
             }
-            Err(e) => return Err(AppError::io(&db_path, e)),
-        };
-        #[cfg(windows)]
-        let db_exists = db_path.exists();
 
-        #[cfg(target_os = "macos")]
-        let conn = open_existing_database(&db_path, OpenFlags::default())?;
-        #[cfg(windows)]
-        let conn = Connection::open(&db_path).map_err(|e| AppError::Database(e.to_string()))?;
+            #[cfg(target_os = "macos")]
+            let db_exists = match create_database_file(&db_path) {
+                Ok(()) => false,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    restrict_database_file(&db_path)?;
+                    true
+                }
+                Err(e) => return Err(AppError::io(&db_path, e)),
+            };
+            #[cfg(windows)]
+            let db_exists = db_path.exists();
+
+            #[cfg(target_os = "macos")]
+            let conn = open_existing_database(&db_path, OpenFlags::default())?;
+            #[cfg(windows)]
+            let conn = Connection::open(&db_path).map_err(|e| AppError::Database(e.to_string()))?;
+
+            (db_exists, conn)
+        };
 
         // 启用外键约束
         conn.execute("PRAGMA foreign_keys = ON;", [])
@@ -248,6 +271,7 @@ impl Database {
             conn: Mutex::new(conn),
             provider_secrets: crate::services::secret::SecretService::new(backend),
             provider_secret_guard: Mutex::new(()),
+            credential_stores: crate::services::secret::CredentialStores::new()?,
             log_count_cache: Mutex::new(None),
         };
         // Recognize the existing version before any schema write. A failed
@@ -265,18 +289,17 @@ impl Database {
                 log::info!(
                     "Creating pre-migration database backup (v{version} → v{SCHEMA_VERSION})"
                 );
-                db.create_validated_binary_backup()?.ok_or_else(|| {
-                    AppError::Database("database_upgrade_safety_backup_missing".into())
-                })?;
+                db.upgrade_from(version)?;
+            } else {
+                db.create_tables()?;
+                db.apply_schema_migrations()?;
             }
         }
 
-        db.create_tables()?;
-        db.apply_schema_migrations()?;
         if let Err(e) = db.ensure_incremental_auto_vacuum() {
             log::warn!("Failed to ensure incremental auto-vacuum: {e}");
         }
-        db.ensure_model_pricing_seeded()?;
+        db.initialize_model_pricing()?;
         if let Err(e) = crate::services::model_pricing::sync_local_model_pricing(&db) {
             log::warn!("Failed to sync local model pricing file: {e}");
         }
@@ -317,6 +340,30 @@ impl Database {
         Ok((version > SCHEMA_VERSION).then_some(version))
     }
 
+    /// Advance this data version when adding default prices or price repairs.
+    /// The marker and rows commit together; an interrupted startup is retryable.
+    fn initialize_model_pricing(&self) -> Result<(), AppError> {
+        const PRICE_VERSION: &str = "2026-12-12.1";
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ready: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM settings WHERE key='model_pricing_data_version' AND value=?1)
+             AND EXISTS(SELECT 1 FROM model_pricing)",
+            [PRICE_VERSION],
+            |row| row.get(0),
+        )?;
+        if !ready {
+            Self::ensure_model_pricing_seeded_on_conn(&tx)?;
+            tx.execute(
+                "INSERT INTO settings(key,value) VALUES('model_pricing_data_version',?1)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [PRICE_VERSION],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// 创建内存数据库（用于测试）
     pub fn memory() -> Result<Self, AppError> {
         let conn = Connection::open_in_memory().map_err(|e| AppError::Database(e.to_string()))?;
@@ -332,10 +379,11 @@ impl Database {
                 crate::services::secret::MemorySecretBackend::new(),
             )),
             provider_secret_guard: Mutex::new(()),
+            credential_stores: crate::services::secret::CredentialStores::new()?,
             log_count_cache: Mutex::new(None),
         };
         db.create_tables()?;
-        db.ensure_model_pricing_seeded()?;
+        db.initialize_model_pricing()?;
 
         Ok(db)
     }
@@ -447,4 +495,24 @@ impl Database {
             .map_err(|e| AppError::Database(e.to_string()))?;
         Ok(count == 0)
     }
+}
+
+#[test]
+fn pricing_version_skips_second_seed_and_preserves_custom_values() {
+    let db = Database::memory().unwrap();
+    {
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch("UPDATE model_pricing SET input_cost_per_million='99.99' WHERE model_id='o3-mini';
+            CREATE TEMP TRIGGER count_seed_attempt BEFORE INSERT ON model_pricing BEGIN SELECT RAISE(ABORT,'seed repeated'); END;").unwrap();
+    }
+    db.initialize_model_pricing().unwrap();
+    let conn = db.conn.lock().unwrap();
+    let value: String = conn
+        .query_row(
+            "SELECT input_cost_per_million FROM model_pricing WHERE model_id='o3-mini'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(value, "99.99");
 }

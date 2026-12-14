@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
@@ -41,6 +40,10 @@ pub enum XaiOAuthError {
     TokenFetchFailed(String),
     #[error("Refresh Token 失效或已过期，请重新登录 xAI")]
     RefreshTokenInvalid,
+    #[error("未能连接服务，请稍后重试")]
+    RefreshNotSent,
+    #[error("服务请求过于频繁，请稍后重试")]
+    RefreshRateLimited(i64),
     #[error("账号需要重新登录: {0}")]
     ReauthRequired(String),
     #[error("网络错误: {0}")]
@@ -258,11 +261,27 @@ pub struct XaiOAuthManager {
     discovered_endpoints: Arc<RwLock<Option<XaiOAuthEndpoints>>>,
     mutation_lock: Arc<Mutex<()>>,
     storage_path: PathBuf,
-    json_store_sealed: AtomicBool,
+    json_store_sealed: bool,
 }
 
 impl XaiOAuthManager {
     pub fn new(data_dir: PathBuf) -> Self {
+        Self::with_store_policy(data_dir, true)
+    }
+
+    #[cfg(test)]
+    fn open_legacy_fixture(data_dir: PathBuf) -> Self {
+        Self::with_store_policy(data_dir, false)
+    }
+
+    // Decide before loading any account, cache or binding. A sealed source
+    // must never become a fallback after a restore, even for one request.
+    pub(crate) fn with_store_policy(data_dir: PathBuf, sealed: bool) -> Self {
+        let backup = data_dir.join("xai_oauth_auth.json.managed-auth-v1.bak");
+        let json_store_sealed = sealed
+            || backup
+                .try_exists()
+                .unwrap_or_else(|error| error.kind() != std::io::ErrorKind::NotADirectory);
         let manager = Self {
             accounts: Arc::new(RwLock::new(HashMap::new())),
             default_account_id: Arc::new(RwLock::new(None)),
@@ -272,17 +291,16 @@ impl XaiOAuthManager {
             discovered_endpoints: Arc::new(RwLock::new(None)),
             mutation_lock: Arc::new(Mutex::new(())),
             storage_path: data_dir.join("xai_oauth_auth.json"),
-            json_store_sealed: AtomicBool::new(false),
+            json_store_sealed,
         };
+        if json_store_sealed {
+            return manager;
+        }
 
         if manager.load_from_disk_sync().is_err() {
             log::warn!("[XaiOAuth] 加载存储失败: auth storage error");
         }
         manager
-    }
-
-    pub fn seal_json_store(&self) {
-        self.json_store_sealed.store(true, Ordering::SeqCst);
     }
 
     pub async fn start_device_flow(&self) -> Result<GitHubDeviceCodeResponse, XaiOAuthError> {
@@ -504,7 +522,9 @@ impl XaiOAuthManager {
     pub(crate) async fn refresh_oauth_grant(
         refresh_token: &str,
     ) -> Result<OAuthTokenResponse, XaiOAuthError> {
-        let endpoints = discover_xai_endpoints().await?;
+        let endpoints = discover_xai_endpoints()
+            .await
+            .map_err(|_| XaiOAuthError::RefreshNotSent)?;
         refresh_xai_grant(&endpoints.token_endpoint, refresh_token, true).await
     }
 
@@ -626,7 +646,7 @@ impl XaiOAuthManager {
         accounts: HashMap<String, XaiAccountData>,
         default_account_id: Option<String>,
     ) -> Result<(), XaiOAuthError> {
-        if self.json_store_sealed.load(Ordering::SeqCst) {
+        if self.json_store_sealed {
             log::info!("[XaiOAuth] vault owns credentials; skipping plaintext store write");
             *self.accounts.write().await = accounts;
             *self.default_account_id.write().await = default_account_id;
@@ -995,17 +1015,23 @@ async fn refresh_xai_grant(
     refresh_token: &str,
     managed_proxy_policy: bool,
 ) -> Result<OAuthTokenResponse, XaiOAuthError> {
-    let response = crate::proxy::http_client::get()
-        .post(token_endpoint)
-        .header("User-Agent", XAI_USER_AGENT)
-        .form(&[
+    use crate::services::managed_auth::refresh_transport::{post, SendFailure};
+    let response = post(
+        token_endpoint,
+        XAI_USER_AGENT,
+        &[
             ("grant_type", "refresh_token"),
             ("client_id", XAI_CLIENT_ID),
             ("refresh_token", refresh_token),
             ("scope", XAI_SCOPE),
-        ])
-        .send()
-        .await?;
+        ],
+    )
+    .await
+    .map_err(|err| match err {
+        SendFailure::NotSent => XaiOAuthError::RefreshNotSent,
+        SendFailure::RateLimited(until) => XaiOAuthError::RefreshRateLimited(until),
+        SendFailure::Unknown => XaiOAuthError::NetworkError("登录状态需要重新确认".into()),
+    })?;
     let status = response.status();
     let value_result = read_json_response(response).await;
     if if managed_proxy_policy {
@@ -1044,10 +1070,13 @@ fn managed_proxy_refresh_is_terminal(
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
     ) || (status == reqwest::StatusCode::BAD_REQUEST
         && matches!(
-            value
-                .and_then(|body| body.get("error"))
-                .and_then(serde_json::Value::as_str),
-            Some("invalid_grant" | "invalid_token")
+            value.and_then(|body| body
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| body
+                    .pointer("/error/code")
+                    .and_then(serde_json::Value::as_str))),
+            Some("invalid_grant" | "invalid_token" | "refresh_token_reused")
         ))
 }
 
@@ -1085,11 +1114,17 @@ fn parse_jwt_claims(token: &str) -> Option<XaiTokenClaims> {
 }
 
 fn extract_identity_from_tokens(tokens: &OAuthTokenResponse) -> Option<(String, Option<String>)> {
-    let claims = tokens
-        .id_token
-        .as_deref()
-        .and_then(parse_jwt_claims)
-        .or_else(|| parse_jwt_claims(&tokens.access_token))?;
+    let id = tokens.id_token.as_deref().and_then(parse_jwt_claims);
+    let access = parse_jwt_claims(&tokens.access_token);
+    if let (Some(a), Some(b)) = (
+        id.as_ref().and_then(|c| c.sub.as_deref()),
+        access.as_ref().and_then(|c| c.sub.as_deref()),
+    ) {
+        if a.trim() != b.trim() {
+            return None;
+        }
+    }
+    let claims = id.or(access)?;
     let account_id = claims.sub?.trim().to_string();
     if account_id.is_empty() {
         return None;
@@ -1165,6 +1200,23 @@ fn format_oauth_error(status: reqwest::StatusCode, value: &serde_json::Value) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sealed_legacy_source_cannot_serve_reintroduced_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = XaiOAuthManager::open_legacy_fixture(dir.path().into());
+        writer
+            .add_account_internal("account".into(), None, "fixture".into(), None, None)
+            .await
+            .unwrap();
+        let protected = XaiOAuthManager::new(dir.path().into());
+        assert!(protected.list_accounts().await.is_empty());
+        let live = XaiOAuthManager::open_legacy_fixture(dir.path().into());
+        assert_eq!(live.list_accounts().await.len(), 1);
+        let restored = XaiOAuthManager::with_store_policy(dir.path().into(), true);
+        assert!(restored.list_accounts().await.is_empty());
+        assert!(restored.default_account_id().await.is_none());
+    }
 
     #[test]
     fn managed_proxy_refresh_never_revokes_on_transient_or_malformed_errors() {
@@ -1364,7 +1416,7 @@ mod tests {
     #[tokio::test]
     async fn account_store_round_trips_and_persists_reauth_state() {
         let data_dir = tempfile::tempdir().unwrap();
-        let manager = XaiOAuthManager::new(data_dir.path().to_path_buf());
+        let manager = XaiOAuthManager::open_legacy_fixture(data_dir.path().to_path_buf());
         manager
             .add_account_internal(
                 "account-one".to_string(),
@@ -1387,7 +1439,7 @@ mod tests {
             .unwrap();
         manager.set_default_account("account-one").await.unwrap();
 
-        let reloaded = XaiOAuthManager::new(data_dir.path().to_path_buf());
+        let reloaded = XaiOAuthManager::open_legacy_fixture(data_dir.path().to_path_buf());
         let status = reloaded.get_status().await;
         assert_eq!(status.accounts.len(), 2);
         assert_eq!(status.default_account_id.as_deref(), Some("account-one"));
@@ -1397,7 +1449,7 @@ mod tests {
             .all(|account| !account.requires_reauth));
 
         reloaded.mark_reauth_required("account-one").await.unwrap();
-        let after_reauth = XaiOAuthManager::new(data_dir.path().to_path_buf())
+        let after_reauth = XaiOAuthManager::open_legacy_fixture(data_dir.path().to_path_buf())
             .get_status()
             .await;
         assert_eq!(
@@ -1427,7 +1479,7 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         let blocker = data_dir.path().join("not-a-directory");
         fs::write(&blocker, b"block").unwrap();
-        let manager = XaiOAuthManager::new(blocker);
+        let manager = XaiOAuthManager::open_legacy_fixture(blocker);
 
         let result = manager
             .add_account_internal(
@@ -1445,7 +1497,7 @@ mod tests {
     #[tokio::test]
     async fn cached_token_cannot_bypass_account_state() {
         let data_dir = tempfile::tempdir().unwrap();
-        let manager = XaiOAuthManager::new(data_dir.path().to_path_buf());
+        let manager = XaiOAuthManager::open_legacy_fixture(data_dir.path().to_path_buf());
         let cached_token = CachedAccessToken {
             token: "cached-access-token".to_string(),
             expires_at_ms: chrono::Utc::now().timestamp_millis() + 3_600_000,
@@ -1489,7 +1541,7 @@ mod tests {
     #[tokio::test]
     async fn refresh_commit_cannot_restore_removed_or_replaced_account() {
         let data_dir = tempfile::tempdir().unwrap();
-        let manager = XaiOAuthManager::new(data_dir.path().to_path_buf());
+        let manager = XaiOAuthManager::open_legacy_fixture(data_dir.path().to_path_buf());
         manager
             .add_account_internal(
                 "account-one".to_string(),
@@ -1569,7 +1621,7 @@ mod tests {
     #[tokio::test]
     async fn cancelled_pending_login_cannot_restore_account_or_cache() {
         let data_dir = tempfile::tempdir().unwrap();
-        let manager = XaiOAuthManager::new(data_dir.path().to_path_buf());
+        let manager = XaiOAuthManager::open_legacy_fixture(data_dir.path().to_path_buf());
         let result = manager
             .add_account_internal(
                 "account-one".to_string(),

@@ -37,7 +37,7 @@ is still `document.hidden`. Do not gate startup authority on document visibility
 or RAF; this would reintroduce a hidden-window startup deadlock. Route visibility
 is a different lifecycle boundary and continues to gate nonvisible pages.
 
-Use the shared `featureKeys` factory in `shared/features/queries.ts` (current in-memory cache namespace: `fyagent`) for reads and prefix invalidation; inline `queryKey` array literals are guarded by `eslint.config.mjs` with a bidirectional 15-item ratchet in `tests/architecture/agentFrontendGuardrails.test.ts` (12 legacy inline keys across `modelsDev.ts`, `sessions/Page.tsx`, and `useAppVersion.ts`, plus 3 factory prefix spreads in `queries.ts`). Persisted provider identifiers,
+Use the shared `featureKeys` factory in `shared/features/queries.ts` (current in-memory cache namespace: `fyagent`) for reads and prefix invalidation; inline `queryKey` array literals are guarded by `eslint.config.mjs` with a bidirectional 12-item ratchet in `tests/architecture/agentFrontendGuardrails.test.ts` (9 legacy inline keys across `modelsDev.ts`, `sessions/Page.tsx`, and `useAppVersion.ts`, plus 3 factory prefix spreads in `queries.ts`). Persisted provider identifiers,
 native jobs and wire versions are not renamed with the cache namespace.
 Wait for authoritative rereads where the feature requires them; a successful
 mutation promise alone does not prove the effective configuration changed.
@@ -46,6 +46,13 @@ Change Plan's Query-owned observer has its own zero-retention, revision ordering
 multi-observer cancellation and secret-write rules in
 [Change Plan Workspaces](./change-plan-workspaces.md). Do not generalize that
 resource-specific cache policy to every query or add component interval owners.
+
+Session restore receipts share `featureKeys.sessionRestoreAttempts`. Cancel
+the prior read and invalidate that exact key with `refetchType: "none"`
+before reading persisted receipts after a terminal operation, including a
+rejection while hidden. A clock correction may leave a future cache timestamp
+that even `staleTime: 0` considers fresh. Keep the operation outcome separate
+from readback errors.
 
 Avoid render-phase state synchronization except the reviewed keep-alive route,
 hidden-search snapshot and Dialog presence-registration owners. Their guarded

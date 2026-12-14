@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::io::ErrorKind;
 use std::path::Path;
 
+use super::change_snapshot::config_write::UserConfigWrite;
 use crate::app_config::AppType;
 use crate::config::write_text_file;
 use crate::error::AppError;
@@ -22,17 +23,20 @@ static PROMPT_MUTATION_LOCK: Mutex<()> = Mutex::new(());
 
 // Prompt DB rows and the shared live file form one lifecycle state. Serialize
 // each synchronous mutation from its first DB read through file/DAO commit and
-// any compensation. Public wrappers own the lock; nested paths call `_unlocked`
-// helpers so upsert/import can route into enable without recursively locking.
+// any compensation. The snapshot transaction takes the same lifecycle lock
+// as import, projection and readback before locking the restore lease.
 // Take this lock before the nonblocking restore lease so another prompt writer
 // waits here instead of being mistaken for an active database restore.
-fn prompt_mutation_lock() -> MutexGuard<'static, ()> {
-    #[cfg(test)]
+#[cfg(test)]
+pub(super) fn before_prompt_lock() {
     BEFORE_PROMPT_LOCK_HOOK.with(|hook| {
         if let Some(hook) = hook.borrow_mut().take() {
             hook();
         }
     });
+}
+
+pub(super) fn prompt_mutation_lock() -> MutexGuard<'static, ()> {
     PROMPT_MUTATION_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -160,76 +164,59 @@ impl PromptService {
         _id: &str,
         prompt: Prompt,
     ) -> Result<(), AppError> {
-        let _mutation = prompt_mutation_lock();
-        let _restore = super::database_restore::restore_mutex()
-            .try_lock()
-            .map_err(|_| AppError::Message("数据库正在恢复，请稍后重试。".into()))?;
-        Self::upsert_prompt_unlocked(state, app, _id, prompt)
+        UserConfigWrite::PromptUpsert {
+            app,
+            id: prompt.id.clone(),
+            prompt,
+        }
+        .apply(state, None)
+        .map(|_| ())
     }
 
-    fn upsert_prompt_unlocked(
+    // The caller owns the lifecycle lock, the restore lease and the exact
+    // captured file bytes. A newly enabled draft never needs a separate save.
+    pub(crate) fn commit_snapshot(
         state: &AppState,
-        app: AppType,
-        _id: &str,
-        prompt: Prompt,
+        app: &AppType,
+        path: &Path,
+        live: Option<&[u8]>,
+        previous: Option<&Prompt>,
+        prompt: &Prompt,
+        commit: impl FnOnce() -> Result<(), AppError>,
     ) -> Result<(), AppError> {
-        let prompts = state.db.get_prompts(app.as_str())?;
-        let previous = prompts.get(&prompt.id).filter(|saved| saved.enabled);
-
-        if prompt.enabled && previous.is_none() {
-            // Enabling is a switch, not a library upsert. Persist the content
-            // as disabled first so enable_prompt owns the live/DAO transition.
-            let mut draft = prompt;
-            draft.enabled = false;
-            let id = draft.id.clone();
-            state.db.save_prompt(app.as_str(), &draft)?;
-            return Self::enable_prompt_unlocked(state, app, &id);
-        }
-
-        let Some(previous) = previous else {
-            return state.db.save_prompt(app.as_str(), &prompt);
-        };
-        if !prompt.enabled && prompts.values().any(|p| p.id != prompt.id && p.enabled) {
-            return state.db.save_prompt(app.as_str(), &prompt);
-        }
-
-        let target_path = prompt_file_path(&app)?;
-        let live = crate::config::read_user_file(&target_path)?;
-        let external = live
-            .as_deref()
-            .filter(|&bytes| bytes != previous.content.as_bytes());
-        if let Some(bytes) = external {
-            if !prompts
-                .values()
-                .any(|p| !p.enabled && p.id.starts_with("backup-") && p.content.as_bytes() == bytes)
+        if let Some(previous) = previous.filter(|p| p.enabled) {
+            if let Some(bytes) = live.filter(|bytes| *bytes != previous.content.as_bytes()) {
+                let prompts = state.db.get_prompts(app.as_str())?;
+                if !prompts.values().any(|p| {
+                    !p.enabled && p.id.starts_with("backup-") && p.content.as_bytes() == bytes
+                }) {
+                    Self::save_external_backup(state, app, bytes)?;
+                }
+                if prompt.enabled {
+                    return Err(AppError::Conflict(
+                        "提示词文件已被外部修改，已在提示词库保留快照。本次编辑未写入，请核对当前文件后再保存。".into(),
+                    ));
+                }
+                return commit();
+            }
+            if !prompt.enabled && live.is_none() {
+                return commit();
+            }
+        } else if let Some(bytes) = live.filter(|bytes| !bytes.is_empty()) {
+            let prompts = state.db.get_prompts(app.as_str())?;
+            if !prompts.values().any(|p| p.content.as_bytes() == bytes)
+                && prompt.content.as_bytes() != bytes
             {
-                Self::save_external_backup(state, &app, bytes)?;
+                Self::save_external_backup(state, app, bytes)?;
             }
-            if prompt.enabled {
-                return Err(AppError::Message(
-                    "提示词文件已被外部修改，已在提示词库保留快照。本次编辑未写入，请核对当前文件后再保存。".into(),
-                ));
-            }
-            // Disabling relinquishes this file. Only clear bytes we still own.
-            log::warn!(
-                "{} 提示词已被外部修改，停用时保留当前文件和库内快照",
-                app.as_str()
-            );
-            return state.db.save_prompt(app.as_str(), &prompt);
         }
-        if !prompt.enabled && live.is_none() {
-            return state.db.save_prompt(app.as_str(), &prompt);
-        }
-
         let content = if prompt.enabled { &prompt.content } else { "" };
-        let _expected = Self::expect_live_preimage(&target_path, live.as_deref())?;
-        let (receipt, postimage) = Self::write_prompt_file(&target_path, content)?;
-        if let Err(database_error) = state.db.save_prompt(app.as_str(), &prompt) {
-            return match Self::compensate_prompt_file_write(&target_path, receipt, postimage) {
+        let _expected = Self::expect_live_preimage(path, live)?;
+        let (receipt, postimage) = Self::write_prompt_file(path, content)?;
+        if let Err(database_error) = commit() {
+            return match Self::compensate_prompt_file_write(path, receipt, postimage) {
                 Ok(()) => Err(database_error),
-                Err(compensation_error) => Err(AppError::Message(format!(
-                    "提示词库提交失败；live 文件补偿也未完成，请检查文件恢复记录。数据库错误：{database_error}；补偿错误：{compensation_error}"
-                ))),
+                Err(_) => Err(AppError::Config("snapshot_compensation_incomplete".into())),
             };
         }
         Ok(())
@@ -245,6 +232,11 @@ impl PromptService {
     }
 
     fn save_external_backup(state: &AppState, app: &AppType, bytes: &[u8]) -> Result<(), AppError> {
+        if super::change_snapshot::contains_rotating_authorization(bytes) {
+            return Err(AppError::Conflict(
+                "外部提示词可能含登录信息，已保留原文件。请移除敏感内容后再保存。".into(),
+            ));
+        }
         let content = std::str::from_utf8(bytes).map_err(|error| {
             AppError::Message(format!(
                 "当前提示词文件不是有效 UTF-8，已保留原文件：{error}"
@@ -324,79 +316,21 @@ impl PromptService {
     }
 
     pub fn delete_prompt(state: &AppState, app: AppType, id: &str) -> Result<(), AppError> {
-        let _mutation = prompt_mutation_lock();
-        let _restore = super::database_restore::restore_mutex()
-            .try_lock()
-            .map_err(|_| AppError::Message("数据库正在恢复，请稍后重试。".into()))?;
-        Self::delete_prompt_unlocked(state, app, id)
-    }
-
-    fn delete_prompt_unlocked(state: &AppState, app: AppType, id: &str) -> Result<(), AppError> {
-        let prompts = state.db.get_prompts(app.as_str())?;
-
-        if let Some(prompt) = prompts.get(id) {
-            if prompt.enabled {
-                return Err(AppError::InvalidInput("无法删除已启用的提示词".to_string()));
-            }
+        UserConfigWrite::PromptDelete {
+            app,
+            id: id.to_owned(),
         }
-
-        state.db.delete_prompt(app.as_str(), id)?;
-        Ok(())
+        .apply(state, None)
+        .map(|_| ())
     }
 
     pub fn enable_prompt(state: &AppState, app: AppType, id: &str) -> Result<(), AppError> {
-        let _mutation = prompt_mutation_lock();
-        let _restore = super::database_restore::restore_mutex()
-            .try_lock()
-            .map_err(|_| AppError::Message("数据库正在恢复，请稍后重试。".into()))?;
-        Self::enable_prompt_unlocked(state, app, id)
-    }
-
-    fn enable_prompt_unlocked(state: &AppState, app: AppType, id: &str) -> Result<(), AppError> {
-        let target_path = prompt_file_path(&app)?;
-        let mut prompts = state.db.get_prompts(app.as_str())?;
-        if !prompts.contains_key(id) {
-            return Err(AppError::InvalidInput(format!("提示词 {id} 不存在")));
+        UserConfigWrite::PromptEnable {
+            app,
+            id: id.to_owned(),
         }
-
-        // A live file that differs from the enabled library row may be an
-        // external edit or the remainder of an earlier failed switch. Preserve
-        // it as its own disabled entry; never assign it to the old row by ID.
-        let live_before = crate::config::read_user_file(&target_path)?;
-        if let Some(bytes) = live_before.as_deref().filter(|bytes| !bytes.is_empty()) {
-            if !prompts
-                .values()
-                .any(|prompt| prompt.content.as_bytes() == bytes)
-            {
-                Self::save_external_backup(state, &app, bytes)?;
-            }
-        }
-
-        for prompt in prompts.values_mut() {
-            prompt.enabled = prompt.id == id;
-        }
-        let target = prompts.get(id).expect("target checked above");
-        let _expected = Self::expect_live_preimage(&target_path, live_before.as_deref())?;
-        let (recovery_after, expected_postimage) =
-            Self::write_prompt_file(&target_path, &target.content)?;
-
-        if let Err(database_error) = state
-            .db
-            .save_prompts(app.as_str(), &prompts.values().cloned().collect::<Vec<_>>())
-        {
-            let compensation = Self::compensate_prompt_file_write(
-                &target_path,
-                recovery_after,
-                expected_postimage,
-            );
-            return match compensation {
-                Ok(()) => Err(database_error),
-                Err(compensation_error) => Err(AppError::Message(format!(
-                    "提示词库提交失败；live 文件补偿也未完成，请检查文件恢复记录。数据库错误：{database_error}；补偿错误：{compensation_error}"
-                ))),
-            };
-        }
-        Ok(())
+        .apply(state, None)
+        .map(|_| ())
     }
 
     pub fn import_from_file(state: &AppState, app: AppType) -> Result<String, AppError> {
@@ -447,7 +381,7 @@ impl PromptService {
             updated_at: Some(timestamp),
         };
 
-        Self::upsert_prompt_unlocked(state, app, &id, prompt)?;
+        state.db.save_prompt(app.as_str(), &prompt)?;
         Ok(id)
     }
 
@@ -1249,6 +1183,32 @@ mod tests {
             PromptService::prompt_file_recovery_id(&live).unwrap(),
             other_receipt
         );
+    }
+
+    #[test]
+    #[serial]
+    fn crud508_external_catalog_edit_between_live_write_and_commit_wins() {
+        let (_home, _guard, state, live) = setup();
+        let original = prompt("original", true);
+        let mut target = prompt("target", false);
+        state.db.save_prompt("claude", &original).unwrap();
+        state.db.save_prompt("claude", &target).unwrap();
+        write_text_file(&live, &original.content).unwrap();
+        target.content = "independent edit".into();
+        let edit = target.clone();
+        let db = state.db.clone();
+        AFTER_PROMPT_RECEIPT_VALIDATION_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || db.save_prompt("claude", &edit).unwrap()));
+        });
+        assert!(matches!(
+            PromptService::enable_prompt(&state, AppType::Claude, &target.id),
+            Err(AppError::Conflict(_))
+        ));
+        let rows = state.db.get_prompts("claude").unwrap();
+        assert_eq!(rows[&target.id].content, target.content);
+        assert!(!rows[&target.id].enabled);
+        assert!(rows[&original.id].enabled);
+        assert_eq!(fs::read_to_string(live).unwrap(), original.content);
     }
 
     #[test]

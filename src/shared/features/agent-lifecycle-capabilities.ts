@@ -2,24 +2,19 @@ import type {
   AgentActionId,
   AgentInstallReadiness,
 } from "./agent-install-readiness";
-import { AGENT_CATALOG_IDS, type AgentCatalogId } from "./directory";
+import {
+  AGENT_CATALOG_IDS,
+  PRODUCT_DIRECTORY,
+  type AgentCatalogId,
+} from "./directory";
 
-export type AgentDirectoryUpdateUi = "none" | "generic" | "codex_desktop";
+export type AgentDirectoryUpdateUi =
+  (typeof PRODUCT_DIRECTORY)[number]["updateUi"];
 
-/**
- * Directory chrome for FyAgent-managed one-click update.
- * Native admission remains `lifecycle_policy.rs`; this table must stay aligned.
- */
-export const AGENT_DIRECTORY_UPDATE_UI = {
-  qoderwork: "none",
-  "trae-work": "none",
-  workbuddy: "none",
-  grokbuild: "generic",
-  codex: "codex_desktop",
-  "claude-code": "generic",
-  opencode: "generic",
-  omp: "none",
-} as const satisfies Record<AgentCatalogId, AgentDirectoryUpdateUi>;
+// Generated from native lifecycle policy. Runtime action admission stays native.
+export const AGENT_DIRECTORY_UPDATE_UI = Object.fromEntries(
+  PRODUCT_DIRECTORY.map((entry) => [entry.agentId, entry.updateUi]),
+) as Readonly<Record<AgentCatalogId, AgentDirectoryUpdateUi>>;
 
 export const DIRECTORY_UPDATE_DISABLED_AGENT_IDS = AGENT_CATALOG_IDS.filter(
   (id) => AGENT_DIRECTORY_UPDATE_UI[id] === "none",

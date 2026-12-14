@@ -5,6 +5,8 @@ import {
   ACCOUNT_REVISION,
   CODEX_CONNECTION_ID,
   CONNECTION_REVISION,
+  CONNECTION_PREVIEW_ID,
+  connectionPreviewFixture,
   OPENAI_ACCOUNT_ID,
   PREVIEW_ID,
   SESSION_ID,
@@ -57,6 +59,23 @@ describe("Tauri managed auth port", () => {
     expect(invoke).toHaveBeenLastCalledWith("managed_auth_get_login_session", {
       sessionId: SESSION_ID,
     });
+
+    const confirmationId = "12345678-1234-4abc-8def-123456789012";
+    invoke.mockResolvedValueOnce(
+      deviceLoginSessionFixture({
+        stage: "saving_account",
+        canCancel: false,
+        userCode: null,
+        verificationUri: null,
+        expiresAt: null,
+      }),
+    );
+    await port.confirmLogin(SESSION_ID, confirmationId);
+    expect(invoke).toHaveBeenLastCalledWith("managed_auth_confirm_login", {
+      sessionId: SESSION_ID,
+      confirmationId,
+    });
+    await expect(port.confirmLogin(SESSION_ID, "bad")).rejects.toThrow();
 
     invoke.mockResolvedValueOnce(
       deviceLoginSessionFixture({
@@ -128,6 +147,57 @@ describe("Tauri managed auth port", () => {
       },
     );
   });
+
+  it.each([
+    ["adopt_external", null],
+    ["reapply_account", OPENAI_ACCOUNT_ID],
+  ] as const)(
+    "requires an account only for reapplication and binds %s to a preview",
+    async (action, accountId) => {
+      const port = createManagedAuthPort();
+      const request = {
+        connectionId: CODEX_CONNECTION_ID,
+        expectedRevision: CONNECTION_REVISION,
+        action,
+        accountId,
+      };
+      const wrong = {
+        ...request,
+        accountId: accountId === null ? OPENAI_ACCOUNT_ID : null,
+      };
+      await expect(port.previewConnectionAction(wrong)).rejects.toThrow(
+        "账号与认证请求无效",
+      );
+      await expect(
+        port.applyConnectionAction(wrong, CONNECTION_PREVIEW_ID),
+      ).rejects.toThrow();
+      await expect(port.applyConnectionAction(request)).rejects.toThrow(
+        "账号与认证请求无效",
+      );
+      expect(invoke).not.toHaveBeenCalled();
+
+      const preview = connectionPreviewFixture(request);
+      if (action === "adopt_external") {
+        invoke.mockResolvedValueOnce({ ...preview });
+        await expect(port.previewConnectionAction(request)).rejects.toThrow(
+          "账号与认证数据不可用",
+        );
+        preview.writeTargets = [];
+      }
+      invoke.mockResolvedValueOnce(preview);
+      const result = await port.previewConnectionAction(request);
+      expect(invoke).toHaveBeenLastCalledWith(
+        "managed_auth_preview_connection_action",
+        { request },
+      );
+      invoke.mockResolvedValueOnce(mutationResultFixture());
+      await port.applyConnectionAction(request, result.previewId);
+      expect(invoke).toHaveBeenLastCalledWith(
+        "managed_auth_apply_connection_action",
+        { request, previewId: CONNECTION_PREVIEW_ID },
+      );
+    },
+  );
 
   it("rejects malformed requests before IPC and excess response fields", async () => {
     const port = createManagedAuthPort();

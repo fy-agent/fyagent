@@ -1251,8 +1251,33 @@ fn set_mcp_enabled_for_codex_writes_live_config() {
     );
 }
 
+fn assert_mcp_path_absent(path: &std::path::Path) {
+    assert!(
+        matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+        "expected no file, directory or link at {}",
+        path.display()
+    );
+}
+
+fn assert_uninstalled_mcp_toggle_rejected(state: &fyagent_lib::AppState, id: &str, app: AppType) {
+    let before = McpService::get_server_views(state).expect("read initial MCPs");
+    assert_eq!(before[id].server.apps, McpApps::default());
+    assert!(before[id].preconfigured_targets.is_empty());
+
+    let error = McpService::toggle_app(state, id, app, true)
+        .expect_err("an uninstalled target requires explicit preconfiguration");
+    assert!(matches!(error, AppError::Conflict(_)), "{error:?}");
+
+    let after = McpService::get_server_views(state).expect("read MCPs after rejection");
+    assert_eq!(
+        serde_json::to_value(after).expect("serialize final MCPs"),
+        serde_json::to_value(before).expect("serialize initial MCPs"),
+        "rejection must not change server definitions, app flags or preconfiguration"
+    );
+}
+
 #[test]
-fn enabling_codex_mcp_skips_when_codex_dir_missing() {
+fn enabling_codex_mcp_rejected_when_codex_dir_missing() {
     use support::create_test_state;
 
     let _guard = test_mutex().lock().unwrap_or_else(|e| e.into_inner());
@@ -1296,14 +1321,8 @@ fn enabling_codex_mcp_skips_when_codex_dir_missing() {
     )
     .expect("insert server without syncing");
 
-    // 启用 Codex：目录缺失时应跳过写入（不创建 ~/.codex/config.toml）
-    McpService::toggle_app(&state, "codex-server", AppType::Codex, true)
-        .expect("toggle codex should succeed even when ~/.codex is missing");
-
-    assert!(
-        !home.join(".codex").exists(),
-        "~/.codex should still not exist after skipped sync"
-    );
+    assert_uninstalled_mcp_toggle_rejected(&state, "codex-server", AppType::Codex);
+    assert_mcp_path_absent(&home.join(".codex"));
 }
 
 #[test]
@@ -1526,7 +1545,7 @@ fn import_mcp_from_gemini_sse_url_only_is_valid() {
 }
 
 #[test]
-fn enabling_gemini_mcp_skips_when_gemini_dir_missing() {
+fn enabling_gemini_mcp_rejected_when_gemini_dir_missing() {
     use support::create_test_state;
 
     let _guard = test_mutex().lock().unwrap_or_else(|e| e.into_inner());
@@ -1570,18 +1589,12 @@ fn enabling_gemini_mcp_skips_when_gemini_dir_missing() {
     )
     .expect("insert server without syncing");
 
-    // 启用 Gemini：目录缺失时应跳过写入（不创建 ~/.gemini/settings.json）
-    McpService::toggle_app(&state, "gemini-server", AppType::Gemini, true)
-        .expect("toggle gemini should succeed even when ~/.gemini is missing");
-
-    assert!(
-        !home.join(".gemini").exists(),
-        "~/.gemini should still not exist after skipped sync"
-    );
+    assert_uninstalled_mcp_toggle_rejected(&state, "gemini-server", AppType::Gemini);
+    assert_mcp_path_absent(&home.join(".gemini"));
 }
 
 #[test]
-fn enabling_claude_mcp_skips_when_claude_config_absent() {
+fn enabling_claude_mcp_rejected_when_claude_config_absent() {
     use support::create_test_state;
 
     let _guard = test_mutex().lock().unwrap_or_else(|e| e.into_inner());
@@ -1629,14 +1642,9 @@ fn enabling_claude_mcp_skips_when_claude_config_absent() {
     )
     .expect("insert server without syncing");
 
-    // 启用 Claude：配置缺失时应跳过写入（不创建 ~/.claude.json）
-    McpService::toggle_app(&state, "claude-server", AppType::Claude, true)
-        .expect("toggle claude should succeed even when ~/.claude is missing");
-
-    assert!(
-        !home.join(".claude.json").exists(),
-        "~/.claude.json should still not exist after skipped sync"
-    );
+    assert_uninstalled_mcp_toggle_rejected(&state, "claude-server", AppType::Claude);
+    assert_mcp_path_absent(&home.join(".claude"));
+    assert_mcp_path_absent(&home.join(".claude.json"));
 }
 
 #[test]

@@ -5,8 +5,47 @@
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use rusqlite::params;
+use std::collections::BTreeMap;
 
 impl Database {
+    pub(crate) const ROUTE_INCARNATION: &'static str = "native_route_incarnation_v1";
+
+    fn read_route_incarnation(conn: &rusqlite::Connection) -> Result<String, AppError> {
+        use rusqlite::OptionalExtension;
+        let current: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [Self::ROUTE_INCARNATION],
+                |row| row.get(0),
+            )
+            .optional()?;
+        current
+            .filter(|s| {
+                uuid::Uuid::parse_str(s).is_ok_and(|id| {
+                    id.get_version() == Some(uuid::Version::Random)
+                        && id.get_variant() == uuid::Variant::RFC4122
+                        && id.to_string() == *s
+                })
+            })
+            .ok_or_else(|| AppError::Database("route_incarnation_unavailable".into()))
+    }
+
+    /// Probes, dispatch and previews must not silently claim a missing binding.
+    pub(crate) fn route_incarnation(&self) -> Result<String, AppError> {
+        let conn = lock_conn!(self.conn);
+        Self::read_route_incarnation(&conn)
+    }
+
+    /// Startup initializes the installation binding before any route can be used.
+    pub(crate) fn ensure_route_incarnation(&self) -> Result<String, AppError> {
+        let conn = lock_conn!(self.conn);
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
+            [Self::ROUTE_INCARNATION, &uuid::Uuid::new_v4().to_string()],
+        )?;
+        Self::read_route_incarnation(&conn)
+    }
+
     const LEGACY_COMMON_CONFIG_MIGRATED_KEY: &'static str = "common_config_legacy_migrated_v1";
 
     fn config_snippet_cleared_key(app_type: &str) -> String {
@@ -14,6 +53,34 @@ impl Database {
     }
 
     /// 获取设置值
+    /// Atomic consent updates from native commands only. An in-flight approval
+    /// cannot overwrite a simultaneous revoke or a change from another process.
+    pub(crate) fn exchange_subscription_ledger(
+        &self,
+        old: Option<&str>,
+        next: &str,
+    ) -> Result<(), AppError> {
+        let key = "experimental_subscription_ledger_v1";
+        let conn = lock_conn!(self.conn);
+        let changed = if let Some(old) = old {
+            conn.execute(
+                "UPDATE settings SET value=?1 WHERE key=?2 AND value=?3",
+                params![next, key, old],
+            )?
+        } else {
+            conn.execute(
+                "INSERT OR IGNORE INTO settings(key,value) VALUES(?1,?2)",
+                params![key, next],
+            )?
+        };
+        if changed != 1 {
+            return Err(AppError::Conflict(
+                "experimental_subscription_policy_blocked".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, AppError> {
         let conn = lock_conn!(self.conn);
         let mut stmt = conn
@@ -47,6 +114,9 @@ impl Database {
 
     /// 设置值
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), AppError> {
+        if key == Self::ROUTE_INCARNATION {
+            return Err(AppError::Database("route_incarnation_reserved".into()));
+        }
         let conn = lock_conn!(self.conn);
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
@@ -346,5 +416,125 @@ impl Database {
         let json = serde_json::to_string(config)
             .map_err(|e| AppError::Database(format!("序列化日志配置失败: {e}")))?;
         self.set_setting("log_config", &json)
+    }
+}
+
+impl Database {
+    // The key is a digest of the resource kind, native ID and target. A
+    // disabled marker also carries a nonce so a later edit cannot silently
+    // replay the same preference under an older undo record.
+    pub(crate) fn assignment_preference_key(skill: bool, id: &str, target: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update([skill as u8]);
+        h.update((id.len() as u64).to_be_bytes());
+        h.update(id.as_bytes());
+        h.update(target.as_bytes());
+        format!("assignment_pref_v1:{:x}", h.finalize())
+    }
+
+    fn assignment_preference_keys(skill: bool, id: &str) -> Vec<String> {
+        use crate::app_config::{McpTargetId, SkillTargetId};
+        let key = |target| Self::assignment_preference_key(skill, id, target);
+        if skill {
+            SkillTargetId::all().map(|t| key(t.as_str())).collect()
+        } else {
+            McpTargetId::all().map(|t| key(t.as_str())).collect()
+        }
+    }
+
+    pub(super) fn read_assignment_preferences_on(
+        conn: &rusqlite::Connection,
+        skill: bool,
+        id: &str,
+    ) -> Result<BTreeMap<String, String>, AppError> {
+        use rusqlite::OptionalExtension;
+        let mut read = conn.prepare_cached("SELECT value FROM settings WHERE key=?1")?;
+        let mut image = BTreeMap::new();
+        for key in Self::assignment_preference_keys(skill, id) {
+            if let Some(value) = read.query_row([&key], |row| row.get(0)).optional()? {
+                image.insert(key, value);
+            }
+        }
+        Ok(image)
+    }
+
+    // Only derive keys from the approved native resource. Never use a snapshot
+    // key directly as a settings write, even when compensating a failed commit.
+    pub(super) fn replace_assignment_preferences_on(
+        tx: &rusqlite::Transaction<'_>,
+        skill: bool,
+        id: &str,
+        after: &BTreeMap<String, String>,
+    ) -> Result<(), AppError> {
+        let mut delete = tx.prepare_cached("DELETE FROM settings WHERE key=?1")?;
+        for key in Self::assignment_preference_keys(skill, id) {
+            if let Some(value) = after.get(&key) {
+                tx.execute("INSERT INTO settings(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;
+            } else {
+                delete.execute([&key])?;
+            }
+        }
+        if Self::read_assignment_preferences_on(tx, skill, id)? != *after {
+            return Err(AppError::Conflict("预配置未能保存".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn assignment_preferences(&self) -> Result<BTreeMap<String, String>, AppError> {
+        let conn = lock_conn!(self.conn);
+        Self::all_assignment_preferences_on(&conn)
+    }
+
+    pub(super) fn all_assignment_preferences_on(
+        conn: &rusqlite::Connection,
+    ) -> Result<BTreeMap<String, String>, AppError> {
+        let mut read =
+            conn.prepare("SELECT key,value FROM settings WHERE key GLOB 'assignment_pref_v1:*'")?;
+        let rows = read.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn swap_assignment_preferences(
+        &self,
+        before: &BTreeMap<String, Option<String>>,
+        after: &BTreeMap<String, Option<String>>,
+    ) -> Result<(), AppError> {
+        use rusqlite::OptionalExtension;
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if before.is_empty() || before.keys().ne(after.keys()) || before.len() > 512 {
+            return Err(AppError::InvalidInput("无法核对预配置".into()));
+        }
+        for (key, old) in before {
+            if !key
+                .strip_prefix("assignment_pref_v1:")
+                .is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
+            {
+                return Err(AppError::InvalidInput("无法核对预配置".into()));
+            }
+            let get = || {
+                tx.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()
+            };
+            if &get()? != old {
+                return Err(AppError::Conflict("预配置已改变".into()));
+            }
+            match &after[key] {
+                Some(value) => {
+                    tx.execute("INSERT INTO settings(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;
+                }
+                None => {
+                    tx.execute("DELETE FROM settings WHERE key=?1", [key])?;
+                }
+            }
+            if get()? != after[key] {
+                return Err(AppError::Conflict("预配置未能保存".into()));
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 }

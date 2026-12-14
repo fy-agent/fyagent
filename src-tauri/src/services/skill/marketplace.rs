@@ -7,11 +7,11 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::app_config::{InstalledSkill, SkillTargetId};
+use crate::app_config::SkillTargetId;
 use crate::database::Database;
 use crate::error::format_skill_error;
 
-use super::{SkillService, ZipInstallProvenance, SKILL_DISCOVERY_MAX_LIMIT};
+use super::{SkillInstallReceipt, SkillService, ZipInstallProvenance, SKILL_DISCOVERY_MAX_LIMIT};
 
 // skills.sh API types -------------------------------------------------------
 
@@ -477,7 +477,7 @@ pub(super) async fn install_skillhub(
     db: &Arc<Database>,
     slug: &str,
     current_app: &SkillTargetId,
-) -> Result<Vec<InstalledSkill>> {
+) -> Result<Vec<SkillInstallReceipt>> {
     let url = skillhub_download_url(slug)?;
     let bytes = SkillService::download_bounded_bytes(url, Duration::from_secs(60)).await?;
     let temp_root = crate::config::get_user_temp_dir();

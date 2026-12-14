@@ -579,7 +579,17 @@ function Invoke-NsisUninstall {
   } finally {
     try {
       if (Test-Path -LiteralPath $copiedUninstaller) {
-        Remove-Item -LiteralPath $copiedUninstaller -Force -ErrorAction Stop
+        # On ARM64 the case-local image can still be busy just after exit.
+        # Retry only this file, never the uninstall or an installed payload.
+        for ($attempt = 0; ; $attempt++) {
+          try {
+            Remove-Item -LiteralPath $copiedUninstaller -Force -ErrorAction Stop
+            break
+          } catch [UnauthorizedAccessException], [IO.IOException] {
+            if ($attempt -ge 5) { throw }
+            Start-Sleep -Milliseconds (100 -shl $attempt)
+          }
+        }
       }
       if (Test-Path -LiteralPath $copyRoot) {
         # This deliberately has no -Recurse: any unexpected child turns a
@@ -672,6 +682,12 @@ function Assert-StrictRuntimeRoot {
   }
 }
 
+function Assert-NoMachineRuntime {
+  if (Test-Path -LiteralPath (Join-Path $env:ProgramData 'FyAgent')) {
+    throw 'The retired machine runtime must be absent after clean install or removal.'
+  }
+}
+
 function Assert-InstalledState {
   param(
     [Parameter(Mandatory = $true)]
@@ -681,7 +697,9 @@ function Assert-InstalledState {
     [string]$ExpectedArchitecture,
 
     [Parameter(Mandatory = $true)]
-    [string]$ExpectedVersion
+    [string]$ExpectedVersion,
+
+    [switch]$PreserveLegacyRuntime
   )
 
   $installedExe = Join-Path $InstallDirectory 'fyagent.exe'
@@ -732,10 +750,9 @@ function Assert-InstalledState {
     }
   }
 
-  $programDataParent = Join-Path $env:ProgramData 'FyAgent'
-  $programDataRuntime = Join-Path $programDataParent 'runtime'
-  Assert-StrictRuntimeRoot -Path $programDataParent
-  Assert-StrictRuntimeRoot -Path $programDataRuntime
+  if (-not $PreserveLegacyRuntime) {
+    Assert-NoMachineRuntime
+  }
 }
 
 function Assert-UninstalledState {
@@ -744,7 +761,9 @@ function Assert-UninstalledState {
     [string]$InstallDirectory,
 
     [Parameter(Mandatory = $true)]
-    [string[]]$UserSentinels
+    [string[]]$UserSentinels,
+
+    [switch]$PreserveLegacyRuntime
   )
 
   $uninstaller = Join-Path $InstallDirectory 'uninstall.exe'
@@ -771,8 +790,8 @@ function Assert-UninstalledState {
       throw "Installer-owned all-users shortcut survived uninstall: $shortcut"
     }
   }
-  if (Test-Path -LiteralPath (Join-Path $env:ProgramData 'FyAgent')) {
-    throw 'Installer/runtime-owned ProgramData parent survived uninstall.'
+  if (-not $PreserveLegacyRuntime) {
+    Assert-NoMachineRuntime
   }
   foreach ($sentinel in $UserSentinels) {
     if (-not (Test-Path -LiteralPath $sentinel -PathType Leaf)) {
@@ -801,33 +820,45 @@ function New-PreexistingRuntimeAclDrift {
 
   $sentinel = Join-Path $runtime 'unsafe-preimage.sentinel'
   [IO.File]::WriteAllText($sentinel, 'unsafe-preimage-must-not-change')
+  return Get-LegacyRuntimeEvidence -Runtime $runtime -Sentinel $sentinel
+}
+
+function Get-LegacyRuntimeEvidence {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$Runtime,
+    [string]$Sentinel
+  )
+  $parent = Split-Path -Parent $Runtime
+  $bytes = if ($Sentinel) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($Sentinel)) }
   return [pscustomobject]@{
     Parent = $parent
-    Runtime = $runtime
+    Runtime = $Runtime
     ParentSddl = Get-OwnerDaclSddl -Path $parent
-    RuntimeSddl = Get-OwnerDaclSddl -Path $runtime
-    Sentinel = $sentinel
-    SentinelBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($sentinel))
+    RuntimeSddl = Get-OwnerDaclSddl -Path $Runtime
+    Sentinel = $Sentinel
+    SentinelBytes = $bytes
   }
 }
 
-function Assert-PreexistingRuntimeAclDriftUnchanged {
+function Assert-LegacyRuntimeUnchanged {
   param(
     [Parameter(Mandatory = $true)]
     [psobject]$Evidence
   )
 
   if ((Get-OwnerDaclSddl -Path $Evidence.Parent) -cne $Evidence.ParentSddl) {
-    throw 'Rejected ProgramData parent ACL was modified by the installer.'
+    throw 'Pre-existing ProgramData parent ACL was modified by the installer.'
   }
   if ((Get-OwnerDaclSddl -Path $Evidence.Runtime) -cne $Evidence.RuntimeSddl) {
-    throw 'Rejected ProgramData runtime ACL was modified by the installer.'
+    throw 'Pre-existing ProgramData runtime ACL was modified by the installer.'
   }
+  if (-not $Evidence.Sentinel) { return }
   $actualBytes = [Convert]::ToBase64String(
     [IO.File]::ReadAllBytes([string]$Evidence.Sentinel)
   )
   if ($actualBytes -cne $Evidence.SentinelBytes) {
-    throw 'Rejected ProgramData preimage contents were modified by the installer.'
+    throw 'Pre-existing ProgramData preimage contents were modified by the installer.'
   }
 }
 
@@ -853,7 +884,7 @@ function New-StrictRuntimePreimage {
   Assert-StrictRuntimeRoot -Path $parent
   Assert-StrictRuntimeRoot -Path $runtime
 
-  if ($Kind -eq 'TrustedLegacy') {
+  if ($Kind -in @('TrustedLegacy', 'UnknownContent')) {
     [IO.File]::WriteAllText(
       (Join-Path $runtime "business-$Identifier.state"),
       'trusted-state'
@@ -862,10 +893,11 @@ function New-StrictRuntimePreimage {
       (Join-Path $runtime "business-$Identifier.lock"),
       'trusted-lock'
     )
-  } elseif ($Kind -eq 'UnknownContent') {
+  }
+  if ($Kind -eq 'UnknownContent') {
     [IO.File]::WriteAllText(
       (Join-Path $runtime "unknown-$Identifier.keep"),
-      'unknown-content-must-survive-rejection'
+      'unknown-content-must-survive-maintenance'
     )
   }
   return $runtime
@@ -878,30 +910,46 @@ function Remove-TestOwnedRuntimePreimage {
   }
 }
 
-function Assert-FailedRuntimeBootstrapLeftNoInstallWrites {
+function Complete-PreservedRuntimeCase {
   param(
-    [string]$CandidateInstallDirectory
+    [Parameter(Mandatory = $true)]
+    [string]$CaseName,
+
+    [Parameter(Mandatory = $true)]
+    [psobject]$Evidence,
+
+    [switch]$MixedContent
   )
 
-  if (
-    -not [string]::IsNullOrWhiteSpace($CandidateInstallDirectory) -and
-    (Test-Path -LiteralPath $CandidateInstallDirectory)
-  ) {
-    throw "Failed runtime bootstrap created the install directory: $CandidateInstallDirectory"
-  }
-  foreach ($subKey in @(
-    $uninstallRegistrySubKey,
-    $protocolRegistrySubKey,
-    $installLocationRegistrySubKey
-  )) {
-    if (Test-Registry64Key -SubKey $subKey) {
-      throw "Failed runtime bootstrap wrote HKLM registry state: $subKey"
+  # This directory predates setup. Both operations must leave the fixture
+  # intact, while the installed application must still work like a clean case.
+  Assert-InstalledState `
+    -InstallDirectory $customInstallDir `
+    -ExpectedArchitecture $Architecture `
+    -ExpectedVersion $AppVersion `
+    -PreserveLegacyRuntime
+  Assert-LegacyRuntimeUnchanged -Evidence $Evidence
+  if ($MixedContent) {
+    $state = Join-Path $Evidence.Runtime "business-$runId.state"
+    $lock = Join-Path $Evidence.Runtime "business-$runId.lock"
+    if ((Test-Path -LiteralPath $state) -or (Test-Path -LiteralPath $lock)) {
+      throw 'Setup left known files beside unrelated data.'
     }
+    # Seed new known files so the uninstall path is independently exercised.
+    [IO.File]::WriteAllText($state, 'state-before-uninstall')
+    [IO.File]::WriteAllText($lock, 'lock-before-uninstall')
   }
-  foreach ($shortcut in @(Get-InstallerShortcutPaths)) {
-    if (Test-Path -LiteralPath $shortcut) {
-      throw "Failed runtime bootstrap wrote an all-users shortcut: $shortcut"
-    }
+  Invoke-NsisUninstall `
+    -InstallDirectory $customInstallDir `
+    -CaseName "$CaseName-uninstall" `
+    -WorkingDirectory $testRoot
+  Assert-UninstalledState `
+    -InstallDirectory $customInstallDir `
+    -UserSentinels $userSentinels `
+    -PreserveLegacyRuntime
+  Assert-LegacyRuntimeUnchanged -Evidence $Evidence
+  if ($MixedContent -and ((Test-Path -LiteralPath $state) -or (Test-Path -LiteralPath $lock))) {
+    throw 'Uninstall left known files beside unrelated data.'
   }
 }
 
@@ -912,6 +960,8 @@ using System.Runtime.InteropServices;
 
 namespace FyAgent.NsisLifecycle {
   public static class NativeDirectoryHandle {
+    // Attribute-only opens do not exercise the directory sharing contract.
+    private const uint FILE_LIST_DIRECTORY = 0x1;
     private const uint FILE_READ_ATTRIBUTES = 0x80;
     private const uint FILE_SHARE_READ = 0x1;
     private const uint FILE_SHARE_WRITE = 0x2;
@@ -936,7 +986,7 @@ namespace FyAgent.NsisLifecycle {
     public static IntPtr OpenWithoutDeleteShare(string path) {
       return CreateFileW(
         path,
-        FILE_READ_ATTRIBUTES,
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         IntPtr.Zero,
         OPEN_EXISTING,
@@ -1596,35 +1646,27 @@ throw 'malicious module import fixture'
     -WorkingDirectory $testRoot
   Assert-UninstalledState -InstallDirectory $defaultInstallDir -UserSentinels $userSentinels
 
-  # CASE: preexisting-runtime-extra-ace-negative
+  # CASE: preexisting-runtime-extra-ace-preserved
   $unsafeEvidence = New-PreexistingRuntimeAclDrift
-  [void](Invoke-NsisProcess -FilePath $resolvedInstaller -Arguments @('/S', "/D=$customInstallDir") -ShouldSucceed $false -CaseName 'preexisting-runtime-extra-ace-negative' -WorkingDirectory $testRoot)
-  Assert-PreexistingRuntimeAclDriftUnchanged -Evidence $unsafeEvidence
-  Assert-FailedRuntimeBootstrapLeftNoInstallWrites `
-    -CandidateInstallDirectory $customInstallDir
+  [void](Invoke-NsisProcess -FilePath $resolvedInstaller -Arguments @('/S', "/D=$customInstallDir") -ShouldSucceed $true -CaseName 'preexisting-runtime-extra-ace-preserved' -WorkingDirectory $testRoot)
+  Complete-PreservedRuntimeCase -CaseName 'preexisting-runtime-extra-ace-preserved' -Evidence $unsafeEvidence
   Remove-TestOwnedRuntimePreimage
 
-  # CASE: preexisting-runtime-unknown-content-negative
+  # CASE: preexisting-runtime-unknown-content-preserved
   $unknownRuntime = New-StrictRuntimePreimage `
     -Kind 'UnknownContent' `
     -Identifier $runId
   $unknownFile = Join-Path $unknownRuntime "unknown-$runId.keep"
-  $unknownBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($unknownFile))
-  [void](Invoke-NsisProcess -FilePath $resolvedInstaller -Arguments @('/S', "/D=$customInstallDir") -ShouldSucceed $false -CaseName 'preexisting-runtime-unknown-content-negative' -WorkingDirectory $testRoot)
-  if (
-    -not (Test-Path -LiteralPath $unknownFile -PathType Leaf) -or
-    [Convert]::ToBase64String([IO.File]::ReadAllBytes($unknownFile)) -cne $unknownBytes
-  ) {
-    throw 'Unknown trusted-runtime content was changed by a failed install.'
-  }
-  Assert-FailedRuntimeBootstrapLeftNoInstallWrites `
-    -CandidateInstallDirectory $customInstallDir
+  $unknownEvidence = Get-LegacyRuntimeEvidence -Runtime $unknownRuntime -Sentinel $unknownFile
+  [void](Invoke-NsisProcess -FilePath $resolvedInstaller -Arguments @('/S', "/D=$customInstallDir") -ShouldSucceed $true -CaseName 'preexisting-runtime-unknown-content-preserved' -WorkingDirectory $testRoot)
+  Complete-PreservedRuntimeCase -CaseName 'preexisting-runtime-unknown-content-preserved' -Evidence $unknownEvidence -MixedContent
   Remove-TestOwnedRuntimePreimage
 
-  # CASE: preexisting-runtime-no-delete-share-negative
+  # CASE: preexisting-runtime-no-delete-share-preserved
   $pinnedRuntime = New-StrictRuntimePreimage `
     -Kind 'PinnedNoDeleteShare' `
     -Identifier $runId
+  $pinnedEvidence = Get-LegacyRuntimeEvidence -Runtime $pinnedRuntime
   $pinnedHandle = [FyAgent.NsisLifecycle.NativeDirectoryHandle]::OpenWithoutDeleteShare(
     $pinnedRuntime
   )
@@ -1632,18 +1674,18 @@ throw 'malicious module import fixture'
     throw 'Could not create the native no-delete-share runtime fixture.'
   }
   try {
-    [void](Invoke-NsisProcess -FilePath $resolvedInstaller -Arguments @('/S', "/D=$customInstallDir") -ShouldSucceed $false -CaseName 'preexisting-runtime-no-delete-share-negative' -WorkingDirectory $testRoot)
-    Assert-StrictRuntimeRoot -Path $pinnedRuntime
-    Assert-FailedRuntimeBootstrapLeftNoInstallWrites `
-      -CandidateInstallDirectory $customInstallDir
+    [void](Invoke-NsisProcess -FilePath $resolvedInstaller -Arguments @('/S', "/D=$customInstallDir") -ShouldSucceed $true -CaseName 'preexisting-runtime-no-delete-share-preserved' -WorkingDirectory $testRoot)
+    Complete-PreservedRuntimeCase -CaseName 'preexisting-runtime-no-delete-share-preserved' -Evidence $pinnedEvidence
   } finally {
     if (-not [FyAgent.NsisLifecycle.NativeDirectoryHandle]::CloseHandle($pinnedHandle)) {
       throw 'Could not close the native no-delete-share runtime fixture.'
     }
   }
+  # A delete-pending directory must not disappear when the fixture closes.
+  Assert-LegacyRuntimeUnchanged -Evidence $pinnedEvidence
   Remove-TestOwnedRuntimePreimage
 
-  # CASE: trusted-legacy-runtime-rebuild
+  # CASE: trusted-legacy-runtime-cleanup
   [void](New-StrictRuntimePreimage -Kind 'TrustedLegacy' -Identifier $runId)
   $legacyState = Join-Path $env:ProgramData "FyAgent\runtime\business-$runId.state"
   $legacyLock = Join-Path $env:ProgramData "FyAgent\runtime\business-$runId.lock"

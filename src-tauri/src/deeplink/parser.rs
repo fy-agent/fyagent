@@ -265,6 +265,24 @@ fn parse_provider_deeplink(
     version: String,
     resource: String,
 ) -> Result<DeepLinkImportRequest, AppError> {
+    // The generic provider importer cannot collect, validate or redeem a
+    // scoped subscription consent. Reject these requests before projection.
+    if params
+        .iter()
+        .any(|(key, value)| match key.to_ascii_lowercase().as_str() {
+            "providertype" | "provider_type" => matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "codex_oauth" | "xai_oauth" | "claude_oauth" | "gemini_oauth"
+            ),
+            "apikey" | "api_key" => value.trim().eq_ignore_ascii_case("PROXY_MANAGED"),
+            "consentid" | "consent_id" => true,
+            _ => false,
+        })
+    {
+        return Err(AppError::InvalidInput(
+            crate::services::experimental_subscriptions::BLOCKED.into(),
+        ));
+    }
     let app = params
         .get("app")
         .ok_or_else(|| AppError::InvalidInput("Missing 'app' parameter".to_string()))?

@@ -112,7 +112,7 @@ function renderPage(ports: ReturnType<typeof pagePorts>) {
 
 async function selectBothSessions(user: ReturnType<typeof userEvent.setup>) {
   await screen.findByText("来源 A", { exact: true });
-  const selectButtons = screen.getAllByRole("button", {
+  const selectButtons = screen.getAllByRole("checkbox", {
     name: "勾选以导出",
   });
   await user.click(selectButtons[0]);
@@ -197,7 +197,7 @@ describe("session migration page batch export behavior", () => {
 
     // Mutating the live page selection after the preview opened must not alter
     // the set that the user reviewed and is about to export.
-    const liveSelected = screen.getAllByRole("button", {
+    const liveSelected = screen.getAllByRole("checkbox", {
       name: "取消勾选",
       hidden: true,
     });

@@ -1,4 +1,17 @@
 import type { McpAssignments } from "./assignments";
+import { MCP_TARGET_IDS, type McpTargetId } from "./directory";
+
+export function isValidMcpPreconfiguredTargets(
+  value: unknown,
+): value is McpTargetId[] | undefined {
+  return (
+    value === undefined ||
+    (Array.isArray(value) &&
+      value.length <= MCP_TARGET_IDS.length &&
+      new Set(value).size === value.length &&
+      value.every((id) => MCP_TARGET_IDS.includes(id)))
+  );
+}
 
 export interface McpServerSpec extends Record<string, unknown> {
   type?: "stdio" | "http" | "sse";
@@ -15,6 +28,7 @@ export interface McpServer extends Record<string, unknown> {
   name: string;
   server: McpServerSpec;
   apps: McpAssignments;
+  preconfiguredTargets?: McpTargetId[];
   description?: string;
   tags?: string[];
   homepage?: string;

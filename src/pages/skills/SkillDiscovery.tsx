@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { classNames } from "../../shared/design-system/classNames";
 import {
@@ -378,6 +378,7 @@ export function SkillDiscovery({
   const [pendingSkill, setPendingSkill, installKey] =
     useDialogState<DiscoverySkill>();
   const resultsTop = useRef<HTMLDivElement>(null);
+  const searchId = useId();
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -503,6 +504,10 @@ export function SkillDiscovery({
   };
 
   const installedUnavailable = installed.error && installed.data === undefined;
+  const firstMarketError =
+    !skillsShWaitingForQuery &&
+    activeSourceQuery.data === undefined &&
+    activeSourceQuery.isError;
   const pendingSkillInstalled = pendingSkill
     ? isDiscoverableInstalled(pendingSkill, installedItems)
     : false;
@@ -531,6 +536,7 @@ export function SkillDiscovery({
         <div className="fy-feature-discovery-scroll">
           <div className="fy-feature-toolbar fy-discovery-top-search">
             <FeatureSearch
+              id={searchId}
               ariaLabel="搜索 Skill 市场"
               placeholder={
                 source === "skillhub"
@@ -544,6 +550,24 @@ export function SkillDiscovery({
               }}
             />
           </div>
+
+          {firstMarketError && (
+            <InlineNotice tone="error">
+              Skill 市场加载失败。{errorMessage(activeSourceQuery.error)}
+              <Button
+                disabled={activeSourceQuery.isFetching}
+                onClick={() => {
+                  // Retrying removes the notice. Keep keyboard focus in this view.
+                  document
+                    .getElementById(searchId)
+                    ?.focus({ preventScroll: true });
+                  void activeSourceQuery.refetch({ cancelRefetch: false });
+                }}
+              >
+                重试
+              </Button>
+            </InlineNotice>
+          )}
 
           {curatedScenes.length > 0 && (
             <section className="fy-discovery-curated" aria-label="任务场景精选">
@@ -704,19 +728,8 @@ export function SkillDiscovery({
                 </InlineNotice>
               )}
 
-            {!skillsShWaitingForQuery &&
-            activeSourceQuery.error &&
-            activeSourceQuery.data === undefined ? (
-              <EmptyState
-                title="Skill 市场搜索失败"
-                description={errorMessage(activeSourceQuery.error)}
-                actions={
-                  <Button onClick={() => void activeSourceQuery.refetch()}>
-                    重试
-                  </Button>
-                }
-              />
-            ) : (installed.data === undefined && installed.isPending) ||
+            {firstMarketError ? null : (installed.data === undefined &&
+                installed.isPending) ||
               (!skillsShWaitingForQuery &&
                 activeSourceQuery.data === undefined &&
                 activeSourceQuery.isPending) ? (

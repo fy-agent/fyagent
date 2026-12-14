@@ -1,5 +1,5 @@
 //! Resolve GitHub previews from repository coordinates without installing the Skill.
-use super::preview::is_hidden_control;
+use super::preview::{is_hidden_control, ObservedFiles};
 use super::preview_fetch::{fetch, fetch_github_tree, PREVIEW_TIMEOUT};
 use super::SkillService;
 use serde::Deserialize;
@@ -115,6 +115,8 @@ struct Tree {
 #[derive(Deserialize)]
 struct TreeEntry {
     path: String,
+    #[serde(default)]
+    sha: String,
     mode: String,
     #[serde(rename = "type")]
     kind: String,
@@ -208,7 +210,7 @@ impl GithubRepo {
         revision: &str,
         id: &str,
         mut read: F,
-    ) -> Result<(Vec<u8>, Vec<String>), String>
+    ) -> Result<(Vec<u8>, ObservedFiles), String>
     where
         F: FnMut(Url) -> Fut,
         Fut: Future<Output = Result<Vec<u8>, String>>,
@@ -274,7 +276,25 @@ impl GithubRepo {
             }
             matched.ok_or("Skill document missing from repository tree")?
         };
-        let files = filenames(tree.tree.iter().filter(|entry| entry.is_file()).filter_map(
+        let mut files = ObservedFiles::default();
+        files.pin_tree(
+            revision,
+            directory,
+            tree.tree.iter().filter_map(|entry| {
+                let path = if directory.is_empty() {
+                    &entry.path
+                } else {
+                    entry.path.strip_prefix(directory)?.strip_prefix('/')?
+                };
+                Some((
+                    path,
+                    entry.kind.as_str(),
+                    entry.mode.as_str(),
+                    entry.sha.as_str(),
+                ))
+            }),
+        );
+        files.names = filenames(tree.tree.iter().filter(|entry| entry.is_file()).filter_map(
             |entry| {
                 let (parent, name) = entry.parent_and_name();
                 (parent == directory).then_some(name)
@@ -287,7 +307,7 @@ impl GithubRepo {
         &self,
         directory: &str,
         skills_sh: bool,
-    ) -> Result<(Vec<u8>, Vec<String>), String> {
+    ) -> Result<(Vec<u8>, ObservedFiles), String> {
         validate_directory(directory)?;
         if skills_sh {
             if !safe_name(directory) {
@@ -335,11 +355,15 @@ impl GithubRepo {
             .and_then(Result::ok)
             .and_then(|bytes| serde_json::from_slice::<Vec<ContentEntry>>(&bytes).ok())
             .unwrap_or_default();
-        let files = filenames(
+        let mut files = ObservedFiles::default();
+        files.names = filenames(
             entries
                 .iter()
-                .filter(|entry| entry.kind == "file")
-                .map(|entry| entry.name.as_str()),
+                .filter(|entry| entry.kind == "file" && safe_name(&entry.name))
+                .map(|entry| {
+                    files.observe(&entry.name, false);
+                    entry.name.as_str()
+                }),
         );
         Ok((document, files))
     }
@@ -348,6 +372,29 @@ impl GithubRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl GithubRepo {
+        pub(crate) async fn inspect_fixture_tree(
+            &self,
+        ) -> Result<(Vec<u8>, ObservedFiles), String> {
+            let file = |path: &str| serde_json::json!({"type":"blob","mode":"100644","path":path,"sha":"a".repeat(40)});
+            let mut entries: Vec<_> = (0..70).map(|n| file(&format!("tool/{n}.md"))).collect();
+            entries.push(serde_json::json!({"type":"tree","mode":"040000","path":"tool/sub","sha":"f".repeat(40)}));
+            entries.extend([
+                file("tool/SKILL.md"),
+                file("tool/sub/late.PY"),
+                file("tool/sub/SKILL.md"),
+            ]);
+            let tree = serde_json::from_value(
+                serde_json::json!({"sha":"b".repeat(40),"truncated":false,"tree":entries}),
+            )
+            .unwrap();
+            self.skills_sh_document(&tree, &"c".repeat(40), "tool", |_| {
+                std::future::ready(Ok(b"hello".to_vec()))
+            })
+            .await
+        }
+    }
 
     #[test]
     fn validates_raw_coordinates_before_url_normalization() {
@@ -407,6 +454,7 @@ mod tests {
     fn file(path: &str) -> TreeEntry {
         TreeEntry {
             path: path.into(),
+            sha: "d".repeat(40),
             mode: "100644".into(),
             kind: "blob".into(),
         }
@@ -493,8 +541,31 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(preview, std::fs::read(installed.join(DOCUMENT)).unwrap());
-            assert_eq!(files, [DOCUMENT, "source.txt"]);
+            assert_eq!(files.names, [DOCUMENT, "source.txt"]);
         }
+    }
+
+    #[tokio::test]
+    async fn safety_ignores_neighboring_skill_scripts_and_references() {
+        let repo = GithubRepo::parse("https://github.com/org/tool", None).unwrap();
+        let tree = Tree {
+            sha: "b".repeat(40),
+            truncated: false,
+            tree: vec![
+                file("one/SKILL.md"),
+                file("one-more/SKILL.md"),
+                file("one-more/setup.js"),
+            ],
+        };
+        let (_, files) = repo
+            .skills_sh_document(&tree, &"a".repeat(40), "one", |_| {
+                std::future::ready(Ok(b"doc".to_vec()))
+            })
+            .await
+            .unwrap();
+        let (scripts, nested) = files.findings("doc");
+        assert_eq!(scripts.detected(), Some(false));
+        assert_eq!(nested.detected(), Some(false));
     }
 
     #[tokio::test]
@@ -607,7 +678,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(bytes, format!("# {container}").as_bytes());
-            assert_eq!(files, [DOCUMENT, "guide.md"]);
+            assert_eq!(files.names, [DOCUMENT, "guide.md"]);
             assert_eq!(
                 requested_paths,
                 [format!("/openai/skills/{revision}/{container}/SKILL.md")]

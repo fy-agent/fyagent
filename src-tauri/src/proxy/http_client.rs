@@ -289,6 +289,45 @@ pub fn is_proxy_enabled() -> bool {
 
 /// 构建 HTTP 客户端
 fn build_client(proxy_url: Option<&str>) -> Result<Client, String> {
+    build_client_with_policy(proxy_url, false)
+}
+
+/// Forwarded requests can contain arbitrarily named credential headers.
+/// Neither reqwest's built-in cross-host list nor stripping Authorization
+/// alone is sufficient. Keep a separate pool that never follows redirects.
+pub(crate) fn forwarding_client_for(_target: &str) -> Result<Client, String> {
+    // The loopback failure fixture must never transit the machine's HTTP proxy.
+    #[cfg(test)]
+    if _target.starts_with("http://127.0.0.1:") && get_current_proxy_url().is_none() {
+        return Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| "test_loopback_client".to_owned());
+    }
+    forwarding_client()
+}
+
+pub(crate) fn forwarding_client() -> Result<Client, String> {
+    type Pool = std::sync::Mutex<Option<(Option<String>, Client)>>;
+    static POOL: Pool = std::sync::Mutex::new(None);
+    let proxy = get_current_proxy_url();
+    let mut slot = POOL
+        .lock()
+        .map_err(|_| "proxy_client_unavailable".to_owned())?;
+    if let Some((cached, client)) = &*slot {
+        if cached == &proxy {
+            return Ok(client.clone());
+        }
+    }
+    let client = build_client_with_policy(proxy.as_deref(), true)?;
+    *slot = Some((proxy, client.clone()));
+    Ok(client)
+}
+
+fn build_client_with_policy(proxy_url: Option<&str>, forwarding: bool) -> Result<Client, String> {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(600))
         .connect_timeout(Duration::from_secs(30))
@@ -300,6 +339,11 @@ fn build_client(proxy_url: Option<&str>) -> Result<Client, String> {
         .no_brotli()
         .no_deflate()
         .no_zstd();
+    if forwarding {
+        builder = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+    }
 
     // 有代理地址则使用代理，否则跟随系统代理
     if let Some(url) = proxy_url {

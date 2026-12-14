@@ -94,7 +94,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(213);
+    expect(renderer.commands.size).toBe(290);
     for (const retiredCommand of [
       "get_global_proxy_config",
       "update_global_proxy_config",
@@ -106,6 +106,7 @@ describe("Native ACL contract", () => {
       expect(allowed.has(retiredCommand)).toBe(false);
     }
     for (const command of [
+      "managed_auth_confirm_login",
       "get_providers",
       "add_provider_with_result",
       "update_provider_with_result",
@@ -142,6 +143,64 @@ describe("Native ACL contract", () => {
       "preview_ssh_config_push",
       "apply_ssh_config_push",
       "probe_saved_model",
+      "read_workbench_project",
+      "read_workbench_history_page",
+      "read_state_diagnostics",
+      "create_workbench_project",
+      "select_workbench_project",
+      "remove_workbench_index",
+      "save_workbench_next_step",
+      "read_workbench_outcome",
+      "export_workbench_history",
+      "get_workbench_source",
+      "submit_workbench_task",
+      "read_workbench_memory",
+      "read_tool_catalog_drift",
+      "read_tool_catalog",
+      "probe_tool_catalog",
+      "read_workbench_methods",
+      "update_workbench_methods",
+      "preview_workbench_method",
+      "preview_method_export",
+      "export_workbench_method",
+      "import_workbench_method",
+      "get_palette_receipt",
+      "begin_palette_import",
+      "preview_palette_import",
+      "cancel_palette_import",
+      "apply_palette_import",
+      "preview_workbench_handoff",
+      "prepare_workbench_handoff",
+      "read_workbench_team",
+      "preview_team_package",
+      "accept_team_package",
+      "revoke_workbench_team",
+      "update_workbench_memory",
+      "preview_workbench_rules",
+      "confirm_workbench_rules",
+      "inspect_workbench_context",
+      "read_workbench_review",
+      "acknowledge_workbench_review",
+      "get_workbench_result",
+      "get_workbench_draft",
+      "save_workbench_draft",
+      "clear_workbench_draft",
+      "observe_workbench_first_use",
+      "read_workbench_first_use_sample",
+      "record_workbench_metric",
+      "get_selection_rewrite",
+      "save_selection_rewrite",
+      "prepare_selection_rewrite",
+      "generate_selection_rewrite",
+      "replace_selection_rewrite",
+      "undo_selection_rewrite",
+      "get_byok_backup",
+      "set_byok_backup",
+      "get_provider_header_summary",
+      "retry_provider_headers",
+      "get_credential_vault_status",
+      "manage_credential_vault",
+      "probe_codex_draft",
       "probe_remote_mcp_server",
     ]) {
       expect(renderer.commands.has(command)).toBe(true);
@@ -190,6 +249,7 @@ describe("Native ACL contract", () => {
       "create_codex_provider_upsert_plan",
       "create_workbuddy_save_plan",
       "apply_change_plan",
+      "read_change_plan_receipts",
       "get_change_job",
       "list_recoverable_change_jobs",
       "get_agent_install_readiness",
@@ -235,6 +295,64 @@ describe("Native ACL contract", () => {
       ]),
     );
 
+    expect(permissions.get("allow-workbench-project")).toEqual(
+      new Set([
+        "read_workbench_project",
+        "read_workbench_history_page",
+        "create_workbench_project",
+        "select_workbench_project",
+        "remove_workbench_index",
+        "save_workbench_next_step",
+        "read_workbench_outcome",
+        "export_workbench_history",
+      ]),
+    );
+    expect(permissions.get("allow-workbench-task")).toEqual(
+      new Set([
+        "get_workbench_source",
+        "submit_workbench_task",
+        "read_workbench_memory",
+        "read_tool_catalog_drift",
+        "read_tool_catalog",
+        "probe_tool_catalog",
+        "read_workbench_methods",
+        "update_workbench_methods",
+        "preview_workbench_method",
+        "preview_method_export",
+        "export_workbench_method",
+        "import_workbench_method",
+        "get_palette_receipt",
+        "begin_palette_import",
+        "preview_palette_import",
+        "cancel_palette_import",
+        "apply_palette_import",
+        "preview_workbench_handoff",
+        "prepare_workbench_handoff",
+        "read_workbench_team",
+        "preview_team_package",
+        "accept_team_package",
+        "revoke_workbench_team",
+        "update_workbench_memory",
+        "preview_workbench_rules",
+        "confirm_workbench_rules",
+        "inspect_workbench_context",
+        "read_workbench_review",
+        "acknowledge_workbench_review",
+        "get_workbench_result",
+        "get_workbench_draft",
+        "save_workbench_draft",
+        "clear_workbench_draft",
+        "observe_workbench_first_use",
+        "read_workbench_first_use_sample",
+        "record_workbench_metric",
+        "get_selection_rewrite",
+        "save_selection_rewrite",
+        "prepare_selection_rewrite",
+        "generate_selection_rewrite",
+        "replace_selection_rewrite",
+        "undo_selection_rewrite",
+      ]),
+    );
     const modelLoop = permissions.get("allow-model-management-loop");
     const workspaceTransfer = permissions.get("allow-workspace-transfer");
     const mcpRemoteProbe = permissions.get("allow-mcp-remote-probe");
@@ -254,12 +372,43 @@ describe("Native ACL contract", () => {
       ]),
     );
     expect(permissions.get("allow-change-snapshots")).toEqual(
-      new Set(["list_change_snapshots", "undo_change_snapshot"]),
+      new Set([
+        "preview_user_config_write",
+        "get_write_operation_receipt",
+        "list_change_snapshots",
+        "undo_change_snapshot",
+        "preview_interrupted_config",
+        "keep_interrupted_config",
+        "preview_legacy_snapshot_cleanup",
+        "confirm_legacy_snapshot_cleanup",
+      ]),
+    );
+    expect(permissions.get("allow-experimental-subscriptions")).toEqual(
+      new Set([
+        "get_experimental_subscriptions",
+        "set_experimental_subscriptions_visible",
+        "accept_experimental_subscription",
+        "disconnect_experimental_subscription",
+        "list_experimental_subscription_bindings",
+        "pause_experimental_subscription",
+      ]),
+    );
+    expect(permissions.get("allow-mcp-runtime-check")).toEqual(
+      new Set(["probe_mcp_runtimes"]),
     );
     expect(permissions.get("allow-batch-assignment")).toEqual(
-      new Set(["batch_toggle_skill_app", "batch_toggle_mcp_app"]),
+      new Set([
+        "batch_toggle_skill_app",
+        "batch_toggle_mcp_app",
+        "preview_assignment_write",
+        "apply_assignment_write",
+        "list_pending_assignments",
+        "acknowledge_assignment",
+      ]),
     );
-    expect(modelLoop?.size).toBe(16);
+    expect(modelLoop?.size).toBe(23);
+    expect(modelLoop?.has("get_byok_backup")).toBe(true);
+    expect(modelLoop?.has("set_byok_backup")).toBe(true);
     expect(workspaceTransfer?.size).toBe(16);
     expect(mcpRemoteProbe?.size).toBe(1);
     expect(mcpRemoteProbe?.has("probe_remote_mcp_server")).toBe(true);

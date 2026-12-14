@@ -1,4 +1,4 @@
-import { useRef, type HTMLAttributes, type ReactNode } from "react";
+import { useRef, useState, type HTMLAttributes, type ReactNode } from "react";
 import { usePressFeedback } from "./usePressFeedback";
 import type { DialogOriginRef } from "./dialogOrigin";
 
@@ -42,6 +42,9 @@ export function FeatureTabs<T extends string>({
   activationMode?: "automatic" | "manual";
   className?: string;
 }) {
+  // WebKit skips the display: contents list. Enter on the selected button,
+  // letting Radix move the tab stop before selection only in manual mode.
+  const [manualFocus, setManualFocus] = useState(false);
   return (
     <Tabs.Root
       className={classNames("fy-feature-tabs", className)}
@@ -60,7 +63,17 @@ export function FeatureTabs<T extends string>({
       }}
     >
       <SelectionLensTrack id={id} className="fy-feature-tabs-list">
-        <Tabs.List className="fy-feature-tabs-list-semantic" aria-label={label}>
+        <Tabs.List
+          className="fy-feature-tabs-list-semantic"
+          aria-label={label}
+          tabIndex={-1}
+          onFocus={() => {
+            if (activationMode === "manual") setManualFocus(true);
+          }}
+          onBlur={() => {
+            if (manualFocus) setManualFocus(false);
+          }}
+        >
           {options.map((option) => {
             const selected = option.id === value;
             return (
@@ -71,6 +84,7 @@ export function FeatureTabs<T extends string>({
                 className="fy-feature-tab"
                 aria-controls={featureTabPanelId(id, option.id)}
                 selected={selected}
+                {...(manualFocus ? {} : { tabIndex: selected ? 0 : -1 })}
               >
                 {option.label}
               </FeatureTabTrigger>
@@ -88,6 +102,7 @@ function FeatureTabTrigger({
   ...props
 }: {
   selected: boolean;
+  tabIndex?: number;
   children: ReactNode;
   id: string;
   value: string;

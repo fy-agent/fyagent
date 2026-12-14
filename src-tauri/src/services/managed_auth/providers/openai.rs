@@ -32,6 +32,10 @@ pub(crate) enum OpenAiOAuthError {
     TokenFetchFailed,
     #[error("refresh token is no longer valid")]
     RefreshTokenInvalid,
+    #[error("refresh request was not sent")]
+    RefreshNotSent,
+    #[error("refresh rate limited")]
+    RefreshRateLimited(i64),
     #[error("network request failed")]
     NetworkError,
     #[error("identity or token payload is invalid")]
@@ -433,6 +437,14 @@ struct DevicePollSuccess {
 #[derive(Debug, Clone, Default, Deserialize)]
 struct IdTokenClaims {
     #[serde(default)]
+    exp: Option<i64>,
+    #[serde(default)]
+    sub: Option<String>,
+    #[serde(default)]
+    chatgpt_user_id: Option<String>,
+    #[serde(default)]
+    organization_id: Option<String>,
+    #[serde(default)]
     chatgpt_account_id: Option<String>,
     #[serde(default)]
     email: Option<String>,
@@ -450,6 +462,12 @@ struct OrgClaim {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct OpenAiAuthClaim {
+    #[serde(default)]
+    chatgpt_user_id: Option<String>,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    organization_id: Option<String>,
     #[serde(default)]
     chatgpt_account_id: Option<String>,
 }
@@ -566,27 +584,31 @@ pub(crate) async fn refresh_oauth_grant_at(
     endpoints: &OpenAiOAuthEndpoints,
     refresh_token: &str,
 ) -> Result<OpenAiTokenGrant, OpenAiOAuthError> {
-    let response = send_bounded(
-        http_client::get()
-            .post(&endpoints.token_url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .header("User-Agent", CODEX_USER_AGENT)
-            .form(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh_token),
-                ("client_id", endpoints.client_id.as_str()),
-                ("scope", "openid profile email"),
-            ]),
+    use crate::services::managed_auth::refresh_transport::{post, SendFailure};
+    let response = post(
+        &endpoints.token_url,
+        CODEX_USER_AGENT,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", endpoints.client_id.as_str()),
+            ("scope", "openid profile email"),
+        ],
     )
-    .await?;
+    .await
+    .map_err(|err| match err {
+        SendFailure::NotSent => OpenAiOAuthError::RefreshNotSent,
+        SendFailure::RateLimited(until) => OpenAiOAuthError::RefreshRateLimited(until),
+        SendFailure::Unknown => OpenAiOAuthError::NetworkError,
+    })?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return Err(OpenAiOAuthError::RefreshTokenInvalid);
     }
     if status == reqwest::StatusCode::BAD_REQUEST {
         // RFC 6749 §5.2 uses HTTP 400 for invalid_grant. Only the closed
-        // machine-readable code can revoke a session; malformed responses,
-        // throttling and server errors remain retryable. Never retain/log the
+        // machine-readable code can revoke a session. An ambiguous response
+        // cannot authorize another exchange. Never retain or log the
         // response body, which may contain credentials in diagnostics.
         let body = tokio::time::timeout(
             OAUTH_HTTP_TIMEOUT,
@@ -598,7 +620,20 @@ pub(crate) async fn refresh_oauth_grant_at(
         let invalid_grant = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
             .is_some_and(|value| {
-                value.get("error").and_then(serde_json::Value::as_str) == Some("invalid_grant")
+                matches!(
+                    value
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| value
+                            .pointer("/error/code")
+                            .and_then(serde_json::Value::as_str)),
+                    Some(
+                        "invalid_grant"
+                            | "refresh_token_reused"
+                            | "refresh_token_expired"
+                            | "refresh_token_invalidated"
+                    )
+                )
             });
         return Err(if invalid_grant {
             OpenAiOAuthError::RefreshTokenInvalid
@@ -609,10 +644,14 @@ pub(crate) async fn refresh_oauth_grant_at(
     if !status.is_success() {
         return Err(OpenAiOAuthError::TokenFetchFailed);
     }
-    response
-        .json()
-        .await
-        .map_err(|_| OpenAiOAuthError::ParseError)
+    let body = zeroize::Zeroizing::new(
+        crate::proxy::hyper_client::ProxyResponse::Reqwest(response)
+            .bytes_with_limit(64 * 1024)
+            .await
+            .map_err(|_| OpenAiOAuthError::ParseError)?
+            .to_vec(),
+    );
+    serde_json::from_slice(&body).map_err(|_| OpenAiOAuthError::ParseError)
 }
 
 pub(crate) fn extract_identity(
@@ -620,22 +659,99 @@ pub(crate) fn extract_identity(
 ) -> Result<OpenAiIdentity, OpenAiOAuthError> {
     let id_claims = grant.id_token.as_deref().and_then(parse_jwt_claims);
     let access_claims = parse_jwt_claims(&grant.access_token);
-    let id_subject = id_claims.as_ref().and_then(stable_subject);
-    let access_subject = access_claims.as_ref().and_then(stable_subject);
-    let subject = match (id_subject, access_subject) {
-        (Some(left), Some(right)) if left != right => {
-            return Err(OpenAiOAuthError::ParseError);
+    identity_from_claims(id_claims, access_claims)
+}
+
+/// An opaque response has no new identity evidence. When the issuer supplies
+/// claims they must agree with the reviewed account, even across two JWTs.
+pub(crate) fn refresh_matches_identity(
+    provider: crate::services::managed_auth::ManagedAuthProvider,
+    subject: &str,
+    tenant: &str,
+    access: &str,
+    id: Option<&str>,
+) -> bool {
+    use crate::services::managed_auth::ManagedAuthProvider;
+    let decode = |token: &str| {
+        if token.split('.').count() != 3 {
+            return Ok(None);
         }
-        (Some(subject), _) | (_, Some(subject)) => subject,
-        _ => {
-            return Err(OpenAiOAuthError::ParseError);
-        }
+        parse_jwt_claims(token).map(Some).ok_or(())
     };
-    let tenant = id_claims
-        .as_ref()
-        .and_then(stable_tenant)
-        .or_else(|| access_claims.as_ref().and_then(stable_tenant))
-        .unwrap_or_default();
+    let (Ok(access), Ok(id)) = (decode(access), id.map_or(Ok(None), decode)) else {
+        return false;
+    };
+    if access.is_none() && id.is_none() {
+        return true;
+    }
+    match provider {
+        ManagedAuthProvider::Xai => {
+            unique_claim(id.iter().chain(access.iter()).map(|c| c.sub.as_deref()))
+                .is_ok_and(|claim| claim.as_deref() == Some(subject))
+        }
+        ManagedAuthProvider::Openai => identity_from_claims(id, access)
+            .is_ok_and(|identity| identity.subject == subject && identity.tenant == tenant),
+        ManagedAuthProvider::GithubCopilot => false,
+    }
+}
+
+fn identity_from_claims(
+    id_claims: Option<IdTokenClaims>,
+    access_claims: Option<IdTokenClaims>,
+) -> Result<OpenAiIdentity, OpenAiOAuthError> {
+    let claims = || id_claims.iter().chain(access_claims.iter());
+    let subject = unique_claim(claims().flat_map(|c| {
+        [
+            c.chatgpt_account_id.as_deref(),
+            c.openai_auth
+                .as_ref()
+                .and_then(|auth| auth.chatgpt_account_id.as_deref()),
+        ]
+    }))?
+    .ok_or(OpenAiOAuthError::ParseError)?;
+    let member = unique_claim(claims().flat_map(|c| {
+        [
+            c.chatgpt_user_id.as_deref(),
+            c.openai_auth
+                .as_ref()
+                .and_then(|auth| auth.chatgpt_user_id.as_deref()),
+            c.openai_auth
+                .as_ref()
+                .and_then(|auth| auth.user_id.as_deref()),
+        ]
+    }))?;
+    // The account ID routes requests to a workspace, not to a human.
+    // Never use email or array position as member evidence.
+    // An explicit member selects the stable identity, but cannot excuse
+    // contradictory subjects in the same grant.
+    let subject_claim = unique_claim(claims().map(|c| c.sub.as_deref()))?;
+    let member = match member {
+        Some(id) => Some(("member", id)),
+        None => subject_claim.map(|id| ("sub", id)),
+    };
+    let org = unique_claim(claims().flat_map(|c| {
+        [
+            c.organization_id.as_deref(),
+            c.openai_auth
+                .as_ref()
+                .and_then(|auth| auth.organization_id.as_deref()),
+        ]
+    }))?;
+    let tenant = if let Some((kind, member)) = member {
+        let key = serde_json::to_vec(&(kind, member, &subject, org))
+            .map_err(|_| OpenAiOAuthError::ParseError)?;
+        format!("member-v2:{:x}", Sha256::digest(key))
+    } else {
+        // Only for decoding existing native documents. Admission of a fresh
+        // account requires a verified member, checked separately at login.
+        org.or_else(|| {
+            claims().find_map(|c| match c.organizations.as_slice() {
+                [single] => single.id.clone().filter(|s| !s.starts_with("member-v2:")),
+                _ => None,
+            })
+        })
+        .unwrap_or_default()
+    };
     let login = id_claims
         .as_ref()
         .and_then(|claims| claims.email.clone())
@@ -649,25 +765,31 @@ pub(crate) fn extract_identity(
     })
 }
 
-fn stable_subject(claims: &IdTokenClaims) -> Option<String> {
-    let top = claims.chatgpt_account_id.clone();
-    let nested = claims
-        .openai_auth
-        .as_ref()
-        .and_then(|auth| auth.chatgpt_account_id.clone());
-    match (top, nested) {
-        (Some(left), Some(right)) if left != right => None,
-        (Some(subject), _) | (_, Some(subject)) => Some(subject),
-        _ => None,
+fn unique_claim<'a>(
+    values: impl Iterator<Item = Option<&'a str>>,
+) -> Result<Option<String>, OpenAiOAuthError> {
+    let mut found = None;
+    for value in values.flatten() {
+        if value.is_empty()
+            || value.len() > 512
+            || value
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+            || value.starts_with("member-v2:")
+            || found.is_some_and(|prior| prior != value)
+        {
+            return Err(OpenAiOAuthError::ParseError);
+        }
+        found = Some(value);
     }
+    Ok(found.map(str::to_owned))
 }
 
-fn stable_tenant(claims: &IdTokenClaims) -> Option<String> {
-    claims
-        .organizations
-        .first()
-        .and_then(|org| org.id.clone())
-        .filter(|value| !value.is_empty())
+// A timestamp hint for an already identity-checked native grant. It
+// never establishes identity or authorizes ownership of a refresh token.
+pub(crate) fn native_access_expiry(token: &str) -> Option<i64> {
+    let timestamp = parse_jwt_claims(token)?.exp?;
+    chrono::DateTime::from_timestamp(timestamp, 0).map(|v| v.timestamp())
 }
 
 fn parse_jwt_claims(token: &str) -> Option<IdTokenClaims> {
@@ -713,10 +835,44 @@ mod tests {
     use sha2::Digest;
 
     #[tokio::test]
+    async fn refresh_post_must_not_follow_redirects_or_repeat_the_grant() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let hops = Arc::new(AtomicUsize::new(0));
+        let seen = hops.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = axum::Router::new()
+            .route(
+                "/token",
+                axum::routing::post(|| async { axum::response::Redirect::temporary("/elsewhere") }),
+            )
+            .route(
+                "/elsewhere",
+                axum::routing::post(move || async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::BAD_REQUEST
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut endpoints = OpenAiOAuthEndpoints::production();
+        endpoints.token_url = format!("http://{address}/token");
+        let result = refresh_oauth_grant_at(&endpoints, "synthetic-refresh").await;
+        server.abort();
+        assert!(result.is_err());
+        assert_eq!(hops.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     #[serial_test::serial]
     async fn refresh_http_distinguishes_invalid_grant_from_transient_failures() {
         for (status, body, terminal) in [
             (400, r#"{"error":"invalid_grant"}"#, true),
+            (400, r#"{"error":"refresh_token_reused"}"#, true),
+            (400, r#"{"error":{"code":"refresh_token_reused"}}"#, true),
+            (403, r#"{"error":"TOS_VIOLATION"}"#, true),
             (400, r#"{"error":"invalid_request"}"#, false),
             (400, "invalid JSON", false),
             (401, "invalid JSON", true),

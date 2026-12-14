@@ -30,6 +30,16 @@ const items: ResourceMatrixItem[] = [
   },
 ];
 
+const itemsWithDisabled: ResourceMatrixItem[] = [
+  ...items,
+  {
+    id: "skill-idle",
+    name: "待启用模板",
+    subtitle: "idle-template",
+    apps: { codex: false, claude: false, opencode: false },
+  },
+];
+
 describe("ResourceAssignmentMatrix", () => {
   it("renders targets with install badges, readonly pills, requires itemized preview before applying, and submits exact changes", async () => {
     const user = userEvent.setup();
@@ -324,4 +334,769 @@ describe("ResourceAssignmentMatrix", () => {
       screen.getByRole("list", { name: "变更执行明细" }),
     ).toHaveTextContent("只读链接资源，已跳过");
   });
+
+  it("supports enabled, disabled, and draft status filters by applied vs draft state while preserving partial filtering", async () => {
+    const user = userEvent.setup();
+    const onApplyChanges = vi
+      .fn()
+      .mockResolvedValue({ applied: 0, failed: [] });
+
+    render(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="Skills"
+          items={itemsWithDisabled}
+          targets={targets}
+          onApplyChanges={onApplyChanges}
+        />
+      </TooltipProvider>,
+    );
+
+    const enabledFilter = screen.getByRole("button", { name: "已启用 (2)" });
+    const disabledFilter = screen.getByRole("button", { name: "未启用 (1)" });
+    const draftFilter = screen.getByRole("button", { name: "有草稿 (0)" });
+    expect(enabledFilter).toBeInTheDocument();
+    expect(disabledFilter).toBeInTheDocument();
+    expect(draftFilter).toBeInTheDocument();
+
+    // Enabled filter matches rows with at least one applied enabled target.
+    await user.click(enabledFilter);
+    expect(enabledFilter).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("代码审查专家")).toBeInTheDocument();
+    expect(screen.getByText("周报整理")).toBeInTheDocument();
+    expect(screen.queryByText("待启用模板")).not.toBeInTheDocument();
+
+    // Disabled filter matches rows with zero applied enabled targets.
+    await user.click(disabledFilter);
+    expect(screen.getByText("待启用模板")).toBeInTheDocument();
+    expect(screen.queryByText("代码审查专家")).not.toBeInTheDocument();
+    expect(screen.queryByText("周报整理")).not.toBeInTheDocument();
+
+    // Drafting an enable on an applied-disabled row keeps the row visible under 未启用
+    // instead of vanishing mid-edit, and updates the draft filter count.
+    await user.click(
+      screen.getByRole("checkbox", { name: "待启用模板 · Codex" }),
+    );
+    expect(screen.getByText("待启用模板")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "有草稿 (1)" }),
+    ).toBeInTheDocument();
+
+    // Switching to 已启用 hides the unapplied draft row and warns about the hidden draft.
+    await user.click(screen.getByRole("button", { name: "已启用 (2)" }));
+    expect(screen.queryByText("待启用模板")).not.toBeInTheDocument();
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "含 1 项当前已筛选隐藏",
+    );
+
+    // Switching to 有草稿 shows only rows containing pending drafts and clears hidden warning.
+    await user.click(screen.getByRole("button", { name: "有草稿 (1)" }));
+    expect(screen.getByText("待启用模板")).toBeInTheDocument();
+    expect(screen.queryByText("代码审查专家")).not.toBeInTheDocument();
+    expect(screen.queryByText("周报整理")).not.toBeInTheDocument();
+    expect(screen.getByTestId("matrix-draft-bar")).not.toHaveTextContent(
+      "当前已筛选隐藏",
+    );
+
+    // Existing partial filter behavior remains intact.
+    await user.click(screen.getByRole("button", { name: "仅看未全部分配" }));
+    expect(screen.getByText("代码审查专家")).toBeInTheDocument();
+    expect(screen.getByText("待启用模板")).toBeInTheDocument();
+    expect(screen.queryByText("周报整理")).not.toBeInTheDocument();
+  });
+
+  it("prevents accidental submission or silent discard of filter-hidden drafts", async () => {
+    const user = userEvent.setup();
+    const onApplyChanges = vi.fn().mockResolvedValue({
+      applied: 1,
+      failed: [],
+    });
+
+    render(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="Skills"
+          items={items}
+          targets={targets}
+          onApplyChanges={onApplyChanges}
+        />
+      </TooltipProvider>,
+    );
+
+    // Draft one change on 代码审查专家 and one change on 周报整理.
+    await user.click(
+      screen.getByRole("checkbox", { name: "代码审查专家 · Claude Code" }),
+    );
+    await user.click(
+      screen.getByRole("checkbox", { name: "周报整理 · Codex" }),
+    );
+
+    // Filter down to 周报 so 代码审查专家 · Claude Code becomes hidden.
+    await user.type(
+      screen.getByRole("searchbox", { name: "筛选 Skills" }),
+      "周报",
+    );
+    const draftBar = screen.getByTestId("matrix-draft-bar");
+    expect(draftBar).toHaveTextContent("待变更 2 项");
+    expect(draftBar).toHaveTextContent("含 1 项当前已筛选隐藏");
+
+    // Open preview: applying all including hidden requires explicit opt-in checkbox.
+    await user.click(screen.getByRole("button", { name: "应用更改 (2)" }));
+    const confirmAllBtn = screen.getByRole("button", {
+      name: "确认应用全部 (2)",
+    });
+    expect(confirmAllBtn).toBeDisabled();
+
+    // Default safe apply submits ONLY visible changes and retains the hidden draft.
+    await user.click(
+      screen.getByRole("button", { name: "仅应用当前可见 (1)" }),
+    );
+    await waitFor(() => {
+      expect(onApplyChanges).toHaveBeenCalledTimes(1);
+    });
+    expect(onApplyChanges).toHaveBeenCalledWith([
+      {
+        itemId: "skill-full",
+        itemName: "周报整理",
+        targetId: "codex",
+        targetLabel: "Codex",
+        enabled: false,
+      },
+    ]);
+    expect(
+      screen.getByText(
+        "已完成 1 项 Skills 分配变更，另有 1 项已筛选隐藏草稿保留在草稿中未提交。",
+      ),
+    ).toBeInTheDocument();
+
+    // Hidden draft is NOT silently discarded.
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "待变更 1 项",
+    );
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "含 1 项当前已筛选隐藏",
+    );
+
+    // When all remaining drafts are hidden, confirm button stays disabled until checked.
+    onApplyChanges.mockClear();
+    await user.click(screen.getByRole("button", { name: "应用更改 (1)" }));
+    const confirmHiddenBtn = screen.getByRole("button", {
+      name: "确认应用 (1)",
+    });
+    expect(confirmHiddenBtn).toBeDisabled();
+
+    const hiddenConfirmation = screen.getByRole("checkbox", {
+      name: "我已核对并确认一并提交这 1 项已筛选隐藏草稿",
+    });
+    expect(hiddenConfirmation).toHaveClass("fy-control-checkbox");
+    await user.click(hiddenConfirmation);
+    expect(confirmHiddenBtn).toBeEnabled();
+
+    await user.tab({ shift: true });
+    await user.tab();
+    expect(hiddenConfirmation).toHaveFocus();
+    await user.keyboard(" ");
+    expect(hiddenConfirmation).not.toBeChecked();
+    expect(confirmHiddenBtn).toBeDisabled();
+    expect(hiddenConfirmation).toHaveFocus();
+    await user.keyboard(" ");
+    expect(hiddenConfirmation).toBeChecked();
+    expect(confirmHiddenBtn).toBeEnabled();
+    expect(hiddenConfirmation).toHaveFocus();
+    expect(onApplyChanges).not.toHaveBeenCalled();
+
+    await user.click(confirmHiddenBtn);
+    await waitFor(() => {
+      expect(onApplyChanges).toHaveBeenCalledWith([
+        {
+          itemId: "skill-review",
+          itemName: "代码审查专家",
+          targetId: "claude",
+          targetLabel: "Claude Code",
+          enabled: true,
+        },
+      ]);
+    });
+  });
+
+  it("keeps hidden column drafts intact when discarding visible drafts and reveals all drafts on demand", async () => {
+    const user = userEvent.setup();
+    const onApplyChanges = vi
+      .fn()
+      .mockResolvedValue({ applied: 0, failed: [] });
+
+    render(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="Skills"
+          items={items}
+          targets={targets}
+          onApplyChanges={onApplyChanges}
+        />
+      </TooltipProvider>,
+    );
+
+    // Draft one change on uninstalled OpenCode column and one on installed Claude Code column.
+    await user.click(
+      screen.getByRole("checkbox", { name: "周报整理 · OpenCode" }),
+    );
+    await user.click(
+      screen.getByRole("checkbox", { name: "代码审查专家 · Claude Code" }),
+    );
+
+    // Hide uninstalled target columns so 周报整理 · OpenCode draft becomes hidden.
+    await user.click(screen.getByRole("button", { name: "仅看已安装软件" }));
+    expect(screen.queryByText("OpenCode")).not.toBeInTheDocument();
+    const draftBar = screen.getByTestId("matrix-draft-bar");
+    expect(draftBar).toHaveTextContent("含 1 项当前已筛选隐藏");
+
+    // Discarding visible drafts keeps the hidden column draft intact.
+    await user.click(
+      within(draftBar).getByRole("button", { name: "仅放弃可见 (1)" }),
+    );
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "待变更 1 项",
+    );
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "含 1 项当前已筛选隐藏",
+    );
+
+    // Clicking "查看全部草稿" switches to draft filter and unhides the uninstalled target column.
+    await user.click(
+      within(screen.getByTestId("matrix-draft-bar")).getByRole("button", {
+        name: "查看全部草稿",
+      }),
+    );
+    expect(screen.getByText("OpenCode")).toBeInTheDocument();
+    expect(screen.getByText("周报整理")).toBeInTheDocument();
+    expect(screen.queryByText("代码审查专家")).not.toBeInTheDocument();
+    expect(screen.getByTestId("matrix-draft-bar")).not.toHaveTextContent(
+      "当前已筛选隐藏",
+    );
+  });
+
+  it("distinguishes applied and draft cells with non-color cues, sticky headers, and accessible screen-reader announcements", async () => {
+    const user = userEvent.setup();
+    const onApplyChanges = vi
+      .fn()
+      .mockResolvedValue({ applied: 0, failed: [] });
+
+    render(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="Skills"
+          items={items}
+          targets={targets}
+          onApplyChanges={onApplyChanges}
+        />
+      </TooltipProvider>,
+    );
+
+    // Sticky corner header, sticky row headers, and target column headers preserve table semantics.
+    const table = screen.getByRole("table");
+    const cornerHeader = within(table).getByRole("columnheader", {
+      name: "Skills 名称",
+    });
+    expect(cornerHeader).toHaveClass(
+      "fy-matrix-sticky-col",
+      "fy-matrix-head-name",
+    );
+    const rowHeader = within(table).getByRole("rowheader", {
+      name: /代码审查专家/,
+    });
+    expect(rowHeader).toHaveClass("fy-matrix-sticky-col", "fy-matrix-row-head");
+
+    // Legend explains non-color applied vs draft cues.
+    const legend = screen.getByTestId("matrix-status-legend");
+    expect(legend).toHaveTextContent("已应用（实线）");
+    expect(legend).toHaveTextContent("待启用草稿（斜纹虚线）");
+    expect(legend).toHaveTextContent("待停用草稿（反斜纹虚线）");
+
+    // Applied enabled cell has non-color text and SVG icon cue.
+    const appliedCheckbox = screen.getByRole("checkbox", {
+      name: "代码审查专家 · Codex",
+    });
+    const appliedCell = appliedCheckbox.closest("td");
+    if (!appliedCell) {
+      throw new Error("Expected applied cell td");
+    }
+    expect(appliedCell).toHaveAttribute("data-matrix-state", "applied-enabled");
+    expect(appliedCell).toHaveClass("fy-matrix-cell-applied");
+    expect(appliedCell).toHaveTextContent("已应用");
+    expect(appliedCell.querySelector("svg")).not.toBeNull();
+
+    // Toggling an applied-disabled cell marks it as pending enable draft for sight and screen readers.
+    const pendingEnableCheckbox = screen.getByRole("checkbox", {
+      name: "代码审查专家 · Claude Code",
+    });
+    const pendingEnableCell = pendingEnableCheckbox.closest("td");
+    if (!pendingEnableCell) {
+      throw new Error("Expected pending-enable cell td");
+    }
+    expect(pendingEnableCell).toHaveAttribute(
+      "data-matrix-state",
+      "applied-disabled",
+    );
+
+    await user.click(pendingEnableCheckbox);
+    expect(pendingEnableCell).toHaveAttribute(
+      "data-matrix-state",
+      "draft-enable",
+    );
+    expect(pendingEnableCell).toHaveClass(
+      "fy-matrix-cell-dirty",
+      "fy-matrix-cell-dirty-enable",
+    );
+    expect(pendingEnableCell).toHaveTextContent("待启用");
+    expect(
+      screen.getByRole("checkbox", {
+        name: "代码审查专家 · Claude Code（草稿：待启用）",
+      }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("matrix-live-status")).toHaveTextContent(
+      "代码审查专家 · Claude Code 已设为草稿：待启用",
+    );
+
+    // Toggling an applied-enabled cell marks it as pending disable draft.
+    const pendingDisableCheckbox = screen.getByRole("checkbox", {
+      name: "周报整理 · Codex",
+    });
+    const pendingDisableCell = pendingDisableCheckbox.closest("td");
+    if (!pendingDisableCell) {
+      throw new Error("Expected pending-disable cell td");
+    }
+    await user.click(pendingDisableCheckbox);
+    expect(pendingDisableCell).toHaveAttribute(
+      "data-matrix-state",
+      "draft-disable",
+    );
+    expect(pendingDisableCell).toHaveClass(
+      "fy-matrix-cell-dirty",
+      "fy-matrix-cell-dirty-disable",
+    );
+    expect(pendingDisableCell).toHaveTextContent("待停用");
+    expect(
+      screen.getByRole("checkbox", {
+        name: "周报整理 · Codex（草稿：待停用）",
+      }),
+    ).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByTestId("matrix-live-status")).toHaveTextContent(
+      "周报整理 · Codex 已设为草稿：待停用",
+    );
+
+    // Toggling a draft cell back restores applied state and accessible name.
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: "代码审查专家 · Claude Code（草稿：待启用）",
+      }),
+    );
+    expect(pendingEnableCell).toHaveAttribute(
+      "data-matrix-state",
+      "applied-disabled",
+    );
+    expect(
+      screen.getByRole("checkbox", { name: "代码审查专家 · Claude Code" }),
+    ).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByTestId("matrix-live-status")).toHaveTextContent(
+      "代码审查专家 · Claude Code 已撤销草稿",
+    );
+  });
+
+  it("excludes collapsed targets without explicit installed=true under installed-only filter, keeps counts stable across collapse toggles, and preserves drafts", async () => {
+    const user = userEvent.setup();
+    const onApplyChanges = vi
+      .fn()
+      .mockResolvedValue({ applied: 0, failed: [] });
+    const mcpTargets: ResourceMatrixTarget[] = [
+      { id: "codex", label: "Codex", installed: true },
+      { id: "claude", label: "Claude Code", installed: false },
+      { id: "gemini", label: "Gemini", collapsed: true, revokeOnly: true },
+      { id: "hermes", label: "Hermes", collapsed: true, revokeOnly: true },
+    ];
+    const mcpItems: ResourceMatrixItem[] = [
+      {
+        id: "mcp-installed",
+        name: "Installed MCP",
+        apps: { codex: true, claude: false, gemini: false, hermes: false },
+      },
+      {
+        id: "mcp-legacy-only",
+        name: "Legacy Only MCP",
+        apps: { codex: false, claude: false, gemini: true, hermes: true },
+      },
+    ];
+
+    const { rerender } = render(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="MCP"
+          items={mcpItems}
+          targets={mcpTargets}
+          onApplyChanges={onApplyChanges}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(screen.getByRole("button", { name: "已启用 (2)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (0)" })).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "展开扩展列（2）" }));
+    expect(
+      screen.getByRole("columnheader", { name: /Gemini/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("columnheader", { name: /Hermes/ }),
+    ).toBeInTheDocument();
+
+    // Draft a revoke on a collapsed legacy target, then enable installed-only.
+    await user.click(
+      screen.getByRole("checkbox", { name: "Legacy Only MCP · Gemini" }),
+    );
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "待变更 1 项",
+    );
+
+    await user.click(screen.getByRole("button", { name: "仅看已安装软件" }));
+    expect(
+      screen.getByRole("columnheader", { name: /Codex/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("columnheader", { name: /Claude Code/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("columnheader", { name: /Gemini/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("columnheader", { name: /Hermes/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (1)" })).toBeVisible();
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "含 1 项当前已筛选隐藏",
+    );
+
+    // Collapsing and re-expanding while installed-only is active must not alter counts or drop drafts.
+    await user.click(screen.getByRole("button", { name: "收起扩展列（2）" }));
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (1)" })).toBeVisible();
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "待变更 1 项",
+    );
+
+    await user.click(screen.getByRole("button", { name: "展开扩展列（2）" }));
+    expect(
+      screen.queryByRole("columnheader", { name: /Gemini/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (1)" })).toBeVisible();
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "含 1 项当前已筛选隐藏",
+    );
+
+    // Revealing all drafts disables installed-only and shows the preserved Gemini draft.
+    await user.click(screen.getByRole("button", { name: "查看全部草稿" }));
+    expect(
+      screen.getByRole("checkbox", {
+        name: "Legacy Only MCP · Gemini（草稿：待停用）",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("matrix-draft-bar")).not.toHaveTextContent(
+      "当前已筛选隐藏",
+    );
+
+    // When zero primary targets are installed, expanded collapsed targets with unknown install state must not suppress the empty state.
+    await user.click(screen.getByRole("button", { name: "仅看已安装软件" }));
+    rerender(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="MCP"
+          items={mcpItems}
+          targets={mcpTargets.map((target) =>
+            target.collapsed ? target : { ...target, installed: false },
+          )}
+          onApplyChanges={onApplyChanges}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.getByText("未检测到已安装的软件")).toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
+
+  it("honors explicit installed state on collapsed targets without shifting status counts on collapse toggles", async () => {
+    const user = userEvent.setup();
+    const onApplyChanges = vi
+      .fn()
+      .mockResolvedValue({ applied: 0, failed: [] });
+    const mixedTargets: ResourceMatrixTarget[] = [
+      { id: "codex", label: "Codex", installed: true },
+      {
+        id: "ext-on",
+        label: "Ext Installed",
+        installed: true,
+        collapsed: true,
+      },
+      {
+        id: "ext-off",
+        label: "Ext Missing",
+        installed: false,
+        collapsed: true,
+      },
+      { id: "gemini", label: "Gemini", collapsed: true, revokeOnly: true },
+    ];
+    const mixedItems: ResourceMatrixItem[] = [
+      {
+        id: "row-ext-on",
+        name: "Ext Installed Item",
+        apps: { codex: false, "ext-on": true, "ext-off": false, gemini: false },
+      },
+      {
+        id: "row-ext-off",
+        name: "Ext Missing Item",
+        apps: { codex: false, "ext-on": false, "ext-off": true, gemini: true },
+      },
+    ];
+
+    const { rerender } = render(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="MCP"
+          items={mixedItems}
+          targets={mixedTargets}
+          onApplyChanges={onApplyChanges}
+        />
+      </TooltipProvider>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "仅看已安装软件" }));
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (1)" })).toBeVisible();
+    expect(
+      screen.queryByRole("columnheader", { name: /Ext Installed/ }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "已启用 (1)" }));
+    expect(screen.getByText("Ext Installed Item")).toBeInTheDocument();
+    expect(screen.queryByText("Ext Missing Item")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "展开扩展列（3）" }));
+    expect(
+      screen.getByRole("columnheader", { name: /Ext Installed/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("columnheader", { name: /Ext Missing/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("columnheader", { name: /Gemini/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (1)" })).toBeVisible();
+    expect(screen.getByText("Ext Installed Item")).toBeInTheDocument();
+    expect(screen.queryByText("Ext Missing Item")).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: "Ext Installed Item · Ext Installed",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "收起扩展列（3）" }));
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (1)" })).toBeVisible();
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "含 1 项当前已筛选隐藏",
+    );
+
+    // If the only installed target is collapsed, keep installed-only honest instead of claiming none are installed.
+    rerender(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="MCP"
+          items={mixedItems}
+          targets={mixedTargets.map((target) =>
+            target.id === "codex" ? { ...target, installed: false } : target,
+          )}
+          onApplyChanges={onApplyChanges}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.queryByText("未检测到已安装的软件")).not.toBeInTheDocument();
+    expect(screen.getByText("已安装软件位于扩展列中")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "查看扩展列" }));
+    expect(
+      screen.getByRole("columnheader", { name: /Ext Installed/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("preserves no-install-signal semantics when collapsed targets exist", async () => {
+    const user = userEvent.setup();
+    const onApplyChanges = vi
+      .fn()
+      .mockResolvedValue({ applied: 0, failed: [] });
+    const noSignalTargets: ResourceMatrixTarget[] = [
+      { id: "codex", label: "Codex" },
+      { id: "gemini", label: "Gemini", collapsed: true, revokeOnly: true },
+    ];
+    const noSignalItems: ResourceMatrixItem[] = [
+      {
+        id: "legacy-only",
+        name: "Legacy Only",
+        apps: { codex: false, gemini: true },
+      },
+    ];
+
+    render(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="MCP"
+          items={noSignalItems}
+          targets={noSignalTargets}
+          onApplyChanges={onApplyChanges}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(
+      screen.queryByRole("button", { name: "仅看已安装软件" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (0)" })).toBeVisible();
+    expect(
+      screen.queryByRole("columnheader", { name: /Gemini/ }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "展开扩展列（1）" }));
+    expect(
+      screen.getByRole("columnheader", { name: /Gemini/ }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (0)" })).toBeVisible();
+  });
 });
+
+it.each([
+  { initial: 0, left: 466, direction: 1 },
+  { initial: 327, left: 140, direction: -1 },
+  { initial: 185, left: 280, direction: 0 },
+])(
+  "矩阵移焦只在单元格被视口或固定名称列遮挡时横滚（左侧 $left）",
+  async ({ initial, left, direction }) => {
+    const apply = vi.fn();
+    render(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="MCP"
+          items={items}
+          targets={targets}
+          onApplyChanges={apply}
+        />
+      </TooltipProvider>,
+    );
+    const field = screen.getByRole("checkbox", {
+      name: "代码审查专家 · Claude Code",
+    });
+    const pane = field.closest<HTMLElement>(".fy-matrix-scroll")!;
+    const row = field.closest("tr")!.querySelector("th")!;
+    const cell = field.closest("td")!;
+    Object.defineProperties(pane, {
+      clientWidth: { value: 412 },
+      scrollWidth: { value: 739 },
+    });
+    pane.scrollLeft = initial;
+    vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(19, 105, 412, 150),
+    );
+    vi.spyOn(row, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(20, 170, 141, 50),
+    );
+    vi.spyOn(cell, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(left - 31, 170, 80, 50),
+    );
+    vi.spyOn(field, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(left, 182, 18, 18),
+    );
+    field.focus();
+    await new Promise(requestAnimationFrame);
+    expect(Math.sign(pane.scrollLeft - initial)).toBe(direction);
+    const visibleLeft = left - (pane.scrollLeft - initial);
+    expect(visibleLeft).toBeGreaterThanOrEqual(161);
+    expect(visibleLeft + 18).toBeLessThanOrEqual(431);
+    expect(field).toHaveFocus();
+    expect(apply).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  { row: "代码审查专家", top: 532, inner: 0, outer: 1 },
+  { row: "周报整理", top: 127, inner: -1, outer: 0 },
+  { row: "周报整理", top: 247, inner: 1, outer: 0 },
+  { row: "周报整理", top: 175, inner: 0, outer: 0 },
+])(
+  "矩阵缩放后避开固定表头并按需滚动外层（$row，顶部 $top）",
+  async ({ row, top, inner, outer }) => {
+    const apply = vi.fn();
+    render(
+      <TooltipProvider>
+        <div data-testid="viewport" style={{ overflowY: "auto" }}>
+          <ResourceAssignmentMatrix
+            kind="MCP"
+            items={items}
+            targets={targets}
+            onApplyChanges={apply}
+          />
+        </div>
+      </TooltipProvider>,
+    );
+    const field = screen.getByRole("checkbox", {
+      name: row + " · Claude Code",
+    });
+    const pane = field.closest<HTMLElement>(".fy-matrix-scroll")!;
+    const viewport = screen.getByTestId("viewport");
+    const header = pane.querySelector("thead th")!;
+    pane.style.overflowY = "auto";
+    let zoomed = false;
+    const paneTop = () => (zoomed && outer ? 454 : 105);
+    Object.defineProperties(viewport, {
+      clientHeight: { value: 224 },
+      scrollHeight: { value: 748 },
+    });
+    Object.defineProperties(pane, {
+      clientHeight: { get: () => (zoomed && outer ? 348 : 150) },
+      scrollHeight: { value: 348 },
+    });
+    const initial = outer ? 0 : 90;
+    pane.scrollTop = initial;
+    vi.spyOn(viewport, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 68, 450, 224),
+    );
+    vi.spyOn(pane, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(19, paneTop(), 412, pane.clientHeight),
+    );
+    vi.spyOn(header, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(20, paneTop(), 141, 50),
+    );
+    vi.spyOn(field, "getBoundingClientRect").mockImplementation(
+      () =>
+        new DOMRect(
+          200,
+          (zoomed ? top : 182) - pane.scrollTop + initial - viewport.scrollTop,
+          18,
+          18,
+        ),
+    );
+    field.focus();
+    await new Promise(requestAnimationFrame);
+    expect([pane.scrollTop, viewport.scrollTop]).toEqual([initial, 0]);
+    zoomed = true;
+    window.dispatchEvent(new Event("resize"));
+    await new Promise(requestAnimationFrame);
+    expect(Math.sign(pane.scrollTop - initial)).toBe(inner);
+    expect(Math.sign(viewport.scrollTop)).toBe(outer);
+    const box = field.getBoundingClientRect();
+    expect(box.top).toBeGreaterThanOrEqual(
+      Math.max(68, paneTop() + 50 - viewport.scrollTop),
+    );
+    expect(box.bottom).toBeLessThanOrEqual(
+      Math.min(292, paneTop() + pane.clientHeight - viewport.scrollTop),
+    );
+    expect(field).toHaveFocus();
+    expect(apply).not.toHaveBeenCalled();
+  },
+);

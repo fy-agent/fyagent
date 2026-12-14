@@ -4,7 +4,12 @@
 //! control data. Its hashes never cross IPC. Checked compensation detects stale
 //! ownership but provides no cross-process or file/database transaction.
 
-use std::fs::{self, OpenOptions};
+mod rotating_auth;
+pub(crate) use rotating_auth::try_replace_rotating_auth;
+
+use std::fs;
+#[cfg(target_os = "windows")]
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -14,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::{atomic_write_unbacked, rolling_backup_path};
+use super::{rolling_backup_path, Identity, Parent};
 use crate::error::AppError;
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -24,6 +29,49 @@ static WRITER: Mutex<()> = Mutex::new(());
 thread_local! {
     static OPERATION: RefCell<Option<HashMap<PathBuf, String>>> = const { RefCell::new(None) };
     static RESTORE_EXPECTED: RefCell<Option<HashMap<PathBuf, Option<String>>>> = const { RefCell::new(None) };
+}
+
+// An approval can narrow an existing writer to one reviewed input. Other
+// files still use their own verification and recovery rules. Unlike restore,
+// this scope also binds the live transaction engine's initial plan and replan.
+thread_local! {
+    static REVIEWED: RefCell<Option<(PathBuf, Option<String>)>> = const { RefCell::new(None) };
+}
+pub(crate) struct ReviewedFileScope(PhantomData<Rc<()>>);
+impl Drop for ReviewedFileScope {
+    fn drop(&mut self) {
+        REVIEWED.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+pub(crate) fn pin_reviewed_file(
+    path: &Path,
+    expected: Option<String>,
+) -> Result<ReviewedFileScope, AppError> {
+    let bytes = Zeroizing::new(read_user_file(path)?);
+    if digest(bytes.as_deref()) != expected {
+        return Err(failure("config_external_change"));
+    }
+    REVIEWED.with(|slot| {
+        let mut pinned = slot.borrow_mut();
+        if pinned.is_some() {
+            return Err(failure("config_review_already_active"));
+        }
+        *pinned = Some((path.to_owned(), expected));
+        Ok(ReviewedFileScope(PhantomData))
+    })
+}
+pub(crate) fn is_reviewed_file(path: &Path) -> bool {
+    REVIEWED.with(|slot| slot.borrow().as_ref().is_some_and(|(file, _)| file == path))
+}
+pub(crate) fn verify_reviewed_input(path: &Path, actual: Option<&str>) -> Result<(), AppError> {
+    REVIEWED.with(|slot| {
+        if let Some((file, expected)) = slot.borrow().as_ref() {
+            if file == path && expected.as_deref() != actual {
+                return Err(failure("config_external_change"));
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Restrict existing synchronous format writers to a domain-verified set of
@@ -128,7 +176,7 @@ fn path_digest(path: &Path) -> String {
     format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()))
 }
 
-fn is_link(metadata: &fs::Metadata) -> bool {
+pub(super) fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::MetadataExt;
@@ -163,56 +211,76 @@ pub(crate) fn validate_user_file_path(path: &Path) -> Result<(), AppError> {
     {
         return Err(failure("config_file_path_invalid"));
     }
-    #[cfg(target_os = "macos")]
-    let home_dir = super::get_home_dir();
-    #[cfg(target_os = "macos")]
-    let home = Some(home_dir.as_path());
-    #[cfg(target_os = "windows")]
-    let home = crate::windows_runtime::interactive_user_context().map(|ctx| ctx.user_profile());
-    let root = home.filter(|home| path.starts_with(home));
-    let parents: Vec<_> = path
-        .ancestors()
-        .skip(1)
-        .take_while(|dir| dir.is_absolute() && root.is_none_or(|home| dir.starts_with(home)))
-        .collect();
-    for dir in parents.into_iter().rev() {
-        match fs::symlink_metadata(dir) {
-            Ok(metadata) if is_link(&metadata) || !metadata.is_dir() => {
-                return Err(failure("config_directory_not_regular"));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => return Err(AppError::io(dir, error)),
-        }
-    }
+    super::resolved_parent(
+        path.parent()
+            .ok_or_else(|| failure("config_file_path_invalid"))?,
+    )?;
     validate_file_leaf(path)
 }
 
 pub(crate) fn read_user_file(path: &Path) -> Result<Option<Vec<u8>>, AppError> {
-    validate_user_file_path(path)?;
     read_file(path, MAX_FILE_BYTES)
 }
 
-fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, AppError> {
-    validate_file_leaf(path)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
+pub(crate) fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, AppError> {
+    validate_user_file_path(path)?;
+    let directory = path
+        .parent()
+        .ok_or_else(|| failure("config_file_path_invalid"))?;
+    let parent = match super::Parent::open(directory, false) {
+        Ok(parent) => parent,
+        Err(AppError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
+    };
+    read_at(&parent, path, limit)
+}
+
+pub(super) fn read_at(
+    parent: &Parent,
+    path: &Path,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, AppError> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| failure("config_file_path_invalid"))?;
+    parent.verify(directory)?;
+    let Some(identity) = parent.identity(path)? else {
+        return Ok(None);
+    };
     #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
+    let file = {
+        use rustix::fs::{openat, Mode, OFlags};
+        fs::File::from(
+            openat(
+                &parent.handle,
+                path.file_name()
+                    .ok_or_else(|| failure("config_file_path_invalid"))?,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| AppError::io(path, e.into()))?,
+        )
+    };
     #[cfg(target_os = "windows")]
-    {
+    let file = {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(AppError::io(path, error)),
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(
+                parent
+                    .resolved
+                    .join(path.file_name().ok_or_else(super::invalid_path)?),
+            )
+            .map_err(|e| AppError::io(path, e))?
     };
+    if super::Identity::of(&file).map_err(|e| AppError::io(path, e))? != identity {
+        return Err(failure("config_external_change"));
+    }
+    parent.verify(directory)?;
     let metadata = file.metadata().map_err(|error| AppError::io(path, error))?;
     if !metadata.is_file() || is_link(&metadata) || metadata.len() > limit {
         return Err(failure("config_file_size_or_type_invalid"));
@@ -227,38 +295,88 @@ fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, AppError> {
     Ok(Some(std::mem::take(&mut *bytes)))
 }
 
-fn digest(bytes: Option<&[u8]>) -> Option<String> {
+pub(super) fn digest(bytes: Option<&[u8]>) -> Option<String> {
     bytes.map(|bytes| format!("{:x}", Sha256::digest(bytes)))
 }
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_PUBLICATION: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+#[cfg(test)]
+pub(super) fn edit_before_publication(path: &Path) {
+    BEFORE_PUBLICATION.with(|slot| {
+        if slot.borrow().as_deref() == Some(path) {
+            slot.take();
+            fs::write(path, b"editor").unwrap();
+        }
+    });
+}
+
 fn replace(path: &Path, bytes: Option<&[u8]>, private: bool) -> Result<(), AppError> {
-    validate_file_leaf(path)?;
-    match bytes {
-        Some(bytes) => atomic_write_unbacked(path, bytes, private),
-        None => match fs::remove_file(path) {
-            Ok(()) => {
-                #[cfg(target_os = "macos")]
-                if let Some(parent) = path.parent() {
-                    fs::File::open(parent)
-                        .and_then(|directory| directory.sync_all())
-                        .map_err(|error| AppError::io(parent, error))?;
-                }
-                Ok(())
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(AppError::io(path, error)),
-        },
+    let directory = path.parent().ok_or_else(super::invalid_path)?;
+    let parent = Parent::open(directory, bytes.is_some())?;
+    let original = parent.identity(path)?;
+    let before = Zeroizing::new(read_at(&parent, path, MAX_FILE_BYTES)?);
+    replace_owned(
+        path,
+        bytes,
+        private,
+        &parent,
+        original,
+        digest(before.as_deref()),
+    )
+}
+
+fn replace_owned(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    private: bool,
+    parent: &Parent,
+    original: Option<Identity>,
+    expected: Option<String>,
+) -> Result<(), AppError> {
+    if let Some(data) = bytes {
+        let captured = Parent {
+            resolved: parent.resolved.clone(),
+            handle: parent
+                .handle
+                .try_clone()
+                .map_err(|e| AppError::io(path, e))?,
+        };
+        let staged = super::stage_at(path, data, private, captured, original, expected)?;
+        return staged.publish().inspect_err(|_| staged.cleanup());
     }
+    #[cfg(test)]
+    edit_before_publication(path);
+    parent.verify(path.parent().ok_or_else(super::invalid_path)?)?;
+    if digest(Zeroizing::new(read_at(parent, path, MAX_FILE_BYTES)?).as_deref()) != expected
+        || parent.identity(path)? != original
+    {
+        return Err(failure("config_external_change"));
+    }
+    if let Some(identity) = original {
+        parent.remove_checked(path, identity)?;
+    }
+    Ok(())
 }
 
 pub(super) fn write(path: &Path, bytes: Option<&[u8]>, private: bool) -> Result<(), AppError> {
-    write_with(path, bytes, |path, bytes| replace(path, bytes, private))
+    write_with(path, bytes, |path, bytes, parent, original, hash| {
+        replace_owned(path, bytes, private, parent, original, hash)
+    })
 }
 
 pub(super) fn write_with(
     path: &Path,
     bytes: Option<&[u8]>,
-    apply: impl FnOnce(&Path, Option<&[u8]>) -> Result<(), AppError>,
+    apply: impl FnOnce(
+        &Path,
+        Option<&[u8]>,
+        &Parent,
+        Option<Identity>,
+        Option<String>,
+    ) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
     let _guard = WRITER
         .lock()
@@ -266,7 +384,24 @@ pub(super) fn write_with(
     if bytes.is_some_and(|bytes| bytes.len() as u64 > MAX_FILE_BYTES) {
         return Err(failure("config_file_size_or_type_invalid"));
     }
+    let directory = path
+        .parent()
+        .ok_or_else(|| failure("config_file_path_invalid"))?;
+    let parent = super::Parent::open(directory, bytes.is_some());
+    let parent = match parent {
+        Ok(parent) => parent,
+        Err(AppError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound && bytes.is_none() =>
+        {
+            return Ok(())
+        }
+        Err(error) => return Err(error),
+    };
+    let original = parent.identity(path)?;
     let before = Zeroizing::new(read_file(path, MAX_FILE_BYTES)?);
+    if is_reviewed_file(path) {
+        verify_reviewed_input(path, digest(before.as_deref()).as_deref())?;
+    }
     RESTORE_EXPECTED.with(|state| {
         if let Some(expected) = state.borrow().as_ref() {
             if expected.get(path) != Some(&digest(before.as_deref())) {
@@ -283,6 +418,7 @@ pub(super) fn write_with(
     let old_backup = Zeroizing::new(read_file(&backup, MAX_FILE_BYTES)?);
     let old_marker = read_file(&marker, MAX_RECORD_BYTES)?;
     let restore_history = || -> Result<(), AppError> {
+        parent.verify(directory)?;
         replace(&backup, old_backup.as_deref(), true)?;
         replace(&marker, old_marker.as_deref(), true)
     };
@@ -314,6 +450,7 @@ pub(super) fn write_with(
     });
     record.postimage_sha256 = digest(bytes);
     let encoded = serde_json::to_vec(&record).map_err(|_| failure("config_recovery_invalid"))?;
+    parent.verify(directory)?;
     // Every prerequisite is durable before the first primary-file mutation.
     if let Err(error) = (if keeps_preimage {
         Ok(())
@@ -325,13 +462,24 @@ pub(super) fn write_with(
         restore_history()?;
         return Err(error);
     }
-    if Zeroizing::new(read_file(path, MAX_FILE_BYTES)?).as_deref() != before.as_deref() {
+    parent.verify(directory)?;
+    if parent.identity(path)? != original
+        || Zeroizing::new(read_file(path, MAX_FILE_BYTES)?).as_deref() != before.as_deref()
+    {
         restore_history()?;
         return Err(failure("config_external_change"));
     }
-    let result = apply(path, bytes);
+    let result = apply(path, bytes, &parent, original, digest(before.as_deref()));
+    parent.verify(directory)?;
     let after = read_file(path, MAX_FILE_BYTES).map(Zeroizing::new);
     if result.is_ok() && after.as_ref().is_ok_and(|after| after.as_deref() == bytes) {
+        REVIEWED.with(|slot| {
+            if let Some((file, expected)) = slot.borrow_mut().as_mut() {
+                if file == path {
+                    *expected = digest(bytes);
+                }
+            }
+        });
         RESTORE_EXPECTED.with(|state| {
             if let Some(expected) = state.borrow_mut().as_mut() {
                 expected.insert(path.to_path_buf(), digest(bytes));
@@ -349,7 +497,14 @@ pub(super) fn write_with(
     // back only if the file still contains our postimage, never an external edit.
     match after {
         Ok(after) if after.as_deref() == bytes => {
-            replace(path, before.as_deref(), false)?;
+            replace_owned(
+                path,
+                before.as_deref(),
+                false,
+                &parent,
+                parent.identity(path)?,
+                digest(bytes),
+            )?;
             if Zeroizing::new(read_file(path, MAX_FILE_BYTES)?).as_deref() != before.as_deref() {
                 return Err(failure("config_recovery_required"));
             }
@@ -460,9 +615,15 @@ pub(crate) fn restore_file_recovery(path: &Path, receipt_id: &str) -> Result<(),
     if record.receipt_id != receipt_id {
         return Err(failure("config_recovery_stale"));
     }
-    let current = read_file(path, MAX_FILE_BYTES)?;
+    let parent = Parent::open(path.parent().ok_or_else(super::invalid_path)?, false)?;
+    let identity = parent.identity(path)?;
+    let current = Zeroizing::new(read_at(&parent, path, MAX_FILE_BYTES)?);
     let current_hash = digest(current.as_deref());
-    let backup = read_file(&rolling_backup_path(path), MAX_FILE_BYTES)?;
+    let backup = Zeroizing::new(read_at(
+        &parent,
+        &rolling_backup_path(path),
+        MAX_FILE_BYTES,
+    )?);
     if digest(backup.as_deref()) != record.preimage_sha256 {
         return Err(failure("config_recovery_invalid"));
     }
@@ -471,7 +632,14 @@ pub(crate) fn restore_file_recovery(path: &Path, receipt_id: &str) -> Result<(),
     }
     // Also converges a crash after restoration but before marker removal.
     if current_hash != record.preimage_sha256 {
-        replace(path, backup.as_deref(), false)?;
+        replace_owned(
+            path,
+            backup.as_deref(),
+            false,
+            &parent,
+            identity,
+            current_hash,
+        )?;
     }
     if digest(read_file(path, MAX_FILE_BYTES)?.as_deref()) != record.preimage_sha256 {
         return Err(failure("config_recovery_required"));
@@ -495,15 +663,27 @@ pub(crate) fn restore_file_preimage_if_owned(
     let _guard = WRITER
         .lock()
         .map_err(|_| failure("config_writer_unavailable"))?;
-    let current = read_file(path, MAX_FILE_BYTES)?;
+    let parent = Parent::open(
+        path.parent().ok_or_else(super::invalid_path)?,
+        bytes.is_some(),
+    )?;
+    let identity = parent.identity(path)?;
+    let current = Zeroizing::new(read_at(&parent, path, MAX_FILE_BYTES)?);
     if current.as_deref() == bytes {
         return Ok(());
     }
     if digest(current.as_deref()).as_deref() != expected_hash {
         return Err(failure("config_external_change"));
     }
-    replace(path, bytes, false)?;
-    if read_file(path, MAX_FILE_BYTES)?.as_deref() != bytes {
+    replace_owned(
+        path,
+        bytes,
+        false,
+        &parent,
+        identity,
+        expected_hash.map(str::to_owned),
+    )?;
+    if read_at(&parent, path, MAX_FILE_BYTES)?.as_deref() != bytes {
         return Err(failure("config_recovery_required"));
     }
     Ok(())
@@ -512,6 +692,27 @@ pub(crate) fn restore_file_preimage_if_owned(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_late_edit_survives(next: Option<&[u8]>) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.json");
+        fs::write(&path, b"ours!!").unwrap();
+        BEFORE_PUBLICATION.with(|slot| slot.replace(Some(path.clone())));
+        let result =
+            restore_file_preimage_if_owned(&path, next, digest(Some(b"ours!!")).as_deref());
+        assert_eq!(fs::read(&path).ok().as_deref(), Some(b"editor".as_slice()));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn late_edit_during_rollback_rename() {
+        assert_late_edit_survives(Some(b"before"));
+    }
+
+    #[test]
+    fn late_edit_during_rollback_delete() {
+        assert_late_edit_survives(None);
+    }
 
     #[test]
     fn restore_scope_rechecks_external_edits_and_rejects_unplanned_files() {
@@ -672,7 +873,9 @@ mod tests {
         fs::write(&path, b"original").unwrap();
         write(&path, Some(b"first"), false).unwrap();
         let marker = fs::read(record_path(&path)).unwrap();
-        let result = write_with(&path, Some(b"second"), |_, _| Err(failure("injected")));
+        let result = write_with(&path, Some(b"second"), |_, _, _, _, _| {
+            Err(failure("injected"))
+        });
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), b"first");
         assert_eq!(fs::read(rolling_backup_path(&path)).unwrap(), b"original");
@@ -684,13 +887,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         fs::write(&path, b"original").unwrap();
-        let result = write_with(&path, Some(b"new"), |path, bytes| {
+        let result = write_with(&path, Some(b"new"), |path, bytes, _, _, _| {
             replace(path, bytes, false)?;
             Err(failure("late_failure"))
         });
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), b"original");
-        let result = write_with(&path, Some(b"new"), |path, _| {
+        let result = write_with(&path, Some(b"new"), |path, _, _, _, _| {
             fs::write(path, b"external").unwrap();
             Ok(())
         });
@@ -766,5 +969,52 @@ mod tests {
         assert!(write(&path, Some(b"next"), true).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(fs::read(unrelated).unwrap(), b"do not touch");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn trusted_parent_alias_allows_regular_managed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("managed");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("alias")).unwrap();
+        let file = root.join("alias").join("config.json");
+        fs::write(&file, b"original").unwrap();
+        assert_eq!(
+            read_user_file(&file).unwrap().as_deref(),
+            Some(b"original".as_slice())
+        );
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn alias_escape_loop_writable_target_and_leaf_are_rejected() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        fs::create_dir(&home).unwrap();
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let external = outside.join("config.json");
+        fs::write(&external, b"external").unwrap();
+        symlink(&outside, home.join("escape")).unwrap();
+        symlink("loop", home.join("loop")).unwrap();
+        let open = home.join("shared");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+        symlink(&open, home.join("unsafe")).unwrap();
+        symlink(&external, home.join("leaf")).unwrap();
+        for relative in [
+            "escape/config.json",
+            "loop/config.json",
+            "unsafe/config.json",
+            "leaf",
+        ] {
+            let file = home.join(relative);
+            assert!(read_user_file(&file).is_err(), "{relative}");
+            assert!(write(&file, Some(b"ours"), false).is_err(), "{relative}");
+        }
+        assert_eq!(fs::read(external).unwrap(), b"external");
+        assert!(fs::read_dir(open).unwrap().next().is_none());
     }
 }

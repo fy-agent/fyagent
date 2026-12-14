@@ -100,7 +100,7 @@ impl Isolated {
         #[cfg(windows)]
         assert!(user_temp.starts_with(temp.path()));
         #[cfg(target_os = "macos")]
-        assert_eq!(user_temp, std::env::temp_dir());
+        assert_eq!(user_temp, temp.path().join("scratch"));
         let test_settings = crate::settings::AppSettings {
             skill_sync_method: crate::services::skill::SyncMethod::Copy,
             skill_storage_location: SkillStorageLocation::FyAgent,
@@ -159,6 +159,15 @@ impl Isolated {
 
     async fn update(&self) -> Result<InstalledSkill> {
         self.service.update_skill(&self.db, SKILL_ID).await
+    }
+
+    fn repair_codex_projection(&self) -> Result<()> {
+        // Until the missing projection is repaired a disable must leave the DB untouched.
+        assert!(!self.codex.exists());
+        assert!(SkillService::toggle_app(&self.db, SKILL_ID, &AppType::Codex, false).is_err());
+        assert!(self.db.get_installed_skill(SKILL_ID)?.unwrap().apps.codex);
+        copy_tree(&self.ssot.join(DIRECTORY), &self.codex);
+        Ok(())
     }
 
     fn block_codex_projection(&self) -> Result<PathBuf> {
@@ -615,6 +624,7 @@ async fn iteration_resources_skill_retry_respects_changed_assignments_and_finish
     fs::remove_file(&codex_root)?;
     fs::create_dir_all(&codex_root)?;
     // Exercise ordinary assignment APIs rather than directly changing the DB.
+    isolated.repair_codex_projection()?;
     SkillService::toggle_app(&isolated.db, SKILL_ID, &AppType::Codex, false)?;
     SkillService::toggle_app(&isolated.db, SKILL_ID, &AppType::Gemini, true)?;
     let gemini = SkillService::get_target_skills_dir(&SkillTargetId::Gemini)?.join(DIRECTORY);
@@ -665,6 +675,7 @@ async fn iteration_resources_skill_changed_assignments_preserve_old_and_new_targ
 
     fs::remove_file(&codex_root)?;
     fs::create_dir_all(&codex_root)?;
+    isolated.repair_codex_projection()?;
     SkillService::toggle_app(&isolated.db, SKILL_ID, &AppType::Codex, false)?;
     SkillService::toggle_app(&isolated.db, SKILL_ID, &AppType::Gemini, true)?;
     let gemini = SkillService::get_target_skills_dir(&SkillTargetId::Gemini)?.join(DIRECTORY);

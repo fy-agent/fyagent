@@ -4,6 +4,7 @@
 //! 主要面向第三方聚合站（硅基流动、OpenRouter 等），以及把 Anthropic
 //! 协议挂在兼容子路径上的官方供应商（DeepSeek、Kimi、智谱 GLM 等）。
 
+use crate::services::provider::headers::{self as managed, ResolvedHeaders};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, USER_AGENT};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -56,9 +57,6 @@ fn catalog_model_ids(models: Option<serde_json::Value>) -> Vec<String> {
 }
 
 const FETCH_TIMEOUT_SECS: u64 = 15;
-const MAX_REQUEST_HEADERS: usize = 64;
-const MAX_HEADER_NAME_BYTES: usize = 256;
-const MAX_HEADER_VALUE_BYTES: usize = 16 * 1024;
 
 /// 404/405 响应体截断长度：避免把几十 KB HTML 404 页整页保留到错误串里。
 const ERROR_BODY_MAX_CHARS: usize = 512;
@@ -92,13 +90,82 @@ pub async fn fetch_models(
     let candidates = build_models_url_candidates(base_url, is_full_url, models_url_override)?;
     let headers =
         build_model_fetch_headers(api_key, api_format, user_agent.as_ref(), request_headers)?;
-    let client = crate::proxy::http_client::get();
-    let mut known_secrets = vec![api_key.to_string()];
-    if let Some(request_headers) = request_headers {
-        known_secrets.extend(request_headers.values().cloned());
-    }
+    execute_discovery(base_url, &candidates, &headers).await
+}
 
-    execute_model_fetch(&client, &candidates, &headers, &known_secrets).await
+/// The command resolves the draft against the selected native provider.
+/// A resolved set is never serialized or converted to an IPC dictionary.
+pub(crate) async fn fetch_models_resolved(
+    base_url: &str,
+    api_key: &str,
+    is_full_url: bool,
+    models_url_override: Option<&str>,
+    user_agent: Option<HeaderValue>,
+    api_format: Option<&str>,
+    resolved: &ResolvedHeaders,
+) -> Result<Vec<FetchedModel>, String> {
+    let candidates = build_models_url_candidates(base_url, is_full_url, models_url_override)?;
+    let mut headers = if api_key.is_empty() && resolved.has_authorization() {
+        let mut headers = HeaderMap::new();
+        if let Some(agent) = user_agent {
+            headers.insert(USER_AGENT, agent);
+        }
+        headers
+    } else {
+        build_model_fetch_headers(api_key, api_format, user_agent.as_ref(), None)?
+    };
+    resolved
+        .attach(base_url, &mut headers)
+        .map_err(|e| e.safe_code())?;
+    execute_discovery(base_url, &candidates, &headers).await
+}
+
+/// A loopback request stays on the machine. Redirects are separately
+/// restricted to the original scheme, parsed host and effective port.
+fn is_loopback_endpoint(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+fn discovery_client(
+    base_url: &str,
+    redirects: reqwest::redirect::Policy,
+) -> Result<reqwest::Client, String> {
+    let builder = reqwest::Client::builder().redirect(redirects);
+    let builder = if is_loopback_endpoint(base_url) {
+        builder.no_proxy()
+    } else {
+        crate::proxy::http_client::apply_installer_proxy(builder)
+            .map_err(|_| "The configured proxy could not be used".to_string())?
+    };
+    builder
+        .build()
+        .map_err(|_| "The model request client could not be created".to_string())
+}
+
+async fn execute_discovery(
+    base_url: &str,
+    candidates: &[String],
+    headers: &HeaderMap,
+) -> Result<Vec<FetchedModel>, String> {
+    for url in candidates {
+        managed::require_origin(base_url, url).map_err(|e| e.safe_code())?;
+    }
+    let client = discovery_client(base_url, managed::same_origin_redirects())?;
+    execute_model_fetch(&client, candidates, headers).await
 }
 
 /// Saved native credentials must never follow even a same-origin redirect.
@@ -117,35 +184,24 @@ pub(crate) async fn fetch_models_without_redirects(
     } else {
         build_model_fetch_headers(api_key, None, None, None)?
     };
-    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-    let client = crate::proxy::http_client::apply_installer_proxy(builder)
-        .map_err(|_| "The configured proxy could not be used".to_string())?
-        .build()
-        .map_err(|_| "The model request client could not be created".to_string())?;
-    execute_model_fetch(&client, &candidates, &headers, &[api_key.to_owned()]).await
+    let client = discovery_client(base_url, reqwest::redirect::Policy::none())?;
+    execute_model_fetch(&client, &candidates, &headers).await
 }
 
 async fn execute_model_fetch(
     client: &reqwest::Client,
     candidates: &[String],
     headers: &HeaderMap,
-    known_secrets: &[String],
 ) -> Result<Vec<FetchedModel>, String> {
     let mut last_err: Option<String> = None;
     for url in candidates {
-        log::debug!(
-            "[ModelFetch] Trying endpoint: {}",
-            crate::url_for_log_with_secrets(url, known_secrets)
-        );
         let request = client
             .get(url)
             .headers(headers.clone())
             .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS));
         let response = match request.send().await {
             Ok(r) => r,
-            Err(e) => {
-                return Err(format!("Request failed: {e}"));
-            }
+            Err(_) => return Err("Model request failed".to_owned()),
         };
 
         let status = response.status();
@@ -154,7 +210,7 @@ async fn execute_model_fetch(
             let resp: ModelsResponse = response
                 .json()
                 .await
-                .map_err(|e| format!("Failed to parse response: {e}"))?;
+                .map_err(|_| "Invalid model response".to_owned())?;
 
             let mut models: Vec<FetchedModel> = if let Some(data) = resp.data {
                 data.into_iter()
@@ -175,17 +231,12 @@ async fn execute_model_fetch(
         }
 
         if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
-            let body = redact_model_fetch_error_body(
-                response.text().await.unwrap_or_default(),
-                known_secrets,
-            );
-            last_err = Some(format!("HTTP {status}: {body}"));
+            last_err = Some(format!("HTTP {status}"));
             continue;
         }
-
-        let body =
-            redact_model_fetch_error_body(response.text().await.unwrap_or_default(), known_secrets);
-        return Err(format!("HTTP {status}: {body}"));
+        // Gateways can echo a credential in arbitrary encodings. Retain only
+        // the bounded status; never forward their response body to the UI.
+        return Err(format!("HTTP {status}"));
     }
 
     Err(format!(
@@ -194,6 +245,7 @@ async fn execute_model_fetch(
     ))
 }
 
+#[cfg(test)]
 fn redact_model_fetch_error_body(body: String, known_secrets: &[String]) -> String {
     truncate_body(crate::redact_known_secrets_strict(&body, known_secrets))
 }
@@ -208,15 +260,9 @@ fn build_model_fetch_headers(
     if api_key.is_empty() && custom_count == 0 {
         return Err("API Key or request headers are required to fetch models".to_string());
     }
-    if custom_count > MAX_REQUEST_HEADERS {
-        return Err(format!(
-            "Too many model-fetch request headers (maximum {MAX_REQUEST_HEADERS})"
-        ));
-    }
-
     let mut headers = HeaderMap::new();
     if !api_key.is_empty() {
-        let (name, value) = match api_format {
+        let (name, mut value) = match api_format {
             Some("anthropic-messages") => (
                 HeaderName::from_static("x-api-key"),
                 HeaderValue::from_str(api_key)
@@ -233,6 +279,7 @@ fn build_model_fetch_headers(
                     .map_err(|error| format!("Invalid API Key header value: {error}"))?,
             ),
         };
+        value.set_sensitive(true);
         headers.insert(name, value);
     }
 
@@ -241,20 +288,7 @@ fn build_model_fetch_headers(
     }
 
     if let Some(request_headers) = request_headers {
-        for (raw_name, raw_value) in request_headers {
-            let name = raw_name.trim();
-            if name.is_empty() || name.len() > MAX_HEADER_NAME_BYTES {
-                return Err(format!("Invalid model-fetch header name: {raw_name}"));
-            }
-            if raw_value.len() > MAX_HEADER_VALUE_BYTES {
-                return Err(format!("Model-fetch header value is too large: {name}"));
-            }
-            let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|error| format!("Invalid model-fetch header name {name}: {error}"))?;
-            let value = HeaderValue::from_str(raw_value)
-                .map_err(|error| format!("Invalid model-fetch header value for {name}: {error}"))?;
-            headers.insert(name, value);
-        }
+        managed::add_legacy(&mut headers, request_headers).map_err(|e| e.safe_code())?;
     }
 
     Ok(headers)
@@ -454,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn model_fetch_headers_allow_validated_header_only_auth_and_overrides() {
+    fn model_fetch_headers_allow_header_only_auth_but_reject_dual_auth() {
         let custom = BTreeMap::from([
             ("Authorization".to_string(), "Token literal".to_string()),
             ("X-Tenant".to_string(), "tenant-a".to_string()),
@@ -471,9 +505,8 @@ mod tests {
             Some("anthropic-messages"),
             None,
             Some(&override_default),
-        )
-        .unwrap();
-        assert_eq!(headers["x-api-key"], "header-managed-key");
+        );
+        assert!(headers.is_err());
     }
 
     #[test]
@@ -794,5 +827,122 @@ mod tests {
         let resp: ModelsResponse =
             serde_json::from_str(r#"{"models":[{"slug":"glm","id":123}]}"#).unwrap();
         assert_eq!(catalog_model_ids(resp.models), vec!["glm".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod review_502 {
+    use super::*;
+    #[test]
+    fn local_discovery_requires_a_parsed_loopback_host() {
+        for url in [
+            "http://127.0.0.1:8900/v1",
+            "http://127.0.0.2/v1",
+            "http://LOCALHOST:9000",
+            "https://[::1]/v1",
+        ] {
+            assert!(is_loopback_endpoint(url));
+        }
+        for url in [
+            "http://127.0.0.1.example.invalid",
+            "https://localhost.example.invalid/v1",
+            "https://sub.localhost/v1",
+            "https://localhost@external.invalid",
+            "https://external.invalid/localhost",
+            "http://[::2]/v1",
+            "https://192.168.1.1/v1",
+            "file://localhost/path",
+            "invalid",
+        ] {
+            assert!(!is_loopback_endpoint(url));
+        }
+    }
+    #[test]
+    fn refuses_reserved_names_and_duplicates() {
+        for pairs in [
+            vec![("Host", "x")],
+            vec![("X-Team-Id", "team"), ("x-team-id", "other")],
+            vec![("X-Header", "x\ty")],
+        ] {
+            let map = pairs
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            assert!(build_model_fetch_headers("synthetic-inert", None, None, Some(&map)).is_err());
+        }
+    }
+    #[test]
+    fn refuses_dual_auth() {
+        let auth = BTreeMap::from([("Authorization".to_owned(), "synthetic-inert".to_owned())]);
+        assert!(build_model_fetch_headers("synthetic-inert", None, None, Some(&auth)).is_err());
+    }
+    #[tokio::test]
+    async fn foreign_redirect_does_not_receive_header() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        async fn request(stream: &mut tokio::net::TcpStream) -> String {
+            let mut bytes = Vec::new();
+            while !bytes.windows(4).any(|chunk| chunk == b"\r\n\r\n") {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0 && bytes.len() < 8192);
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            String::from_utf8(bytes).unwrap().to_ascii_lowercase()
+        }
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", first.local_addr().unwrap());
+        let response=format!("HTTP/1.1 302 Found\r\nLocation: http://{}/v1/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",second.local_addr().unwrap());
+        let sender = tokio::spawn(async move {
+            // Same-origin first hop must still be followed. A second 302
+            // changing only the port must stop before contacting the peer.
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), first.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(request(&mut socket).await.contains("get /v1/models "));
+            socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /same-origin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            drop(socket);
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), first.accept())
+                .await
+                .unwrap()
+                .unwrap();
+
+            let request = request(&mut socket).await;
+            assert!(request.contains("get /same-origin "));
+            assert!(request.contains("x-gateway-auth: synthetic-inert"));
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let recipient = tokio::spawn(async move {
+            let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(Duration::from_millis(800), second.accept()).await
+            else {
+                return false;
+            };
+            let mut bytes = [0u8; 4096];
+            let n = socket.read(&mut bytes).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            n > 0
+        });
+        let map = BTreeMap::from([("X-Gateway-Auth".to_owned(), "synthetic-inert".to_owned())]);
+        let _ = fetch_models(
+            &origin,
+            "synthetic-inert",
+            false,
+            None,
+            None,
+            None,
+            Some(&map),
+        )
+        .await;
+        sender.await.unwrap();
+        assert!(
+            !recipient.await.unwrap(),
+            "unexpected request to second loopback origin"
+        );
     }
 }

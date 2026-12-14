@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::services::secret::{SecretMaterial, SecretPurpose, MAX_SECRET_BYTES};
+use crate::services::secret::MAX_GRANT_BYTES;
 
 use super::{ManagedAuthCoreError, ManagedAuthProvider};
 
@@ -164,25 +164,21 @@ impl ManagedAuthSecretBundle {
             .map_err(|_| ManagedAuthCoreError::InvalidData)
     }
 
-    pub(crate) fn encode(self) -> Result<SecretMaterial, ManagedAuthCoreError> {
-        let mut bundle = self;
-        let mut encoded = bundle.encoded_bytes()?;
-        if encoded.len() > MAX_SECRET_BYTES
-            && bundle.id_token.take().is_some()
-            && (bundle.access_token.is_some() || bundle.refresh_token.is_some())
-        {
-            encoded = bundle.encoded_bytes()?;
-        }
-        // The shared encoder has no consumer context. Preserve access tokens
-        // required by native consumers instead of saving refresh-only grants.
-        if encoded.len() > MAX_SECRET_BYTES {
+    /// Native Codex must be able to project all three tokens on switch-back.
+    /// Check the exact encoded size before reserving or replacing either grant.
+    pub(super) fn require_lossless_encoding(&self) -> Result<(), ManagedAuthCoreError> {
+        if self.encoded_bytes()?.len() > MAX_GRANT_BYTES {
             return Err(ManagedAuthCoreError::CredentialTooLarge);
         }
-        SecretMaterial::from_native_input(
-            std::mem::take(&mut *encoded),
-            SecretPurpose::ManagedOAuthCredential,
-        )
-        .map_err(ManagedAuthCoreError::from)
+        Ok(())
+    }
+
+    pub(crate) fn encode(self) -> Result<Zeroizing<Vec<u8>>, ManagedAuthCoreError> {
+        let bytes = self.encoded_bytes()?;
+        if bytes.len() > MAX_GRANT_BYTES {
+            return Err(ManagedAuthCoreError::CredentialTooLarge);
+        }
+        Ok(bytes)
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, ManagedAuthCoreError> {
@@ -229,7 +225,9 @@ fn valid_credential_id(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::services::secret::{DecodeSecret, MemorySecretBackend, SecretService};
+    use crate::services::secret::{
+        DecodeSecret, MemorySecretBackend, SecretPurpose, SecretService,
+    };
 
     use super::*;
 
@@ -261,15 +259,13 @@ mod tests {
             expires_at: None,
         })
         .expect("bundle");
-        let summary = service
-            .create(
-                bundle.encode().expect("encode"),
-                SecretPurpose::ManagedOAuthCredential,
-            )
+        let handle = service.reserve();
+        service
+            .create_grant(&handle, bundle.encode().expect("encode"))
             .expect("create");
         let decoded = service
             .with_material(
-                &summary.handle(),
+                &handle,
                 SecretPurpose::ManagedOAuthCredential,
                 DecodeSecret::new(ManagedAuthSecretBundle::decode),
             )
@@ -290,7 +286,7 @@ mod tests {
         let wrong = br#"{"schemaVersion":2,"credentialId":"mcred1:0123456789abcdef0123456789abcdef","provider":"openai","generation":1,"refreshToken":"x","grantedScopes":[]}"#;
         assert!(ManagedAuthSecretBundle::decode(wrong).is_err());
 
-        let oversized = "x".repeat(2_560);
+        let oversized = "x".repeat(MAX_GRANT_BYTES);
         let bundle = ManagedAuthSecretBundle::new(ManagedAuthSecretBundleParts {
             credential_id: "mcred1:0123456789abcdef0123456789abcdef".to_string(),
             provider: ManagedAuthProvider::Openai,
@@ -308,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_omits_id_token_when_openai_sized_grant_exceeds_limit() {
+    fn encode_keeps_full_id_token_for_large_openai_grant() {
         let bundle = ManagedAuthSecretBundle::new(ManagedAuthSecretBundleParts {
             credential_id: "mcred1:0123456789abcdef0123456789abcdef".to_string(),
             provider: ManagedAuthProvider::Openai,
@@ -322,14 +318,12 @@ mod tests {
             expires_at: None,
         })
         .expect("shape is valid before encoding");
-        let encoded = bundle
-            .encode()
-            .expect("omit id token to fit Windows blob cap");
-        assert!(encoded.as_bytes().len() <= MAX_SECRET_BYTES);
-        let decoded = ManagedAuthSecretBundle::decode(encoded.as_bytes()).expect("decode");
+        let encoded = bundle.encode().expect("encode without losing fields");
+        assert!(encoded.len() <= MAX_GRANT_BYTES);
+        let decoded = ManagedAuthSecretBundle::decode(&encoded).expect("decode");
         assert_eq!(decoded.access_token().map(str::len), Some(1884));
         assert_eq!(decoded.refresh_token().map(str::len), Some(196));
-        assert!(decoded.id_token().is_none());
+        assert_eq!(decoded.id_token().map(str::len), Some(1858));
     }
 
     #[test]
@@ -338,7 +332,7 @@ mod tests {
             credential_id: "mcred1:0123456789abcdef0123456789abcdef".to_string(),
             provider: ManagedAuthProvider::Openai,
             generation: 1,
-            access_token: Some("a".repeat(2400)),
+            access_token: Some("a".repeat(MAX_GRANT_BYTES)),
             refresh_token: Some("r".repeat(196)),
             id_token: None,
             token_type: None,
@@ -372,20 +366,20 @@ mod tests {
         };
         // ASCII 'a' adds exactly one JSON byte, without escaping.
         let baseline = make_bundle("a".to_string()).encode().expect("baseline");
-        let access_len = 1 + MAX_SECRET_BYTES - baseline.as_bytes().len();
+        let access_len = 1 + MAX_GRANT_BYTES - baseline.len();
         let access = Zeroizing::new("a".repeat(access_len));
         let encoded = make_bundle(access.to_string())
             .encode()
             .expect("exact limit is accepted");
-        assert_eq!(encoded.as_bytes().len(), MAX_SECRET_BYTES);
-        let decoded = ManagedAuthSecretBundle::decode(encoded.as_bytes()).expect("decode");
+        assert_eq!(encoded.len(), MAX_GRANT_BYTES);
+        let decoded = ManagedAuthSecretBundle::decode(&encoded).expect("decode");
         assert_eq!(decoded.access_token(), Some(access.as_str()));
         assert_eq!(decoded.refresh_token(), Some("rt-boundary"));
 
         let oversized = make_bundle("a".repeat(access_len + 1));
         assert_eq!(
             oversized.encoded_bytes().expect("JSON").len(),
-            MAX_SECRET_BYTES + 1
+            MAX_GRANT_BYTES + 1
         );
         assert!(matches!(
             oversized.encode(),

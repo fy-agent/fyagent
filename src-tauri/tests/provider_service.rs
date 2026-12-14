@@ -13,6 +13,12 @@ use support::{
     enable_codex_official_auth_preservation, ensure_test_home, reset_test_fs, test_mutex,
 };
 
+fn common_config_meta() -> ProviderMeta {
+    let mut meta = ProviderMeta::default();
+    meta.common_config_enabled = Some(true);
+    meta
+}
+
 fn sanitize_provider_name(name: &str) -> String {
     name.chars()
         .map(|c| match c {
@@ -2068,10 +2074,7 @@ fn sync_current_provider_for_app_keeps_live_takeover_and_updates_restore_backup(
             }),
             None,
         );
-        provider.meta = Some(ProviderMeta {
-            common_config_enabled: Some(true),
-            ..Default::default()
-        });
+        provider.meta = Some(common_config_meta());
 
         manager
             .providers
@@ -2698,10 +2701,7 @@ fn switch_claude_syncs_new_shared_keys_from_live_into_common_config() {
             } }),
             None,
         );
-        provider_a.meta = Some(ProviderMeta {
-            common_config_enabled: Some(true),
-            ..Default::default()
-        });
+        provider_a.meta = Some(common_config_meta());
         manager.providers.insert("a".to_string(), provider_a);
         let mut provider_b = Provider::with_id(
             "b".to_string(),
@@ -2709,10 +2709,7 @@ fn switch_claude_syncs_new_shared_keys_from_live_into_common_config() {
             json!({ "env": { "ANTHROPIC_API_KEY": "b-key" } }),
             None,
         );
-        provider_b.meta = Some(ProviderMeta {
-            common_config_enabled: Some(true),
-            ..Default::default()
-        });
+        provider_b.meta = Some(common_config_meta());
         manager.providers.insert("b".to_string(), provider_b);
     }
 
@@ -2819,10 +2816,7 @@ fn switch_claude_syncs_deletions_from_live_into_common_config() {
             json!({ "env": { "ANTHROPIC_API_KEY": "a-key" } }),
             None,
         );
-        provider_a.meta = Some(ProviderMeta {
-            common_config_enabled: Some(true),
-            ..Default::default()
-        });
+        provider_a.meta = Some(common_config_meta());
         manager.providers.insert("a".to_string(), provider_a);
         let mut provider_b = Provider::with_id(
             "b".to_string(),
@@ -2830,10 +2824,7 @@ fn switch_claude_syncs_deletions_from_live_into_common_config() {
             json!({ "env": { "ANTHROPIC_API_KEY": "b-key" } }),
             None,
         );
-        provider_b.meta = Some(ProviderMeta {
-            common_config_enabled: Some(true),
-            ..Default::default()
-        });
+        provider_b.meta = Some(common_config_meta());
         manager.providers.insert("b".to_string(), provider_b);
     }
 
@@ -2927,10 +2918,7 @@ command = "ghost-cmd"
             }),
             None,
         );
-        provider_a.meta = Some(ProviderMeta {
-            common_config_enabled: Some(true),
-            ..Default::default()
-        });
+        provider_a.meta = Some(common_config_meta());
         manager.providers.insert("a".to_string(), provider_a);
         let mut provider_b = Provider::with_id(
             "b".to_string(),
@@ -2941,10 +2929,7 @@ command = "ghost-cmd"
             }),
             None,
         );
-        provider_b.meta = Some(ProviderMeta {
-            common_config_enabled: Some(true),
-            ..Default::default()
-        });
+        provider_b.meta = Some(common_config_meta());
         manager.providers.insert("b".to_string(), provider_b);
     }
 
@@ -3077,10 +3062,7 @@ wire_api = "responses"
                 }),
                 None,
             );
-            provider.meta = Some(ProviderMeta {
-                common_config_enabled: Some(true),
-                ..Default::default()
-            });
+            provider.meta = Some(common_config_meta());
             manager.providers.insert(id.to_string(), provider);
         }
     }
@@ -3159,10 +3141,7 @@ wire_api = "responses"
                 }),
                 None,
             );
-            provider.meta = Some(ProviderMeta {
-                common_config_enabled: Some(true),
-                ..Default::default()
-            });
+            provider.meta = Some(common_config_meta());
             manager.providers.insert(id.to_string(), provider);
         }
     }
@@ -3346,10 +3325,7 @@ fn switch_claude_respects_explicitly_cleared_common_config() {
             json!({ "env": { "ANTHROPIC_API_KEY": "a-key" } }),
             None,
         );
-        provider_a.meta = Some(ProviderMeta {
-            common_config_enabled: Some(true),
-            ..Default::default()
-        });
+        provider_a.meta = Some(common_config_meta());
         manager.providers.insert("a".to_string(), provider_a);
         let mut provider_b = Provider::with_id(
             "b".to_string(),
@@ -3357,10 +3333,7 @@ fn switch_claude_respects_explicitly_cleared_common_config() {
             json!({ "env": { "ANTHROPIC_API_KEY": "b-key" } }),
             None,
         );
-        provider_b.meta = Some(ProviderMeta {
-            common_config_enabled: Some(true),
-            ..Default::default()
-        });
+        provider_b.meta = Some(common_config_meta());
         manager.providers.insert("b".to_string(), provider_b);
     }
 
@@ -4191,10 +4164,7 @@ fn sync_current_provider_for_app_leaves_the_proxy_contract_alone() {
             }),
             None,
         );
-        provider.meta = Some(ProviderMeta {
-            common_config_enabled: Some(true),
-            ..Default::default()
-        });
+        provider.meta = Some(common_config_meta());
 
         manager
             .providers
@@ -4379,14 +4349,14 @@ fn seed_claude_switch_state(
         for (id, settings) in providers {
             let mut provider =
                 Provider::with_id(id.to_string(), id.to_string(), settings.clone(), None);
-            provider.meta = Some(ProviderMeta {
-                common_config_enabled: Some(true),
-                ..Default::default()
-            });
+            provider.meta = Some(common_config_meta());
             manager.providers.insert(id.to_string(), provider);
         }
     }
-    support::create_test_state_with_config(&config).expect("create test state")
+    // 编辑失败测试通过第二个连接安装触发器，与 Codex 一样保留临时磁盘库。
+    let state = support::create_golden_test_state().expect("create test state");
+    state.db.migrate_from_json(&config).expect("seed providers");
+    state
 }
 
 fn claude_row(state: &fyagent_lib::AppState, id: &str) -> serde_json::Value {
@@ -5302,10 +5272,7 @@ fn assert_claude_switch_preserves_unmanaged_credential(saved_key: Option<&str>) 
         ("b", json!({"env": {"ANTHROPIC_API_KEY": "b-key"}})),
     ] {
         let mut provider = Provider::with_id(id.into(), id.into(), settings, None);
-        provider.meta = Some(ProviderMeta {
-            common_config_enabled: Some(true),
-            ..Default::default()
-        });
+        provider.meta = Some(common_config_meta());
         manager.providers.insert(id.into(), provider);
     }
     let state = create_test_state_with_config(&config).expect("create state");
@@ -5367,10 +5334,7 @@ wire_api = "responses"
                 }),
                 None,
             );
-            provider.meta = Some(ProviderMeta {
-                common_config_enabled: Some(true),
-                ..Default::default()
-            });
+            provider.meta = Some(common_config_meta());
             manager.providers.insert(id.to_string(), provider);
         }
     }

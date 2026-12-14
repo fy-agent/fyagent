@@ -1,3 +1,4 @@
+import { mockReadiness, readinessFixture } from "../mcp/assignmentReadiness";
 import {
   cleanup,
   render,
@@ -13,15 +14,10 @@ import {
   getUndoToastsSnapshot,
   resetUndoToastStore,
 } from "@/shared/features/change-snapshots-ui/undoToastStore";
-import {
-  AGENT_INSTALL_READINESS_CONTRACT_VERSION,
-  type AgentInstallReadiness,
-  type AgentInstallState,
-} from "@/shared/features/agent-install-readiness";
+
 import { FeatureProvider } from "@/shared/features/provider";
 import {
   createAssignments,
-  type AgentCatalogId,
   type InstalledSkill,
 } from "@/shared/features/types";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
@@ -30,33 +26,6 @@ afterEach(() => {
   cleanup();
   resetUndoToastStore();
 });
-
-function readinessFixture(
-  agentId: AgentCatalogId,
-  installState: AgentInstallState,
-): AgentInstallReadiness {
-  return {
-    contractVersion: AGENT_INSTALL_READINESS_CONTRACT_VERSION,
-    agentId,
-    reviewedAt: "2026-08-29",
-    installState,
-    configurationEligibility:
-      installState === "installed"
-        ? { state: "eligible", evidence: "installation_detected" }
-        : { state: "not_detected", evidence: "none" },
-    inventoryState: installState === "installed" ? "single" : "not_observed",
-    requiresTargetSelection: false,
-    updateState: "unknown",
-    releaseId: null,
-    localVersion: installState === "installed" ? "1.0.0" : null,
-    remoteVersion: null,
-    authOwnership: "agent_owned",
-    authState: "unknown",
-    sourceKind: "managed_desktop",
-    allowedActions: [],
-    reasonCodes: [],
-  };
-}
 
 function skillFixture(
   id: string,
@@ -81,17 +50,241 @@ function skillFixture(
 }
 
 describe("SkillsPage assignment matrix view", () => {
+  it.each([
+    "mixed",
+    "conflict",
+    "same",
+    "same-off",
+    "unavailable",
+    "uninstalled",
+  ] as const)(
+    "确认前 A 已被外部改为目标值，只核对目标文件，净变化只计入 B（%s）",
+    async (scenario) => {
+      const user = userEvent.setup();
+      const ports = createBrowserFeaturePorts();
+      const mixed = scenario === "mixed" || scenario === "conflict";
+      const snapshotId = "22222222-2222-4222-8222-222222222222";
+      mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
+      const expected = scenario !== "same-off";
+      let external = !expected;
+      let replaced = false;
+      let bEnabled = false;
+      let rereadB = false;
+      const revision = "a".repeat(64);
+      ports.skills.getInstalled = vi.fn(async () => {
+        if (bEnabled) rereadB = true;
+        return [
+          {
+            ...skillFixture("alpha", "Alpha", external ? ["codex"] : []),
+            sourceRevision: replaced ? "b".repeat(64) : revision,
+          },
+          skillFixture("bravo", "Bravo", bEnabled ? ["claude"] : []),
+        ];
+      });
+      const verify = vi.fn(async () => {
+        if (scenario === "unavailable") throw new Error("PRIVATE-PATH");
+        return scenario !== "conflict";
+      });
+      ports.changeSnapshots.verifyAssignment = verify;
+      const write = vi.fn<typeof ports.changeSnapshots.batchToggleSkillApp>(
+        async (args) => {
+          bEnabled = Boolean(
+            args.operations?.some(
+              (item) => item.id === "bravo" && item.enabled,
+            ),
+          );
+          return { snapshotId };
+        },
+      );
+      ports.changeSnapshots.batchToggleSkillApp = write;
+      render(
+        <FeatureProvider ports={ports}>
+          <SkillsPage />
+        </FeatureProvider>,
+      );
+      await screen.findByRole("heading", { name: "Alpha" });
+      await user.click(screen.getByRole("button", { name: "分配矩阵" }));
+      const matrix = within(
+        await screen.findByTestId("resource-assignment-matrix"),
+      );
+      await user.click(matrix.getByRole("checkbox", { name: "Alpha · Codex" }));
+      if (mixed)
+        await user.click(
+          matrix.getByRole("checkbox", { name: "Bravo · Claude Code" }),
+        );
+      const count = mixed ? 2 : 1;
+      await user.click(
+        matrix.getByRole("button", { name: `应用更改 (${count})` }),
+      );
+      external = expected;
+      if (scenario === "uninstalled")
+        mockReadiness(ports, { codex: "not_installed" });
+      await user.click(
+        matrix.getByRole("button", { name: `确认应用 (${count})` }),
+      );
+      if (scenario === "uninstalled") {
+        expect(
+          await matrix.findByRole("list", { name: "变更执行明细" }),
+        ).toHaveTextContent("软件未安装");
+        expect(verify).not.toHaveBeenCalled();
+      } else {
+        await waitFor(() =>
+          expect(verify).toHaveBeenCalledExactlyOnceWith("skill.bulk", {
+            ids: ["alpha"],
+            target: "codex",
+            enabled: expected,
+            expectedIdentities: {
+              alpha: expect.objectContaining({
+                id: "alpha",
+                sourceRevision: revision,
+              }),
+            },
+            expectedVersions: { alpha: revision },
+          }),
+        );
+      }
+      if (mixed) {
+        await waitFor(() =>
+          expect(write).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              operations: [
+                expect.objectContaining({
+                  id: "bravo",
+                  target: "claude",
+                  enabled: true,
+                }),
+              ],
+            }),
+          ),
+        );
+        expect(rereadB).toBe(true);
+        expect(getUndoToastsSnapshot()).toEqual([
+          expect.objectContaining({
+            snapshotId,
+            apps: ["claude"],
+            summary: expect.stringContaining("1 项"),
+          }),
+        ]);
+      } else {
+        expect(write).not.toHaveBeenCalled();
+        expect(getUndoToastsSnapshot()).toEqual([]);
+      }
+      if (
+        scenario === "mixed" ||
+        scenario === "same" ||
+        scenario === "same-off"
+      ) {
+        expect(
+          await matrix.findByText(
+            scenario === "mixed"
+              ? "已完成 1 项 Skills 分配变更。"
+              : /所选条目已是目标状态，无需更改/,
+          ),
+        ).toBeVisible();
+        expect(matrix.queryByTestId("matrix-draft-bar")).toBeNull();
+      } else {
+        const details = await matrix.findByRole("list", {
+          name: "变更执行明细",
+        });
+        expect(details).toHaveTextContent("Alpha · Codex");
+        expect(matrix.getByTestId("matrix-draft-bar")).toHaveTextContent(
+          "待变更 1 项",
+        );
+        if (scenario === "conflict") {
+          expect(details).toHaveTextContent("冲突");
+          expect(matrix.getByText(/已应用 1 项，1 项未完成/)).toBeVisible();
+          // A reverted after the conflict. A read-only retry must never write it back.
+          external = false;
+          await user.click(
+            matrix.getByRole("button", { name: "应用更改 (1)" }),
+          );
+          expect(matrix.getByText("仅核对")).toBeVisible();
+          await user.click(
+            matrix.getByRole("button", { name: "确认应用 (1)" }),
+          );
+          expect(
+            await matrix.findByRole("list", { name: "变更执行明细" }),
+          ).toHaveTextContent("分配状态已变化");
+          expect(matrix.getByTestId("matrix-draft-bar")).toHaveTextContent(
+            "待变更 1 项",
+          );
+          expect(write).toHaveBeenCalledOnce();
+          external = true;
+          verify.mockResolvedValueOnce(true);
+          await user.click(
+            matrix.getByRole("button", { name: "应用更改 (1)" }),
+          );
+          await user.click(
+            matrix.getByRole("button", { name: "确认应用 (1)" }),
+          );
+          expect(
+            await matrix.findByText(/所选条目已是目标状态，无需更改/),
+          ).toBeVisible();
+          expect(matrix.queryByTestId("matrix-draft-bar")).toBeNull();
+          expect(write).toHaveBeenCalledOnce();
+          expect(verify).toHaveBeenCalledTimes(2);
+        }
+        if (scenario === "unavailable") {
+          replaced = true;
+          await user.click(
+            matrix.getByRole("button", { name: "应用更改 (1)" }),
+          );
+          await user.click(
+            matrix.getByRole("button", { name: "确认应用 (1)" }),
+          );
+          expect(
+            await matrix.findByRole("list", { name: "变更执行明细" }),
+          ).toHaveTextContent("已变化");
+          expect(matrix.getByText("待核对")).toBeVisible();
+          expect(write).not.toHaveBeenCalled();
+          expect(verify).toHaveBeenCalledOnce();
+        }
+        expect(document.body).not.toHaveTextContent("PRIVATE-PATH");
+      }
+      expect(matrix.queryByText(/已完成 2 项/)).toBeNull();
+    },
+  );
+
+  it("never calls the legacy write port from the bulk preview without receipt verification", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.skills.getInstalled = vi.fn(async () => [
+      skillFixture("docs", "Preview fixture", []),
+    ]);
+    const writer = vi.spyOn(ports.changeSnapshots, "batchToggleSkillApp");
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillsPage />
+      </FeatureProvider>,
+    );
+    await screen.findByRole("heading", { name: "Preview fixture" });
+    await user.click(screen.getByRole("button", { name: "批量分配" }));
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "Skills 批量分配" }),
+    );
+    await user.click(dialog.getByRole("button", { name: "选择筛选结果" }));
+    await user.click(dialog.getByRole("button", { name: "预览所选 · 1" }));
+    const confirm = dialog.getByRole("button", { name: "确认执行 · 1" });
+    await user.click(confirm);
+    expect(writer).not.toHaveBeenCalled();
+    expect(confirm).toBeDisabled();
+  });
+
   it("switches to matrix view, requires preview before commit, retains failed draft across detail switch, and reports itemized failures", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
 
     let skills: InstalledSkill[] = [
-      skillFixture(
-        "skill-review",
-        "代码审查",
-        ["codex", "opencode"],
-        ["opencode"],
-      ),
+      {
+        ...skillFixture(
+          "skill-review",
+          "代码审查",
+          ["codex", "opencode"],
+          ["opencode"],
+        ),
+        sourceRevision: "a".repeat(64),
+        preconfiguredTargets: ["claude"],
+      },
       skillFixture("skill-weekly", "周报助手", ["claude"]),
     ];
 
@@ -132,7 +325,7 @@ describe("SkillsPage assignment matrix view", () => {
     expect(
       screen.queryByTestId("resource-assignment-matrix"),
     ).not.toBeInTheDocument();
-    expect(ports.agentInstallReadiness.get).not.toHaveBeenCalled();
+    expect(ports.agentInstallReadiness.get).toHaveBeenCalledWith("codex");
 
     const switcher = screen.getByRole("group", {
       name: "Skills 已安装视图切换",
@@ -186,6 +379,7 @@ describe("SkillsPage assignment matrix view", () => {
     ).toHaveTextContent("周报助手 · Codex");
     expect(ports.changeSnapshots.batchToggleSkillApp).toHaveBeenCalledTimes(1);
     expect(ports.changeSnapshots.batchToggleSkillApp).toHaveBeenCalledWith({
+      operationId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       operations: [
         expect.objectContaining({
           id: "skill-review",
@@ -195,6 +389,7 @@ describe("SkillsPage assignment matrix view", () => {
             id: "skill-review",
             directory: "skill-review",
             contentHash: "hash-skill-review",
+            sourceRevision: "a".repeat(64),
           }),
         }),
         expect.objectContaining({
@@ -214,6 +409,7 @@ describe("SkillsPage assignment matrix view", () => {
         ?.operations ?? [];
     for (const op of sentOps) {
       expect(op.expectedIdentity).not.toHaveProperty("apps");
+      expect(op.expectedIdentity).not.toHaveProperty("preconfiguredTargets");
       expect(op.expectedIdentity).not.toHaveProperty("readOnly");
       expect(op.expectedIdentity).not.toHaveProperty("readOnlyTargets");
     }
@@ -317,6 +513,7 @@ describe("SkillsPage assignment matrix view", () => {
   it("counts write as applied when second readback confirms state after transient first readback failure", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
 
     let skills: InstalledSkill[] = [
       skillFixture("skill-review", "代码审查", ["codex"]),
@@ -382,6 +579,7 @@ describe("SkillsPage assignment matrix view", () => {
   it("forwards expectedIdentity to backend and retains draft when backend rejects a TOCTOU conflict", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
 
     const skills: InstalledSkill[] = [
       skillFixture("skill-review", "代码审查", ["codex"]),
@@ -390,9 +588,27 @@ describe("SkillsPage assignment matrix view", () => {
     ports.skills.getInstalled = vi.fn(async () =>
       skills.map((item) => ({ ...item, apps: { ...item.apps } })),
     );
-    ports.changeSnapshots.batchToggleSkillApp = vi.fn(async () => {
-      throw new Error("并发冲突: Skill skill-review");
-    });
+    ports.changeSnapshots.batchToggleSkillApp = vi.fn(
+      async ({ operationId }) => {
+        ports.changeSnapshots.pendingAssignments = vi.fn(async () => [
+          {
+            operationId: operationId!,
+            targetId: "skill.bulk" as const,
+            preconfigureOnly: false,
+            operations: [
+              { id: "skill-review", target: "claude" as const, enabled: true },
+            ],
+            state: "conflict" as const,
+            changedIndices: [],
+            missingCount: 0,
+            snapshotId: null,
+          },
+        ]);
+        ports.changeSnapshots.acknowledgeAssignment = async () =>
+          (await ports.changeSnapshots.pendingAssignments("skill"))[0];
+        throw new Error("并发冲突: Skill skill-review");
+      },
+    );
 
     render(
       <FeatureProvider ports={ports}>
@@ -426,6 +642,7 @@ describe("SkillsPage assignment matrix view", () => {
       ).toBeVisible(),
     );
     expect(ports.changeSnapshots.batchToggleSkillApp).toHaveBeenCalledWith({
+      operationId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       operations: [
         {
           id: "skill-review",

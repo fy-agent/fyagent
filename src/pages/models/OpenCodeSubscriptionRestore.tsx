@@ -6,6 +6,11 @@ import {
   isManagedOpenCodeProvider,
   type ModelWriteTarget,
 } from "../../shared/features/models";
+import {
+  ExperimentalSubscriptionBindings,
+  restoreSubscriptionProxy,
+} from "../../shared/features/controls/ExperimentalSubscriptionBindings";
+import { ExperimentalSubscriptionExit } from "../../shared/features/controls/ExperimentalSubscriptionSettings";
 import { useFeatures } from "../../shared/features/provider";
 import { featureKeys } from "../../shared/features/queries";
 import { Button } from "../../shared/ui/Button";
@@ -13,6 +18,7 @@ import { Dialog } from "../../shared/ui/Dialog";
 import { InlineNotice } from "../../shared/ui/primitives";
 
 export function OpenCodeSubscriptionRestore({
+  canEditProviders = false,
   disabled,
   writeTargets,
   onBeginWrite,
@@ -20,6 +26,7 @@ export function OpenCodeSubscriptionRestore({
   onUnconfirmed,
   onRestored,
 }: {
+  canEditProviders?: boolean;
   disabled: boolean;
   writeTargets: readonly ModelWriteTarget[];
   onBeginWrite: () => boolean;
@@ -30,9 +37,12 @@ export function OpenCodeSubscriptionRestore({
   const { ports } = useFeatures();
   const queries = useQueryClient();
   const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [unconfirmed, setUnconfirmed] = useState(false);
+  const lock = useRef(false);
   const mounted = useRef(true);
   const origin = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -41,7 +51,9 @@ export function OpenCodeSubscriptionRestore({
   }, []);
 
   const restore = async () => {
-    if (disabled || !onBeginWrite()) return;
+    if (disabled || busy || lock.current || !onBeginWrite()) return;
+    lock.current = true;
+    setBusy(true);
     setOpen(false);
     setUnconfirmed(false);
     const markUnconfirmed = () => {
@@ -49,7 +61,9 @@ export function OpenCodeSubscriptionRestore({
       onUnconfirmed();
     };
     try {
-      await ports.opencodeModels.restoreManagedProxy();
+      await restoreSubscriptionProxy(queries, "opencode", () =>
+        ports.opencodeModels.restoreManagedProxy(),
+      );
       await Promise.all([
         queries.invalidateQueries({
           queryKey: featureKeys.openCodeModelSnapshot,
@@ -78,7 +92,11 @@ export function OpenCodeSubscriptionRestore({
     } finally {
       // Parent ownership survives unmount/target switches; only local state
       // is guarded. A missing readback must still block further target writes.
-      if (mounted.current) setOpen(false);
+      lock.current = false;
+      if (mounted.current) {
+        setBusy(false);
+        setOpen(false);
+      }
       onEndWrite();
     }
   };
@@ -86,8 +104,34 @@ export function OpenCodeSubscriptionRestore({
   return (
     <>
       <InlineNotice tone="info">
-        OpenCode 已配置订阅来源。使用 API Key 前，请先恢复之前的模型配置。
-        <Button ref={origin} disabled={disabled} onClick={() => setOpen(true)}>
+        <p>
+          {canEditProviders
+            ? "OpenCode 已保存订阅配置。你可以继续管理其他供应商的模型。"
+            : "暂时无法确认订阅配置，已暂停修改。请核对配置或尝试恢复。"}
+        </p>
+        <p className="fy-models-muted">
+          即使实验开关已关闭、策略已暂停或本机代理已停止，也可直接恢复原有配置；退出仅解除本机转发与配置，不等于在服务商侧撤销账号授权。
+        </p>
+        <ExperimentalSubscriptionBindings
+          target="opencode"
+          disabled={disabled || busy || open}
+        />
+        <ExperimentalSubscriptionExit
+          target="opencode"
+          disabled={disabled || busy || open}
+          onBeginWrite={onBeginWrite}
+          onEndWrite={onEndWrite}
+          onUnconfirmed={onUnconfirmed}
+        >
+          {writeTargets.map(({ path }) => (
+            <CopyablePath key={path} label="相关配置" value={path} />
+          ))}
+        </ExperimentalSubscriptionExit>
+        <Button
+          ref={origin}
+          disabled={disabled || busy}
+          onClick={() => setOpen(true)}
+        >
           恢复之前的模型配置
         </Button>
       </InlineNotice>
@@ -108,14 +152,23 @@ export function OpenCodeSubscriptionRestore({
       )}
       <Dialog
         open={open}
-        onOpenChange={setOpen}
+        onOpenChange={(nextOpen) => {
+          if (!busy) setOpen(nextOpen);
+        }}
         originRef={origin}
+        initialFocusRef={cancelRef}
         title="恢复 OpenCode 模型配置"
-        description="停止为 OpenCode 使用此订阅，并恢复启用订阅前的模型配置。其他 Agent 的订阅设置保持原样。"
+        description="停止为 OpenCode 使用此订阅，恢复原来的默认模型。你后来添加或修改的第三方模型会保留。"
         actions={
           <>
-            <Button onClick={() => setOpen(false)}>取消</Button>
-            <Button disabled={disabled} onClick={() => void restore()}>
+            <Button
+              ref={cancelRef}
+              disabled={busy}
+              onClick={() => setOpen(false)}
+            >
+              取消
+            </Button>
+            <Button disabled={disabled || busy} onClick={() => void restore()}>
               确认恢复
             </Button>
           </>
@@ -124,6 +177,9 @@ export function OpenCodeSubscriptionRestore({
         <FileWriteDisclosure targets={writeTargets} />
         <p>
           恢复完成后，请重新打开 OpenCode 或新建会话，让软件读取恢复后的配置。
+        </p>
+        <p className="fy-models-muted">
+          即使实验开关已关闭、策略已暂停或本机代理已停止，也可直接完成恢复；退出仅解除本机转发与配置，不等于在服务商侧撤销账号授权。
         </p>
       </Dialog>
     </>

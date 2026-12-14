@@ -439,7 +439,7 @@ export const PROVIDER_LABELS: Record<string, string> = {
   hermes: "Hermes",
   gemini: "Gemini",
   claude: "Claude Code",
-  grokbuild: "Grok",
+  grokbuild: "Grok Build",
   openclaw: "OpenClaw",
 };
 

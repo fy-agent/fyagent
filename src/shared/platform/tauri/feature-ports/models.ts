@@ -1,5 +1,36 @@
+import { parseBackupOverview } from "../../../features/byok-backup";
 import { isChangeSnapshotId } from "../../../features/change-snapshots";
-import type { WorkBuddySubscriptionSourceResult } from "../../../features/models";
+import {
+  BatchSetupCommandError,
+  HEADER_PROJECTION_ACTIONS,
+  HEADER_PROJECTION_CODES,
+  HEADER_PROJECTION_KINDS,
+  HEADER_PROJECTION_SIDES,
+  MAX_HEADER_PROJECTION_ROWS_PER_SIDE,
+  classifyBatchSetupCommandError,
+  hasBlockingHeaderProjection,
+  isSafeHeaderProjectionName,
+  isValidBatchPreviewId,
+  type CodexDraftProbeRequest,
+  type FetchModelsOptions,
+  type HeaderProjectionCode,
+  type HeaderProjectionRow,
+  type HeaderProjectionSummary,
+  type OpenCodeSaveModelsResult,
+  type ProviderMutationResult,
+  type ProviderQuickSetupFailureCode,
+  type ProviderSwitchResult,
+  type WorkBuddySubscriptionSourceResult,
+} from "../../../features/models";
+import {
+  assertHeaderDraft,
+  hasHeaderControlChars,
+  parseHeaderSummary,
+} from "../../../features/provider-headers";
+import {
+  WriteReceiptCommandError,
+  type WriteRequest,
+} from "../../../features/write-receipts";
 import { providerAggregationPorts } from "./providerAggregation";
 import {
   parseClaudeQuickSetupApplyRequest,
@@ -12,7 +43,10 @@ import {
   type ApiConnection,
 } from "../../../../domain/configuration/providerApi";
 import { invoke } from "@tauri-apps/api/core";
-import { parseFileWriteTarget as parseModelWriteTarget } from "../../../features/file-writes";
+import {
+  parseFileDisplayPath,
+  parseFileWriteTarget as parseModelWriteTarget,
+} from "../../../features/file-writes";
 import { createOmpModelsPort } from "./ompModels";
 import { parseProviderLiveSummary } from "./providerLiveSummary";
 
@@ -47,7 +81,6 @@ import {
   type SavedModelProbeRequest,
   type SavedModelProbeResult,
   type TargetModelSnapshot,
-  type WorkBuddySaveModelsResult,
 } from "../../../features/types";
 import {
   hasExactKeys,
@@ -56,6 +89,13 @@ import {
   isRecord,
   isStringArray,
 } from "./validation";
+import {
+  assertBatchWriteRequest,
+  assertUnversionedWriteRequest,
+  assertWriteRequest,
+  parseRejectionReceipt,
+  parseTargetReceipt,
+} from "./writeReceipts";
 
 function parseSubscriptionSource(
   value: unknown,
@@ -485,8 +525,10 @@ function parseOpenCodeModelSnapshot(value: unknown): OpenCodeModelSnapshot {
     !hasRequiredAndOptionalKeys(
       value,
       ["providers", "revision", "path", "backupPath", "exists"],
-      ["selectedModel"],
+      ["selectedModel", "canEditProviders"],
     ) ||
+    (value.canEditProviders !== undefined &&
+      typeof value.canEditProviders !== "boolean") ||
     !Array.isArray(value.providers) ||
     (value.revision !== null && typeof value.revision !== "string") ||
     typeof value.path !== "string" ||
@@ -523,6 +565,9 @@ function parseOpenCodeModelSnapshot(value: unknown): OpenCodeModelSnapshot {
     throw new Error("OpenCode selected model is unavailable");
   return {
     providers,
+    ...(value.canEditProviders === undefined
+      ? {}
+      : { canEditProviders: value.canEditProviders }),
     ...(value.selectedModel === undefined
       ? {}
       : { selectedModel: value.selectedModel as string | null }),
@@ -533,7 +578,26 @@ function parseOpenCodeModelSnapshot(value: unknown): OpenCodeModelSnapshot {
   };
 }
 
-function parseRevisionedSaveResult(value: unknown): WorkBuddySaveModelsResult {
+function assertOpenCodeWriteRequest(
+  request: OpenCodeSaveModelsRequest,
+  write: WriteRequest,
+): WriteRequest {
+  const checked = assertWriteRequest(write, "opencode");
+  const expectedRevision = request.expectedRevision ?? "missing";
+  const expectedPreviewId = request.overwriteToken ?? checked.operationId;
+  if (
+    checked.expectedRevision !== expectedRevision ||
+    checked.previewId !== expectedPreviewId
+  ) {
+    throw new Error("OpenCode model request is invalid");
+  }
+  return checked;
+}
+
+function parseRevisionedSaveResult(
+  value: unknown,
+  expectedTargetId?: string,
+): OpenCodeSaveModelsResult {
   if (!isRecord(value) || typeof value.state !== "string")
     throw new Error("Model save result is unavailable");
   if (value.state === "saved") {
@@ -541,7 +605,7 @@ function parseRevisionedSaveResult(value: unknown): WorkBuddySaveModelsResult {
       !hasRequiredAndOptionalKeys(
         value,
         ["state", "revision", "modelCount", "createdEntries", "updatedEntries"],
-        ["snapshotId"],
+        ["snapshotId", "receipt"],
       ) ||
       (value.snapshotId != null && !isChangeSnapshotId(value.snapshotId)) ||
       typeof value.revision !== "string" ||
@@ -550,11 +614,30 @@ function parseRevisionedSaveResult(value: unknown): WorkBuddySaveModelsResult {
       typeof value.updatedEntries !== "number"
     )
       throw new Error("Model save result is unavailable");
+    let receipt: ReturnType<typeof parseTargetReceipt> | undefined;
+    if (value.receipt !== undefined) {
+      receipt = parseTargetReceipt(value.receipt, expectedTargetId);
+      if (receipt.outcome !== "confirmed") {
+        throw new WriteReceiptCommandError({
+          name: "OpenCodeModelsCommandError",
+          message: "Model save result is unavailable",
+          receipt,
+        });
+      }
+      if (
+        typeof value.snapshotId === "string" &&
+        receipt.snapshotId !== undefined &&
+        receipt.snapshotId !== value.snapshotId
+      ) {
+        throw new Error("Model save result is unavailable");
+      }
+    }
     return {
       state: "saved",
       ...(value.snapshotId !== undefined
         ? { snapshotId: value.snapshotId }
         : {}),
+      ...(receipt !== undefined ? { receipt } : {}),
       revision: value.revision,
       modelCount: value.modelCount,
       createdEntries: value.createdEntries,
@@ -580,6 +663,112 @@ function parseRevisionedSaveResult(value: unknown): WorkBuddySaveModelsResult {
     return { state: "concurrent_modification" };
   }
   throw new Error("Model save result is unavailable");
+}
+
+function normalizeOpenCodeSaveError(error: unknown): Error {
+  if (error instanceof WriteReceiptCommandError) return error;
+  const code =
+    isRecord(error) &&
+    typeof error.code === "string" &&
+    /^[A-Z0-9_]{1,80}$/u.test(error.code)
+      ? error.code
+      : undefined;
+  const parsed = parseRejectionReceipt(error, "opencode");
+  if (parsed.status === "valid") {
+    return new WriteReceiptCommandError({
+      name: "OpenCodeModelsCommandError",
+      message: code ?? "opencode_save_failed",
+      code,
+      receipt: parsed.receipt,
+    });
+  }
+  if (parsed.status === "invalid") {
+    return new WriteReceiptCommandError({
+      name: "OpenCodeModelsCommandError",
+      message: "opencode_save_unknown",
+    });
+  }
+  return new WriteReceiptCommandError({
+    name: "OpenCodeModelsCommandError",
+    message: code ?? "opencode_save_unknown",
+    code,
+  });
+}
+
+const PROVIDER_QUICK_SETUP_FAILURE_CODES: readonly ProviderQuickSetupFailureCode[] =
+  ["APPLY_FAILED_ROLLED_BACK", "ROLLBACK_PARTIAL_STATE_UNKNOWN"];
+
+function parseProviderQuickSetupResult(
+  raw: unknown,
+  app: Exclude<ProviderAppId, "claude">,
+): ProviderMutationResult<ProviderSwitchResult> {
+  if (!isRecord(raw)) {
+    throw new WriteReceiptCommandError({
+      name: "ProviderQuickSetupPortError",
+      message: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+      code: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+    });
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(raw, "receipt") &&
+    raw.receipt !== undefined
+  ) {
+    let receipt: ReturnType<typeof parseTargetReceipt>;
+    try {
+      receipt = parseTargetReceipt(raw.receipt, app);
+    } catch {
+      throw new WriteReceiptCommandError({
+        name: "ProviderQuickSetupPortError",
+        message: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+        code: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+      });
+    }
+    if (receipt.outcome !== "confirmed") {
+      throw new WriteReceiptCommandError({
+        name: "ProviderQuickSetupPortError",
+        message: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+        code: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+        receipt,
+      });
+    }
+    return {
+      ...(raw as unknown as ProviderMutationResult<ProviderSwitchResult>),
+      receipt,
+    };
+  }
+  return raw as unknown as ProviderMutationResult<ProviderSwitchResult>;
+}
+
+function normalizeProviderQuickSetupError(
+  error: unknown,
+  app: Exclude<ProviderAppId, "claude">,
+): Error {
+  if (error instanceof WriteReceiptCommandError) return error;
+  const code =
+    isRecord(error) && isOneOf(error.code, PROVIDER_QUICK_SETUP_FAILURE_CODES)
+      ? error.code
+      : undefined;
+  const parsed = parseRejectionReceipt(error, [app, "provider"]);
+  if (parsed.status === "valid") {
+    return new WriteReceiptCommandError({
+      name: "ProviderQuickSetupPortError",
+      message: code ?? "provider_quick_setup_failed",
+      code,
+      receipt: parsed.receipt,
+    });
+  }
+  if (parsed.status === "invalid") {
+    return new WriteReceiptCommandError({
+      name: "ProviderQuickSetupPortError",
+      message: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+      code: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+    });
+  }
+  return new WriteReceiptCommandError({
+    name: "ProviderQuickSetupPortError",
+    message: code ?? "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+    code,
+  });
 }
 
 function parsePublicConnection(value: unknown): ApiConnection {
@@ -625,7 +814,7 @@ function parseProviderSummary(
     !hasRequiredAndOptionalKeys(
       value,
       ["providers", "currentId", "writeTargets"],
-      ["live"],
+      ["live", "recoveryRevision", "recoveryPaths"],
     )
   )
     throw new Error("Provider public summary is unavailable");
@@ -636,6 +825,26 @@ function parseProviderSummary(
   )
     throw new Error("Provider public summary is unavailable");
 
+  const recoveryRevision = value.recoveryRevision;
+  if (
+    recoveryRevision !== undefined &&
+    (typeof recoveryRevision !== "string" ||
+      !/^[a-f0-9]{64}$/.test(recoveryRevision))
+  )
+    throw new Error("Provider public summary is unavailable");
+  const paths = value.recoveryPaths;
+  const limit = app === "codex" ? 3 : app === "claude" ? 2 : 1;
+  if (
+    paths !== undefined &&
+    (!recoveryRevision ||
+      !Array.isArray(paths) ||
+      !paths.length ||
+      paths.length > limit ||
+      new Set(paths).size !== paths.length)
+  )
+    throw new Error("Provider public summary is unavailable");
+  const recoveryPaths = paths?.map(parseFileDisplayPath);
+  const live = parseProviderLiveSummary(value.live, app);
   const providers: ProviderSummaryQueryData["providers"] = {};
   for (const [key, candidate] of Object.entries(value.providers)) {
     if (
@@ -671,7 +880,10 @@ function parseProviderSummary(
     providers,
     currentId: value.currentId,
     writeTargets: value.writeTargets.map(parseModelWriteTarget),
-    live: parseProviderLiveSummary(value.live, app),
+    live,
+    ...(recoveryRevision && live.state !== "unreadable"
+      ? { recoveryRevision, ...(recoveryPaths ? { recoveryPaths } : {}) }
+      : {}),
   };
 }
 
@@ -892,12 +1104,188 @@ function parseCustomGatewayTemplates(value: unknown): CustomGatewayTemplate[] {
   return value.map(parseCustomGatewayTemplate);
 }
 
-function parseBatchPreviewResult(value: unknown): BatchProviderPreviewResult {
+function assertCloneModelConfigRequest(
+  request: CloneModelConfigRequest,
+): CloneModelConfigRequest {
+  if (
+    !isRecord(request) ||
+    !hasRequiredAndOptionalKeys(
+      request,
+      ["sourceTarget", "destinationTargets"],
+      ["modelIdOverride", "baseUrlOverrides"],
+    ) ||
+    !isOneOf(request.sourceTarget, BATCH_SETUP_TARGET_IDS) ||
+    !Array.isArray(request.destinationTargets) ||
+    request.destinationTargets.length === 0 ||
+    !request.destinationTargets.every((target) =>
+      isOneOf(target, BATCH_SETUP_TARGET_IDS),
+    ) ||
+    (request.modelIdOverride !== undefined &&
+      typeof request.modelIdOverride !== "string")
+  ) {
+    throw new Error("Clone model config request is invalid");
+  }
+  if (request.baseUrlOverrides !== undefined) {
+    if (!isRecord(request.baseUrlOverrides)) {
+      throw new Error("Clone model config request is invalid");
+    }
+    for (const [key, override] of Object.entries(request.baseUrlOverrides)) {
+      if (
+        !isOneOf(key, BATCH_SETUP_TARGET_IDS) ||
+        (override !== undefined && typeof override !== "string")
+      ) {
+        throw new Error("Clone model config request is invalid");
+      }
+    }
+  }
+  return request;
+}
+
+function assertClonePreviewId(previewId: unknown): string {
+  if (!isValidBatchPreviewId(previewId)) {
+    throw new Error("Clone model config request is invalid");
+  }
+  return previewId;
+}
+
+function parseHeaderProjectionSummary(value: unknown): HeaderProjectionSummary {
+  const fail = () => new Error("Batch provider preview result is unavailable");
   if (
     !isRecord(value) ||
-    !hasExactKeys(value, ["items"]) ||
+    !hasRequiredAndOptionalKeys(
+      value,
+      ["hasCustomHeaders", "hasManagedTargetHeaders", "rows"],
+      ["blocker"],
+    ) ||
+    typeof value.hasCustomHeaders !== "boolean" ||
+    typeof value.hasManagedTargetHeaders !== "boolean" ||
+    !Array.isArray(value.rows) ||
+    value.rows.length > MAX_HEADER_PROJECTION_ROWS_PER_SIDE * 2
+  ) {
+    throw fail();
+  }
+
+  let blocker: HeaderProjectionCode | undefined;
+  if (value.blocker !== undefined && value.blocker !== null) {
+    if (!isOneOf(value.blocker, HEADER_PROJECTION_CODES)) {
+      throw fail();
+    }
+    blocker = value.blocker;
+  }
+
+  let sourceCount = 0;
+  let targetCount = 0;
+  const rows: HeaderProjectionRow[] = value.rows.map((entry) => {
+    if (
+      !isRecord(entry) ||
+      !hasRequiredAndOptionalKeys(
+        entry,
+        ["side", "name", "kind", "sensitive", "action"],
+        ["code"],
+      ) ||
+      !isOneOf(entry.side, HEADER_PROJECTION_SIDES) ||
+      !isSafeHeaderProjectionName(entry.name) ||
+      !isOneOf(entry.kind, HEADER_PROJECTION_KINDS) ||
+      typeof entry.sensitive !== "boolean" ||
+      !isOneOf(entry.action, HEADER_PROJECTION_ACTIONS)
+    ) {
+      throw fail();
+    }
+
+    if (entry.side === "source") {
+      sourceCount += 1;
+      if (sourceCount > MAX_HEADER_PROJECTION_ROWS_PER_SIDE) throw fail();
+    } else {
+      targetCount += 1;
+      if (targetCount > MAX_HEADER_PROJECTION_ROWS_PER_SIDE) throw fail();
+    }
+
+    let code: HeaderProjectionCode | undefined;
+    if (entry.code !== undefined && entry.code !== null) {
+      if (!isOneOf(entry.code, HEADER_PROJECTION_CODES)) {
+        throw fail();
+      }
+      code = entry.code;
+    }
+
+    // Enforce distribution.rs invariants on sensitivity, action, and blocker
+    if ((entry.kind !== "literal" || code !== undefined) && !entry.sensitive) {
+      throw fail();
+    }
+    if (
+      code !== undefined &&
+      (blocker === undefined || entry.action !== "conflict")
+    ) {
+      throw fail();
+    }
+    if (
+      entry.action === "retain" &&
+      (!value.hasManagedTargetHeaders ||
+        blocker !== undefined ||
+        entry.kind === "credential" ||
+        entry.kind === "external")
+    ) {
+      throw fail();
+    }
+    if (
+      entry.kind === "external" &&
+      (entry.action !== "conflict" || blocker === undefined || !entry.sensitive)
+    ) {
+      throw fail();
+    }
+    if (
+      entry.action === "unsupported" &&
+      (entry.side !== "source" || blocker === undefined)
+    ) {
+      throw fail();
+    }
+    if (
+      (entry.action === "requires_plan" || entry.action === "conflict") &&
+      blocker === undefined
+    ) {
+      throw fail();
+    }
+
+    return {
+      side: entry.side,
+      name: entry.name,
+      kind: entry.kind,
+      sensitive: entry.sensitive,
+      action: entry.action,
+      ...(code !== undefined ? { code } : {}),
+    };
+  });
+
+  if (value.hasCustomHeaders !== sourceCount > 0) {
+    throw fail();
+  }
+
+  return {
+    hasCustomHeaders: value.hasCustomHeaders,
+    hasManagedTargetHeaders: value.hasManagedTargetHeaders,
+    rows,
+    ...(blocker !== undefined ? { blocker } : {}),
+  };
+}
+
+function parseBatchPreviewResult(
+  value: unknown,
+  options?: { readonly requirePreviewId?: boolean },
+): BatchProviderPreviewResult {
+  if (
+    !isRecord(value) ||
+    !hasRequiredAndOptionalKeys(value, ["items"], ["previewId"]) ||
     !Array.isArray(value.items)
   ) {
+    throw new Error("Batch provider preview result is unavailable");
+  }
+  let previewId: string | undefined;
+  if (value.previewId !== undefined && value.previewId !== null) {
+    if (!isValidBatchPreviewId(value.previewId)) {
+      throw new Error("Batch provider preview result is unavailable");
+    }
+    previewId = value.previewId;
+  } else if (options?.requirePreviewId) {
     throw new Error("Batch provider preview result is unavailable");
   }
   const items = value.items.map((item) => {
@@ -906,7 +1294,7 @@ function parseBatchPreviewResult(value: unknown): BatchProviderPreviewResult {
       !hasRequiredAndOptionalKeys(
         item,
         ["target", "paths", "baseUrl", "modelId", "ready"],
-        ["warning"],
+        ["warning", "headers"],
       ) ||
       !isOneOf(item.target, BATCH_SETUP_TARGET_IDS) ||
       !isStringArray(item.paths) ||
@@ -919,45 +1307,161 @@ function parseBatchPreviewResult(value: unknown): BatchProviderPreviewResult {
     ) {
       throw new Error("Batch provider preview result is unavailable");
     }
+    let headers: HeaderProjectionSummary | undefined;
+    if (item.headers !== undefined && item.headers !== null) {
+      headers = parseHeaderProjectionSummary(item.headers);
+    }
+    if (
+      headers !== undefined &&
+      hasBlockingHeaderProjection(headers) &&
+      item.ready
+    ) {
+      throw new Error("Batch provider preview result is unavailable");
+    }
+    const warning =
+      typeof item.warning === "string" && item.warning.trim().length > 0
+        ? item.warning
+        : undefined;
     return {
       target: item.target,
       paths: item.paths,
       baseUrl: item.baseUrl,
       modelId: item.modelId,
       ready: item.ready,
-      ...(typeof item.warning === "string" ? { warning: item.warning } : {}),
+      ...(warning !== undefined ? { warning } : {}),
+      ...(headers !== undefined ? { headers } : {}),
     };
   });
-  return { items };
+  return {
+    ...(previewId !== undefined ? { previewId } : {}),
+    items,
+  };
 }
 
-function parseBatchApplyResult(value: unknown): BatchProviderApplyResult {
+function parseBatchApplyResult(
+  value: unknown,
+  expectedTargets?: readonly (typeof BATCH_SETUP_TARGET_IDS)[number][],
+): BatchProviderApplyResult {
   if (
     !isRecord(value) ||
     !hasExactKeys(value, ["outcomes"]) ||
-    !Array.isArray(value.outcomes)
+    !Array.isArray(value.outcomes) ||
+    value.outcomes.length === 0
   ) {
     throw new Error("Batch provider apply result is unavailable");
   }
+  const seenTargets = new Set<string>();
   const outcomes = value.outcomes.map((item) => {
     if (
       !isRecord(item) ||
-      !hasExactKeys(item, ["target", "status", "message", "paths"]) ||
+      !hasRequiredAndOptionalKeys(
+        item,
+        ["target", "status", "message", "paths"],
+        ["receipt"],
+      ) ||
       !isOneOf(item.target, BATCH_SETUP_TARGET_IDS) ||
       !isOneOf(item.status, ["applied", "failed"] as const) ||
       typeof item.message !== "string" ||
-      !isStringArray(item.paths)
+      !isStringArray(item.paths) ||
+      seenTargets.has(item.target)
     ) {
       throw new Error("Batch provider apply result is unavailable");
+    }
+    seenTargets.add(item.target);
+    let receipt: ReturnType<typeof parseTargetReceipt> | undefined;
+    if (item.receipt !== undefined) {
+      try {
+        receipt = parseTargetReceipt(item.receipt, item.target);
+      } catch {
+        throw new Error("Batch provider apply result is unavailable");
+      }
+      if (
+        (item.status === "applied" && receipt.outcome !== "confirmed") ||
+        (item.status === "failed" && receipt.outcome === "confirmed")
+      ) {
+        throw new Error("Batch provider apply result is unavailable");
+      }
     }
     return {
       target: item.target,
       status: item.status,
       message: item.message,
       paths: item.paths,
+      ...(receipt !== undefined ? { receipt } : {}),
     };
   });
+  if (expectedTargets !== undefined) {
+    const expectedSet = new Set(expectedTargets);
+    if (
+      seenTargets.size !== expectedSet.size ||
+      expectedTargets.some((target) => !seenTargets.has(target))
+    ) {
+      throw new Error("Batch provider apply result is unavailable");
+    }
+  }
   return { outcomes };
+}
+
+const HEADER_PROVIDER_ID_REGEX = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/u;
+
+function assertHeaderProviderId(providerId: string): string {
+  if (
+    typeof providerId !== "string" ||
+    !HEADER_PROVIDER_ID_REGEX.test(providerId)
+  ) {
+    throw new Error("Provider header target is invalid");
+  }
+  return providerId;
+}
+
+function assertLegacyRequestHeaders(headers: unknown): Record<string, string> {
+  if (!isRecord(headers)) {
+    throw new Error("Request headers are invalid");
+  }
+  const normalized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (
+      key.length === 0 ||
+      hasHeaderControlChars(key) ||
+      typeof value !== "string" ||
+      hasHeaderControlChars(value)
+    ) {
+      throw new Error("Request headers are invalid");
+    }
+    normalized[key] = value;
+  }
+  return normalized;
+}
+
+function assertCodexDraftProbeRequest(
+  request: CodexDraftProbeRequest,
+): CodexDraftProbeRequest {
+  if (
+    !isRecord(request) ||
+    !hasRequiredAndOptionalKeys(
+      request,
+      ["baseUrl", "apiKey", "modelId", "protocol", "requestHeaderDraft"],
+      ["useSession"],
+    ) ||
+    (request.useSession !== undefined &&
+      (request.useSession !== true || request.apiKey !== "")) ||
+    typeof request.baseUrl !== "string" ||
+    request.baseUrl.trim().length === 0 ||
+    typeof request.apiKey !== "string" ||
+    typeof request.modelId !== "string" ||
+    request.modelId.trim().length === 0 ||
+    (request.protocol !== "responses" && request.protocol !== "chat")
+  ) {
+    throw new Error("Codex draft probe request is invalid");
+  }
+  return {
+    baseUrl: request.baseUrl,
+    apiKey: request.apiKey,
+    modelId: request.modelId.trim(),
+    protocol: request.protocol,
+    requestHeaderDraft: assertHeaderDraft(request.requestHeaderDraft),
+    ...(request.useSession ? { useSession: true as const } : {}),
+  };
 }
 
 function assertSavedModelProbeRequest(
@@ -1029,12 +1533,24 @@ function parseSavedModelProbeResult(value: unknown): SavedModelProbeResult {
   };
 }
 
+function backupReadback(raw: unknown) {
+  const parsed = parseBackupOverview(raw);
+  if (!parsed) throw new Error("backup_readback_unavailable");
+  return parsed;
+}
+
 export function createModelFeaturePorts(): Pick<
   FeaturePorts,
-  "providers" | "workbuddy" | "opencodeModels" | "ompModels"
+  "byokBackup" | "providers" | "workbuddy" | "opencodeModels" | "ompModels"
 > {
   return {
     ompModels: createOmpModelsPort(),
+    byokBackup: {
+      read: async () =>
+        backupReadback(await invoke<unknown>("get_byok_backup")),
+      update: async (request) =>
+        backupReadback(await invoke<unknown>("set_byok_backup", { request })),
+    },
     providers: {
       ...providerAggregationPorts,
       previewClaudeQuickSetup: async (request) =>
@@ -1054,25 +1570,63 @@ export function createModelFeaturePorts(): Pick<
           await invoke<unknown>("preview_batch_provider_setup", {
             request: assertBatchPreviewRequest(request),
           }),
+          { requirePreviewId: true },
         ),
-      applyBatchSetup: async (request: BatchProviderApplyRequest) =>
-        parseBatchApplyResult(
-          await invoke<unknown>("apply_batch_provider_setup", {
-            request: assertBatchApplyRequest(request),
-          }),
-        ),
+      applyBatchSetup: async (
+        request: BatchProviderApplyRequest,
+        write?: WriteRequest,
+      ) => {
+        const checkedRequest = assertBatchApplyRequest(request);
+        const checkedWrite =
+          write !== undefined ? assertBatchWriteRequest(write) : undefined;
+        try {
+          const raw = await invoke<unknown>(
+            "apply_batch_provider_setup",
+            checkedWrite
+              ? { request: checkedRequest, write: checkedWrite }
+              : { request: checkedRequest },
+          );
+          return parseBatchApplyResult(
+            raw,
+            checkedRequest.targets.map((item) => item.target),
+          );
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            error.message === "Batch provider apply result is unavailable"
+          ) {
+            throw error;
+          }
+          throw new BatchSetupCommandError(
+            classifyBatchSetupCommandError(error),
+          );
+        }
+      },
       getModelHealthOverview: async () =>
         parseModelHealthOverview(
           await invoke<unknown>("get_model_health_overview"),
         ),
       previewCloneModelConfig: async (request: CloneModelConfigRequest) =>
         parseBatchPreviewResult(
-          await invoke<unknown>("preview_clone_model_config", { request }),
+          await invoke<unknown>("preview_clone_model_config", {
+            request: assertCloneModelConfigRequest(request),
+          }),
+          { requirePreviewId: true },
         ),
-      applyCloneModelConfig: async (request: CloneModelConfigRequest) =>
-        parseBatchApplyResult(
-          await invoke<unknown>("apply_clone_model_config", { request }),
-        ),
+      applyCloneModelConfig: async (
+        request: CloneModelConfigRequest,
+        previewId: string,
+      ) => {
+        const checkedRequest = assertCloneModelConfigRequest(request);
+        const checkedPreviewId = assertClonePreviewId(previewId);
+        return parseBatchApplyResult(
+          await invoke<unknown>("apply_clone_model_config", {
+            request: checkedRequest,
+            previewId: checkedPreviewId,
+          }),
+          checkedRequest.destinationTargets,
+        );
+      },
       previewApiKeyRotation: async (request: ApiKeyRotationPreviewRequest) =>
         parseBatchPreviewResult(
           await invoke<unknown>("preview_api_key_rotation", { request }),
@@ -1080,6 +1634,7 @@ export function createModelFeaturePorts(): Pick<
       applyApiKeyRotation: async (request: ApiKeyRotationApplyRequest) =>
         parseBatchApplyResult(
           await invoke<unknown>("apply_api_key_rotation", { request }),
+          request.targets,
         ),
       listCustomGatewayTemplates: async () =>
         parseCustomGatewayTemplates(
@@ -1100,12 +1655,45 @@ export function createModelFeaturePorts(): Pick<
         }
         return result;
       },
-      probeSavedModel: async (request: SavedModelProbeRequest) =>
-        parseSavedModelProbeResult(
-          await invoke<unknown>("probe_saved_model", {
-            request: assertSavedModelProbeRequest(request),
+      getProviderHeaderSummary: async (providerId: string) =>
+        parseHeaderSummary(
+          await invoke<unknown>("get_provider_header_summary", {
+            providerId: assertHeaderProviderId(providerId),
           }),
         ),
+      retryProviderHeaders: async () =>
+        parseHeaderSummary(await invoke<unknown>("retry_provider_headers", {})),
+      probeCodexDraft: async (request: CodexDraftProbeRequest) => {
+        const checked = assertCodexDraftProbeRequest(request);
+        return parseSavedModelProbeResult(
+          await invoke<unknown>("probe_codex_draft", {
+            baseUrl: checked.baseUrl,
+            apiKey: checked.apiKey,
+            modelId: checked.modelId,
+            protocol: checked.protocol,
+            requestHeaderDraft: checked.requestHeaderDraft,
+            ...(checked.useSession ? { useSession: true } : {}),
+          }),
+        );
+      },
+      probeSavedModel: async (
+        request: SavedModelProbeRequest,
+        requestHeaderDraft,
+      ) => {
+        const checkedRequest = assertSavedModelProbeRequest(request);
+        const checkedDraft =
+          requestHeaderDraft !== undefined
+            ? assertHeaderDraft(requestHeaderDraft)
+            : undefined;
+        return parseSavedModelProbeResult(
+          await invoke<unknown>(
+            "probe_saved_model",
+            checkedDraft !== undefined
+              ? { request: checkedRequest, requestHeaderDraft: checkedDraft }
+              : { request: checkedRequest },
+          ),
+        );
+      },
       getSummary: async (app) =>
         parseProviderSummary(
           await invoke("get_provider_summary", { app }),
@@ -1119,21 +1707,90 @@ export function createModelFeaturePorts(): Pick<
         (
           await import("./managedSubscriptions")
         ).managedProviderPorts.restoreManagedProxy(app),
-      applyQuickSetupWithResult: (request, app) => {
+      applyQuickSetupWithResult: (request, app, write) => {
         if (app === "claude")
           throw new Error("请通过 Claude Code 模型设置保存配置");
-        return invoke("apply_provider_quick_setup_with_result", {
-          request: assertQuickSetupRequest(request, app),
-          app,
-        });
+        const checkedRequest = assertQuickSetupRequest(request, app);
+        const checkedWrite =
+          write !== undefined
+            ? assertUnversionedWriteRequest(write, app)
+            : undefined;
+        return invoke<unknown>(
+          "apply_provider_quick_setup_with_result",
+          checkedWrite
+            ? { request: checkedRequest, app, write: checkedWrite }
+            : { request: checkedRequest, app },
+        ).then(
+          (raw) => parseProviderQuickSetupResult(raw, app),
+          (error) => {
+            throw normalizeProviderQuickSetupError(error, app);
+          },
+        );
       },
-      fetchModels: async (baseUrl, apiKey) =>
-        parseFetchedModelRefs(
+      fetchModels: async (
+        baseUrl: string,
+        apiKey: string,
+        options?: FetchModelsOptions,
+      ) => {
+        if (options !== undefined) {
+          if (
+            !isRecord(options) ||
+            !hasRequiredAndOptionalKeys(
+              options,
+              [],
+              ["requestHeaders", "requestHeaderDraft", "useSession"],
+            )
+          ) {
+            throw new Error("Fetch models options are invalid");
+          }
+          if (
+            options.useSession !== undefined &&
+            (options.useSession !== true ||
+              apiKey !== "" ||
+              options.requestHeaders !== undefined)
+          ) {
+            throw new Error("Invalid temporary credential");
+          }
+          if (
+            options.requestHeaders !== undefined &&
+            options.requestHeaderDraft !== undefined
+          ) {
+            throw new Error(
+              "Cannot provide both requestHeaders and requestHeaderDraft",
+            );
+          }
+          if (options.requestHeaderDraft !== undefined) {
+            const checkedDraft = assertHeaderDraft(options.requestHeaderDraft);
+            return parseFetchedModelRefs(
+              await invoke<unknown>("fetch_models_for_config", {
+                baseUrl,
+                apiKey,
+                requestHeaderDraft: checkedDraft,
+                ...(options.useSession ? { useSession: true } : {}),
+              }),
+            );
+          }
+          if (options.requestHeaders !== undefined) {
+            const checkedHeaders = assertLegacyRequestHeaders(
+              options.requestHeaders,
+            );
+            return parseFetchedModelRefs(
+              await invoke<unknown>("fetch_models_for_config", {
+                baseUrl,
+                apiKey,
+                requestHeaders: checkedHeaders,
+              }),
+            );
+          }
+        }
+        return parseFetchedModelRefs(
           await invoke<unknown>("fetch_models_for_config", {
             baseUrl,
             apiKey,
+            ...(options?.useSession ? { useSession: true } : {}),
           }),
-        ),
+        );
+      },
       checkReachability: invokeReachability,
       checkModel: invokeModelProbe,
       getModelProbeStatus: invokeModelProbeStatus,
@@ -1143,13 +1800,13 @@ export function createModelFeaturePorts(): Pick<
           await import("./managedSubscriptions")
         ).managedProviderPorts.bindXaiManaged(request),
       bindManagedProxy: async (request) =>
+        (await import("./experimentalSubscriptions")).invokeBindManagedProxy(
+          request,
+        ),
+      fetchXaiManagedModels: async (accountId, scope) =>
         (
-          await import("./managedSubscriptions")
-        ).managedProviderPorts.bindManagedProxy(request),
-      fetchXaiManagedModels: async (accountId) =>
-        (
-          await import("./managedSubscriptions")
-        ).managedProviderPorts.fetchXaiManagedModels(accountId),
+          await import("./experimentalSubscriptions")
+        ).invokeFetchXaiManagedModels(accountId, scope),
     },
     workbuddy: {
       getSubscriptionSource: async () =>
@@ -1171,9 +1828,9 @@ export function createModelFeaturePorts(): Pick<
           await import("./managedSubscriptions")
         ).managedOpenCodePorts.restoreManagedProxy(),
       bindManagedProxy: async (request) =>
-        (
-          await import("./managedSubscriptions")
-        ).managedOpenCodePorts.bindManagedProxy(request),
+        (await import("./experimentalSubscriptions")).invokeBindOpenCodeManaged(
+          request,
+        ),
       getSnapshot: async () =>
         parseOpenCodeModelSnapshot(
           await invoke<unknown>("get_opencode_model_snapshot"),
@@ -1184,12 +1841,31 @@ export function createModelFeaturePorts(): Pick<
             request: assertOpenCodeFetchRequest(request),
           }),
         ),
-      saveModels: async (request) =>
-        parseRevisionedSaveResult(
-          await invoke<unknown>("save_opencode_models", {
-            request: assertOpenCodeSaveRequest(request),
-          }),
-        ),
+      saveModels: async (request, write) => {
+        const checkedRequest = assertOpenCodeSaveRequest(request);
+        const checkedWrite =
+          write !== undefined
+            ? assertOpenCodeWriteRequest(checkedRequest, write)
+            : undefined;
+        try {
+          const raw = await invoke<unknown>(
+            "save_opencode_models",
+            checkedWrite
+              ? { request: checkedRequest, write: checkedWrite }
+              : { request: checkedRequest },
+          );
+          return parseRevisionedSaveResult(raw, "opencode");
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            error.message === "Model save result is unavailable" &&
+            !(error instanceof WriteReceiptCommandError)
+          ) {
+            throw error;
+          }
+          throw normalizeOpenCodeSaveError(error);
+        }
+      },
       checkReachability: invokeReachability,
       checkModel: invokeModelProbe,
       getModelProbeStatus: invokeModelProbeStatus,

@@ -12,6 +12,7 @@ import { DownloadSimpleIcon } from "@phosphor-icons/react/dist/csr/DownloadSimpl
 import { UploadSimpleIcon } from "@phosphor-icons/react/dist/csr/UploadSimple";
 
 import { useFeatures } from "../../shared/features/provider";
+import { featureKeys } from "../../shared/features/queries";
 import { detectRuntime } from "../../shared/platform/runtime";
 import {
   formatPrimaryShortcut,
@@ -160,7 +161,7 @@ export function SessionsPage() {
 
   const {
     data: sessions = [],
-    isLoading: loadingSessions,
+    isFetching: loadingSessions,
     isError: sessionsError,
     error: sessionsLoadError,
     refetch: refetchSessions,
@@ -179,7 +180,7 @@ export function SessionsPage() {
     error: attemptsLoadError,
     refetch: refetchAttempts,
   } = useQuery<RestoreAttempt[]>({
-    queryKey: ["sessions-attempts"],
+    queryKey: featureKeys.sessionRestoreAttempts,
     queryFn: async () => ports.sessions.listRestoreAttempts(),
     enabled: isNative && visible,
   });
@@ -353,11 +354,18 @@ export function SessionsPage() {
 
   const refreshRestoreAttempts = useCallback(async () => {
     await queryClient.cancelQueries(
-      { queryKey: ["sessions-attempts"], exact: true },
+      { queryKey: featureKeys.sessionRestoreAttempts, exact: true },
       { revert: true },
     );
+    // A clock rollback can put the cached read in the future even with
+    // staleTime zero. Mark it stale without starting a second observer read.
+    await queryClient.invalidateQueries({
+      queryKey: featureKeys.sessionRestoreAttempts,
+      exact: true,
+      refetchType: "none",
+    });
     return queryClient.fetchQuery<RestoreAttempt[]>({
-      queryKey: ["sessions-attempts"],
+      queryKey: featureKeys.sessionRestoreAttempts,
       queryFn: () => ports.sessions.listRestoreAttempts(),
       staleTime: 0,
     });
@@ -507,16 +515,17 @@ export function SessionsPage() {
     [conversationTurns],
   );
 
-  const handleOpenExport = useCallback(() => {
-    const chosenSessions =
+  const chosenSessions = useMemo(
+    () =>
       selectedKeys.size > 0
-        ? sessions.filter((s: SessionMeta) =>
-            selectedKeys.has(getSessionStableKey(s)),
-          )
+        ? sessions.filter((s) => selectedKeys.has(getSessionStableKey(s)))
         : selectedSession
           ? [selectedSession]
-          : [];
+          : [],
+    [selectedKeys, sessions, selectedSession],
+  );
 
+  const handleOpenExport = useCallback(() => {
     const targets: ExportTargetItem[] = chosenSessions.map((s) => ({
       providerId: s.providerId,
       sourcePath: s.sourcePath || "",
@@ -534,7 +543,7 @@ export function SessionsPage() {
     }
 
     setExportTargets(targets);
-  }, [selectedKeys, sessions, selectedSession, notify, setExportTargets]);
+  }, [chosenSessions, notify, setExportTargets]);
 
   const handleExportCurrentSession = useCallback(() => {
     if (!selectedSession) return;
@@ -632,8 +641,8 @@ export function SessionsPage() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [visible, hasOpenDialog, handleOpenExport, handleOpenImport]);
 
-  const toggleSelectSession = (stableKey: string, e: MouseEvent) => {
-    e.stopPropagation();
+  const toggleSelectSession = (stableKey: string, e?: MouseEvent) => {
+    e?.stopPropagation();
     setSelectedKeys((prev) => {
       const next = new Set(prev);
       if (next.has(stableKey)) {
@@ -1005,7 +1014,10 @@ export function SessionsPage() {
         const refreshed = await refreshRestoreAttempts();
         receipts = mergeRestoreAttempts(refreshed, reconciled);
         if (reconciled.length > 0) {
-          queryClient.setQueryData(["sessions-attempts"], receipts);
+          queryClient.setQueryData(
+            featureKeys.sessionRestoreAttempts,
+            receipts,
+          );
         }
       } catch (refreshError) {
         if (reconciled.length === 0) {
@@ -1013,10 +1025,11 @@ export function SessionsPage() {
         }
         receipts = reconciled;
         const cached =
-          queryClient.getQueryData<RestoreAttempt[]>(["sessions-attempts"]) ??
-          rawAttempts;
+          queryClient.getQueryData<RestoreAttempt[]>(
+            featureKeys.sessionRestoreAttempts,
+          ) ?? rawAttempts;
         queryClient.setQueryData(
-          ["sessions-attempts"],
+          featureKeys.sessionRestoreAttempts,
           mergeRestoreAttempts(cached, reconciled),
         );
       }
@@ -1118,7 +1131,7 @@ export function SessionsPage() {
         <div className="fy-browser-native-blocker" role="status">
           <div className="fy-blocker-card">
             <DesktopIcon size={44} weight="duotone" />
-            <h2>会话跨设备恢复需在桌面端运行</h2>
+            <h1>会话跨设备恢复需在桌面端运行</h1>
             <p>
               请在 FyAgent 桌面客户端打开会话中心，读取本机会话并创建恢复包。
             </p>
@@ -1132,7 +1145,7 @@ export function SessionsPage() {
     <div ref={pageRef} className="fy-sessions-page" data-testid="sessions-page">
       <header className="fy-sessions-topbar">
         <div className="fy-sessions-breadcrumb">
-          <span>会话中心</span>
+          <h1 className="fy-sessions-title">会话中心</h1>
           <span>/</span>
           <span className="fy-crumb-current">跨设备会话恢复与浏览</span>
         </div>
@@ -1143,24 +1156,24 @@ export function SessionsPage() {
             <span>导入会话包 ({formatPrimaryShortcut("I")})</span>
           </Button>
 
-          {selectedKeys.size > 1 ? (
+          {chosenSessions.length > 1 ? (
             <Button
               className="fy-control-button-primary"
               dialogOriginRef={exportOriginRef}
               onClick={handleOpenExport}
             >
               <DownloadSimpleIcon size={16} weight="bold" />
-              <span>批量导出 ({selectedKeys.size} 个会话)</span>
+              <span>批量导出 ({chosenSessions.length} 个会话)</span>
             </Button>
           ) : (
             <Button
               className="fy-control-button-primary"
               dialogOriginRef={exportOriginRef}
-              disabled={!selectedSession}
+              disabled={chosenSessions.length === 0}
               onClick={handleOpenExport}
             >
               <DownloadSimpleIcon size={16} weight="bold" />
-              <span>导出迁移包 ({formatPrimaryShortcut("E")})</span>
+              <span>导出选中会话 ({formatPrimaryShortcut("E")})</span>
             </Button>
           )}
         </div>
@@ -1168,6 +1181,7 @@ export function SessionsPage() {
 
       <SplitPanes
         className="fy-sessions-split-layout"
+        stackedPaneHeight={500}
         minWidths={[280, 480]}
         defaultWidths={[340, 700]}
         flexiblePane={1}
@@ -1181,7 +1195,9 @@ export function SessionsPage() {
           loadingSessions={loadingSessions}
           sessionsError={sessionsError}
           sessionsLoadError={sessionsLoadError}
-          onRefetchSessions={() => void refetchSessions()}
+          onRefetchSessions={() =>
+            void refetchSessions({ cancelRefetch: false })
+          }
           providerFilter={providerFilter}
           onChangeProviderFilter={setProviderFilter}
           searchQuery={searchQuery}
@@ -1202,6 +1218,17 @@ export function SessionsPage() {
 
         <SessionsDetailPane
           viewMode={viewMode}
+          sessionListState={
+            sessionsError
+              ? "error"
+              : sessions.length === 0
+                ? loadingSessions
+                  ? "loading"
+                  : "empty"
+                : filteredSessions.length === 0
+                  ? "filtered"
+                  : "ready"
+          }
           selectedSession={selectedSession}
           activeAttempt={activeAttempt}
           activeProviderProbe={activeProviderProbe}

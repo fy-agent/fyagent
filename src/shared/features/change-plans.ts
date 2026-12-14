@@ -4,6 +4,12 @@ import type {
   WorkBuddySaveModelsRequest,
   WorkBuddySubscriptionPlanRequest,
 } from "./models";
+import {
+  parseHeaderPreview,
+  type HeaderApply,
+  type HeaderDraft,
+  type HeaderPreview,
+} from "./provider-headers";
 
 export const CHANGE_PLAN_CONTRACT_VERSION = "fyagent-change-plan/v2" as const;
 
@@ -12,11 +18,17 @@ export type ChangePlanErrorCode =
   | "invalid_target"
   | "target_not_found"
   | "target_already_current"
+  | "proxy_route_required"
+  | "credential_read_failed"
+  | "managed_binding_unavailable"
+  | "invalid_configuration"
+  | "missing_api_key"
   | "secret_dependency_unavailable"
   | "invalid_digest"
   | "expired"
   | "consumed"
   | "stale"
+  | "repreview_required"
   | "plan_not_found"
   | "job_not_found"
   | "internal";
@@ -84,6 +96,7 @@ export type ChangePlan = {
     readonly severity: string;
   }>;
   readonly evidenceNote: string;
+  readonly requestHeaderPreview?: HeaderPreview;
 };
 
 export type ChangeJobStep = {
@@ -188,6 +201,12 @@ export type CancelChangeJobOutcome = {
   readonly jobId: string;
 };
 
+export interface CredentialStorageIntent {
+  readonly kind: "localVault" | "wrapped";
+  readonly revision: number;
+  readonly plaintextConfirmed: true;
+}
+
 export interface ChangePlansPort {
   createWorkBuddySubscriptionPlan(
     request: WorkBuddySubscriptionPlanRequest,
@@ -195,17 +214,24 @@ export interface ChangePlansPort {
   createCodexProviderSwitchPlan(targetProviderId: string): Promise<ChangePlan>;
   createCodexProviderUpsertPlan(
     request: ProviderQuickSetupRequest,
+    requestHeaderDraft?: HeaderDraft,
+    credentialStorage?: CredentialStorageIntent,
   ): Promise<ChangePlan>;
   createWorkBuddySavePlan(
     request: WorkBuddySaveModelsRequest,
+    previousPlan?: Pick<ChangePlan, "planId" | "planDigest">,
   ): Promise<ChangePlan>;
   applyChangePlan(input: {
     readonly planId: string;
     readonly planDigest: string;
+    readonly requestHeaderApproval?: HeaderApply;
   }): Promise<ApplyChangePlanOutcome>;
   cancelChangeJob(jobId: string): Promise<CancelChangeJobOutcome>;
   getChangeJob(jobId: string): Promise<ChangeJobSnapshot>;
   listRecoverableChangeJobs(): Promise<ChangeJobSnapshot[]>;
+  readChangePlanReceipts(
+    input: ChangePlanReceiptQuery,
+  ): Promise<ChangePlanReceiptPage>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -464,9 +490,16 @@ export function parseChangePlan(value: unknown): ChangePlan {
     "risks",
     "evidenceNote",
   ] as const;
+  const hasHeaderPreviewKey =
+    isRecord(value) &&
+    Object.prototype.hasOwnProperty.call(value, "requestHeaderPreview");
   if (
     !isRecord(value) ||
-    !hasExactKeys(value, keys) ||
+    !(
+      hasExactKeys(value, keys) ||
+      (hasHeaderPreviewKey &&
+        hasExactKeys(value, [...keys, "requestHeaderPreview"]))
+    ) ||
     !isOneOf(value.operation, CHANGE_PLAN_OPERATIONS) ||
     typeof value.targetProviderId !== "string" ||
     !value.targetProviderId ||
@@ -512,10 +545,27 @@ export function parseChangePlan(value: unknown): ChangePlan {
   const adapter = parseAdapterDescriptor(value.adapter);
   if (adapter.operationType !== value.operation)
     throw new Error("Change Plan is unavailable");
+  let requestHeaderPreview: HeaderPreview | undefined;
+  if (
+    value.requestHeaderPreview !== undefined &&
+    value.requestHeaderPreview !== null
+  ) {
+    if (value.operation !== "codex_provider_upsert_and_switch") {
+      throw new Error("Change Plan is unavailable");
+    }
+    try {
+      requestHeaderPreview = parseHeaderPreview(value.requestHeaderPreview);
+    } catch {
+      throw new Error("Change Plan is unavailable");
+    }
+  }
+  const rest = { ...value };
+  delete rest.requestHeaderPreview;
   return {
-    ...value,
+    ...rest,
     adapter,
     risks,
+    ...(requestHeaderPreview !== undefined ? { requestHeaderPreview } : {}),
   } as unknown as ChangePlan;
 }
 
@@ -665,20 +715,55 @@ export function parseChangeJobSnapshot(value: unknown): ChangeJobSnapshot {
   } as unknown as ChangeJobSnapshot;
 }
 
+/** A v2 job identifies its plan and target, and carries the operation's ordered read set. */
+export function matchesChangeJob(
+  job: ChangeJobSnapshot,
+  expected: ChangePlan | ChangeJobSnapshot,
+): boolean {
+  if (
+    job.planId !== expected.planId ||
+    job.idempotencyKey !== expected.planId ||
+    job.executionId !== job.jobId ||
+    job.targetProviderId !== expected.targetProviderId ||
+    ("jobId" in expected && job.jobId !== expected.jobId)
+  )
+    return false;
+  return isExactSequence(
+    job.resources.map((resource) => resource.kind),
+    "operation" in expected
+      ? resourcesForOperation(expected.operation).readSet
+      : expected.resources.map((resource) => resource.kind),
+  );
+}
+
 const ERROR_CODES = [
   "unsupported_operation",
   "invalid_target",
   "target_not_found",
   "target_already_current",
+  "proxy_route_required",
+  "credential_read_failed",
+  "managed_binding_unavailable",
+  "invalid_configuration",
+  "missing_api_key",
   "secret_dependency_unavailable",
   "invalid_digest",
   "expired",
   "consumed",
   "stale",
+  // Only a parsed rejection proves the file can be preserved. Do not infer
+  // this from a thrown message in changePlanErrorCode.
+  "repreview_required",
   "plan_not_found",
   "job_not_found",
   "internal",
 ] as const;
+
+export function isChangePlanErrorCode(
+  value: unknown,
+): value is ChangePlanErrorCode {
+  return isOneOf(value, ERROR_CODES);
+}
 
 export function parseApplyChangePlanOutcome(
   value: unknown,
@@ -695,7 +780,7 @@ export function parseApplyChangePlanOutcome(
   }
   if (
     !hasExactKeys(value, ["kind", "errorCode"]) ||
-    !isOneOf(value.errorCode, ERROR_CODES)
+    !isChangePlanErrorCode(value.errorCode)
   )
     throw new Error("Change Plan Apply is unavailable");
   return { kind: "rejected", errorCode: value.errorCode };
@@ -730,4 +815,112 @@ export function parseRecoverableChangeJobs(
   if (!Array.isArray(value))
     throw new Error("Recoverable Change Jobs are unavailable");
   return value.map(parseChangeJobSnapshot);
+}
+
+export type ChangePlanReceiptQuery = {
+  readonly operation: ChangePlanOperation;
+} & (
+  | { readonly planId: string; readonly beforePlanId?: never }
+  | { readonly beforePlanId?: string; readonly planId?: never }
+);
+
+export interface ChangePlanReceipt {
+  readonly operation: ChangePlanOperation;
+  readonly targetProviderName: string;
+  readonly job: ChangeJobSnapshot;
+}
+
+export interface ChangePlanReceiptPage {
+  readonly items: readonly ChangePlanReceipt[];
+  readonly nextBeforePlanId: string | null;
+}
+
+export function isChangePlanOpaqueId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/u.test(value)
+  );
+}
+
+export function parseChangePlanReceiptQuery(
+  value: unknown,
+): ChangePlanReceiptQuery {
+  if (isRecord(value) && isOneOf(value.operation, CHANGE_PLAN_OPERATIONS)) {
+    const { operation } = value;
+    if (hasExactKeys(value, ["operation"])) return { operation };
+    if (
+      hasExactKeys(value, ["operation", "planId"]) &&
+      isChangePlanOpaqueId(value.planId)
+    )
+      return { operation, planId: value.planId };
+    if (
+      hasExactKeys(value, ["operation", "beforePlanId"]) &&
+      isChangePlanOpaqueId(value.beforePlanId)
+    )
+      return { operation, beforePlanId: value.beforePlanId };
+  }
+  throw new Error("Invalid change receipt request");
+}
+
+export function parseChangePlanReceiptPage(
+  value: unknown,
+  input: ChangePlanReceiptQuery,
+): ChangePlanReceiptPage {
+  const invalid = () => new Error("Change receipts are unavailable");
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, ["items", "nextBeforePlanId"]) ||
+    !Array.isArray(value.items) ||
+    value.items.length > (input.planId ? 1 : 10)
+  )
+    throw invalid();
+  const { readSet } = resourcesForOperation(input.operation);
+  const plans = new Set<string>();
+  const jobs = new Set<string>();
+  const items = value.items.map((item: unknown) => {
+    if (
+      !isRecord(item) ||
+      !hasExactKeys(item, ["operation", "targetProviderName", "job"]) ||
+      item.operation !== input.operation ||
+      typeof item.targetProviderName !== "string"
+    )
+      throw invalid();
+    const job = parseChangeJobSnapshot(item.job);
+    if (
+      !isChangePlanOpaqueId(job.planId) ||
+      !isChangePlanOpaqueId(job.jobId) ||
+      !isChangePlanOpaqueId(job.targetProviderId) ||
+      job.revision < 0 ||
+      job.createdAt < 0 ||
+      job.createdAt > 8_640_000_000_000 ||
+      !isExactSequence(
+        job.resources.map((resource) => resource.kind),
+        readSet,
+      ) ||
+      job.partialResult?.remainingEffects.some(
+        (kind) => !readSet.includes(kind),
+      ) ||
+      (input.planId && job.planId !== input.planId) ||
+      job.planId === input.beforePlanId ||
+      plans.has(job.planId) ||
+      jobs.has(job.jobId)
+    )
+      throw invalid();
+    plans.add(job.planId);
+    jobs.add(job.jobId);
+    return {
+      operation: input.operation,
+      targetProviderName: item.targetProviderName,
+      job,
+    };
+  });
+  const { nextBeforePlanId } = value;
+  if (
+    nextBeforePlanId !== null &&
+    (!isChangePlanOpaqueId(nextBeforePlanId) ||
+      items.length !== 10 ||
+      nextBeforePlanId !== items[items.length - 1].job.planId)
+  )
+    throw invalid();
+  return { items, nextBeforePlanId };
 }

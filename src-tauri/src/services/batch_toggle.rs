@@ -1,13 +1,15 @@
+pub(crate) mod preferences;
+pub(crate) mod recorded;
 use std::collections::BTreeMap;
 
 use indexmap::{map::Entry, IndexMap};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::AppError;
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BatchToggleOperation {
     pub id: String,
     pub target: String,
@@ -15,6 +17,26 @@ pub struct BatchToggleOperation {
     /// Optional MCP library identity observed by the caller before confirmation.
     #[serde(default)]
     pub expected_identity: Option<Value>,
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct Observation {
+    pub(crate) changes: Vec<bool>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) preferences: BTreeMap<String, Option<String>>,
+    pub(crate) drift: Vec<bool>,
+    identities: Vec<Option<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) skill_sources: BTreeMap<String, (std::path::PathBuf, String)>,
+    pub(crate) files: BTreeMap<std::path::PathBuf, Option<String>>,
+}
+
+impl Observation {
+    pub(crate) fn observe(&mut self, changed: bool, drift: bool, binding: Option<String>) {
+        self.changes.push(changed);
+        self.drift.push(drift);
+        self.identities.push(binding);
+    }
 }
 
 pub(crate) fn check_limit(count: usize) -> Result<(), AppError> {

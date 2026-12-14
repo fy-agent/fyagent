@@ -353,29 +353,17 @@ pub async fn send_request(
         .filter(|cases| !cases.cases.is_empty())
     {
         // Primary path: use raw write + hyper handshake for exact header casing
-        let result = tokio::time::timeout(
+        // A failed read may follow a completely written, billable POST.
+        // Never submit it through another client to discover the result.
+        return tokio::time::timeout(
             timeout,
             send_raw_request(&uri, &method, &headers, original_cases, &body, proxy_url),
         )
         .await
-        .map_err(|_| ProxyError::Timeout(format!("请求超时: {}s", timeout.as_secs())))?;
-
-        match result {
-            Ok(resp) => return Ok(resp),
-            Err(e) => {
-                if proxy_url.is_some() {
-                    // Don't bypass configured proxy with direct connect fallback
-                    return Err(e);
-                }
-                log::warn!(
-                    "[HyperClient] Raw write failed, falling back to hyper-util: transport error"
-                );
-                // Fall through to hyper-util Client
-            }
-        }
+        .map_err(|_| ProxyError::Timeout("未收到上游结果，请先核对后再试。".into()))?;
     }
 
-    // Fallback: hyper-util Client (title-case headers, no proxy support)
+    // Requests without wire casing use one transport from the outset.
     let mut req = http::Request::builder()
         .method(method)
         .uri(&uri)
@@ -875,6 +863,59 @@ impl<S: Unpin> tokio::io::AsyncWrite for WriteFilter<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn source512_post_body_disconnect_does_not_resend_via_another_transport() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let service = tokio::spawn(async move {
+            let mut received = 0;
+            while let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(Duration::from_millis(800), listener.accept()).await
+            {
+                let mut request = [0; 2048];
+                let mut used = 0;
+                while !request[..used].ends_with(b"submit-once") {
+                    let n = socket.read(&mut request[used..]).await.unwrap();
+                    assert!(n > 0);
+                    used += n;
+                }
+                received += 1;
+                // The request has reached the recipient, but we never send a response.
+                drop(socket);
+                if received == 2 {
+                    break;
+                }
+            }
+            received
+        });
+        let mut extensions = http::Extensions::new();
+        extensions.insert(OriginalHeaderCases::from_raw_bytes(
+            b"POST /v1/messages HTTP/1.1\r\nX-Fixture: yes\r\n\r\n",
+        ));
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-fixture", http::HeaderValue::from_static("yes"));
+        let reply = send_request(
+            format!("http://{address}/v1/messages").parse().unwrap(),
+            "local-test",
+            http::Method::POST,
+            headers,
+            extensions,
+            b"submit-once".to_vec(),
+            Duration::from_secs(2),
+            None,
+        )
+        .await;
+        assert!(reply.is_err());
+        assert_eq!(
+            service.await.unwrap(),
+            1,
+            "a lost response must never replay a POST"
+        );
+    }
 
     #[test]
     fn connect_basic_auth_decodes_userinfo_once_and_preserves_literal_plus() {

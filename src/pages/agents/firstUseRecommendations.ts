@@ -1,3 +1,7 @@
+import {
+  AGENT_DISPLAY_ORDER,
+  directoryEntry,
+} from "../../shared/features/directory";
 import type {
   AgentCatalogEntry,
   AgentCatalogId,
@@ -15,12 +19,6 @@ export const GUIDE_PURPOSES: readonly {
   { id: "both", label: "两者都用", description: "办公与开发都会用" },
 ];
 
-const recommendedIds: Record<GuidePurpose, readonly AgentCatalogId[]> = {
-  office: ["workbuddy"],
-  coding: ["codex", "claude-code", "opencode", "omp", "grokbuild"],
-  both: ["workbuddy", "codex"],
-};
-
 const reasons: Record<AgentCatalogId, string> = {
   qoderwork: "整理文件、处理数据与生成文档（仅支持官方模型）",
   "trae-work": "文档、演示稿与资料调研（仅支持官方模型）",
@@ -32,11 +30,41 @@ const reasons: Record<AgentCatalogId, string> = {
   omp: "轻量命令行编程助手，支持接入自定义模型与切换默认模型",
 };
 
+export interface FirstUseOfficialCliCommand {
+  readonly command: string;
+  readonly prerequisite: string;
+}
+
+/**
+ * Exhaustive closed mapping of verified official CLI install commands (#467 handoff).
+ * Never carries URLs: official download URLs come strictly from native catalog officialLinks.
+ */
+export const FIRST_USE_OFFICIAL_CLI_COMMANDS: Readonly<
+  Record<AgentCatalogId, FirstUseOfficialCliCommand | null>
+> = {
+  qoderwork: null,
+  "trae-work": null,
+  workbuddy: null,
+  codex: null,
+  opencode: null,
+  omp: null,
+  "claude-code": {
+    command: "npm install -g @anthropic-ai/claude-code",
+    prerequisite: "需要本机已安装 Node.js 22 或更高版本",
+  },
+  grokbuild: {
+    command: "npm install -g @xai-official/grok",
+    prerequisite: "需要本机已安装 Node.js 与 npm",
+  },
+};
+
 export function firstUseRecommendations(
   entries: readonly AgentCatalogEntry[],
   purpose: GuidePurpose,
 ) {
-  const order = recommendedIds[purpose];
+  const order = AGENT_DISPLAY_ORDER.filter((id) =>
+    directoryEntry(id).guide.some((item) => item === purpose),
+  );
   return order.flatMap((id) => {
     const entry = entries.find((candidate) => candidate.id === id);
     if (!entry) return [];

@@ -23,6 +23,8 @@ struct MemoryState {
     records: HashMap<SecretRef, Zeroizing<Vec<u8>>>,
     mode: MemoryFailureMode,
     operation_count: usize,
+    #[cfg(test)]
+    interrupt: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -37,6 +39,8 @@ impl MemorySecretBackend {
                 records: HashMap::new(),
                 mode: MemoryFailureMode::Healthy,
                 operation_count: 0,
+                #[cfg(test)]
+                interrupt: None,
             })),
         }
     }
@@ -63,12 +67,22 @@ impl MemorySecretBackend {
             .contains_key(secret_ref)
     }
 
+    #[cfg(test)]
+    pub(crate) fn interrupt_after(&self, n: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.interrupt = Some(state.operation_count + n + 1);
+    }
+
     fn checked_state(&self) -> Result<std::sync::MutexGuard<'_, MemoryState>, SecretServiceError> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| SecretServiceError::internal())?;
         state.operation_count += 1;
+        #[cfg(test)]
+        if state.interrupt == Some(state.operation_count) {
+            return Err(SecretServiceError::backend_unavailable());
+        }
         match state.mode {
             MemoryFailureMode::Healthy => Ok(state),
             MemoryFailureMode::Locked => Err(SecretServiceError::locked()),

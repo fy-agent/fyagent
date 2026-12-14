@@ -113,12 +113,18 @@ describe("managed login startup feedback", () => {
 
       await user.click(origin);
       dialog = screen.getByRole("dialog", { name: "添加官方账号" });
+      // AC-2: reopening after closing with no active session resets draft state
+      // cleanly (no stale startup error or stale method override).
+      expect(within(dialog).queryByText(expected)).not.toBeInTheDocument();
       expect(
-        within(dialog).getByRole("radio", { name: "设备码登录" }),
+        within(dialog).getByRole("radio", { name: "浏览器登录（推荐）" }),
       ).toBeChecked();
       expect(
         within(dialog).getByRole("radio", { name: "连接 Codex" }),
       ).toBeChecked();
+      await user.click(
+        within(dialog).getByRole("radio", { name: "设备码登录" }),
+      );
       await user.click(within(dialog).getByRole("button", { name: "下一步" }));
       await user.click(within(dialog).getByRole("button", { name: "继续" }));
       expect(startLogin).toHaveBeenCalledTimes(2);

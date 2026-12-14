@@ -384,6 +384,34 @@ pub struct ImportSkillSelection {
     pub apps: SkillApps,
 }
 
+/// The signature is only useful to the installing renderer during this
+/// process. Never store it on the persistent installation row.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillInstallReceipt {
+    #[serde(flatten)]
+    pub skill: InstalledSkill,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_revision: Option<String>,
+}
+
+impl SkillInstallReceipt {
+    fn capture(skill: &InstalledSkill) -> Option<String> {
+        let root = SkillService::get_ssot_dir().ok()?;
+        let mut observed = skill.clone();
+        observed.path = SkillService::resolve_install_path(&skill.directory, Some(&root));
+        SkillService::assignment_source_revision(&observed).ok()
+    }
+
+    fn verified(skill: InstalledSkill, before: Option<String>) -> Self {
+        let source_revision = before.filter(|value| Self::capture(&skill).as_ref() == Some(value));
+        Self {
+            skill,
+            source_revision,
+        }
+    }
+}
+
 // ========== SkillService ==========
 
 pub struct SkillService {
@@ -739,7 +767,7 @@ impl SkillService {
         skill: &DiscoverableSkill,
         install_name: &str,
         current_app: &SkillTargetId,
-    ) -> Result<Option<InstalledSkill>> {
+    ) -> Result<Option<SkillInstallReceipt>> {
         let existing_skills = db.get_all_installed_skills()?;
         for existing in existing_skills.values() {
             if !existing.directory.eq_ignore_ascii_case(install_name) {
@@ -749,11 +777,18 @@ impl SkillService {
             let same_repo = existing.repo_owner.as_deref() == Some(&skill.repo_owner)
                 && existing.repo_name.as_deref() == Some(&skill.repo_name);
             if same_repo {
+                let _assignment = super::change_snapshot::assignment_lease()?;
+                super::batch_toggle::recorded::AssignmentTarget::Skill {
+                    id: &existing.id,
+                    target: Some(current_app.as_str()),
+                }
+                .check(db, None)?;
                 // Revalidate the actual existing path under the state lock,
                 // including after the download await and case-insensitive reuse.
                 Self::require_writable_skill_path(
                     &Self::get_ssot_dir()?.join(&existing.directory),
                 )?;
+                let before = SkillInstallReceipt::capture(existing);
                 let previously_enabled = existing.apps.is_enabled_for_target(current_app);
                 Self::sync_skill_projection(&existing.directory, current_app, previously_enabled)?;
                 let mut updated = existing.clone();
@@ -764,7 +799,7 @@ impl SkillService {
                     updated.name,
                     current_app
                 );
-                return Ok(Some(updated));
+                return Ok(Some(SkillInstallReceipt::verified(updated, before)));
             }
 
             return Err(anyhow!(format_skill_error(
@@ -802,7 +837,7 @@ impl SkillService {
         db: &Arc<Database>,
         skill: &DiscoverableSkill,
         current_app: &SkillTargetId,
-    ) -> Result<InstalledSkill> {
+    ) -> Result<SkillInstallReceipt> {
         let ssot_dir = Self::get_ssot_dir()?;
 
         // 允许多级目录（如 a/b/c），但必须是安全的相对路径。
@@ -977,6 +1012,7 @@ impl SkillService {
         };
 
         // 保存到数据库
+        let before = SkillInstallReceipt::capture(&installed_skill);
         db.save_skill(&installed_skill)?;
 
         // 同步到当前应用目录
@@ -994,7 +1030,7 @@ impl SkillService {
             current_app
         );
 
-        Ok(installed_skill)
+        Ok(SkillInstallReceipt::verified(installed_skill, before))
     }
 
     /// 卸载 Skill
@@ -1006,6 +1042,9 @@ impl SkillService {
     pub fn uninstall(db: &Arc<Database>, id: &str) -> Result<SkillUninstallResult> {
         let _state_guard = skill_state_write_guard();
 
+        let _assignment = super::change_snapshot::assignment_lease()?;
+        super::batch_toggle::recorded::AssignmentTarget::Skill { id, target: None }
+            .check(db, None)?;
         // Preflight before observing/adopting can create a managed copy or row.
         let candidate = db
             .get_installed_skill(id)?
@@ -4116,7 +4155,7 @@ impl SkillService {
         db: &Arc<Database>,
         zip_path: &Path,
         current_app: &SkillTargetId,
-    ) -> Result<Vec<InstalledSkill>> {
+    ) -> Result<Vec<SkillInstallReceipt>> {
         Self::install_from_zip_with_provenance(db, zip_path, current_app, None)
     }
 
@@ -4125,7 +4164,7 @@ impl SkillService {
         zip_path: &Path,
         current_app: &SkillTargetId,
         provenance: Option<&ZipInstallProvenance>,
-    ) -> Result<Vec<InstalledSkill>> {
+    ) -> Result<Vec<SkillInstallReceipt>> {
         Self::require_writable_skill_path(&Self::get_ssot_dir()?)?;
         Self::require_writable_skill_path(&Self::get_target_skills_dir(current_app)?)?;
         // 解压到临时目录
@@ -4255,6 +4294,7 @@ impl SkillService {
             };
 
             // 保存到数据库
+            let before = SkillInstallReceipt::capture(&skill);
             db.save_skill(&skill)?;
 
             // 同步到当前应用目录
@@ -4269,7 +4309,7 @@ impl SkillService {
                 skill.name,
                 current_app
             );
-            installed.push(skill);
+            installed.push(SkillInstallReceipt::verified(skill, before));
         }
 
         Ok(installed)
@@ -4481,7 +4521,7 @@ impl SkillService {
         db: &Arc<Database>,
         slug: &str,
         current_app: &SkillTargetId,
-    ) -> Result<Vec<InstalledSkill>> {
+    ) -> Result<Vec<SkillInstallReceipt>> {
         marketplace::install_skillhub(db, slug, current_app).await
     }
 }
@@ -4861,6 +4901,127 @@ mod tests {
         });
     }
 
+    // Keep a published preference in the unverified inbox. Its target is
+    // still inactive, so reusing the installation would overwrite that cell.
+    fn pending_workbuddy_preference(state: &crate::store::AppState) -> (InstalledSkill, String) {
+        use crate::services::{
+            batch_toggle::{recorded::Request, BatchToggleOperation},
+            change_snapshot::receipts::{lookup_operation, lose_next_assignment_result, ItemState},
+        };
+        state.db.ensure_route_incarnation().unwrap();
+        let mut installed = sample_installed("existing-skill", Some("owner"), Some("repo"));
+        installed.id = "original-id".into();
+        state.db.save_skill(&installed).unwrap();
+        let source = SkillService::get_ssot_dir()
+            .unwrap()
+            .join(&installed.directory);
+        write_skill(&source, "existing");
+        let request = Request {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            target_id: "skill.bulk".into(),
+            operations: vec![BatchToggleOperation {
+                id: installed.id.clone(),
+                target: "workbuddy".into(),
+                enabled: true,
+                expected_identity: None,
+            }],
+            preconfigure_only: true,
+        };
+        let ticket = request.preview(state).unwrap();
+        lose_next_assignment_result();
+        assert!(request.execute(state, &ticket).is_err());
+        let pending = lookup_operation(&request.operation_id).unwrap().unwrap();
+        assert_eq!(pending.state, ItemState::PendingVerification);
+        assert!(pending.items[0].committed);
+        (installed, request.operation_id)
+    }
+
+    fn confirm_skill_preference(state: &crate::store::AppState, id: &str) {
+        use crate::services::batch_toggle::recorded::{acknowledge, delivery_id};
+        let reviewed = acknowledge(state, id, None).unwrap();
+        assert_eq!(reviewed["state"], "confirmed");
+        acknowledge(state, id, Some(&delivery_id(&reviewed))).unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn assignment_fence_same_repo_install_checks_matched_id_before_projection() {
+        let home = tempdir().unwrap();
+        let _home = TestHomeGuard::set(home.path());
+        let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
+        let db = Arc::new(Database::memory().unwrap());
+        let state = crate::store::AppState::new(db.clone());
+        let (installed, pending) = pending_workbuddy_preference(&state);
+        let source = sample_discoverable("existing", "Existing-Skill", "owner", "repo", "");
+        assert_ne!(source.key, installed.id);
+        let target = SkillTargetId::WorkBuddy;
+        let projection = SkillService::get_target_skills_dir(&target)
+            .unwrap()
+            .join(&installed.directory);
+        assert!(!projection.exists());
+        let local = SkillService::get_ssot_dir()
+            .unwrap()
+            .join(&installed.directory)
+            .join("SKILL.md");
+        let bytes = fs::read(&local).unwrap();
+        let snapshots = || crate::services::change_snapshot::list(None).unwrap().len();
+        let before = snapshots();
+        // Even if matching regresses, a fallback download must stay offline.
+        let remote = tempdir().unwrap();
+        write_skill(&remote.path().join(&source.directory), "replacement");
+        let service = SkillService {
+            repo_fixture: Some(remote.path().to_path_buf()),
+            ..SkillService::new()
+        };
+        assert!(service.install(&db, &source, &target).await.is_err());
+        assert_eq!(fs::read(&local).unwrap(), bytes);
+        assert_eq!(snapshots(), before);
+        assert_eq!(
+            fs::symlink_metadata(&projection).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let row = db.get_installed_skill(&installed.id).unwrap().unwrap();
+        assert!(!row.apps.workbuddy);
+        assert_eq!(db.get_all_installed_skills().unwrap().len(), 1);
+
+        confirm_skill_preference(&state, &pending);
+        let reused = service.install(&db, &source, &target).await.unwrap();
+        assert_eq!(reused.skill.id, installed.id);
+        assert!(reused.skill.apps.workbuddy);
+        assert_eq!(fs::read(projection.join("SKILL.md")).unwrap(), bytes);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn assignment_fence_uninstall_checks_all_targets_before_backup_or_delete() {
+        let home = tempdir().unwrap();
+        let _home = TestHomeGuard::set(home.path());
+        let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
+        let db = Arc::new(Database::memory().unwrap());
+        let state = crate::store::AppState::new(db.clone());
+        let (installed, pending) = pending_workbuddy_preference(&state);
+        let ssot = SkillService::get_ssot_dir().unwrap();
+        let source = ssot.join(&installed.directory).join("SKILL.md");
+        let bytes = fs::read(&source).unwrap();
+        let preferences = db.assignment_preferences().unwrap();
+        assert!(!preferences.is_empty());
+        assert!(SkillService::uninstall(&db, &installed.id).is_err());
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert!(db.get_installed_skill(&installed.id).unwrap().is_some());
+        assert_eq!(db.assignment_preferences().unwrap(), preferences);
+        assert!(SkillService::list_backups().unwrap().is_empty());
+
+        let other = sample_installed("other", None, None);
+        write_skill(&ssot.join(&other.directory), "other");
+        db.save_skill(&other).unwrap();
+        SkillService::uninstall(&db, &other.id).unwrap();
+        assert!(db.get_installed_skill(&other.id).unwrap().is_none());
+        confirm_skill_preference(&state, &pending);
+        SkillService::uninstall(&db, &installed.id).unwrap();
+        assert!(!source.exists());
+        assert!(db.get_installed_skill(&installed.id).unwrap().is_none());
+    }
+
     #[test]
     #[serial_test::serial]
     fn install_fast_path_waits_for_cloud_restore_and_reuses_the_record() {
@@ -4891,8 +5052,8 @@ mod tests {
                     &SkillTargetId::WorkBuddy,
                 ))
                 .unwrap();
-            assert_eq!(reused.id, "original-id");
-            assert!(reused.apps.workbuddy);
+            assert_eq!(reused.skill.id, "original-id");
+            assert!(reused.skill.apps.workbuddy);
         });
         assert_eq!(db.get_all_installed_skills().unwrap().len(), 1);
         assert!(
@@ -5692,6 +5853,78 @@ mod tests {
         );
     }
 
+    fn assert_install_source(db: &Arc<Database>, result: &impl Serialize) {
+        let receipt = serde_json::to_value(result).unwrap();
+        let current = || {
+            SkillService::get_all_installed(db)
+                .unwrap()
+                .into_iter()
+                .find(|skill| skill.id == receipt["id"].as_str().unwrap())
+                .unwrap()
+        };
+        let loaded = current();
+        let signature = SkillService::assignment_source_revision(&loaded).unwrap();
+        let original = PathBuf::from(loaded.path.as_ref().unwrap());
+        let old_record = db.get_installed_skill(&loaded.id).unwrap().unwrap();
+        fs::write(original.join("SKILL.md"), b"other source").unwrap();
+        let changed = current();
+        assert_eq!(old_record.content_hash, changed.content_hash);
+        assert_ne!(
+            SkillService::assignment_source_revision(&changed).unwrap(),
+            signature
+        );
+        assert_eq!(receipt["sourceRevision"].as_str(), Some(signature.as_str()));
+        assert!(serde_json::to_value(old_record)
+            .unwrap()
+            .get("sourceRevision")
+            .is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn install499_archive_pins_source_before_the_first_catalogue_read() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        let home = tempdir().unwrap();
+        let _home = TestHomeGuard::set(home.path());
+        let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
+        let db = Arc::new(Database::memory().unwrap());
+        let path = home.path().join("input.zip");
+        let mut archive = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        archive
+            .start_file("pinned/SKILL.md", SimpleFileOptions::default())
+            .unwrap();
+        archive
+            .write_all(b"---\nname: pinned\n---\noriginal source")
+            .unwrap();
+        archive.finish().unwrap();
+        let installed =
+            SkillService::install_from_zip(&db, &path, &SkillTargetId::WorkBuddy).unwrap();
+        assert_eq!(installed.len(), 1);
+        assert_install_source(&db, &installed[0]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn install499_repository_reuse_binds_the_actual_local_source() {
+        let home = tempdir().unwrap();
+        let _home = TestHomeGuard::set(home.path());
+        let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
+        let db = Arc::new(Database::memory().unwrap());
+        let skill = sample_installed("existing-skill", Some("owner"), Some("repo"));
+        db.save_skill(&skill).unwrap();
+        write_skill(
+            &SkillService::get_ssot_dir().unwrap().join(&skill.directory),
+            "initial",
+        );
+        let source = sample_discoverable("existing", "Existing-Skill", "owner", "repo", "");
+        let installed = SkillService::new()
+            .install(&db, &source, &SkillTargetId::WorkBuddy)
+            .await
+            .unwrap();
+        assert_install_source(&db, &installed);
+    }
+
     #[test]
     #[serial_test::serial]
     fn local_zip_installs_a_large_skill_to_a_vendor_copy_target() {
@@ -6153,9 +6386,77 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn bulk_assignment_recorded_skill_rechecks_sources_and_undoes_only_the_saved_preference() {
+        use crate::services::{
+            batch_toggle::{recorded::Request, BatchToggleOperation},
+            change_snapshot::undo,
+        };
+        let temp = tempdir().unwrap();
+        let _home = TestHomeGuard::set(temp.path());
+        let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
+        let db = Arc::new(Database::memory().unwrap());
+        let state = crate::store::AppState::new(db.clone());
+        let managed = SkillService::get_ssot_dir().unwrap().join("managed");
+        write_skill(&managed, "Managed");
+        db.save_skill(&poisoned_skill("local:managed", "managed"))
+            .unwrap();
+        let dest = crate::codex_config::get_codex_config_dir();
+        assert!(!dest.exists());
+        let mut request = Request {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            target_id: "skill.bulk".into(),
+            preconfigure_only: true,
+            operations: vec![BatchToggleOperation {
+                id: "local:managed".into(),
+                target: "codex".into(),
+                enabled: true,
+                expected_identity: None,
+            }],
+        };
+        let enabled = || {
+            db.get_installed_skill("local:managed")
+                .unwrap()
+                .unwrap()
+                .apps
+                .codex
+        };
+        let preview = request.preview(&state).unwrap();
+        write_skill(&managed, "Edited");
+        assert_eq!(request.execute(&state, &preview).unwrap().conflict_count, 1);
+        assert!(!enabled());
+        request.operation_id = uuid::Uuid::new_v4().to_string();
+        let preview = request.preview(&state).unwrap();
+        let receipt = request.execute(&state, &preview).unwrap();
+        assert_eq!(receipt.confirmed_net_changed_count, 1);
+        assert!(!enabled(), "a preference cannot be an active skill");
+        assert!(!dest.exists());
+        assert_eq!(request.execute(&state, &preview).unwrap(), receipt);
+        let saved = || {
+            crate::services::batch_toggle::preferences::selected(
+                &db.assignment_preferences().unwrap(),
+                true,
+                "local:managed",
+                "codex",
+            )
+        };
+        assert!(saved());
+        let domain = crate::services::snapshot_domains::ManagedSnapshotDomain(&state);
+        assert_eq!(
+            undo(&receipt.snapshot_id.unwrap(), false, None, &domain)
+                .unwrap()
+                .status,
+            "undone"
+        );
+        assert!(!enabled());
+        assert!(!saved());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn bulk_assignment_undo_preserves_drift_then_restores_adopted_and_existing_skills() {
         use super::bulk_assignment::{apply, SkillAssignmentDomain};
-        use crate::services::change_snapshot::undo;
+        use crate::services::change_snapshot::{undo, undo_reviewed};
         let temp = tempdir().unwrap();
         let _home = TestHomeGuard::set(temp.path());
         let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
@@ -6191,6 +6492,8 @@ mod tests {
         let domain = SkillAssignmentDomain(&db);
         db.change_skill_assignment_flag("local:managed", target, true, false)
             .unwrap();
+        // A force flag before any review does not authorize these changes.
+        assert_eq!(undo(&id, true, None, &domain).unwrap().status, "conflict");
         let receipt = undo(&id, false, None, &domain).unwrap();
         assert_eq!(receipt.status, "conflict");
         let database = crate::config::display_user_path(
@@ -6214,7 +6517,32 @@ mod tests {
             fs::remove_file(&dest).unwrap();
             fs::rename(&saved, &dest).unwrap();
         }
-        assert_eq!(undo(&id, true, None, &domain).unwrap().status, "undone");
+        let review = undo(&id, false, None, &domain).unwrap();
+        assert_eq!(review.conflict_paths, expected);
+        assert_ne!(review.conflict_review_id, receipt.conflict_review_id);
+        // Neither an earlier prompt nor only one of the two paths is enough.
+        let confirm = |paths: &[String], token: &str| {
+            undo_reviewed(&id, true, Some(paths), Some(token), &domain).unwrap()
+        };
+        let stale = confirm(&expected, receipt.conflict_review_id.as_deref().unwrap());
+        assert_eq!(stale.status, "conflict");
+        let partial = confirm(
+            std::slice::from_ref(&database),
+            stale.conflict_review_id.as_deref().unwrap(),
+        );
+        assert_eq!(partial.status, "conflict");
+        assert_eq!(partial.conflict_paths, expected);
+        assert_eq!(
+            fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+            "outside edit"
+        );
+        assert!(db.get_installed_skill("local:observed").unwrap().is_some());
+        let approved = confirm(
+            &partial.conflict_paths,
+            partial.conflict_review_id.as_deref().unwrap(),
+        );
+        assert_eq!(approved.status, "undone");
+        assert!(approved.conflict_review_id.is_none());
         assert!(!dest.exists());
         assert!(observed.join("SKILL.md").is_file());
         assert!(db.get_installed_skill("local:observed").unwrap().is_none());
@@ -6235,6 +6563,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn bulk_assignment_undo_removes_only_the_new_projection_link() {
+        use crate::services::change_snapshot::{assignment_current, undo, undo_reviewed};
         let temp = tempdir().unwrap();
         let _home = TestHomeGuard::set(temp.path());
         let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
@@ -6255,27 +6584,66 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read_link(&dest).unwrap(), source);
         let domain = super::bulk_assignment::SkillAssignmentDomain(&db);
+        let saved = temp.path().join("user-copy");
+        fs::remove_file(&dest).unwrap();
+        write_skill(&dest, "Manual edit");
+        let edited = fs::read(dest.join("SKILL.md")).unwrap();
+        let first = undo(&id, false, None, &domain).unwrap();
+        assert_eq!(first.status, "conflict");
+        assert_eq!(
+            first.conflict_paths,
+            [crate::config::display_user_path(&dest)]
+        );
+        let prior = first.conflict_review_id.as_deref().unwrap();
+        let confirm_old =
+            || undo_reviewed(&id, true, Some(&first.conflict_paths), Some(prior), &domain).unwrap();
+
         // A replacement link never grants ownership over another directory, even on force.
         let outside = temp.path().join("separate");
         write_skill(&outside, "Separate");
-        fs::remove_file(&dest).unwrap();
+        let untouched = fs::read(outside.join("SKILL.md")).unwrap();
+        fs::rename(&dest, &saved).unwrap();
         std::os::unix::fs::symlink(&outside, &dest).unwrap();
-        assert_eq!(
-            crate::services::change_snapshot::undo(&id, true, None, &domain)
+        for blocked in [undo(&id, true, None, &domain).unwrap(), confirm_old()] {
+            assert_eq!(blocked.status, "conflict");
+            assert_eq!(blocked.conflict_paths, first.conflict_paths);
+            assert!(blocked.conflict_review_id.is_none());
+        }
+        assert!(!assignment_current(&id, &domain).unwrap());
+        assert!(
+            db.get_installed_skill("local:linked")
                 .unwrap()
-                .status,
-            "conflict"
+                .unwrap()
+                .apps
+                .claude
         );
-        assert!(outside.join("SKILL.md").is_file());
-        fs::remove_file(&dest).unwrap();
-        std::os::unix::fs::symlink(&source, &dest).unwrap();
+        assert_eq!(fs::read_link(&dest).unwrap(), outside);
+        assert_eq!(fs::read(outside.join("SKILL.md")).unwrap(), untouched);
 
-        assert_eq!(
-            crate::services::change_snapshot::undo(&id, false, None, &domain)
-                .unwrap()
-                .status,
-            "undone"
-        );
+        // Returning the exact reviewed bytes does not revive the invalidated approval.
+        fs::remove_file(&dest).unwrap();
+        fs::rename(&saved, &dest).unwrap();
+        let again = confirm_old();
+        assert_eq!(again.status, "conflict");
+        assert_ne!(again.conflict_review_id, first.conflict_review_id);
+        assert!(again.conflict_review_id.is_some());
+        assert_eq!(fs::read(dest.join("SKILL.md")).unwrap(), edited);
+        fs::rename(&dest, &saved).unwrap();
+
+        // An inaccessible tree is not proof of a replacement link.
+        let parent = dest.parent().unwrap();
+        let held = temp.path().join("held-parent");
+        fs::rename(parent, &held).unwrap();
+        fs::write(parent, b"not a directory").unwrap();
+        assert!(undo(&id, false, None, &domain).is_err());
+        assert_eq!(fs::read(parent).unwrap(), b"not a directory");
+        fs::remove_file(parent).unwrap();
+        fs::rename(held, parent).unwrap();
+
+        std::os::unix::fs::symlink(&source, &dest).unwrap();
+        assert_eq!(undo(&id, false, None, &domain).unwrap().status, "undone");
+        assert_eq!(fs::read(saved.join("SKILL.md")).unwrap(), edited);
+        assert_eq!(fs::read(outside.join("SKILL.md")).unwrap(), untouched);
         assert!(!dest.exists());
         assert!(source.join("SKILL.md").is_file());
     }
@@ -6506,9 +6874,13 @@ mod tests {
                 write_skill(&dest, "User-created");
             }
             let original = SkillService::scan_vendor_tree(&dest).unwrap();
-            SkillService::toggle_target(&db, &id, &target, false).unwrap();
+            let error = SkillService::toggle_target(&db, &id, &target, false).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<crate::error::AppError>(),
+                Some(crate::error::AppError::Conflict(_))
+            ));
             assert_eq!(original, SkillService::scan_vendor_tree(&dest).unwrap());
-            assert!(!db
+            assert!(db
                 .get_installed_skill(&id)
                 .unwrap()
                 .unwrap()
@@ -7129,9 +7501,11 @@ mod tests {
         good.apps = SkillApps::only(&AppType::Claude);
         db.save_skill(&good).expect("seed good row");
 
+        let app_dir = SkillService::get_app_skills_dir(&AppType::Claude).expect("app dir");
+        // Background sync only operates on an existing application root.
+        fs::create_dir_all(app_dir.parent().unwrap()).unwrap();
         SkillService::sync_to_app(&db, &AppType::Claude).expect("sync must not abort");
 
-        let app_dir = SkillService::get_app_skills_dir(&AppType::Claude).expect("app dir");
         assert!(
             app_dir.join("good-skill").exists(),
             "the healthy skill must still be synced despite the poisoned row"

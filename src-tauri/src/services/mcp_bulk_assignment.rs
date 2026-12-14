@@ -147,7 +147,7 @@ fn identity_matches(expected: &Value, server: &McpServer) -> bool {
     for (field, value) in expected {
         match field.as_str() {
             // The read view also includes import provenance outside the writable row.
-            "apps" | "source" | "sources" => continue,
+            "apps" | "source" | "sources" | "preconfiguredTargets" => continue,
             "id" | "name" | "server" | "description" | "tags" | "homepage" | "docs" => {}
             _ => return false,
         }
@@ -184,13 +184,127 @@ pub(crate) fn apply_operations(
     state: &AppState,
     operations: &[BatchToggleOperation],
 ) -> Result<Option<String>, AppError> {
+    let _assignment = {
+        let _projection = super::projection_guard()?;
+        crate::services::change_snapshot::assignment_lease()?
+    };
+    let _transaction = transaction_lock()?;
+    let _targets = lock_operations(state, operations)?;
+    let _restore = crate::services::database_restore::restore_mutex()
+        .try_lock()
+        .map_err(|_| database_conflict())?;
+    crate::services::batch_toggle::recorded::AssignmentTarget::Cells {
+        skill: false,
+        cells: operations,
+    }
+    .check(&state.db, None)?;
+    let before = observe(state, operations, false)?;
+    if before.drift.contains(&true) {
+        return Err(database_conflict());
+    }
+    if !before.changes.contains(&true) {
+        return Ok(None);
+    }
+    let snapshot = apply_locked(state, operations, &before.files, None)?;
+    let after = observe(state, operations, false)?;
+    if after.drift.contains(&true) || after.changes.contains(&true) {
+        return Err(database_conflict());
+    }
+    Ok(snapshot)
+}
+
+pub(crate) fn lock_operations(
+    state: &AppState,
+    operations: &[BatchToggleOperation],
+) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>, AppError> {
     check_limit(operations.len())?;
+    let targets = operations
+        .iter()
+        .map(|o| o.target.parse::<McpTargetId>())
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(lock_targets(state, targets))
+}
+
+pub(super) fn toggle(
+    state: &AppState,
+    id: &str,
+    target: McpTargetId,
+    enabled: bool,
+) -> Result<(), AppError> {
+    let operations = [BatchToggleOperation {
+        id: id.to_owned(),
+        target: target.as_str().into(),
+        enabled,
+        expected_identity: None,
+    }];
+    apply_operations(state, &operations).map(|_| ())
+}
+
+pub(crate) fn observe(
+    state: &AppState,
+    operations: &[BatchToggleOperation],
+    preconfigure: bool,
+) -> Result<crate::services::batch_toggle::Observation, AppError> {
+    use crate::services::change_snapshot::config_write::proof;
+    let mut view = crate::services::batch_toggle::Observation::default();
+    let mut catalogs = HashMap::new();
+    for op in operations {
+        let target = op.target.parse::<McpTargetId>()?;
+        let Some(server) = state.db.get_mcp_server(&op.id)? else {
+            view.observe(false, true, None);
+            continue;
+        };
+        let enabled = server.apps.is_enabled_for_target(&target);
+        let mut drift = op
+            .expected_identity
+            .as_ref()
+            .is_some_and(|e| !identity_matches(e, &server));
+        if !preconfigure {
+            if enabled != op.enabled && !mcp::target_ready_for_assignment(target)? {
+                drift = true;
+            }
+            let path = mcp::live_config_path(target)?;
+            if let std::collections::hash_map::Entry::Vacant(entry) = catalogs.entry(target) {
+                let bytes = zeroize::Zeroizing::new(config::read_user_file(&path)?);
+                let before = bytes.as_ref().map(|b| format!("{:x}", Sha256::digest(b)));
+                let (catalog, _) = McpService::read_target(target)?;
+                if *bytes != config::read_user_file(&path)? {
+                    return Err(database_conflict());
+                }
+                view.files.insert(path.clone(), before);
+                entry.insert((catalog, bytes));
+            }
+            let (catalog, bytes) = &catalogs[&target];
+            let present = mcp::live_config_contains_id(target, &path, bytes.as_deref(), &op.id)?;
+            drift |= match catalog.get(&op.id) {
+                Some(live) => {
+                    (live.apps.is_enabled_for_target(&target)
+                        && mcp::source_server_is_enabled(&live.server))
+                        != enabled
+                        || !(mcp::server_specs_are_equivalent(&server.server, &live.server)
+                            || (target == McpTargetId::Gemini
+                                && mcp::gemini_import_matches(&server.server, &live.server))
+                            || (target == McpTargetId::Codex
+                                && mcp::codex_import_matches(&server.server, &live.server)))
+                }
+                None => enabled || present,
+            };
+        }
+        view.observe(enabled != op.enabled, drift, Some(proof(&server)?));
+    }
+    Ok(view)
+}
+
+pub(crate) fn apply_locked(
+    state: &AppState,
+    operations: &[BatchToggleOperation],
+    expected: &BTreeMap<PathBuf, Option<String>>,
+    publication: Option<(&str, &[bool])>,
+) -> Result<Option<String>, AppError> {
     let operations = operations
         .iter()
-        .map(|operation| Ok((operation.target.parse::<McpTargetId>()?, operation)))
+        .map(|o| Ok((o.target.parse::<McpTargetId>()?, o)))
         .collect::<Result<Vec<_>, AppError>>()?;
-    let _transaction = transaction_lock()?;
-    let _targets = lock_targets(state, operations.iter().map(|(target, _)| *target));
 
     let mut changes = HashMap::new();
     let mut projections = Vec::new();
@@ -254,15 +368,27 @@ pub(crate) fn apply_operations(
         .map(|item| target_name(item.target))
         .collect::<Vec<_>>()
         .join("、");
+    let action = if projections.len() == 1 {
+        "MCP 分配"
+    } else {
+        "MCP 批量分配"
+    };
     let mut draft = SnapshotDraft::capture(
         "mcp_batch_assign",
-        &format!("{names} 的 MCP 批量分配（启用 {enable_count} 项，停用 {disable_count} 项）"),
+        &format!("{names} 的 {action}（启用 {enable_count} 项，停用 {disable_count} 项）"),
         assignments
             .iter()
             .map(|item| item.target.as_str().into())
             .collect(),
         tracked_paths.clone(),
     )?;
+    {
+        for path in &tracked_paths {
+            if draft.preimage_hash(path).as_ref() != expected.get(path) {
+                return Err(database_conflict());
+            }
+        }
+    }
     draft.add_affected_paths(&[database_path()]);
     let db_identity = crate::services::change_snapshot::business_database_identity(&state.db)?;
     // Before the flag transaction commits, the recorded flags are the known
@@ -323,15 +449,18 @@ pub(crate) fn apply_operations(
         draft.rollback_expected(&changed)?;
         return Err(error);
     }
-    match draft.publish_expected(
+    match draft.publish_assignment(
         json!({
             "kind": "mcpAssignment",
             "database_path": db_identity,
             "assignments": assignments,
         }),
         &expected,
+        publication,
     ) {
-        Ok(summary) => Ok(summary.map(|item| item.snapshot_id)),
+        Ok(summary) => Ok(summary
+            .filter(|item| item.can_undo)
+            .map(|item| item.snapshot_id)),
         Err(error) => {
             if let Err(compensation) = change_flags(
                 state,
@@ -456,7 +585,7 @@ impl McpAssignmentDomain<'_> {
     }
 
     fn spec_drift_error() -> AppError {
-        AppError::Message(
+        AppError::Conflict(
             "MCP 服务器配置在快照后已修改，无法直接撤销此快照，请重新检查配置后再分配".into(),
         )
     }
@@ -465,10 +594,17 @@ impl McpAssignmentDomain<'_> {
 impl SnapshotDomain for McpAssignmentDomain<'_> {
     fn lock_for_undo(&self, domain: &Value) -> Result<Box<dyn std::any::Any>, AppError> {
         let decoded = Self::decode(domain)?;
-        Ok(Box::new(lock_targets(
-            self.0,
-            decoded.assignments.iter().map(|item| item.target),
-        )))
+        let locks = lock_targets(self.0, decoded.assignments.iter().map(|item| item.target));
+        let ids = decoded
+            .assignments
+            .iter()
+            .flat_map(|item| item.before.keys().map(String::as_str));
+        if !crate::services::change_snapshot::pending_mcp_heads(&self.0.db, ids)?.is_empty() {
+            return Err(AppError::Conflict(
+                "服务更改尚未核对，请先检查变更历史。".into(),
+            ));
+        }
+        Ok(Box::new(locks))
     }
 
     fn verify_database_binding(

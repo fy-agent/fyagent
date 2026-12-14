@@ -34,6 +34,10 @@ import { AgentAuthStatusPanel } from "./AgentAuthStatusPanel";
 import { AgentModelsSection } from "./AgentModelsSection";
 import { AgentPromptsSection } from "./AgentPromptsSection";
 import { AgentSourceLinks } from "./AgentSourceLinks";
+import {
+  isAgentExistenceProven,
+  type AgentDirectoryRowObservation,
+} from "./agentDirectoryScanProjection";
 import type { AgentSection } from "./agentSections";
 
 const ALL_SECTION_OPTIONS: ReadonlyArray<{ id: AgentSection; label: string }> =
@@ -52,6 +56,20 @@ const MANAGED_AUTH_CONSUMER_BY_AGENT: Partial<
   opencode: "opencode",
 };
 
+type InstallDimensionState =
+  | "pending"
+  | "installed"
+  | "installed_not_runnable"
+  | "not_installed"
+  | "unknown";
+
+type ReadDimensionState =
+  | "loading"
+  | "ok"
+  | "failed"
+  | "unknown"
+  | "unsupported";
+
 function providerAppForAgent(agentId: AgentCatalogId): ProviderAppId | null {
   if (agentId === "claude-code") return "claude";
   if (agentId === "codex" || agentId === "grokbuild") return agentId;
@@ -65,19 +83,91 @@ function formatAssignmentCount(
   total: number,
 ): string {
   if (pending) return "读取中…";
-  if (error) return "暂无法读取";
+  if (error) return "未知";
   return total > 0 ? `${assigned} / ${total} 个` : "0 个";
+}
+
+function resolveInstallDimension(
+  agentId: AgentCatalogId,
+  installReadiness: AgentInstallReadiness | undefined,
+  installObservation: AgentDirectoryRowObservation | undefined,
+): {
+  state: InstallDimensionState;
+  label: string;
+  canPreconfigure: boolean;
+} {
+  const effectiveReadiness = installReadiness ?? installObservation?.readiness;
+  if (!effectiveReadiness) {
+    if (installObservation?.kind === "pending" && installObservation.scanning) {
+      return { state: "pending", label: "扫描中…", canPreconfigure: false };
+    }
+    return { state: "unknown", label: "未知", canPreconfigure: false };
+  }
+  if (
+    installObservation?.readFailed &&
+    !isAgentExistenceProven(effectiveReadiness.installState)
+  ) {
+    return { state: "unknown", label: "未知", canPreconfigure: false };
+  }
+  switch (effectiveReadiness.installState) {
+    case "installed":
+      return { state: "installed", label: "已安装", canPreconfigure: false };
+    case "installed_not_runnable":
+      return {
+        state: "installed_not_runnable",
+        label: "已检测（暂不可运行）",
+        canPreconfigure: false,
+      };
+    case "not_installed":
+      if (agentId === "omp") {
+        return {
+          state: "not_installed",
+          label: "未安装（可提前配置，安装后生效）",
+          canPreconfigure: true,
+        };
+      }
+      return {
+        state: "not_installed",
+        label: "未安装",
+        canPreconfigure: false,
+      };
+    case "unavailable":
+      return {
+        state: "unknown",
+        label: "未知（当前不可用）",
+        canPreconfigure: false,
+      };
+    case "unknown":
+      return { state: "unknown", label: "未知", canPreconfigure: false };
+  }
+}
+
+function formatWorkBuddyDraftLabel(
+  workBuddyDraftCount: number | null | undefined,
+): string {
+  if (
+    typeof workBuddyDraftCount === "number" &&
+    Number.isFinite(workBuddyDraftCount) &&
+    workBuddyDraftCount >= 0
+  ) {
+    return `编辑中草稿 ${Math.floor(workBuddyDraftCount)} 个`;
+  }
+  return "编辑中草稿：未知";
 }
 
 function AgentOverviewCard({
   entry,
   installReadiness,
+  installObservation,
+  workBuddyDraftCount,
   effectiveSection,
   onSectionChange,
   onBack,
 }: {
   entry: ProductDirectoryEntry;
   installReadiness?: AgentInstallReadiness;
+  installObservation?: AgentDirectoryRowObservation;
+  workBuddyDraftCount?: number | null;
   effectiveSection: AgentSection;
   onSectionChange: (section: AgentSection) => void;
   onBack: () => void;
@@ -143,13 +233,25 @@ function AgentOverviewCard({
     providerApp !== null && providerSummary.data?.live?.target === providerApp
       ? providerSummary.data.live
       : undefined;
-  const savedProvider =
-    providerApp !== null && providerSummary.data?.currentId
-      ? providerSummary.data.providers[providerSummary.data.currentId]
-      : undefined;
+
+  const installDimension = resolveInstallDimension(
+    entry.agentId,
+    installReadiness,
+    installObservation,
+  );
+  const capabilityLabel =
+    entry.modelCapability === "official-only"
+      ? "仅支持官方模型"
+      : "可配置自有模型";
 
   let configValue = "尚未配置";
+  let savedConfigLabel = "0 个";
+  let readStatus: { state: ReadDimensionState; label: string } = {
+    state: "ok",
+    label: "已读取",
+  };
   let hasConfiguredModel = false;
+
   switch (entry.agentId) {
     case "codex": {
       const codexOfficialActive =
@@ -167,134 +269,237 @@ function AgentOverviewCard({
           primaryManagedConnection?.requestMode === "provider_connections")
           ? (primaryManagedConnection.requestProviderLabel ?? "第三方 API")
           : null;
-      if (providerSummary.isPending && managedOverview.isPending) {
-        configValue = "读取中…";
-      } else if (codexOfficialActive) {
-        configValue =
-          live?.state === "configured" && live.connection.modelId
-            ? `官方订阅 · ${live.connection.modelId}`
-            : "官方订阅";
-        hasConfiguredModel = true;
-      } else if (live?.state === "unreadable") {
-        configValue = "实际配置不可读";
-      } else if (live?.state === "configured") {
-        const modelId = live.connection.modelId;
-        configValue =
-          codexForwardedLabel && modelId
-            ? `${codexForwardedLabel} · ${modelId}`
-            : (modelId ?? codexForwardedLabel ?? "已生效");
-        hasConfiguredModel = true;
-      } else if (
-        providerSummary.isPending ||
-        (managedOverview.isPending && managedOverview.failureCount === 0)
-      ) {
-        configValue = "读取中…";
-      } else if (
-        live?.state === "missing" ||
-        live?.state === "not_configured"
-      ) {
-        configValue = "尚未配置";
-      } else if (codexForwardedLabel) {
-        configValue = codexForwardedLabel;
-        hasConfiguredModel = true;
-      } else if (live === undefined && savedProvider) {
-        configValue = savedProvider.modelId ?? savedProvider.name;
-        hasConfiguredModel = true;
+      const savedCount = Object.keys(
+        providerSummary.data?.providers ?? {},
+      ).length;
+
+      if (providerSummary.isPending) {
+        savedConfigLabel = "读取中…";
+        readStatus = { state: "loading", label: "读取中…" };
+        if (codexOfficialActive) {
+          configValue = "官方订阅";
+          hasConfiguredModel = true;
+        } else {
+          configValue = "读取中…";
+        }
       } else if (providerSummary.isError) {
-        configValue = "暂无法读取";
+        savedConfigLabel = "未知";
+        readStatus = { state: "failed", label: "读取失败" };
+        if (codexOfficialActive) {
+          configValue = "官方订阅";
+          hasConfiguredModel = true;
+        } else {
+          configValue = "未知";
+        }
+      } else {
+        savedConfigLabel = `${savedCount} 个方案`;
+        if (codexOfficialActive) {
+          readStatus =
+            live?.state === "unreadable"
+              ? { state: "failed", label: "配置文件不可读" }
+              : { state: "ok", label: "已读取" };
+          configValue =
+            live?.state === "configured" && live.connection.modelId
+              ? `官方订阅 · ${live.connection.modelId}`
+              : "官方订阅";
+          hasConfiguredModel = true;
+        } else if (live?.state === "unreadable") {
+          readStatus = { state: "failed", label: "配置文件不可读" };
+          configValue = "未知";
+        } else if (live?.state === "configured") {
+          const modelId = live.connection.modelId;
+          readStatus = { state: "ok", label: "已读取" };
+          configValue =
+            codexForwardedLabel && modelId
+              ? `${codexForwardedLabel} · ${modelId}`
+              : (modelId ?? codexForwardedLabel ?? "已生效");
+          hasConfiguredModel = true;
+        } else if (
+          managedOverview.isPending &&
+          managedOverview.failureCount === 0
+        ) {
+          readStatus = { state: "loading", label: "读取中…" };
+          configValue = "读取中…";
+        } else if (
+          live?.state === "missing" ||
+          live?.state === "not_configured"
+        ) {
+          readStatus = { state: "ok", label: "已读取" };
+          configValue = "尚未配置";
+        } else if (codexForwardedLabel) {
+          readStatus = { state: "ok", label: "已读取" };
+          configValue = codexForwardedLabel;
+          hasConfiguredModel = true;
+        } else {
+          readStatus = { state: "unknown", label: "无法确认实际配置" };
+          configValue = "未知";
+        }
       }
       break;
     }
     case "claude-code":
     case "grokbuild": {
       if (providerSummary.isPending) {
+        savedConfigLabel = "读取中…";
+        readStatus = { state: "loading", label: "读取中…" };
         configValue = "读取中…";
       } else if (providerSummary.isError) {
-        configValue = "暂无法读取";
-      } else if (live?.state === "unreadable") {
-        configValue = "实际配置不可读";
-      } else if (
-        live?.state === "missing" ||
-        live?.state === "not_configured"
-      ) {
-        configValue = "尚未配置";
-      } else if (live?.state === "configured") {
-        configValue = live.connection.modelId ?? "已生效";
-        hasConfiguredModel = true;
-      } else if (live === undefined && savedProvider) {
-        configValue = savedProvider.modelId ?? savedProvider.name;
-        hasConfiguredModel = true;
+        savedConfigLabel = "未知";
+        readStatus = { state: "failed", label: "读取失败" };
+        configValue = "未知";
+      } else {
+        const savedCount = Object.keys(
+          providerSummary.data?.providers ?? {},
+        ).length;
+        savedConfigLabel = `${savedCount} 个方案`;
+        if (live?.state === "unreadable") {
+          readStatus = { state: "failed", label: "配置文件不可读" };
+          configValue = "未知";
+        } else if (
+          live?.state === "missing" ||
+          live?.state === "not_configured"
+        ) {
+          readStatus = { state: "ok", label: "已读取" };
+          configValue = "尚未配置";
+        } else if (live?.state === "configured") {
+          readStatus = { state: "ok", label: "已读取" };
+          configValue = live.connection.modelId ?? "已生效";
+          hasConfiguredModel = true;
+        } else {
+          readStatus = { state: "unknown", label: "无法确认实际配置" };
+          configValue = "未知";
+        }
       }
       break;
     }
     case "workbuddy": {
-      const count = workBuddyModels.data?.ids.length ?? 0;
-      if (workBuddyModels.isPending) configValue = "读取中…";
-      else if (workBuddyModels.isError) configValue = "暂无法读取";
-      else if (count > 0) {
-        configValue = `已配置 ${count} 个模型`;
-        hasConfiguredModel = true;
+      const draftLabel = formatWorkBuddyDraftLabel(workBuddyDraftCount);
+      if (workBuddyModels.isPending) {
+        savedConfigLabel = "读取中…";
+        readStatus = { state: "loading", label: "读取中…" };
+        configValue = "读取中…";
+      } else if (workBuddyModels.isError) {
+        savedConfigLabel = `已保存：未知 · ${draftLabel}`;
+        readStatus = { state: "failed", label: "读取失败" };
+        configValue = "未知";
+      } else {
+        const count = workBuddyModels.data?.ids.length ?? 0;
+        savedConfigLabel = `已保存 ${count} 个 · ${draftLabel}`;
+        readStatus = { state: "ok", label: "已读取" };
+        if (count > 0) {
+          configValue = `已保存 ${count} 个模型`;
+          hasConfiguredModel = true;
+        } else {
+          configValue = "尚未配置";
+        }
       }
       break;
     }
     case "trae-work": {
-      const count = traeModels.data?.modelIds.length ?? 0;
-      if (traeModels.isPending) configValue = "读取中…";
-      else if (traeModels.isError) configValue = "仅支持官方模型";
-      else {
-        configValue = count > 0 ? `官方模型 · ${count} 个` : "仅支持官方模型";
-        hasConfiguredModel = true;
+      if (traeModels.isPending) {
+        savedConfigLabel = "读取中…";
+        readStatus = { state: "loading", label: "读取中…" };
+        configValue = "读取中…";
+      } else if (traeModels.isError) {
+        savedConfigLabel = "未知";
+        readStatus = { state: "failed", label: "读取失败" };
+        configValue = "未知";
+      } else {
+        const count = traeModels.data?.modelIds.length ?? 0;
+        savedConfigLabel = `已观测 ${count} 个`;
+        readStatus = { state: "ok", label: "已读取" };
+        if (count > 0) {
+          configValue = `已观测 ${count} 个官方模型`;
+          hasConfiguredModel = true;
+        } else {
+          configValue = "尚未配置";
+        }
       }
       break;
     }
     case "qoderwork": {
-      configValue = "仅支持官方模型";
-      hasConfiguredModel = true;
+      savedConfigLabel = "未知（仅官方应用内管理）";
+      readStatus = { state: "unsupported", label: "不支持读取" };
+      configValue = "未知（由官方应用管理）";
+      hasConfiguredModel = false;
       break;
     }
     case "opencode": {
-      const selectedModel = openCodeModels.data?.selectedModel;
-      const providerCount = openCodeModels.data?.providers.length ?? 0;
-      if (openCodeModels.isPending) configValue = "读取中…";
-      else if (openCodeModels.isError) configValue = "暂无法读取";
-      else if (selectedModel) {
-        configValue = selectedModel;
-        hasConfiguredModel = true;
-      } else if (providerCount > 0) {
-        configValue = `已连接 ${providerCount} 个服务商`;
-        hasConfiguredModel = true;
+      if (openCodeModels.isPending) {
+        savedConfigLabel = "读取中…";
+        readStatus = { state: "loading", label: "读取中…" };
+        configValue = "读取中…";
+      } else if (openCodeModels.isError) {
+        savedConfigLabel = "未知";
+        readStatus = { state: "failed", label: "读取失败" };
+        configValue = "未知";
+      } else {
+        const providers = openCodeModels.data?.providers ?? [];
+        const selectedModel = openCodeModels.data?.selectedModel;
+        const providerCount = providers.length;
+        const modelCount = providers.reduce(
+          (sum, provider) => sum + provider.modelIds.length,
+          0,
+        );
+        readStatus = { state: "ok", label: "已读取" };
+        savedConfigLabel =
+          modelCount > 0
+            ? `${modelCount} 个模型（${providerCount} 个服务商）`
+            : `${providerCount} 个服务商`;
+        if (selectedModel) {
+          configValue = selectedModel;
+          hasConfiguredModel = true;
+        } else if (providerCount > 0) {
+          configValue = `已连接 ${providerCount} 个服务商`;
+          hasConfiguredModel = true;
+        } else {
+          configValue = "尚未配置";
+        }
       }
       break;
     }
     case "omp": {
-      const defaultModel = ompConfig.data?.defaultModel;
-      const providerCount = ompConfig.data?.providers.length ?? 0;
-      if (ompConfig.isPending) configValue = "读取中…";
-      else if (ompConfig.isError) configValue = "暂无法读取";
-      else if (defaultModel) {
-        configValue = defaultModel;
-        hasConfiguredModel = true;
-      } else if (providerCount > 0) {
-        configValue = `已配置 ${providerCount} 个服务商`;
-        hasConfiguredModel = true;
+      if (ompConfig.isPending) {
+        savedConfigLabel = "读取中…";
+        readStatus = { state: "loading", label: "读取中…" };
+        configValue = "读取中…";
+      } else if (ompConfig.isError) {
+        savedConfigLabel = "未知";
+        readStatus = { state: "failed", label: "读取失败" };
+        configValue = "未知";
+      } else {
+        const providers = ompConfig.data?.providers ?? [];
+        const defaultModel = ompConfig.data?.defaultModel;
+        const providerCount = providers.length;
+        const modelCount = providers.reduce(
+          (sum, provider) => sum + provider.models.length,
+          0,
+        );
+        readStatus = { state: "ok", label: "已读取" };
+        savedConfigLabel =
+          modelCount > 0
+            ? `${modelCount} 个模型（${providerCount} 个服务商）`
+            : `${providerCount} 个服务商`;
+        if (defaultModel) {
+          configValue = defaultModel;
+          hasConfiguredModel = true;
+        } else if (providerCount > 0) {
+          configValue = `已配置 ${providerCount} 个服务商`;
+          hasConfiguredModel = true;
+        } else {
+          configValue = "尚未配置";
+        }
       }
       break;
     }
   }
 
-  const notInstalled =
-    installReadiness?.installState === "not_installed" &&
-    installReadiness.configurationEligibility.state !== "eligible";
-  if (notInstalled && !hasConfiguredModel && configValue === "尚未配置") {
-    configValue = "未安装";
-  }
-
-  let authValue = "暂无法确认";
+  let authValue = "未知";
   if (entry.agentId === "omp") {
     if (ompConfig.isPending) {
       authValue = "读取中…";
     } else if (ompConfig.isError) {
-      authValue = "暂无法读取";
+      authValue = "未知";
     } else {
       const providers = ompConfig.data?.providers ?? [];
       const defaultProviderId =
@@ -306,7 +511,7 @@ function AgentOverviewCard({
         providers[0] ??
         null;
       if (providers.length === 0) {
-        authValue = "尚未配置";
+        authValue = "未配置鉴权";
       } else if (activeProvider?.auth === "none") {
         authValue = "本地无鉴权";
       } else if (activeProvider?.auth && activeProvider.auth !== "apiKey") {
@@ -373,13 +578,17 @@ function AgentOverviewCard({
     ) {
       authValue =
         entry.agentId === "grokbuild" ? "官方 CLI 登录" : "官方应用内登录";
-    } else if (managedOverview.isError || !primaryManagedConnection) {
+    } else if (managedOverview.isError) {
+      authValue = "未知";
+    } else if (!primaryManagedConnection) {
       authValue = "未检测到连接";
     } else if (primaryManagedConnection.authStatus === "disconnected") {
       authValue = "未连接";
     }
   } else if (authObservation.isPending) {
     authValue = "读取中…";
+  } else if (authObservation.isError) {
+    authValue = "未知";
   } else if (authObservation.data) {
     const obs = authObservation.data;
     if (obs.kind === "account" && obs.authority === "verified") {
@@ -388,7 +597,7 @@ function AgentOverviewCard({
           ? "已登录"
           : obs.state === "logged_out"
             ? "未登录"
-            : "状态待确认";
+            : "未知";
     } else if (obs.kind === "handoff_only") {
       authValue = "官方应用内登录";
     } else if (
@@ -412,8 +621,14 @@ function AgentOverviewCard({
         .length
     : 0;
 
+  const blockedByNotInstalled =
+    installDimension.state === "not_installed" &&
+    !installDimension.canPreconfigure;
+  const readUnconfirmed =
+    readStatus.state === "failed" || readStatus.state === "unknown";
+
   let nextStep: { label: string; hint: string; onAction: () => void };
-  if (notInstalled) {
+  if (blockedByNotInstalled) {
     nextStep = {
       label: "返回软件目录安装",
       hint: `尚未检测到已安装的 ${entry.displayName}，请返回软件目录完成安装后再配置。`,
@@ -455,12 +670,45 @@ function AgentOverviewCard({
         : `当前请求走 ${primaryManagedConnection.requestProviderLabel ?? "第三方 API"}（官方登录已保留），可在软件连接中查看或调整来源。`,
       onAction: () => openAuthConnections("codex"),
     };
+  } else if (readUnconfirmed) {
+    if (entry.modelCapability === "configurable") {
+      nextStep = {
+        label: "查看模型配置",
+        hint: "当前模型配置状态未知，请前往模型管理核对或稍后重试。",
+        onAction: openModels,
+      };
+    } else {
+      nextStep = {
+        label: effectiveSection === "skills" ? "配置 MCP" : "配置 Skills",
+        hint: "暂时无法读取官方模型状态（当前未知），可在此统一分配 Skills 与 MCP。",
+        onAction: () =>
+          onSectionChange(effectiveSection === "skills" ? "mcp" : "skills"),
+      };
+    }
   } else if (!hasConfiguredModel && entry.modelCapability === "configurable") {
-    nextStep = {
-      label: "去配置模型",
-      hint: "尚未检测到生效模型，前往模型管理完成配置。",
-      onAction: openModels,
-    };
+    if (entry.agentId === "omp" && installDimension.state === "not_installed") {
+      nextStep = {
+        label: "去配置模型",
+        hint: "尚未安装 Oh My Pi (omp)，可提前配置，安装后生效。",
+        onAction: openModels,
+      };
+    } else if (
+      entry.agentId === "workbuddy" &&
+      typeof workBuddyDraftCount === "number" &&
+      workBuddyDraftCount > 0
+    ) {
+      nextStep = {
+        label: "去配置模型",
+        hint: `已有 ${Math.floor(workBuddyDraftCount)} 个编辑中草稿尚未保存，前往模型管理完成保存。`,
+        onAction: openModels,
+      };
+    } else {
+      nextStep = {
+        label: "去配置模型",
+        hint: "尚未检测到生效模型，前往模型管理完成配置。",
+        onAction: openModels,
+      };
+    }
   } else if (supportsAssignments && skills.length > 0 && assignedSkills === 0) {
     nextStep = {
       label: "去启用 Skills",
@@ -476,7 +724,10 @@ function AgentOverviewCard({
   } else if (entry.modelCapability === "configurable") {
     nextStep = {
       label: "调整模型配置",
-      hint: "配置已就绪，可按需切换模型或测试连通性。",
+      hint:
+        entry.agentId === "omp" && installDimension.state === "not_installed"
+          ? "已提前保存配置，安装 Oh My Pi (omp) 后生效。"
+          : "配置已就绪，可按需切换模型或测试连通性。",
       onAction: openModels,
     };
   } else {
@@ -504,13 +755,29 @@ function AgentOverviewCard({
       </div>
       <dl
         className="fy-agent-overview-grid"
-        data-columns={supportsAssignments ? "4" : "2"}
+        data-columns={supportsAssignments ? "4" : "3"}
       >
-        <div>
+        <div data-dimension="install">
+          <dt>安装状态</dt>
+          <dd>{installDimension.label}</dd>
+        </div>
+        <div data-dimension="capability">
+          <dt>能力限制</dt>
+          <dd>{capabilityLabel}</dd>
+        </div>
+        <div data-dimension="saved-config">
+          <dt>已保存配置</dt>
+          <dd>{savedConfigLabel}</dd>
+        </div>
+        <div data-dimension="read-status">
+          <dt>读取状态</dt>
+          <dd>{readStatus.label}</dd>
+        </div>
+        <div data-dimension="current-config">
           <dt>当前配置</dt>
           <dd>{configValue}</dd>
         </div>
-        <div>
+        <div data-dimension="auth">
           <dt>认证状态</dt>
           <dd>{authValue}</dd>
         </div>
@@ -549,6 +816,8 @@ export function AgentConfiguration({
   entry,
   catalogEntry,
   installReadiness,
+  installObservation,
+  workBuddyDraftCount,
   section,
   onSectionChange,
   onBack,
@@ -557,15 +826,21 @@ export function AgentConfiguration({
   entry: ProductDirectoryEntry;
   catalogEntry: AgentCatalogEntry;
   installReadiness?: AgentInstallReadiness;
+  installObservation?: AgentDirectoryRowObservation;
+  workBuddyDraftCount?: number | null;
   section: AgentSection;
   onSectionChange: (section: AgentSection) => void;
   onBack: () => void;
   keepingCurrent?: boolean;
 }) {
   const navigate = useNavigate();
-  const notInstalled =
-    installReadiness?.installState === "not_installed" &&
-    installReadiness.configurationEligibility.state !== "eligible";
+  const installDimension = resolveInstallDimension(
+    entry.agentId,
+    installReadiness,
+    installObservation,
+  );
+  const notInstalled = installDimension.state === "not_installed";
+  const officialOnly = entry.modelCapability === "official-only";
   const sectionOptions = ALL_SECTION_OPTIONS.filter((option) => {
     if (option.id === "skills" || option.id === "mcp") {
       return entry.assignmentId !== null;
@@ -628,9 +903,18 @@ export function AgentConfiguration({
               未安装
             </span>
           ) : null}
+          {officialOnly ? (
+            <span className="fy-agent-official-only-badge">仅支持官方模型</span>
+          ) : null}
         </div>
         <Button onClick={onBack}>返回</Button>
       </header>
+
+      {entry.agentId === "omp" && notInstalled ? (
+        <InlineNotice tone="info">
+          Oh My Pi (omp) 尚未安装，可提前配置，安装后生效。
+        </InlineNotice>
+      ) : null}
 
       {keepingCurrent ? (
         <InlineNotice tone="info">
@@ -641,6 +925,8 @@ export function AgentConfiguration({
       <AgentOverviewCard
         entry={entry}
         installReadiness={installReadiness}
+        installObservation={installObservation}
+        workBuddyDraftCount={workBuddyDraftCount}
         effectiveSection={effectiveSection}
         onSectionChange={onSectionChange}
         onBack={onBack}

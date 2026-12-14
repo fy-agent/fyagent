@@ -67,7 +67,7 @@ private ledger refuses extended ACLs on its directory, database and sidecars.
   authorizes no primary write.
 - Same-directory exclusive temporary creation, flush/sync and native atomic
   replacement avoid half-written primary files. Unix private writes/backups
-  are `0600` before publication. Windows uses `ReplaceFileW`, never a
+  are `0600` before publication. Windows uses `ReplaceFileW` for ordinary configuration files, never a
   delete-primary fallback. Refuse symlink/non-regular leaves and unreadable or
   oversized inputs. Recovery reads are bounded to 64 MiB and markers to 4 KiB.
 - Recheck the source before committing. On a failed primary write, compensate
@@ -130,6 +130,16 @@ backup/export artifact without recursively backing up the backup;
 history to failed intermediate bytes. Architecture tests enumerate their
 owners. A new bypass caller requires review and a corresponding negative
 boundary test; ordinary config writes never use these helpers.
+
+The local encrypted vault owns its recovery journal and holds its directory
+lease while publishing. Only its storage layer may call `write_vault_file`.
+Validate the private staged file and destination under the desktop identity,
+then recheck parent, file identities and digests. Keep exclusive publication
+when the destination was absent. For an existing Windows vault file, rename
+the verified sibling into place. On Windows Server 2025, `ReplaceFileW` can
+merge an additional access entry, breaking the single-user permission check.
+Never accept that extra entry. Recheck the published identity, permissions
+and exact bytes. Do not create adjacent configuration undo artifacts.
 
 WorkBuddy and Qoder protected native writers retain their existing focused
 transaction/backup contracts. This mechanism is not permission to replace
@@ -202,11 +212,47 @@ With no enabled row, include the live text alongside any disabled templates.
 These reads preserve the saved content and timestamps used for conflict checks.
 
 Compare the live file bytes with the previous enabled library row before
-writing. Preserve differing UTF-8 content in a timestamped, disabled backup
-row with its own UUID. Editing returns a conflict and keeps the enabled row
+writing. If the external bytes can contain rotating authorization, preserve
+the file and refuse the conflicting edit without copying its contents into the
+library or an undo image. For ordinary differing UTF-8 content, save a
+timestamped, disabled backup row with its own UUID. Editing returns a conflict and keeps the enabled row
 and live file intact. Disabling the last prompt commits the disabled flag and
 leaves the externally edited file in place. When the baseline matches, the
 usual write, clear and database-failure compensation rules apply.
+
+### Recovering interrupted MCP and Prompt writes
+
+The five MCP and Prompt create/update, delete and enable actions reserve an
+operation before writing. The preview binds the business database identity,
+incarnation, exact state and previous configuration revision. A matching
+operation ID with matching input only queries its receipt. Reusing an ID
+with other input must fail.
+
+- A private capture in state 0 for these actions precedes every mutation.
+  On abandoned-writer recovery discard that capture. Never promote it to a
+  file-only undo. Other legacy writers retain their own recovery rules.
+- Before mutation, commit the staged history, per-object head and encrypted
+  review evidence together. Store digests of database identity, item IDs,
+  generation, rows, paths and bytes, plus native target selectors. Check the
+  sealed evidence can be opened before authorizing a write. Publication and
+  the original receipt then commit together. A protected image has no undo ID.
+  After a write error, only exact database and file readback proves rollback.
+- Pending heads block new previews, compatibility writes and undo. Keep
+  interrupted entries visible beyond the usual 30 entries. A missing review
+  index does not prove completion. Reconstruct only from a readable, bound
+  preimage. Preserve the block if the evidence is insufficient. Older MCP
+  flag and preference undo must also check this reservation and may proceed
+  only for independent services.
+- Include disabled backups of the captured external prompt text in the review.
+  When OpenCode changes its preferred file, resolve both allowed names from
+  native policy. Bind both sets of current bytes or leave the entry blocked.
+- Preview returns change indicators and an opaque process-bound review ID.
+  Recheck current rows and bytes under the writer locks on explicit keep.
+  That decision releases only this reservation and leaves the original outcome
+  unknown. It cannot rewrite the user's configuration or authorize an undo.
+  Keep sealed ownership evidence for overlap checks until the entry expires.
+  On a lost reply read back the history, never resend a write or infer success
+  from absence. Cancellation has no effect on the underlying reservation.
 
 ### Prompt public import source-read boundary
 

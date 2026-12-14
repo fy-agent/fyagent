@@ -1,5 +1,11 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -70,7 +76,9 @@ describe("CodexReloadBanner", () => {
     await waitFor(() =>
       expect(ports.providers.restartCodexDaemon).toHaveBeenCalledOnce(),
     );
-    expect(banner).toHaveTextContent("已重启 Codex 命令行后台服务");
+    await waitFor(() =>
+      expect(banner).toHaveTextContent("已重启 Codex 命令行后台服务"),
+    );
 
     // Dismiss hides the banner
     await user.click(screen.getByRole("button", { name: "知道了" }));
@@ -84,6 +92,76 @@ describe("CodexReloadBanner", () => {
     const reopened = await screen.findByTestId("codex-reload-banner");
     expect(reopened).toHaveTextContent("Codex 桌面端或插件仍在使用旧模型配置");
     expect(reopened).toHaveTextContent("按 ⌘Q 退出");
+  });
+
+  it("coalesces Codex invalidations, ignores routine reads and discards the earlier reply", async () => {
+    const ports = createBrowserFeaturePorts();
+    let finish!: (value: { daemon: boolean; others: boolean }) => void;
+    const first = new Promise<{ daemon: boolean; others: boolean }>(
+      (resolve) => {
+        finish = resolve;
+      },
+    );
+    const load = vi
+      .fn()
+      .mockReturnValueOnce(first)
+      .mockResolvedValue({ daemon: false, others: true });
+    ports.providers.getCodexReloadStatus = load;
+    const { result } = renderHook(() => useQueryClient(), {
+      wrapper: ({ children }) => (
+        <FeatureProvider ports={ports}>
+          {children}
+          <CodexReloadBanner />
+        </FeatureProvider>
+      ),
+    });
+    const client = result.current;
+    await waitFor(() => expect(load).toHaveBeenCalledOnce());
+    await act(async () => {
+      client.setQueryData(featureKeys.providerMode("claude"), {
+        mode: "direct",
+      });
+      client.setQueryData(featureKeys.changeJob("other-job"), {
+        status: "running",
+      });
+      await client.fetchQuery({
+        queryKey: featureKeys.providerList("codex"),
+        queryFn: async () => ({}),
+      });
+    });
+    vi.useFakeTimers();
+    try {
+      let settled!: Promise<unknown>;
+      await act(async () => {
+        settled = Promise.all(
+          Array.from({ length: 8 }, () =>
+            client.invalidateQueries({
+              queryKey: featureKeys.providerMode("codex"),
+            }),
+          ),
+        );
+        await vi.advanceTimersByTimeAsync(149);
+      });
+      expect(load).toHaveBeenCalledOnce();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(51);
+      });
+      expect(load).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        await settled;
+        finish({ daemon: true, others: false });
+        await vi.advanceTimersByTimeAsync(5);
+      });
+      expect(client.getQueryData(featureKeys.codexReloadStatus)).toEqual({
+        daemon: false,
+        others: true,
+      });
+      expect(screen.getByTestId("codex-reload-banner")).toHaveTextContent(
+        "Codex 桌面端",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("shows Windows tray quit guidance without Mac command symbols on Windows", async () => {

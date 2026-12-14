@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type {
-  ChangePlan,
-  ChangePlanErrorCode,
-  ChangeJobSnapshot,
+import {
+  matchesChangeJob,
+  type ChangePlan,
+  type ChangePlanErrorCode,
+  type ChangeJobSnapshot,
 } from "../change-plans";
 import { isChangeSnapshotId } from "../change-snapshots";
 import { notifyUndoableChange } from "../change-snapshots-ui/undoToastStore";
@@ -12,6 +13,7 @@ import { useRecoverableChangeJobs } from "../queries";
 import type { ModelWriteTarget, ProviderSummaryMap } from "../models";
 import { Button } from "../../ui/Button";
 import { InlineNotice } from "../../ui/primitives";
+import { ChangePlanReceipts } from "./ChangePlanReceipts";
 import { ApplyWorkspace } from "./ApplyWorkspace";
 import { changePlanErrorCode, isActiveJobStatus } from "./changePlanErrors";
 import { useChangeJob } from "./useChangeJob";
@@ -48,6 +50,7 @@ export function ChangePlanWorkspace({
     message?: string;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  const previewButtonRef = useRef<HTMLButtonElement>(null);
   const busyRef = useRef(false);
   const requestRevision = useRef(0);
   const [writePending, setWritePending] = useState(false);
@@ -64,6 +67,7 @@ export function ChangePlanWorkspace({
   const unresolved =
     writePending ||
     admissionUnknown ||
+    Boolean(job && isActiveJobStatus(job.status)) ||
     Boolean(readError || settlementError || (error && job));
   const locked = busy || disabled || unresolved || writeTargets.length === 0;
 
@@ -105,12 +109,13 @@ export function ChangePlanWorkspace({
   );
 
   useEffect(() => {
-    if (busy || !job || isActiveJobStatus(job.status)) return;
+    if (busy || error || readError || !job || isActiveJobStatus(job.status))
+      return;
     const key = `${job.jobId}:${job.revision}`;
     if (terminalSeen.current === key) return;
     terminalSeen.current = key;
     void reconcile(job);
-  }, [busy, job, reconcile]);
+  }, [busy, error, job, readError, reconcile]);
   useEffect(
     () => () => {
       requestRevision.current += 1;
@@ -149,6 +154,11 @@ export function ChangePlanWorkspace({
         await ports.changePlans.createCodexProviderSwitchPlan(
           effectiveTargetId,
         );
+      if (
+        nextPlan.operation !== "codex_provider_switch" ||
+        nextPlan.targetProviderId !== effectiveTargetId
+      )
+        throw new Error("Change Plan is unavailable");
       if (requestRevision.current === revision) {
         setPlanWriteTargets(
           providers[effectiveTargetId]?.writeTargets ?? writeTargets,
@@ -170,7 +180,17 @@ export function ChangePlanWorkspace({
     readonly planId: string;
     readonly planDigest: string;
   }) => {
-    if (!active || locked || busyRef.current) return;
+    if (
+      !active ||
+      locked ||
+      busyRef.current ||
+      !plan ||
+      plan.status !== "ready" ||
+      plan.planId !== input.planId ||
+      plan.planDigest !== input.planDigest ||
+      plan.targetProviderId !== effectiveTargetId
+    )
+      return;
     busyRef.current = true;
     const revision = ++requestRevision.current;
     setBusy(true);
@@ -182,10 +202,15 @@ export function ChangePlanWorkspace({
       const outcome = await ports.changePlans.applyChangePlan(input);
       if (requestRevision.current !== revision) return;
       if (outcome.kind === "rejected") {
+        if (outcome.errorCode === "target_already_current") {
+          setPlan(null);
+        }
         setError({ code: outcome.errorCode });
         setWritePending(false);
         return;
       }
+      if (!matchesChangeJob(outcome.job, plan))
+        throw new Error("Change Job is unavailable");
       admitted = true;
       setPlan((current) =>
         current?.planId === input.planId
@@ -194,6 +219,8 @@ export function ChangePlanWorkspace({
       );
       setJob(outcome.job);
       const refreshed = await ports.changePlans.getChangeJob(outcome.job.jobId);
+      if (!matchesChangeJob(refreshed, outcome.job))
+        throw new Error("Change Job is unavailable");
       if (requestRevision.current === revision) setJob(refreshed);
     } catch (cause) {
       if (requestRevision.current === revision) {
@@ -210,12 +237,34 @@ export function ChangePlanWorkspace({
 
   return (
     <section className="fy-source-switch" aria-label="切换已保存配置">
-      <h3>切换已保存配置</h3>
+      <div className="fy-source-switch-fields">
+        <h3>切换已保存配置</h3>
+        <ChangePlanReceipts active={active} operation="codex_provider_switch" />
+      </div>
       <p>选择 Codex 已保存的配置，检查后再切换。官方账号登录单独保留。</p>
       {(recoverableJobs.data?.length ?? 0) > 0 ? (
         <InlineNotice tone="warning">
-          上次有 {recoverableJobs.data?.length ?? 0} 个配置操作未完成。FyAgent
-          已检查当前设置，不会自动重复修改。
+          <p>
+            上次有 {recoverableJobs.data?.length ?? 0} 个配置操作未完成。FyAgent
+            已检查当前设置，不会自动重复修改。
+          </p>
+          <div className="fy-source-switch-notice-actions">
+            <Button
+              disabled={busy || !active || recoverableJobs.isFetching}
+              onClick={() => void recoverableJobs.refetch()}
+            >
+              {recoverableJobs.isFetching ? "正在刷新…" : "刷新恢复状态"}
+            </Button>
+          </div>
+        </InlineNotice>
+      ) : null}
+      {targets.length > 0 &&
+      writeTargets.length === 0 &&
+      !busy &&
+      !disabled &&
+      !unresolved ? (
+        <InlineNotice tone="warning">
+          暂时无法确定需要修改的配置文件，请稍后重试或前往模型管理检查配置。
         </InlineNotice>
       ) : null}
       {targets.length > 0 ? (
@@ -236,6 +285,7 @@ export function ChangePlanWorkspace({
             </select>
           </label>
           <Button
+            ref={previewButtonRef}
             disabled={!effectiveTargetId || locked}
             onClick={() => void createPlan()}
           >
@@ -248,12 +298,6 @@ export function ChangePlanWorkspace({
         </InlineNotice>
       )}
 
-      {admissionUnknown ? (
-        <InlineNotice tone="warning">
-          无法确认本次切换是否已开始，暂时停止后续更改。请重新打开 FyAgent
-          检查配置。
-        </InlineNotice>
-      ) : null}
       {(readError || settlementError || (error && job)) && !admissionUnknown ? (
         <InlineNotice tone="warning">
           <p>暂时无法确认当前配置。重新检查前不能继续切换。</p>
@@ -270,6 +314,9 @@ export function ChangePlanWorkspace({
                   if (revision !== requestRevision.current) return;
                   if (result.error || !result.data) return;
                   setError(null);
+                  terminalSeen.current = isActiveJobStatus(result.data.status)
+                    ? null
+                    : `${result.data.jobId}:${result.data.revision}`;
                   await reconcile(result.data);
                 } finally {
                   if (revision === requestRevision.current) {
@@ -287,6 +334,19 @@ export function ChangePlanWorkspace({
 
       {visiblePlan || visibleJob || displayError ? (
         <ApplyWorkspace
+          previewButtonRef={visiblePlan ? undefined : previewButtonRef}
+          offerReceiptLookup={
+            active &&
+            (admissionUnknown ||
+              !!(visibleJob && (readError || settlementError || error)))
+          }
+          reconciliation={
+            displayError || settlementError
+              ? { status: "unconfirmed" }
+              : busy
+                ? { status: "pending" }
+                : undefined
+          }
           writeTargets={planWriteTargets}
           plan={visiblePlan}
           job={visibleJob}

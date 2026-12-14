@@ -26,7 +26,12 @@ impl SecretMaterial {
         let bytes = Zeroizing::new(bytes);
         if !matches!(
             purpose,
-            SecretPurpose::CodexApiKey | SecretPurpose::ManagedOAuthCredential
+            SecretPurpose::CodexApiKey
+                | SecretPurpose::CustomHeaderSecret
+                | SecretPurpose::NativeWrappingKey
+                | SecretPurpose::ManagedOAuthCredential
+                | SecretPurpose::SnapshotEncryptionKey
+                | SecretPurpose::AuthorizationFence
         ) || bytes.is_empty()
             || bytes.len() > MAX_SECRET_BYTES
             || bytes.contains(&0)

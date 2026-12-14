@@ -123,12 +123,13 @@ describe("frontend presentation readiness", () => {
   });
 
   it.each([
-    ["", "agents"],
+    ["", "sessions"],
+    ["#/workbench", "sessions"],
     ["#/auth?consumer=codex", "auth"],
     ["#/models?target=codex", "models"],
     ["#/skills", "skills"],
-    ["https://outside.test", "agents"],
-    ["#/../auth", "agents"],
+    ["https://outside.test", "sessions"],
+    ["#/../auth", "sessions"],
   ])("selects only a closed initial route from %s", (hash, expected) => {
     expect(initialPrimaryPageId(hash)).toBe(expected);
   });

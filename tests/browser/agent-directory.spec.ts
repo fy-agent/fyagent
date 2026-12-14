@@ -7,6 +7,7 @@ import {
   openRendererPage,
 } from "./support";
 import {
+  expectSingleAssignment,
   featureFixtureCalls,
   installRichTauriFeatureFixture,
 } from "./support/features";
@@ -114,14 +115,23 @@ test("Agent directory shows the full catalog, auto-scans, and reuses existing Sk
   await installFixture(page);
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/agents");
+  await expect(page).toHaveURL(/#\/connections\/software$/);
 
   const navigation = page.getByRole("navigation", { name: "主导航" });
   const activeNavigation = navigation.getByRole("link", {
-    name: "Agent目录",
+    name: "连接与能力",
+    exact: true,
+  });
+  const workspaceSubNav = page.getByRole("navigation", {
+    name: "连接与能力分区",
+  });
+  const softwareLink = workspaceSubNav.getByRole("link", {
+    name: "软件列表",
     exact: true,
   });
   const navigationLens = navigation.getByTestId("selection-lens");
   await expect(activeNavigation).toHaveAttribute("aria-current", "page");
+  await expect(softwareLink).toHaveAttribute("aria-current", "page");
   await expect(navigationLens).toHaveCount(1);
   await expect(navigationLens).toHaveAttribute(
     "data-selection-lens-geometry",
@@ -252,7 +262,9 @@ test("Agent directory shows the full catalog, auto-scans, and reuses existing Sk
     .locator('[data-agent-id="workbuddy"]')
     .getByRole("button", { name: "进行配置" })
     .click();
-  await expect(page).toHaveURL(/#\/agents\?target=workbuddy&section=models$/);
+  await expect(page).toHaveURL(
+    /#\/connections\/software\?target=workbuddy&section=models$/,
+  );
   const configuration = page.getByRole("region", {
     name: "WorkBuddy 配置",
   });
@@ -278,28 +290,122 @@ test("Agent directory shows the full catalog, auto-scans, and reuses existing Sk
   ]);
   await configuration.getByText("官方资料与许可", { exact: true }).click();
 
+  const assignmentCommands = new Set([
+    "preview_assignment_write",
+    "apply_assignment_write",
+    "acknowledge_assignment",
+    "toggle_skill_app",
+    "toggle_mcp_app",
+    "batch_toggle_skill_app",
+    "batch_toggle_mcp_app",
+  ]);
+
   await configuration.getByRole("tab", { name: "Skills" }).click();
-  await expect(page).toHaveURL(/#\/agents\?target=workbuddy&section=skills$/);
+  await expect(page).toHaveURL(
+    /#\/connections\/software\?target=workbuddy&section=skills$/,
+  );
   const skillSwitch = configuration
     .getByRole("switch", {
       name: /^在 WorkBuddy 中使用 /,
     })
     .first();
+  await expect(skillSwitch).toBeEnabled();
   await expect(skillSwitch).not.toBeChecked();
+  const callsBeforeSkill = await featureFixtureCalls(page);
+  expect(
+    callsBeforeSkill.filter(
+      (call) =>
+        call.command === "list_pending_assignments" &&
+        call.payload.kind === "skill",
+    ).length,
+  ).toBeGreaterThanOrEqual(1);
+  expect(
+    callsBeforeSkill.filter((call) => assignmentCommands.has(call.command)),
+  ).toEqual([]);
+  expect(
+    await page.evaluate(
+      () =>
+        window.__FYAGENT_FEATURE_FIXTURE__.assignments.skills.find(
+          (skill) => skill.id === "fixture-review",
+        )?.apps.workbuddy,
+    ),
+  ).toBe(false);
+
   await skillSwitch.click();
   await expect(skillSwitch).toBeChecked();
   await expect(
     configuration.getByText("已在 WorkBuddy 中启用此 Skill。"),
   ).toBeVisible();
+  const afterSkill = await expectSingleAssignment(
+    page,
+    "skill.bulk",
+    {
+      id: "fixture-review",
+      target: "workbuddy",
+      enabled: true,
+      expectedIdentity: {
+        id: "fixture-review",
+        sourceRevision: "1".repeat(64),
+        directory: "review-companion",
+        contentHash: "fixture-local-hash",
+      },
+    },
+    callsBeforeSkill.length,
+  );
+  const skillCalls = (await featureFixtureCalls(page)).slice(
+    callsBeforeSkill.length,
+    afterSkill,
+  );
+  expect(
+    skillCalls
+      .slice(
+        0,
+        skillCalls.findIndex(
+          (call) => call.command === "preview_assignment_write",
+        ),
+      )
+      .some(
+        (call) =>
+          call.command === "get_agent_install_readiness" &&
+          call.payload.agentId === "workbuddy",
+      ),
+  ).toBe(true);
 
   await configuration.getByRole("tab", { name: "MCP" }).click();
-  await expect(page).toHaveURL(/#\/agents\?target=workbuddy&section=mcp$/);
+  await expect(page).toHaveURL(
+    /#\/connections\/software\?target=workbuddy&section=mcp$/,
+  );
   const mcpSwitch = configuration
     .getByRole("switch", {
       name: /^在 WorkBuddy 中使用 /,
     })
     .first();
+  await expect(mcpSwitch).toBeEnabled();
   await expect(mcpSwitch).not.toBeChecked();
+  const callsBeforeMcp = await featureFixtureCalls(page);
+  expect(
+    callsBeforeMcp
+      .slice(afterSkill)
+      .filter(
+        (call) =>
+          call.command === "list_pending_assignments" &&
+          call.payload.kind === "mcp",
+      ).length,
+  ).toBeGreaterThanOrEqual(1);
+  expect(
+    callsBeforeMcp
+      .slice(afterSkill)
+      .filter((call) => assignmentCommands.has(call.command)),
+  ).toEqual([]);
+  expect(
+    await page.evaluate(
+      () =>
+        window.__FYAGENT_FEATURE_FIXTURE__.assignments.servers[
+          "fixture-context"
+        ]?.apps.workbuddy,
+    ),
+  ).toBe(false);
+
   await mcpSwitch.click();
   const trustDialog = page.getByRole("dialog", {
     name: "需要在 WorkBuddy 中信任 MCP",
@@ -312,43 +418,60 @@ test("Agent directory shows the full catalog, auto-scans, and reuses existing Sk
   await expect(
     configuration.getByText("已在 WorkBuddy 中启用此 MCP。"),
   ).toBeVisible();
-
-  const calls = await featureFixtureCalls(page);
-  expect(calls.filter((call) => call.command === "toggle_skill_app")).toEqual([
+  const afterMcp = await expectSingleAssignment(
+    page,
+    "mcp.toggle",
     {
-      command: "toggle_skill_app",
-      payload: { id: "fixture-review", app: "workbuddy", enabled: true },
-    },
-  ]);
-  expect(calls.filter((call) => call.command === "toggle_mcp_app")).toEqual([
-    {
-      command: "toggle_mcp_app",
-      payload: {
-        serverId: "fixture-context",
-        app: "workbuddy",
-        enabled: true,
+      id: "fixture-context",
+      target: "workbuddy",
+      enabled: true,
+      expectedIdentity: {
+        id: "fixture-context",
+        name: "Fixture Context Server",
+        source: "acceptance",
       },
     },
-  ]);
+    callsBeforeMcp.length,
+  );
+  const mcpCalls = (await featureFixtureCalls(page)).slice(
+    callsBeforeMcp.length,
+    afterMcp,
+  );
+  expect(
+    mcpCalls
+      .slice(
+        0,
+        mcpCalls.findIndex(
+          (call) => call.command === "preview_assignment_write",
+        ),
+      )
+      .some(
+        (call) =>
+          call.command === "get_agent_install_readiness" &&
+          call.payload.agentId === "workbuddy",
+      ),
+  ).toBe(true);
 
   await configuration.getByRole("button", { name: "管理 MCP" }).click();
   await expect(page).toHaveURL(
-    /#\/mcp\?agentReturn=workbuddy&agentSection=mcp$/,
+    /#\/connections\/capabilities\/mcp\?agentReturn=workbuddy&agentSection=mcp$/,
   );
-  const agentsLink = page.getByRole("link", {
-    name: "Agent目录",
-    exact: true,
-  });
-  await expect(agentsLink).toHaveAttribute(
+  await expect(activeNavigation).toHaveAttribute(
     "href",
-    "#/agents?target=workbuddy&section=mcp",
+    "#/connections/software?target=workbuddy&section=mcp",
   );
-  await agentsLink.click();
-  await expect(page).toHaveURL(/#\/agents\?target=workbuddy&section=mcp$/);
+  await expect(softwareLink).toHaveAttribute(
+    "href",
+    "#/connections/software?target=workbuddy&section=mcp",
+  );
+  await softwareLink.click();
+  await expect(page).toHaveURL(
+    /#\/connections\/software\?target=workbuddy&section=mcp$/,
+  );
   await expect(configuration).toBeVisible();
 
   await configuration.getByRole("button", { name: "返回" }).click();
-  await expect(page).toHaveURL(/#\/agents$/);
+  await expect(page).toHaveURL(/#\/connections\/software$/);
   await expect(page.getByRole("button", { name: "重新扫描" })).toBeEnabled();
   await expectNoHorizontalOverflow(page);
   await expectHealthyPage(page, health);
@@ -363,14 +486,18 @@ test("Agent directory restores deep links and keeps model and prompt capability 
 
   const qoder = page.getByRole("region", { name: "QoderWork CN 配置" });
   await expect(qoder).toBeVisible();
-  await expect(page).toHaveURL(/#\/agents\?target=qoderwork&section=models$/);
+  await expect(page).toHaveURL(
+    /#\/connections\/software\?target=qoderwork&section=models$/,
+  );
   await expect(
     qoder.getByText(/此应用不支持在 FyAgent 中配置第三方模型/),
   ).toBeVisible();
   await expect(qoder.getByRole("switch")).toHaveCount(0);
 
   await qoder.getByRole("tab", { name: "提示词" }).click();
-  await expect(page).toHaveURL(/#\/agents\?target=qoderwork&section=prompts$/);
+  await expect(page).toHaveURL(
+    /#\/connections\/software\?target=qoderwork&section=prompts$/,
+  );
   await expect(qoder.getByText(/此应用暂不支持提示词管理/)).toBeVisible();
   expect(
     (await featureFixtureCalls(page)).some(
@@ -380,6 +507,9 @@ test("Agent directory restores deep links and keeps model and prompt capability 
 
   await openRendererPage(page, "/agents?target=trae-work&section=models");
   const trae = page.getByRole("region", { name: "TRAE Work CN 配置" });
+  await expect(page).toHaveURL(
+    /#\/connections\/software\?target=trae-work&section=models$/,
+  );
   await expect(trae.getByText(/已在 TRAE Work CN 中配置/)).toBeVisible();
   await expect(trae.getByText("fixture-model", { exact: true })).toHaveCount(1);
   await expect(trae.getByRole("switch")).toHaveCount(0);
@@ -424,7 +554,7 @@ test("Agent Auth keeps Claude local verification and routes managed consumers ce
   await expect(grok.getByText("请在官方应用中登录")).toBeVisible();
   await grok.getByRole("button", { name: "管理登录" }).click();
   await expect(page).toHaveURL(
-    /#\/auth\?consumer=grokbuild&view=connections&agentReturn=grokbuild&agentSection=models$/,
+    /#\/connections\/sources\/auth\?consumer=grokbuild&view=connections&agentReturn=grokbuild&agentSection=models$/,
   );
 
   await openRendererPage(page, "/agents?target=codex&section=models");
@@ -437,14 +567,14 @@ test("Agent Auth keeps Claude local verification and routes managed consumers ce
   ).toHaveCount(0);
   await codex.getByRole("button", { name: "管理账号" }).click();
   await expect(page).toHaveURL(
-    /#\/auth\?consumer=codex&view=connections&agentReturn=codex&agentSection=models$/,
+    /#\/connections\/sources\/auth\?consumer=codex&view=connections&agentReturn=codex&agentSection=models$/,
   );
 
   await openRendererPage(page, "/agents?target=opencode&section=models");
   const opencode = page.getByRole("region", { name: "OpenCode 配置" });
   await opencode.getByRole("button", { name: "管理连接" }).click();
   await expect(page).toHaveURL(
-    /#\/auth\?consumer=opencode&view=connections&agentReturn=opencode&agentSection=models$/,
+    /#\/connections\/sources\/auth\?consumer=opencode&view=connections&agentReturn=opencode&agentSection=models$/,
   );
 
   const calls = await featureFixtureCalls(page);

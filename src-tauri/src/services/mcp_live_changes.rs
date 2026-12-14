@@ -36,6 +36,7 @@ pub(super) fn apply_and_commit(
     server: &McpServer,
     targets: impl IntoIterator<Item = (McpTargetId, bool)>,
     preserve_existing_live: bool,
+    draft: Option<&super::SnapshotDraft>,
     commit: impl FnOnce() -> Result<(), AppError>,
 ) -> Result<bool, AppError> {
     // Capture every file before invoking even the first vendor adapter.
@@ -72,6 +73,9 @@ pub(super) fn apply_and_commit(
                 .before
                 .as_deref()
                 .map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+            if draft.is_some_and(|d| d.preimage_hash(&change.path).as_ref() != Some(&initial)) {
+                return Err(AppError::Conflict(config::display_user_path(&change.path)));
+            }
             let scope = config::file_restore_scope(vec![(change.path.clone(), initial.clone())])?;
             let result = if change.enabled {
                 McpService::sync_server_to_target(server, &target)

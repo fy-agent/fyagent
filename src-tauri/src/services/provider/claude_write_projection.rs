@@ -85,7 +85,7 @@ pub struct ClaudeFileOutcome {
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeQuickSetupOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
-    snapshot_id: Option<String>,
+    pub(super) snapshot_id: Option<String>,
     contract_version: u8,
     pub(crate) overall: ClaudeOverall,
     provider_state: ClaudeProviderState,
@@ -125,6 +125,57 @@ impl ClaudeQuickSetupOutcome {
             .collect(),
         }
     }
+}
+
+// Batch presets receive the user's key only at apply. Bind the independent
+// MCP projection at review time, including assignments which can change the
+// projection even when neither of Claude's files has changed yet.
+pub(super) fn batch_mcp(
+    state: &AppState,
+    takeover: bool,
+) -> Result<([u8; 32], Option<String>), AppError> {
+    let servers = McpService::get_all_servers(state)?;
+    let path = config::get_claude_mcp_path();
+    let before = ProjectedFile::read(&path)?;
+    let after = root_projection(&before, &servers, takeover)?;
+    let mut digest = Sha256::new();
+    digest.update(Sha256::digest(path.as_os_str().as_encoded_bytes()));
+    digest.update(Sha256::digest(
+        zeroize::Zeroizing::new(
+            serde_json::to_vec(&servers)
+                .map_err(|_| AppError::Config("claude_preview_json_invalid".into()))?,
+        )
+        .as_slice(),
+    ));
+    for v in [&before, &after] {
+        digest.update([u8::from(v.is_some())]);
+        digest.update(Sha256::digest(v.as_deref().unwrap_or_default()));
+    }
+    let destination = if before != after {
+        Some(config::file_write_target(&path)?.path)
+    } else {
+        None
+    };
+    Ok((digest.finalize().into(), destination))
+}
+
+fn root_projection(
+    before: &Option<Vec<u8>>,
+    servers: &indexmap::IndexMap<String, crate::app_config::McpServer>,
+    takeover: bool,
+) -> Result<Option<Vec<u8>>, AppError> {
+    if takeover || servers.is_empty() {
+        return Ok(before.clone());
+    }
+    let root = before
+        .as_deref()
+        .map(serde_json::from_slice)
+        .transpose()
+        .map_err(|_| AppError::Config("claude_preview_json_invalid".into()))?
+        .unwrap_or_else(|| json!({}));
+    Ok(Some(config::json_file_contents(
+        &crate::claude_mcp::build_collection_projection(&root, servers)?,
+    )?))
 }
 
 struct ProjectedFile {
@@ -271,13 +322,7 @@ impl ClaudeWriteProjection {
             )?;
             live::build_claude_quick_setup_live_projection(&parse(&settings_before)?, &effective)?
         };
-        let root_after = if !takeover && !servers.is_empty() {
-            Some(config::json_file_contents(
-                &crate::claude_mcp::build_collection_projection(&parse(&root_before)?, &servers)?,
-            )?)
-        } else {
-            root_before.clone()
-        };
+        let root_after = root_projection(&root_before, &servers, takeover)?;
         let inputs = json!({
             "provider": provider, "existing": existing,
             "localCurrent": crate::settings::get_current_provider(&AppType::Claude),
@@ -403,6 +448,13 @@ impl ProviderService {
         state: &AppState,
         request: ClaudeQuickSetupApplyRequest,
     ) -> ClaudeQuickSetupOutcome {
+        Self::apply_claude_preview_checked(state, request, || true)
+    }
+    pub(super) fn apply_claude_preview_checked(
+        state: &AppState,
+        request: ClaudeQuickSetupApplyRequest,
+        admitted: impl FnOnce() -> bool,
+    ) -> ClaudeQuickSetupOutcome {
         if uuid::Uuid::parse_str(&request.preview_id)
             .ok()
             .filter(|id| {
@@ -427,7 +479,7 @@ impl ProviderService {
             return ClaudeQuickSetupOutcome::unknown();
         };
         let _guard = futures::executor::block_on(state.proxy_service.lock_switch_for_app("claude"));
-        if draft.created.elapsed() >= TTL {
+        if draft.created.elapsed() >= TTL || !admitted() {
             return ClaudeQuickSetupOutcome::stale();
         }
         let projected = draft.projection;
@@ -615,6 +667,50 @@ mod tests {
 
     #[test]
     #[serial]
+    fn source512_claude_batch_binds_the_root_file_and_assignment() {
+        use super::super::batch_setup::*;
+        let _installed = crate::agent_install::mock_configuration_targets(|_| {
+            crate::agent_install::InstallationInventoryState::Single
+        });
+        let home = Home::new();
+        let state = home.state();
+        state.db.save_mcp_server(&server(true)).unwrap();
+        let spec = BatchSetupTargetSpec {
+            target: BatchSetupTargetId::Claude,
+            provider_id: "example".into(),
+            provider_name: "example".into(),
+            base_url: "https://gateway.example.test/anthropic".into(),
+            model_id: "test-model".into(),
+            extra_model_ids: Vec::new(),
+            protocol: Some(crate::services::provider_api::ApiProtocol::Anthropic),
+        };
+        let first = issue_preview(
+            &state,
+            BatchProviderPreviewRequest {
+                targets: vec![spec.clone()],
+            },
+        )
+        .unwrap();
+        let row = &first.preview.items[0];
+        assert!(row.ready);
+        assert_eq!(row.paths.len(), 2);
+        state.db.save_mcp_server(&server(false)).unwrap();
+        let out = apply_preview(
+            &state,
+            BatchProviderApplyRequest {
+                targets: vec![spec],
+                api_key: "synthetic-test-key".into(),
+            },
+            &first.preview_id,
+        )
+        .unwrap();
+        assert_eq!(out.outcomes[0].status, BatchTargetStatus::Failed);
+        assert!(!config::get_claude_mcp_path().exists());
+        assert!(!config::get_claude_settings_path().exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn claude_preview_first_and_existing_settings_mcp_matrix() {
         for existing in [false, true] {
             for enabled in [None, Some(true), Some(false)] {

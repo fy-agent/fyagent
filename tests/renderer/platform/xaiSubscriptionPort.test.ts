@@ -171,6 +171,34 @@ describe("OpenCode subscription transport", () => {
       createBrowserFeaturePorts().opencodeModels.bindManagedProxy(submitted),
     ).rejects.toThrow(NATIVE_ONLY_ERROR);
   });
+
+  it("forwards optional UUID v4 consentId on OpenCode bind, rejects malformed consentId, and preserves experimental_subscription_policy_blocked", async () => {
+    const consentId = "22222222-2222-4222-8222-222222222222";
+    const response = { ...result, app: "opencode" as const };
+    const port = await openCodePorts();
+    invoke.mockResolvedValueOnce(response);
+    const requestWithConsent = { ...submitted, consentId };
+    await expect(port.bindManagedProxy(requestWithConsent)).resolves.toEqual(
+      response,
+    );
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(
+      "bind_opencode_managed_proxy",
+      { request: requestWithConsent },
+    );
+
+    invoke.mockReset();
+    await expect(
+      port.bindManagedProxy({ ...submitted, consentId: "not-uuid-v4" }),
+    ).rejects.toThrow("Subscription bind request is invalid");
+    expect(invoke).not.toHaveBeenCalled();
+
+    invoke.mockRejectedValueOnce({
+      code: "experimental_subscription_policy_blocked",
+    });
+    await expect(port.bindManagedProxy(requestWithConsent)).rejects.toEqual({
+      code: "experimental_subscription_policy_blocked",
+    });
+  });
 });
 
 describe("Grok subscription transport", () => {
@@ -345,5 +373,68 @@ describe("Grok subscription transport", () => {
     await expect(
       (await ports()).bindManagedProxy({ ...request, app: "claude" }),
     ).rejects.toEqual({ code: "rollback_partial_state_unknown" });
+  });
+
+  it("forwards top-level scope on fetchXaiManagedModels and optional consentId on bindManagedProxy", async () => {
+    const providerPorts = await ports();
+    const consentId = "33333333-3333-4333-8333-333333333333";
+    const scope = { target: "claude" as const, consentId };
+    invoke.mockResolvedValueOnce([{ id: "grok-fixture-1" }]);
+    await expect(
+      providerPorts.fetchXaiManagedModels(XAI_ACCOUNT_ID, scope),
+    ).resolves.toEqual({
+      models: ["grok-fixture-1"],
+      truncated: false,
+    });
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("get_xai_oauth_models", {
+      accountId: XAI_ACCOUNT_ID,
+      scope,
+    });
+
+    invoke.mockReset();
+    await expect(
+      providerPorts.fetchXaiManagedModels(XAI_ACCOUNT_ID, {
+        target: "claude",
+        consentId: "invalid-consent",
+      }),
+    ).rejects.toThrow();
+    await expect(
+      providerPorts.fetchXaiManagedModels(XAI_ACCOUNT_ID, {
+        target: "desktop" as never,
+        consentId,
+      }),
+    ).rejects.toThrow();
+    expect(invoke).not.toHaveBeenCalled();
+
+    const bindWithConsent: BindManagedProxyRequest = {
+      app: "claude",
+      accountId: XAI_ACCOUNT_ID,
+      modelId: "grok-fixture-1",
+      consentId,
+    };
+    invoke.mockResolvedValueOnce(result);
+    await expect(
+      providerPorts.bindManagedProxy(bindWithConsent),
+    ).resolves.toEqual(result);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(
+      "bind_managed_proxy_provider",
+      { request: bindWithConsent },
+    );
+
+    invoke.mockReset();
+    await expect(
+      providerPorts.bindManagedProxy({
+        ...bindWithConsent,
+        consentId: "bad-id",
+      }),
+    ).rejects.toThrow("Subscription bind request is invalid");
+    expect(invoke).not.toHaveBeenCalled();
+
+    invoke.mockRejectedValueOnce({
+      code: "experimental_subscription_policy_blocked",
+    });
+    await expect(
+      providerPorts.bindManagedProxy(bindWithConsent),
+    ).rejects.toEqual({ code: "experimental_subscription_policy_blocked" });
   });
 });

@@ -1,4 +1,4 @@
-use super::{skill_state_read_guard, skill_state_write_guard, SkillService};
+use super::{bulk_assignment, skill_state_read_guard, SkillService};
 use crate::app_config::{AppType, InstalledSkill, SkillTargetId};
 use crate::database::Database;
 use anyhow::Result;
@@ -17,18 +17,16 @@ pub(super) fn toggle_target(
     app: &SkillTargetId,
     enabled: bool,
 ) -> Result<()> {
-    let _state_guard = skill_state_write_guard();
-    toggle_unlocked(db, id, app, enabled, true)
-}
-
-pub(super) fn toggle_unlocked(
-    db: &Arc<Database>,
-    id: &str,
-    app: &SkillTargetId,
-    enabled: bool,
-    cache_repos: bool,
-) -> Result<()> {
-    toggle_unlocked_with_readback(db, id, app, enabled, cache_repos, || Ok(()))
+    bulk_assignment::apply_operations(
+        db,
+        &[crate::services::batch_toggle::BatchToggleOperation {
+            id: id.into(),
+            target: app.as_str().into(),
+            enabled,
+            expected_identity: None,
+        }],
+    )
+    .map(|_| ())
 }
 
 pub(super) fn toggle_unlocked_with_readback(
@@ -80,17 +78,50 @@ pub(super) fn sync_to_target(db: &Arc<Database>, app: &SkillTargetId) -> Result<
     sync_to_target_unlocked(db, app)
 }
 
+// A background refresh can add new managed files, but cannot prove ownership
+// of an edited or foreign file. Only an explicit update may replace those.
+fn refresh_projection(directory: &str, app: &SkillTargetId) -> Result<()> {
+    let directory = SkillService::require_valid_directory(directory)?;
+    let source = SkillService::get_ssot_dir()?.join(&directory);
+    let dest = SkillService::get_target_skills_dir(app)?.join(&directory);
+    if fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir() && !super::skill_metadata_is_link(&m)) {
+        SkillService::require_writable_skill_path(&source)?;
+        let baseline = SkillService::scan_vendor_tree(&source)?;
+        let existing = SkillService::scan_vendor_tree(&dest)?;
+        for entry in existing.entries {
+            let same = baseline
+                .entries
+                .binary_search_by(|item| item.relative.cmp(&entry.relative))
+                .is_ok_and(|i| {
+                    baseline.entries[i].kind == entry.kind
+                        && baseline.entries[i].content_hash == entry.content_hash
+                });
+            if !same {
+                return Err(SkillService::skill_projection_conflict(&dest));
+            }
+        }
+    }
+    SkillService::sync_skill_projection(&directory, app, true)
+}
+
 /// Caller must hold a Skills state read or write guard.
 pub(super) fn sync_to_target_unlocked(db: &Arc<Database>, app: &SkillTargetId) -> Result<()> {
     let skills = db.get_all_installed_skills()?;
     let ssot_dir = SkillService::get_ssot_dir()?;
     let app_dir = SkillService::get_distinct_app_skills_dir(&ssot_dir, app)?;
     SkillService::require_writable_skill_path(&app_dir)?;
+    // A saved preference is not evidence that this application exists. This
+    // path is also used by storage migration and provider synchronization.
+    if !app_dir.parent().is_some_and(|root| {
+        fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && !super::skill_metadata_is_link(&m))
+    }) {
+        return Ok(());
+    }
 
     if app.requires_copy() {
         for skill in skills.values() {
             if skill.apps.is_enabled_for_target(app) {
-                if let Err(err) = SkillService::sync_skill_projection(&skill.directory, app, true) {
+                if let Err(err) = refresh_projection(&skill.directory, app) {
                     log::warn!(
                         "同步 skill {} 到 {app:?} 失败，跳过该条: {err}",
                         skill.directory
@@ -140,7 +171,7 @@ pub(super) fn sync_to_target_unlocked(db: &Arc<Database>, app: &SkillTargetId) -
 
     for skill in skills.values() {
         if skill.apps.is_enabled_for_target(app) {
-            if let Err(err) = SkillService::sync_skill_projection(&skill.directory, app, true) {
+            if let Err(err) = refresh_projection(&skill.directory, app) {
                 log::warn!(
                     "同步 skill {} 到 {app:?} 失败，跳过该条: {err}",
                     skill.directory

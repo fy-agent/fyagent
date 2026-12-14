@@ -3,9 +3,12 @@
 //! 将旧版 config.json (MultiAppConfig) 数据迁移到 SQLite 数据库。
 
 use super::{lock_conn, to_json_string, Database};
-use crate::app_config::MultiAppConfig;
+use crate::app_config::{AppType, MultiAppConfig};
 use crate::error::AppError;
 use rusqlite::{params, Connection};
+
+mod startup;
+pub(super) use startup::Publication;
 
 impl Database {
     /// 从 MultiAppConfig 迁移数据到数据库
@@ -83,8 +86,8 @@ impl Database {
                 tx.execute(
                     "INSERT OR REPLACE INTO providers (
                         id, app_type, name, settings_config, website_url, category,
-                        created_at, sort_index, notes, icon, icon_color, meta, is_current
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                        created_at, sort_index, notes, icon, icon_color, meta, is_current, in_failover_queue
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         id,
                         app_type,
@@ -99,6 +102,7 @@ impl Database {
                         provider.icon_color,
                         to_json_string(&meta_clone)?,
                         is_current,
+                        provider.in_failover_queue,
                     ],
                 )
                 .map_err(|e| AppError::Database(format!("Migrate provider failed: {e}")))?;
@@ -124,25 +128,15 @@ impl Database {
     ) -> Result<(), AppError> {
         if let Some(servers) = &config.mcp.servers {
             for (id, server) in servers {
-                tx.execute(
-                    "INSERT OR REPLACE INTO mcp_servers (
-                        id, name, server_config, description, homepage, docs, tags,
-                        enabled_claude, enabled_codex, enabled_gemini
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                    params![
-                        id,
-                        server.name,
-                        to_json_string(&server.server)?,
-                        server.description,
-                        server.homepage,
-                        server.docs,
-                        to_json_string(&server.tags)?,
-                        server.apps.claude,
-                        server.apps.codex,
-                        server.apps.gemini,
-                    ],
-                )
-                .map_err(|e| AppError::Database(format!("Migrate mcp server failed: {e}")))?;
+                if server.id == *id {
+                    super::dao::mcp::save_mcp_server_on(tx, server)?;
+                } else {
+                    // The legacy map key is the persisted ID. Never let a stale
+                    // nested ID replace another entry in the same transaction.
+                    let mut canonical = server.clone();
+                    canonical.id.clone_from(id);
+                    super::dao::mcp::save_mcp_server_on(tx, &canonical)?;
+                }
             }
         }
         Ok(())
@@ -180,10 +174,19 @@ impl Database {
             Ok(())
         };
 
-        migrate_app_prompts(&config.prompts.claude.prompts, "claude")?;
-        migrate_app_prompts(&config.prompts.codex.prompts, "codex")?;
-        migrate_app_prompts(&config.prompts.gemini.prompts, "gemini")?;
-
+        for app in AppType::all() {
+            let prompts = match app {
+                AppType::Claude => &config.prompts.claude,
+                AppType::ClaudeDesktop => &config.prompts.claude_desktop,
+                AppType::Codex => &config.prompts.codex,
+                AppType::Gemini => &config.prompts.gemini,
+                AppType::GrokBuild => &config.prompts.grokbuild,
+                AppType::OpenCode => &config.prompts.opencode,
+                AppType::OpenClaw => &config.prompts.openclaw,
+                AppType::Hermes => &config.prompts.hermes,
+            };
+            migrate_app_prompts(&prompts.prompts, app.as_str())?;
+        }
         Ok(())
     }
 
@@ -210,6 +213,12 @@ impl Database {
             ).map_err(|e| AppError::Database(format!("Migrate skill repo failed: {e}")))?;
         }
 
+        // The decoder already supplies the default store when no choices
+        // exist. An explicit empty list means the user removed every repo.
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('default_skill_repos_initialized', 'true')",
+            [],
+        )?;
         Ok(())
     }
 
@@ -218,28 +227,18 @@ impl Database {
         tx: &rusqlite::Transaction<'_>,
         config: &MultiAppConfig,
     ) -> Result<(), AppError> {
-        if let Some(snippet) = &config.common_config_snippets.claude {
-            tx.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-                params!["common_config_claude", snippet],
-            )
-            .map_err(|e| AppError::Database(format!("Migrate settings failed: {e}")))?;
+        for app in AppType::all() {
+            if let Some(snippet) = config.common_config_snippets.get(&app) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                    params![format!("common_config_{}", app.as_str()), snippet],
+                )
+                .map_err(|e| AppError::Database(format!("Migrate settings failed: {e}")))?;
+            }
         }
-        if let Some(snippet) = &config.common_config_snippets.codex {
-            tx.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-                params!["common_config_codex", snippet],
-            )
-            .map_err(|e| AppError::Database(format!("Migrate settings failed: {e}")))?;
-        }
-        if let Some(snippet) = &config.common_config_snippets.gemini {
-            tx.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-                params!["common_config_gemini", snippet],
-            )
-            .map_err(|e| AppError::Database(format!("Migrate settings failed: {e}")))?;
-        }
-
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

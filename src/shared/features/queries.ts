@@ -8,6 +8,7 @@ import {
 import { usePersistentVisibility } from "../ui/PersistentSurface";
 import type { FeaturePorts } from "./ports";
 import { useFeatures } from "./provider";
+import { queryReadKeys } from "./queryReads";
 import type { ManagedAuthConnectionActionRequest } from "./managed-auth";
 import type { PreviewSkillRequest } from "./skill-discovery";
 import {
@@ -34,7 +35,8 @@ const changeJobsKey = [scope, "change-plans", "job"] as const;
 const dailyMemorySearchKey = [scope, "memory", "daily", "search"] as const;
 
 export const featureKeys = {
-  codexReloadStatus: [scope, "codex", "reload-status"] as const,
+  ...queryReadKeys,
+  sessionRestoreAttempts: [scope, "sessions", "restore-attempts"] as const,
   providerMode: (app: "claude" | "codex") =>
     ["fyagent", "provider-mode", app] as const,
   providerStack: (app: "claude" | "codex") =>
@@ -50,10 +52,6 @@ export const featureKeys = {
     [scope, "managed-auth", "connection-preview", request] as const,
   agentAuthObservation: (agentId: AgentCatalogId) =>
     [scope, "agents", agentId, "auth-observation"] as const,
-  agentInstallReadiness: (agentId: AgentCatalogId) =>
-    [scope, "agents", agentId, "install-readiness"] as const,
-  agentInstallationInventory: (agentId: AgentCatalogId) =>
-    [scope, "agents", agentId, "installation-inventory"] as const,
   recoverableChangeJobs: [scope, "change-plans", "recoverable"] as const,
   changeJobs: changeJobsKey,
   changeJob: (jobId: string | null) => [...changeJobsKey, jobId] as const,
@@ -140,15 +138,11 @@ export const featureKeys = {
   skills: [scope, "skills", "installed"] as const,
   skillBackups: [scope, "skills", "backups"] as const,
   skillCuratedScenes: [scope, "skills", "curated-scenes"] as const,
-  skillDiscovery: [scope, "skills", "discovery"] as const,
   skillDiscoveryPreview: (request: PreviewSkillRequest | null) =>
     [scope, "skills", "discovery-preview", request] as const,
   skillUnmanaged: [scope, "skills", "unmanaged"] as const,
   skillUpdates: [scope, "skills", "updates"] as const,
   mcp: [scope, "mcp"] as const,
-  prompts: (app: PromptAppId) => [scope, "prompts", app, "list"] as const,
-  promptLiveFile: (app: PromptAppId) =>
-    [scope, "prompts", app, "live-file"] as const,
   memoryDocument: (id: MemoryDocumentId) =>
     [scope, "memory", "document", id] as const,
   hermesMemoryLimits: [scope, "memory", "hermes-limits"] as const,
@@ -195,7 +189,11 @@ export function useManagedAuthAccountQuota(
       accountId ?? "",
       revision ?? "",
     ),
-    queryFn: () => ports.managedAuth.getAccountQuota(accountId!),
+    queryFn: async ({ signal }) => {
+      const reading = await ports.managedAuth.getAccountQuota(accountId!);
+      signal.throwIfAborted();
+      return reading;
+    },
     enabled: useVisibleEnabled(
       enabled && accountId !== null && revision !== null,
     ),

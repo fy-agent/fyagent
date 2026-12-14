@@ -3,7 +3,6 @@ import { useEffect, useRef, useState, type MouseEvent } from "react";
 import {
   errorMessage,
   overlayKnownMcpFields,
-  parseAdvancedServerJson,
   parseKeyValueLines,
   UserFacingError,
 } from "../../shared/features/helpers";
@@ -19,8 +18,10 @@ import { Button } from "../../shared/ui/Button";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
 import { Dialog } from "../../shared/ui/Dialog";
 import { InlineNotice, Input } from "../../shared/ui/primitives";
+import { useVisibleFocus } from "../../shared/ui/useVisibleFocus";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
 import { FeatureTabPanel, FeatureTabs } from "../../shared/ui/FeatureTabs";
+import { McpPaste, type McpImportItem } from "./McpPaste";
 import { DEFAULT_NEW_APPS } from "./constants";
 import {
   assertHttpOrHttpsUrl,
@@ -28,6 +29,30 @@ import {
 } from "./parseMcpJsonSnippet";
 
 type Mode = "quick" | "advanced";
+type ErrorFocusTarget =
+  | "id"
+  | "name"
+  | "command"
+  | "url"
+  | "advanced"
+  | "error";
+
+function normalizeMcpKey(value: string): string {
+  return value.trim().normalize("NFKC").toLowerCase();
+}
+
+function isFocusableField(field: HTMLElement | null): field is HTMLElement {
+  if (!field || !field.isConnected) return false;
+  if (
+    field.hasAttribute("disabled") ||
+    ("disabled" in field && Boolean((field as HTMLInputElement).disabled)) ||
+    field.getAttribute("aria-disabled") === "true" ||
+    field.closest("[inert], [hidden]")
+  ) {
+    return false;
+  }
+  return true;
+}
 
 function hasUnsafeKeyOrValue(
   key: string,
@@ -59,23 +84,33 @@ function requiresAdvancedJsonMode(spec: McpServerSpec): boolean {
 
 export function McpEditor({
   creationTarget,
+  targetInstallStates = {},
   originRef,
   initial,
   existingIds,
-  busy,
+  existingNames,
+  busy: externalBusy,
   onClose,
   onSave,
+  onSaveMany,
 }: {
   originRef?: DialogOriginRef;
   creationTarget?: McpTargetId;
+  targetInstallStates?: Readonly<Partial<Record<McpTargetId, boolean>>>;
   initial: McpServer | null;
   existingIds: Set<string>;
+  existingNames?: ReadonlySet<string>;
+  onSaveMany?: (servers: readonly McpServer[]) => Promise<{
+    confirmedIds: string[];
+    failed: boolean;
+    unavailableTargets?: readonly McpTargetId[];
+  }>;
   busy: boolean;
   onClose: () => void;
   onSave: (
     server: McpServer,
     event: MouseEvent<HTMLButtonElement>,
-  ) => Promise<string | null>;
+  ) => Promise<string | null | { unavailableTargets: readonly McpTargetId[] }>;
 }) {
   const spec = initial?.server ?? {};
   const [id, setId] = useState(initial?.id ?? "");
@@ -105,29 +140,82 @@ export function McpEditor({
     initial
       ? { ...initial.apps }
       : createMcpAssignments(
-          creationTarget ? [creationTarget] : DEFAULT_NEW_APPS,
+          creationTarget && targetInstallStates[creationTarget] === true
+            ? [creationTarget]
+            : DEFAULT_NEW_APPS,
         ),
+  );
+  const [unavailable, setUnavailable] = useState<readonly McpTargetId[]>([]);
+  const installed = MCP_TARGETS.filter(
+    ({ id }) => targetInstallStates[id] === true && !unavailable.includes(id),
+  );
+  const missing = MCP_TARGETS.filter(
+    ({ id }) => targetInstallStates[id] === false,
+  );
+  const unknown = MCP_TARGETS.filter(
+    ({ id }) =>
+      targetInstallStates[id] === undefined ||
+      (targetInstallStates[id] === true && unavailable.includes(id)),
+  );
+  const inactive = [...missing, ...unknown];
+  const retained = inactive.filter(({ id }) => initial?.apps[id]);
+  const blockedChanges = inactive.filter(
+    ({ id }) => Boolean(apps[id]) !== Boolean(initial?.apps[id]),
   );
   const [mode, setMode] = useState<Mode>(() =>
     initial && requiresAdvancedJsonMode(spec) ? "advanced" : "quick",
   );
   const [advanced, setAdvanced] = useState(JSON.stringify(spec, null, 2));
-  const [pasteJson, setPasteJson] = useState("");
-  const [pasteFeedback, setPasteFeedback] = useState<{
-    tone: "info" | "error";
-    text: string;
-  } | null>(null);
+  const [imports, setImports] = useState<McpImportItem[]>([]);
+  const [pendingPaste, setPendingPaste] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [closed, setClosed] = useState(false);
+  const request = useRef<symbol | null>(null);
+  useEffect(
+    () => () => {
+      request.current = null;
+    },
+    [],
+  );
+  const busy = externalBusy || saving;
+  const importing = imports.length > 0;
+  const unnamed = importing && imports.length === 1 && !imports[0].id;
   const [errors, setErrors] = useState<string[]>([]);
   const formRef = useRef<HTMLDivElement>(null);
-  const errorField = useRef("name");
+  const visibleFocus = useVisibleFocus();
+  const errorRef = useRef<HTMLDivElement>(null);
+  const errorField = useRef<ErrorFocusTarget>("name");
+  const showError = (message: string, target: ErrorFocusTarget) => {
+    errorField.current = target;
+    setErrors([message]);
+  };
   useEffect(() => {
-    if (!errors.length) return;
-    const field = formRef.current?.querySelector<HTMLElement>(
-      `[data-mcp-field="${errorField.current}"]`,
-    );
-    field?.focus();
-    field?.scrollIntoView?.({ block: "nearest" });
-  }, [errors]);
+    if (!errors.length || saving) return;
+    const findField = (target: ErrorFocusTarget): HTMLElement | null => {
+      if (target === "error") return null;
+      const field =
+        formRef.current?.querySelector<HTMLElement>(
+          `[data-mcp-field="${target}"]`,
+        ) ?? null;
+      return isFocusableField(field) ? field : null;
+    };
+    const target =
+      findField(errorField.current) ??
+      (errorField.current !== "error" ? findField("name") : null) ??
+      errorRef.current;
+    target?.focus();
+    if (
+      target &&
+      target !== errorRef.current &&
+      document.activeElement !== target &&
+      errorRef.current
+    ) {
+      errorRef.current.focus();
+      errorRef.current.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
+    target?.scrollIntoView?.({ block: "nearest" });
+  }, [errors, saving]);
   const [preset, setPreset] = useState("custom");
   const manualIdRef = useRef(false);
   const manualNameRef = useRef(false);
@@ -181,58 +269,39 @@ export function McpEditor({
         .join("\n"),
     );
   };
-  const applyPastedJson = () => {
-    try {
-      const parsed = parseMcpJsonSnippet(pasteJson);
-      setPreset("custom");
-      setDescription("");
-      setTags("");
-      setHomepage("");
-      setDocs("");
-      if (!initial) {
-        if (parsed.id) {
-          setId(parsed.id);
-          manualIdRef.current = false;
-        } else if (!manualIdRef.current) {
-          setId("");
-        }
-      }
-      if (parsed.name) {
-        if (!initial || !name.trim()) {
-          setName(parsed.name);
-          manualNameRef.current = false;
-        }
-      } else if (!initial && !manualNameRef.current) {
-        setName("");
-      }
-      draft.current = structuredClone(parsed.spec);
-      setAdvanced(JSON.stringify(parsed.spec, null, 2));
-      setErrors([]);
-      const label = parsed.name ? `「${parsed.name}」` : "服务配置";
-      const extra =
-        parsed.totalServers > 1
-          ? `（检测到 ${parsed.totalServers} 个服务，已填入第 1 个）`
-          : "";
-      if (requiresAdvancedJsonMode(parsed.spec)) {
-        setMode("advanced");
-        setPasteFeedback({
-          tone: "info",
-          text: `已解析 ${label}，因包含特殊空白、空值或换行内容已保持在 JSON 编辑模式以原样保存${extra}。`,
-        });
-      } else {
-        applySpecToQuickForm(parsed.spec);
-        setMode("quick");
-        setPasteFeedback({
-          tone: "info",
-          text: `已解析 ${label} 并自动填入表单${extra}。`,
-        });
-      }
-    } catch (error) {
-      setPasteFeedback({
-        tone: "error",
-        text: errorMessage(error),
-      });
+  const clearDraft = () => {
+    draft.current = {};
+    applySpecToQuickForm({});
+    setAdvanced("");
+    setMode("quick");
+    setPreset("custom");
+    setDescription("");
+    setTags("");
+    setHomepage("");
+    setDocs("");
+  };
+  const changeImports = (next: McpImportItem[]) => {
+    if (!importing && next.length) {
+      clearDraft();
+      if (!manualIdRef.current) setId("");
+      if (!manualNameRef.current) setName("");
     }
+    setImports(next);
+    setErrors([]);
+  };
+  const close = () => {
+    request.current = null;
+    original.current = null;
+    clearDraft();
+    setImports([]);
+    setClosed(true);
+    onClose();
+  };
+  const readAdvanced = () => {
+    const parsed = parseMcpJsonSnippet(advanced);
+    if (parsed.id)
+      throw new UserFacingError("请在此处填写单个服务的配置内容。");
+    return parsed.spec;
   };
   const quickSpec = (): McpServerSpec => {
     const envResult = parseKeyValueLines(env, "env");
@@ -272,103 +341,243 @@ export function McpEditor({
         draft.current = overlayKnownMcpFields(draft.current, quickSpec());
         setAdvanced(JSON.stringify(draft.current, null, 2));
       } else {
-        draft.current = parseAdvancedServerJson(advanced);
+        draft.current = readAdvanced();
         applySpecToQuickForm(draft.current);
       }
       setMode(next);
       setErrors([]);
     } catch (error) {
-      errorField.current =
+      showError(
+        errorMessage(error),
         mode === "advanced"
           ? "advanced"
           : transport === "stdio"
             ? "command"
-            : "url";
-      setErrors([errorMessage(error)]);
+            : "url",
+      );
+    }
+  };
+  const save = async (
+    servers: McpServer[],
+    event: MouseEvent<HTMLButtonElement>,
+  ) => {
+    if (busy || request.current || !servers.length) return;
+    const token = Symbol();
+    request.current = token;
+    setSaving(true);
+    setErrors([]);
+    const unconfirmed = "未能确认保存结果，请核对管理列表和目标配置后再重试。";
+    const saveErrorTarget: ErrorFocusTarget =
+      importing && !unnamed ? "error" : "name";
+    const blockAssignment = (targets: readonly McpTargetId[], saved = 0) => {
+      setUnavailable(targets);
+      const labels = MCP_TARGETS.filter(({ id }) => targets.includes(id))
+        .map(({ label }) => label)
+        .join("、");
+      showError(
+        `${saved ? `已确认保存 ${saved} 个服务。` : ""}无法确认 ${labels} 已安装，未保存的草稿已保留。请取消本次分配更改后再保存。`,
+        "error",
+      );
+    };
+    try {
+      if (blockedChanges.length) {
+        blockAssignment(blockedChanges.map(({ id }) => id));
+        return;
+      }
+      if (initial) {
+        const failure = await onSave(servers[0], event);
+        if (request.current !== token) return;
+        if (failure !== null) {
+          if (typeof failure === "object" && failure.unavailableTargets?.length)
+            blockAssignment(failure.unavailableTargets);
+          else showError(unconfirmed, "name");
+          return;
+        }
+      } else {
+        if (!onSaveMany) {
+          showError(
+            "当前无法添加服务，请重新打开页面后再试。",
+            saveErrorTarget,
+          );
+          return;
+        }
+        const { confirmedIds, failed, unavailableTargets } =
+          await onSaveMany(servers);
+        if (request.current !== token) return;
+        const confirmed = new Set(confirmedIds);
+        const saved = servers.filter((server) => confirmed.has(server.id));
+        if (
+          failed ||
+          saved.length !== servers.length ||
+          confirmedIds.length !== servers.length
+        ) {
+          if (saved.length) {
+            setImports((items) =>
+              items.filter(
+                (item) =>
+                  !item.selected || !confirmed.has(item.id ?? id.trim()),
+              ),
+            );
+          }
+          if (unavailableTargets?.length) {
+            blockAssignment(unavailableTargets, saved.length);
+            return;
+          }
+          showError(
+            saved.length
+              ? `已确认保存 ${saved.length} 个服务，其余结果请在管理列表核对。`
+              : unconfirmed,
+            saveErrorTarget,
+          );
+          return;
+        }
+      }
+      close();
+    } catch {
+      if (request.current === token) showError(unconfirmed, saveErrorTarget);
+    } finally {
+      if (request.current === token) {
+        request.current = null;
+        setSaving(false);
+      }
     }
   };
   const submit = (event: MouseEvent<HTMLButtonElement>) => {
-    const nextErrors: string[] = [];
+    if (busy || request.current || pendingPaste) return;
     const trimmedId = id.trim();
-    if (!trimmedId) nextErrors.push("ID 为必填项");
-    if (!initial && existingIds.has(trimmedId)) nextErrors.push("ID 已存在");
-    if (!name.trim()) nextErrors.push("名称为必填项");
-    let spec: McpServerSpec | null = null;
-    try {
-      spec =
-        mode === "advanced"
-          ? parseAdvancedServerJson(advanced)
-          : overlayKnownMcpFields(draft.current, quickSpec());
-      if (
-        (spec.type === "http" || spec.type === "sse") &&
-        typeof spec.url === "string" &&
-        spec.url.trim()
-      ) {
-        assertHttpOrHttpsUrl(spec.url.trim(), "连接地址");
+    const trimmedName = name.trim();
+    const occupied = (list: ReadonlySet<string> | undefined, value: string) => {
+      const normalized = normalizeMcpKey(value);
+      return (
+        !!list && [...list].some((item) => normalizeMcpKey(item) === normalized)
+      );
+    };
+    const isDuplicateId = (candidateId: string) =>
+      !initial && occupied(existingIds, candidateId);
+    const isDuplicateName = (candidateName: string) =>
+      normalizeMcpKey(initial?.name ?? "") !== normalizeMcpKey(candidateName) &&
+      occupied(existingNames, candidateName);
+    const duplicate = (candidateId: string, candidateName: string) =>
+      isDuplicateId(candidateId) || isDuplicateName(candidateName);
+    if (!importing || unnamed) {
+      if (!trimmedId) {
+        showError("ID 为必填项", initial ? "name" : "id");
+        return;
       }
-    } catch (error) {
-      nextErrors.push(errorMessage(error));
+      if (!trimmedName) {
+        showError("名称为必填项", "name");
+        return;
+      }
+      const idDuplicate = isDuplicateId(trimmedId);
+      const nameDuplicate = isDuplicateName(trimmedName);
+      if (idDuplicate || nameDuplicate) {
+        showError(
+          idDuplicate && nameDuplicate
+            ? "服务 ID 和名称均已存在，请更换后重试。"
+            : idDuplicate
+              ? "服务 ID 已存在，请更换后重试。"
+              : "服务名称已存在，请更换后重试。",
+          idDuplicate ? "id" : "name",
+        );
+        return;
+      }
     }
-    if (nextErrors.length || !spec) {
-      errorField.current =
-        !trimmedId || (!initial && existingIds.has(trimmedId))
-          ? "id"
-          : !name.trim()
-            ? "name"
-            : mode === "advanced"
-              ? "advanced"
-              : transport === "stdio"
-                ? "command"
-                : "url";
-      setErrors(nextErrors);
+    if (importing) {
+      const selected = imports
+        .filter((item) => item.selected)
+        .map((item) => ({
+          id: item.id ?? trimmedId,
+          name: item.name ?? trimmedName,
+          server: item.spec,
+          apps: { ...apps },
+        }));
+      const seenIds = new Set<string>();
+      const seenNames = new Set<string>();
+      const hasConflict = selected.some((item) => {
+        const itemId = normalizeMcpKey(item.id);
+        const itemName = normalizeMcpKey(item.name);
+        if (
+          duplicate(item.id, item.name) ||
+          seenIds.has(itemId) ||
+          seenNames.has(itemName)
+        ) {
+          return true;
+        }
+        seenIds.add(itemId);
+        seenNames.add(itemName);
+        return false;
+      });
+      if (hasConflict) {
+        showError(
+          "所选服务的 ID 或名称已存在，请取消勾选重名项或更名后重新粘贴。",
+          "error",
+        );
+        return;
+      }
+      void save(selected, event);
       return;
     }
-    const base = original.current ?? {};
-    setErrors([]);
-    void onSave(
-      {
-        ...base,
-        id: initial?.id ?? trimmedId,
-        name: name.trim(),
-        server: spec,
-        apps: { ...(initial?.apps ?? {}), ...apps },
-        description: description.trim() || undefined,
-        tags: tags
-          .split(",")
-          .map((item) => item.trim())
-          .filter(Boolean),
-        homepage: homepage.trim() || undefined,
-        docs: docs.trim() || undefined,
-      } as McpServer,
-      event,
-    ).then((failure) => {
-      if (!failure) return;
-      errorField.current = "name";
-      setErrors([failure]);
-    });
+    try {
+      const server =
+        mode === "advanced"
+          ? readAdvanced()
+          : overlayKnownMcpFields(draft.current, quickSpec());
+      void save(
+        [
+          {
+            ...original.current,
+            id: initial?.id ?? trimmedId,
+            name: trimmedName,
+            server,
+            apps: { ...(initial?.apps ?? {}), ...apps },
+            description: description.trim() || undefined,
+            tags: tags
+              .split(",")
+              .map((item) => item.trim())
+              .filter(Boolean),
+            homepage: homepage.trim() || undefined,
+            docs: docs.trim() || undefined,
+          },
+        ],
+        event,
+      );
+    } catch (error) {
+      showError(
+        errorMessage(error),
+        mode === "advanced"
+          ? "advanced"
+          : transport === "stdio"
+            ? "command"
+            : "url",
+      );
+    }
   };
   return (
     <Dialog
       originRef={originRef}
-      open
-      onOpenChange={(next) => !next && !busy && onClose()}
+      open={!closed}
+      onOpenChange={(next) => !next && close()}
       title={initial ? `编辑 ${initial.name}` : "添加 MCP"}
       size="wide"
       actions={
         <div className="fy-mcp-editor-actions">
           {errors.length > 0 && (
-            <div className="fy-mcp-editor-error" tabIndex={0}>
+            <div ref={errorRef} className="fy-mcp-editor-error" tabIndex={0}>
               <InlineNotice tone="error">{errors.join("；")}</InlineNotice>
             </div>
           )}
           <div className="fy-mcp-editor-buttons">
-            <Button onClick={onClose} disabled={busy}>
-              取消
+            <Button onClick={close}>
+              {saving ? "退出并在后台继续" : "取消"}
             </Button>
             <Button
               className="fy-control-button-primary"
               onClick={submit}
-              disabled={busy}
+              disabled={
+                busy ||
+                pendingPaste ||
+                (importing && !imports.some((entry) => entry.selected))
+              }
             >
               {busy ? "保存中…" : "保存"}
             </Button>
@@ -376,244 +585,275 @@ export function McpEditor({
         </div>
       }
     >
-      <div ref={formRef} className="fy-feature-form-grid">
+      <div
+        ref={formRef}
+        {...visibleFocus}
+        className="fy-feature-form-grid"
+        {...(saving ? { inert: "" } : {})}
+      >
         {!initial && (
-          <section
-            className="fy-mcp-quick-paste fy-feature-form-span"
-            aria-label="粘贴 JSON 配置自动解析"
-          >
-            <div className="fy-mcp-quick-paste-head">
-              <label
-                className="fy-control-field fy-mcp-quick-paste-label"
-                htmlFor="fy-mcp-quick-paste-input"
-              >
-                粘贴 JSON 配置自动解析
-              </label>
-              <Button
-                type="button"
-                disabled={busy || !pasteJson.trim()}
-                onClick={applyPastedJson}
-              >
-                解析并填入
-              </Button>
-            </div>
-            <textarea
-              id="fy-mcp-quick-paste-input"
-              className="fy-control-textarea fy-mcp-quick-paste-input"
-              aria-label="粘贴 MCP JSON 配置"
-              placeholder='粘贴标准 {"mcpServers": { ... }} 或单个服务 JSON 片段，自动填入名称、命令、参数或远程 URL / 请求头'
-              rows={3}
-              spellCheck={false}
-              disabled={busy}
-              value={pasteJson}
-              onChange={(event) => {
-                setPasteJson(event.target.value);
-                setPasteFeedback(null);
-              }}
-            />
-            {pasteFeedback && (
-              <InlineNotice tone={pasteFeedback.tone}>
-                {pasteFeedback.text}
-              </InlineNotice>
-            )}
-          </section>
+          <McpPaste
+            busy={busy}
+            entries={imports}
+            onChange={changeImports}
+            onPending={setPendingPaste}
+          />
         )}
-        {!initial && (
-          <label className="fy-control-field">
-            模板
-            <select
-              className="fy-control-select"
-              value={preset}
-              onChange={(event) => applyPreset(event.target.value)}
-            >
-              <option value="custom">自定义</option>
-              {mcpPresets.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.name}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-        <label className="fy-control-field">
-          ID
-          <Input
-            data-mcp-field="id"
-            value={id}
-            onChange={(event) => {
-              manualIdRef.current = event.target.value.trim().length > 0;
-              setId(event.target.value);
-            }}
-            disabled={Boolean(initial)}
-          />
-        </label>
-        <label className="fy-control-field">
-          名称
-          <Input
-            data-mcp-field="name"
-            value={name}
-            onChange={(event) => {
-              manualNameRef.current = event.target.value.trim().length > 0;
-              setName(event.target.value);
-            }}
-          />
-        </label>
-        <label className="fy-control-field">
-          描述
-          <Input
-            value={description}
-            onChange={(event) => setDescription(event.target.value)}
-          />
-        </label>
-        <label className="fy-control-field">
-          标签（逗号分隔）
-          <Input
-            value={tags}
-            onChange={(event) => setTags(event.target.value)}
-          />
-        </label>
-        <label className="fy-control-field">
-          主页
-          <Input
-            value={homepage}
-            onChange={(event) => setHomepage(event.target.value)}
-          />
-        </label>
-        <label className="fy-control-field">
-          文档
-          <Input
-            value={docs}
-            onChange={(event) => setDocs(event.target.value)}
-          />
-        </label>
-        <FeatureTabs
-          id="mcp-editor-mode-tabs"
-          className="fy-feature-form-span"
-          label="编辑模式"
-          value={mode}
-          onChange={switchMode}
-          options={[
-            { id: "quick", label: "快速配置" },
-            { id: "advanced", label: "JSON 编辑" },
-          ]}
-        />
-        <FeatureTabPanel
-          tabsId="mcp-editor-mode-tabs"
-          value="quick"
-          layout="flow"
-          active={mode === "quick"}
-          unmountOnExit
-          className="fy-feature-form-tab-panel"
-        >
+        {(!importing || unnamed) && (
           <>
             <label className="fy-control-field">
-              传输类型
-              <select
-                className="fy-control-select"
-                value={transport}
-                onChange={(event) =>
-                  setTransport(event.target.value as typeof transport)
-                }
-              >
-                <option value="stdio">stdio</option>
-                <option value="http">http</option>
-                <option value="sse">sse</option>
-              </select>
+              ID
+              <Input
+                data-mcp-field="id"
+                value={id}
+                onChange={(event) => {
+                  manualIdRef.current = event.target.value.trim().length > 0;
+                  setId(event.target.value);
+                }}
+                disabled={Boolean(initial)}
+              />
             </label>
-            {transport === "stdio" ? (
-              <>
-                <label className="fy-control-field">
-                  命令
-                  <Input
-                    data-mcp-field="command"
-                    value={command}
-                    onChange={(event) => setCommand(event.target.value)}
-                  />
-                </label>
-                <label className="fy-control-field fy-feature-form-span">
-                  参数（每行一个）
-                  <textarea
-                    className="fy-control-textarea"
-                    rows={4}
-                    value={args}
-                    onChange={(event) => setArgs(event.target.value)}
-                  />
-                </label>
-                <label className="fy-control-field">
-                  工作目录
-                  <Input
-                    value={cwd}
-                    onChange={(event) => setCwd(event.target.value)}
-                  />
-                </label>
-                <label className="fy-control-field fy-feature-form-span">
-                  环境变量（KEY=VALUE）
-                  <textarea
-                    className="fy-control-textarea"
-                    rows={4}
-                    value={env}
-                    onChange={(event) => setEnv(event.target.value)}
-                  />
-                </label>
-              </>
-            ) : (
-              <>
-                <label className="fy-control-field fy-feature-form-span">
-                  URL
-                  <Input
-                    data-mcp-field="url"
-                    value={url}
-                    onChange={(event) => setUrl(event.target.value)}
-                  />
-                </label>
-                <label className="fy-control-field fy-feature-form-span">
-                  请求头（Name: Value 或 Name=Value）
-                  <textarea
-                    className="fy-control-textarea"
-                    rows={4}
-                    value={headers}
-                    onChange={(event) => setHeaders(event.target.value)}
-                  />
-                </label>
-              </>
-            )}
+            <label className="fy-control-field">
+              名称
+              <Input
+                data-mcp-field="name"
+                value={name}
+                onChange={(event) => {
+                  manualNameRef.current = event.target.value.trim().length > 0;
+                  setName(event.target.value);
+                }}
+              />
+            </label>
           </>
-        </FeatureTabPanel>
-        <FeatureTabPanel
-          tabsId="mcp-editor-mode-tabs"
-          value="advanced"
-          layout="flow"
-          active={mode === "advanced"}
-          unmountOnExit
-          className="fy-feature-form-tab-panel"
-        >
-          <label className="fy-control-field fy-feature-form-span">
-            单个服务配置（JSON）
-            <textarea
-              className="fy-control-textarea"
-              rows={14}
-              data-mcp-field="advanced"
-              value={advanced}
-              onChange={(event) => setAdvanced(event.target.value)}
-              spellCheck={false}
+        )}
+        {!importing && (
+          <>
+            <FeatureTabs
+              id="mcp-editor-mode-tabs"
+              className="fy-feature-form-span"
+              label="编辑模式"
+              value={mode}
+              onChange={switchMode}
+              options={[
+                { id: "quick", label: "快速配置" },
+                { id: "advanced", label: "JSON 编辑" },
+              ]}
             />
-          </label>
-        </FeatureTabPanel>
+            <FeatureTabPanel
+              tabsId="mcp-editor-mode-tabs"
+              value="quick"
+              layout="flow"
+              active={mode === "quick"}
+              unmountOnExit
+              className="fy-feature-form-tab-panel"
+            >
+              <>
+                <label className="fy-control-field">
+                  传输类型
+                  <select
+                    className="fy-control-select"
+                    value={transport}
+                    onChange={(event) =>
+                      setTransport(event.target.value as typeof transport)
+                    }
+                  >
+                    <option value="stdio">stdio</option>
+                    <option value="http">http</option>
+                    <option value="sse">sse</option>
+                  </select>
+                </label>
+                {transport === "stdio" ? (
+                  <>
+                    <label className="fy-control-field">
+                      命令
+                      <Input
+                        data-mcp-field="command"
+                        value={command}
+                        onChange={(event) => setCommand(event.target.value)}
+                      />
+                    </label>
+                    <label className="fy-control-field fy-feature-form-span">
+                      参数（每行一个）
+                      <textarea
+                        className="fy-control-textarea"
+                        rows={4}
+                        value={args}
+                        onChange={(event) => setArgs(event.target.value)}
+                      />
+                    </label>
+                    <label className="fy-control-field">
+                      工作目录
+                      <Input
+                        value={cwd}
+                        onChange={(event) => setCwd(event.target.value)}
+                      />
+                    </label>
+                    <label className="fy-control-field fy-feature-form-span">
+                      环境变量（KEY=VALUE）
+                      <textarea
+                        className="fy-control-textarea"
+                        rows={4}
+                        value={env}
+                        onChange={(event) => setEnv(event.target.value)}
+                      />
+                    </label>
+                  </>
+                ) : (
+                  <>
+                    <label className="fy-control-field fy-feature-form-span">
+                      URL
+                      <Input
+                        data-mcp-field="url"
+                        value={url}
+                        onChange={(event) => setUrl(event.target.value)}
+                      />
+                    </label>
+                    <label className="fy-control-field fy-feature-form-span">
+                      请求头（Name: Value 或 Name=Value）
+                      <textarea
+                        className="fy-control-textarea"
+                        rows={4}
+                        value={headers}
+                        onChange={(event) => setHeaders(event.target.value)}
+                      />
+                    </label>
+                  </>
+                )}
+              </>
+            </FeatureTabPanel>
+            <FeatureTabPanel
+              tabsId="mcp-editor-mode-tabs"
+              value="advanced"
+              layout="flow"
+              active={mode === "advanced"}
+              unmountOnExit
+              className="fy-feature-form-tab-panel"
+            >
+              <label className="fy-control-field fy-feature-form-span">
+                单个服务配置（JSON）
+                <textarea
+                  className="fy-control-textarea"
+                  rows={14}
+                  data-mcp-field="advanced"
+                  value={advanced}
+                  onChange={(event) => setAdvanced(event.target.value)}
+                  spellCheck={false}
+                />
+              </label>
+            </FeatureTabPanel>
+            <details className="fy-feature-form-span">
+              <summary>更多信息</summary>
+              <div className="fy-feature-form-grid">
+                {!initial && (
+                  <label className="fy-control-field">
+                    模板
+                    <select
+                      className="fy-control-select"
+                      value={preset}
+                      onChange={(event) => applyPreset(event.target.value)}
+                    >
+                      <option value="custom">自定义</option>
+                      {mcpPresets.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <label className="fy-control-field">
+                  描述
+                  <Input
+                    value={description}
+                    onChange={(event) => setDescription(event.target.value)}
+                  />
+                </label>
+                <label className="fy-control-field">
+                  标签（逗号分隔）
+                  <Input
+                    value={tags}
+                    onChange={(event) => setTags(event.target.value)}
+                  />
+                </label>
+                <label className="fy-control-field">
+                  主页
+                  <Input
+                    value={homepage}
+                    onChange={(event) => setHomepage(event.target.value)}
+                  />
+                </label>
+                <label className="fy-control-field">
+                  文档
+                  <Input
+                    value={docs}
+                    onChange={(event) => setDocs(event.target.value)}
+                  />
+                </label>
+              </div>
+            </details>
+          </>
+        )}
         <div className="fy-feature-form-span">
           <p className="fy-feature-description">
-            {MCP_TARGETS.some((target) => apps[target.id])
+            {installed.some((target) => apps[target.id])
               ? "保存后仅分配给所选 Agent。"
-              : "仅保存到 MCP 库，尚未分配给任何 Agent。"}
+              : retained.length
+                ? "仅更新 MCP 库中的服务。"
+                : "仅保存到 MCP 库，尚未分配给任何 Agent。"}
           </p>
-          <AssignmentPanel
-            apps={apps}
-            disabled={busy}
-            labelSuffix="MCP 分配"
-            onToggle={(app, enabled) =>
-              setApps((current) => ({ ...current, [app]: enabled }))
-            }
-            targets={MCP_TARGETS}
-          />
+          {installed.length > 0 && (
+            <AssignmentPanel
+              apps={apps}
+              disabled={busy}
+              labelSuffix="MCP 分配"
+              onToggle={(app, enabled) =>
+                setApps((current) => ({ ...current, [app]: enabled }))
+              }
+              targets={installed}
+            />
+          )}
+          {retained.length > 0 && (
+            <p className="fy-feature-description">
+              保留 {retained.map(({ label }) => label).join("、")}{" "}
+              的原有关联，暂不写入这些软件。
+            </p>
+          )}
+          {unknown.length > 0 && (
+            <p className="fy-feature-description">
+              暂未确认安装状态的软件有{" "}
+              {unknown.map(({ label }) => label).join("、")}，可先保存到 MCP
+              库。
+            </p>
+          )}
+          {missing.length > 0 && (
+            <>
+              <details>
+                <summary>未安装软件（{missing.length} 个）</summary>
+                <p className="fy-feature-description">
+                  {missing.map(({ label }) => label).join("、")}
+                </p>
+              </details>
+              <p className="fy-feature-description">
+                如需提前配置，请先保存服务，再到分配中选择「仅保存预配置」。
+              </p>
+            </>
+          )}
+          {blockedChanges.length > 0 && (
+            <Button
+              disabled={busy}
+              onClick={() => {
+                setApps((current) => {
+                  const next = { ...current };
+                  for (const target of blockedChanges)
+                    next[target.id] = Boolean(initial?.apps[target.id]);
+                  return next;
+                });
+                setErrors([]);
+              }}
+            >
+              取消本次分配更改
+            </Button>
+          )}
         </div>
       </div>
     </Dialog>

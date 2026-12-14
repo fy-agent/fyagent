@@ -46,7 +46,7 @@ const HERMES_EXTRA_FIELDS: &[&str] = &[
 // ============================================================================
 
 /// Check if Hermes MCP sync should proceed
-fn should_sync_hermes_mcp() -> bool {
+pub(super) fn should_sync_hermes_mcp() -> bool {
     hermes_config::get_hermes_dir().exists()
 }
 

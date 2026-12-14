@@ -5,7 +5,11 @@ import {
   type Page,
   type TestInfo,
 } from "@playwright/test";
-import { installRichTauriFeatureFixture } from "./support/features";
+import {
+  featureFixtureCalls,
+  installRichTauriFeatureFixture,
+  type FeatureFixtureCall,
+} from "./support/features";
 import {
   expectHealthyPage,
   expectNoHorizontalOverflow,
@@ -16,14 +20,20 @@ import {
 // Controlled Tauri-boundary failures only. No native files/accounts are accessed.
 test.use({ viewport: { width: 900, height: 600 } });
 
+const mcpProof = {
+  operationId: "04e4085c-e1f8-4835-9ef5-7f800fc37442",
+  previewId: "34ce84c2-7937-4028-9a81-3fbdce3acaec",
+  requestDigest: "a".repeat(64),
+};
+
 async function installErrors(
   page: Page,
-  kind: "mcp" | "prompt",
+  kind: "mcp.upsert" | "mcp.delete" | "prompt",
   promptError = "",
 ) {
   await installRichTauriFeatureFixture(page);
   await page.addInitScript(
-    ({ kind, promptError }) => {
+    ({ kind, promptError, mcpProof }) => {
       const invoke = window.__TAURI_INTERNALS__.invoke;
       const calls = window.__FYAGENT_FEATURE_FIXTURE__.calls;
       const servers = {
@@ -52,12 +62,37 @@ async function installErrors(
         },
       };
       window.__TAURI_INTERNALS__.invoke = async (command, payload = {}) => {
-        if (kind === "mcp" && command === "get_mcp_servers") {
+        if (kind !== "prompt" && command === "preview_user_config_write") {
+          calls.push({ command, payload });
+          return {
+            ...mcpProof,
+            targetId: kind,
+            expectedRevision: "b".repeat(64),
+          };
+        }
+        if (kind !== "prompt" && command === "get_write_operation_receipt") {
+          calls.push({ command, payload });
+          if (payload.operationId !== mcpProof.operationId) return null;
+          return {
+            ...mcpProof,
+            targetId: kind,
+            state: "pending_verification",
+            submittedCount: 1,
+            confirmedNetChangedCount: 0,
+            pendingVerificationCount: 1,
+            conflictCount: 0,
+            failedCount: 0,
+            items: [
+              { index: 0, state: "pending_verification", committed: false },
+            ],
+          };
+        }
+        if (kind !== "prompt" && command === "get_mcp_servers") {
           calls.push({ command, payload });
           return structuredClone(servers);
         }
         if (
-          kind === "mcp" &&
+          kind !== "prompt" &&
           /^(upsert_mcp_server|delete_mcp_server)$/.test(command)
         ) {
           calls.push({ command, payload });
@@ -94,7 +129,7 @@ async function installErrors(
         return invoke(command, payload);
       };
     },
-    { kind, promptError },
+    { kind, promptError, mcpProof },
   );
   await page.emulateMedia({ reducedMotion: "reduce" });
 }
@@ -173,10 +208,40 @@ async function mutationCalls(page: Page) {
   );
 }
 
+async function expectMcpRecovery(page: Page, mutation: FeatureFixtureCall) {
+  const calls = (await featureFixtureCalls(page)).filter(({ command }) =>
+    [
+      "preview_user_config_write",
+      "upsert_mcp_server",
+      "delete_mcp_server",
+      "get_write_operation_receipt",
+    ].includes(command),
+  );
+  const targetId =
+    mutation.command === "upsert_mcp_server" ? "mcp.upsert" : "mcp.delete";
+  const { write, ...fields } = mutation.payload;
+  expect(write).toEqual({
+    ...mcpProof,
+    targetId,
+    expectedRevision: "b".repeat(64),
+  });
+  expect(calls).toEqual([
+    {
+      command: "preview_user_config_write",
+      payload: { request: { ...fields, targetId } },
+    },
+    mutation,
+    {
+      command: "get_write_operation_receipt",
+      payload: { operationId: mcpProof.operationId },
+    },
+  ]);
+}
+
 test("I06 MCP failed save retains draft, visible footer and correction focus; reopen clears error", async ({
   page,
 }, info) => {
-  await installErrors(page, "mcp");
+  await installErrors(page, "mcp.upsert");
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/mcp");
   const add = page
@@ -194,8 +259,9 @@ test("I06 MCP failed save retains draft, visible footer and correction focus; re
   await command.fill("fixture-draft-command");
   await editor.getByRole("button", { name: "保存", exact: true }).click();
   const error = editor.getByRole("alert");
-  await expect(error).toContainText("MCP 配置文件读写失败");
-  await expect(error).toContainText("部分目标可能已更改");
+  await expect(error).toHaveText(
+    "未能确认保存结果，请核对管理列表和目标配置后再重试。",
+  );
   await expect(name).toHaveValue("I06 retained draft");
   await expect(command).toHaveValue("fixture-draft-command");
   await expect(name).toBeFocused();
@@ -214,6 +280,7 @@ test("I06 MCP failed save retains draft, visible footer and correction focus; re
   expect(calls[0]).toMatchObject({
     command: "upsert_mcp_server",
     payload: {
+      createOnly: true,
       server: {
         id: "i06-draft",
         name: "I06 retained draft",
@@ -222,6 +289,7 @@ test("I06 MCP failed save retains draft, visible footer and correction focus; re
     },
   });
   await expect(page.locator(".fy-toast-error")).toHaveCount(0);
+  await expectMcpRecovery(page, calls[0]);
   await capture(page, info, "mcp-save-failure");
   await expectPhysicallyVisible(
     editor.getByRole("button", { name: "保存", exact: true }),
@@ -251,7 +319,7 @@ test("I06 MCP failed save retains draft, visible footer and correction focus; re
 test("I06 MCP failed delete keeps confirmation and permits cancellation", async ({
   page,
 }, info) => {
-  await installErrors(page, "mcp");
+  await installErrors(page, "mcp.delete");
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/mcp");
   await expect(
@@ -276,6 +344,7 @@ test("I06 MCP failed delete keeps confirmation and permits cancellation", async 
     command: "delete_mcp_server",
     payload: { id: "i06-existing" },
   });
+  await expectMcpRecovery(page, calls[0]);
   await capture(page, info, "mcp-delete-failure");
   await cancel.click();
   await expect(dialog).toHaveCount(0);

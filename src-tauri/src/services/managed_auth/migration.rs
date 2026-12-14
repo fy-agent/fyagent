@@ -33,6 +33,7 @@ pub(crate) struct LegacyCredentialInput {
     pub(crate) display_name: Option<String>,
     pub(crate) avatar_url: Option<String>,
     pub(crate) access_token: Option<Zeroizing<String>>,
+    pub(crate) access_expires_at: Option<i64>,
     pub(crate) refresh_token: Option<Zeroizing<String>>,
     pub(crate) id_token: Option<Zeroizing<String>>,
     pub(crate) desired_status: CredentialStatus,
@@ -337,6 +338,10 @@ struct CodexAccount {
     account_id: Option<String>,
     #[serde(default)]
     email: Option<String>,
+    #[serde(default)]
+    id_token: Option<String>,
+    #[serde(default)]
+    access_token: Option<String>,
     refresh_token: String,
     authenticated_at: i64,
 }
@@ -357,6 +362,29 @@ fn parse_codex_store(bytes: &[u8]) -> Result<Vec<LegacyCredentialInput>, Managed
         validate_text(&legacy_account_id, MAX_IDENTITY_TEXT)?;
         validate_text(&subject, MAX_IDENTITY_TEXT)?;
         validate_token(&account.refresh_token)?;
+        let grant = super::providers::openai::OpenAiTokenGrant {
+            id_token: account.id_token,
+            access_token: account.access_token.unwrap_or_default(),
+            refresh_token: None,
+            expires_in: None,
+        };
+        let mut tenant = None;
+        if grant.id_token.is_some() || !grant.access_token.is_empty() {
+            let evidence = super::providers::openai::extract_identity(&grant)
+                .map_err(|_| ManagedAuthCoreError::InvalidData)?;
+            if evidence.subject != subject {
+                return Err(ManagedAuthCoreError::InvalidData);
+            }
+            if evidence.tenant.starts_with("member-v2:") {
+                tenant = Some(evidence.tenant);
+            }
+        }
+        let verified = tenant.is_some();
+        // The legacy alias identifies a row, never a member. Give every
+        // unverified row a stable, disjoint migration identity.
+        let tenant = tenant.unwrap_or_else(|| {
+            format!("unverified-v2:{}", sha256_hex(legacy_account_id.as_bytes()))
+        });
         let login = account.email.unwrap_or_else(|| {
             let suffix: String = subject.chars().take(12).collect();
             format!("ChatGPT ({suffix})")
@@ -369,17 +397,23 @@ fn parse_codex_store(bytes: &[u8]) -> Result<Vec<LegacyCredentialInput>, Managed
             consumer: Some(ManagedAuthConsumer::FyagentProxy),
             legacy_account_id: legacy_account_id.clone(),
             provider_subject: subject,
-            provider_tenant: String::new(),
+            provider_tenant: tenant,
             login,
             display_name: None,
             avatar_url: None,
             access_token: None,
             refresh_token: Some(Zeroizing::new(account.refresh_token)),
             id_token: None,
-            desired_status: CredentialStatus::Ready,
+            access_expires_at: None,
+            desired_status: if verified {
+                CredentialStatus::Ready
+            } else {
+                CredentialStatus::RequiresReauth
+            },
             refresh_owner: RefreshOwner::Fyagent,
             authenticated_at: account.authenticated_at,
-            make_default: store.default_account_id.as_deref() == Some(legacy_account_id.as_str()),
+            make_default: verified
+                && store.default_account_id.as_deref() == Some(legacy_account_id.as_str()),
         });
     }
     Ok(result)
@@ -439,6 +473,7 @@ fn parse_xai_store(bytes: &[u8]) -> Result<Vec<LegacyCredentialInput>, ManagedAu
             access_token: None,
             refresh_token: Some(Zeroizing::new(account.refresh_token)),
             id_token: None,
+            access_expires_at: None,
             desired_status: if account.requires_reauth {
                 CredentialStatus::RequiresReauth
             } else {
@@ -514,6 +549,7 @@ fn parse_copilot_store(bytes: &[u8]) -> Result<Vec<LegacyCredentialInput>, Manag
             access_token: Some(Zeroizing::new(account.github_token)),
             refresh_token: None,
             id_token: None,
+            access_expires_at: None,
             desired_status: CredentialStatus::Ready,
             refresh_owner: RefreshOwner::Fyagent,
             authenticated_at: account.authenticated_at,
@@ -526,6 +562,40 @@ fn parse_copilot_store(bytes: &[u8]) -> Result<Vec<LegacyCredentialInput>, Manag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_migration_separates_members_of_one_workspace_and_rejects_mismatched_claims() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let row = |member: &str, workspace: &str| {
+            let payload = URL_SAFE_NO_PAD.encode(
+                serde_json::json!({"chatgpt_account_id":workspace,"chatgpt_user_id":member})
+                    .to_string(),
+            );
+            serde_json::json!({"chatgpt_account_id":"team","authenticated_at":1,
+                "refresh_token":format!("fixture-{member}"),"id_token":format!("e30.{payload}.sig")})
+        };
+        let parse = |a, b| {
+            parse_codex_store(
+                &serde_json::to_vec(&serde_json::json!({"version":2,"accounts":{"a":a,"b":b}}))
+                    .unwrap(),
+            )
+        };
+        let rows = parse(row("alice", "team"), row("bob", "team")).unwrap();
+        assert!(rows
+            .iter()
+            .all(|r| r.provider_tenant.starts_with("member-v2:")));
+        assert_ne!(rows[0].provider_tenant, rows[1].provider_tenant);
+        assert!(parse(row("alice", "other"), row("bob", "team")).is_err());
+        let mut a = row("alice", "team");
+        let mut b = row("bob", "team");
+        a.as_object_mut().unwrap().remove("id_token");
+        b.as_object_mut().unwrap().remove("id_token");
+        let rows = parse(a, b).unwrap();
+        assert_ne!(rows[0].provider_tenant, rows[1].provider_tenant);
+        assert!(rows
+            .iter()
+            .all(|r| !r.make_default && r.desired_status == CredentialStatus::RequiresReauth));
+    }
 
     #[test]
     fn codex_v2_parser_keeps_routing_identity_separate_from_credential_alias() {
@@ -546,7 +616,8 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].legacy_account_id, "legacy-credential");
         assert_eq!(parsed[0].provider_subject, "workspace-subject");
-        assert!(parsed[0].make_default);
+        assert!(!parsed[0].make_default);
+        assert_eq!(parsed[0].desired_status, CredentialStatus::RequiresReauth);
     }
 
     #[test]

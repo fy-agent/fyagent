@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
@@ -20,308 +20,136 @@ vi.mock("@samasante/liquid-glass", () => ({
 }));
 
 import {
-  auxiliaryNavigationItems,
-  navigationGroups,
   navigationItems,
+  primaryNavigationItems,
 } from "@/shared/config/navigation";
+import { TooltipProvider } from "@/shared/ui/primitives";
 import { SideNavigation } from "@/widgets/app-shell/SideNavigation";
 
-function renderNavigation(initialEntry = "/agents") {
+function renderNavigation(initialEntry = "/workbench") {
   return render(
-    <MemoryRouter initialEntries={[initialEntry]}>
-      <SideNavigation />
-    </MemoryRouter>,
+    <TooltipProvider delayDuration={0}>
+      <MemoryRouter initialEntries={[initialEntry]}>
+        <SideNavigation />
+      </MemoryRouter>
+    </TooltipProvider>,
   );
 }
 
-describe("SideNavigation", () => {
-  it("derives seven primary routes and the preserved memory route from typed groups", () => {
+describe("SideNavigation (#509 3-primary shell)", () => {
+  it("exposes strictly 3 top-level navigation items and maps all 8 real pages", () => {
     expect(
-      navigationGroups.map(({ id, label, collapsible, items }) => ({
+      primaryNavigationItems.map(({ id, path, label }) => ({
         id,
+        path,
         label,
-        collapsible,
-        items: items.map((item) => ({ id: item.id, label: item.label })),
       })),
     ).toEqual([
-      {
-        id: "agent-configuration",
-        label: "AI软件配置",
-        collapsible: false,
-        items: [
-          { id: "agents", label: "Agent目录" },
-          { id: "auth", label: "账号与认证" },
-        ],
-      },
-      {
-        id: "configuration-management",
-        label: "配置管理",
-        collapsible: true,
-        items: [
-          { id: "models", label: "模型管理" },
-          { id: "skills", label: "Skills 管理" },
-          { id: "mcp", label: "MCP 管理" },
-          { id: "prompts", label: "提示词管理" },
-        ],
-      },
-      {
-        id: "sessions",
-        label: "会话中心",
-        collapsible: false,
-        items: [{ id: "sessions", label: "会话中心" }],
-      },
+      { id: "workbench", path: "/workbench", label: "工作台" },
+      { id: "knowledge", path: "/knowledge", label: "资料与记忆" },
+      { id: "connections", path: "/connections", label: "连接与能力" },
     ]);
-    expect(navigationItems.map(({ id, path }) => ({ id, path }))).toEqual([
-      { id: "agents", path: "/agents" },
-      { id: "auth", path: "/auth" },
-      { id: "models", path: "/models" },
-      { id: "skills", path: "/skills" },
-      { id: "mcp", path: "/mcp" },
-      { id: "prompts", path: "/prompts" },
-      { id: "sessions", path: "/sessions" },
-      { id: "memory", path: "/memory" },
+    expect(
+      navigationItems.map(({ id, legacyPath }) => ({ id, legacyPath })),
+    ).toEqual([
+      { id: "sessions", legacyPath: "/sessions" },
+      { id: "prompts", legacyPath: "/prompts" },
+      { id: "memory", legacyPath: "/memory" },
+      { id: "agents", legacyPath: "/agents" },
+      { id: "auth", legacyPath: "/auth" },
+      { id: "models", legacyPath: "/models" },
+      { id: "skills", legacyPath: "/skills" },
+      { id: "mcp", legacyPath: "/mcp" },
     ]);
   });
 
-  it("renders four primary controls with memory preserved as an auxiliary link", () => {
-    renderNavigation();
+  it("renders 3 primary links with shared SelectionLens plus bottom-left System & Safety and ThemeToggle", () => {
+    renderNavigation("/connections/software");
 
     const navigation = screen.getByRole("navigation", { name: "主导航" });
-    const topLevelControls = navigation.querySelectorAll<HTMLElement>(
-      ".fy-side-navigation-group:not([data-navigation-group=auxiliary]) > .fy-side-navigation-item, .fy-side-navigation-group > .fy-side-navigation-toggle",
-    );
-
-    expect(
-      Array.from(topLevelControls, (control) => control.textContent?.trim()),
-    ).toEqual(["Agent目录", "账号与认证", "配置管理", "会话中心"]);
-    expect(
-      within(navigation).queryByRole("link", { name: "客户项目" }),
-    ).not.toBeInTheDocument();
-    expect(
-      within(navigation).getByRole("link", { name: "Agent目录" }),
-    ).toHaveAttribute("href", "/agents");
-    expect(
-      within(navigation).getByRole("link", { name: "会话中心" }),
-    ).toHaveAttribute("href", "/sessions");
-    const auxiliary = navigation.querySelector<HTMLElement>(
-      '[data-navigation-group="auxiliary"]',
-    );
-    if (!auxiliary) throw new Error("The memory auxiliary group is missing");
-    expect(auxiliaryNavigationItems).toEqual([
-      { id: "memory", path: "/memory", label: "记忆模块" },
+    const links = within(navigation).getAllByRole("link");
+    expect(links.map((l) => l.textContent?.trim())).toEqual([
+      "工作台",
+      "资料与记忆",
+      "连接与能力",
     ]);
-    expect(
-      within(auxiliary).getByRole("link", { name: "记忆模块" }),
-    ).toHaveAttribute("href", "/memory");
-    expect(
-      within(navigation).queryByRole("link", { name: "Agent 目录" }),
-    ).not.toBeInTheDocument();
-    expect(
-      within(navigation).queryByRole("link", { name: /^记忆$/ }),
-    ).not.toBeInTheDocument();
-  });
 
-  it("derives the Agent return URL from a closed management query", async () => {
-    const user = userEvent.setup();
-    render(
-      <MemoryRouter
-        initialEntries={["/models?agentReturn=workbuddy&agentSection=mcp"]}
-      >
-        <SideNavigation />
-      </MemoryRouter>,
-    );
-
-    const navigation = screen.getByRole("navigation", { name: "主导航" });
-    const agents = within(navigation).getByRole("link", {
-      name: "Agent目录",
-    });
-    const models = within(navigation).getByRole("link", {
-      name: "模型管理",
-    });
-
-    expect(models).toHaveAttribute("aria-current", "page");
-    expect(agents).toHaveAttribute(
-      "href",
-      "/agents?target=workbuddy&section=mcp",
-    );
-    expect(
-      within(navigation).queryByRole("link", { name: "运行状态" }),
-    ).not.toBeInTheDocument();
-
-    await user.click(agents);
-    expect(agents).toHaveAttribute("aria-current", "page");
-  });
-
-  it("retains a validated Agents query after navigating to another primary route", async () => {
-    const user = userEvent.setup();
-    render(
-      <MemoryRouter initialEntries={["/agents?target=workbuddy&section=mcp"]}>
-        <SideNavigation />
-      </MemoryRouter>,
-    );
-
-    const navigation = screen.getByRole("navigation", { name: "主导航" });
-    const agents = within(navigation).getByRole("link", {
-      name: "Agent目录",
-    });
-
-    expect(agents).toHaveAttribute("href", "/agents");
-    const mcp = within(navigation).getByRole("link", { name: "MCP 管理" });
-    expect(mcp).toHaveAttribute(
-      "href",
-      "/mcp?agentReturn=workbuddy&agentSection=mcp",
-    );
-    await user.click(mcp);
-    expect(mcp).toHaveAttribute("aria-current", "page");
-    await waitFor(() =>
-      expect(agents).toHaveAttribute(
-        "href",
-        "/agents?target=workbuddy&section=mcp",
-      ),
-    );
-  });
-
-  it("keeps one active lens when an active configuration group collapses", async () => {
-    const user = userEvent.setup();
-    renderNavigation("/models");
-
-    const navigation = screen.getByRole("navigation", { name: "主导航" });
-    const toggle = within(navigation).getByRole("button", {
-      name: "配置管理",
-    });
-    const items = screen.getByTestId("configuration-management-items");
-    const modelsLink = within(items).getByText("模型管理").closest("a");
-
-    expect(modelsLink).toHaveAttribute("aria-current", "page");
-    expect(toggle).toHaveAttribute("data-selection-material", "context-frame");
-    expect(within(navigation).getAllByTestId("selection-lens")).toHaveLength(1);
-    expect(within(navigation).queryByTestId("liquid-glass-lens")).toBeNull();
-
-    await user.click(toggle);
-
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(toggle).toHaveClass("fy-side-navigation-toggle-active");
-    expect(toggle).toHaveAttribute("data-collapsed-active", "true");
-    expect(toggle).toHaveAttribute("data-selection-material", "text-only");
-    expect(items).not.toBeVisible();
-    expect(modelsLink).toHaveAttribute("aria-current", "page");
-    expect(within(navigation).getAllByTestId("selection-lens")).toHaveLength(1);
-    expect(within(navigation).queryByTestId("liquid-glass-lens")).toBeNull();
-  });
-
-  it("keeps selected navigation hosts semantic while the shared lens owns the only frame", () => {
-    renderNavigation("/agents");
-
-    const navigation = screen.getByRole("navigation", { name: "主导航" });
-    const agents = within(navigation).getByRole("link", {
-      name: "Agent目录",
-    });
+    const active = within(navigation).getByRole("link", { name: "连接与能力" });
     const lens = within(navigation).getByTestId("selection-lens");
-
-    expect(agents).toHaveAttribute("aria-current", "page");
-    expect(agents).toHaveAttribute("data-selection-material", "text-only");
+    expect(active).toHaveAttribute("aria-current", "page");
+    expect(active).toHaveAttribute("data-selection-material", "text-only");
     expect(lens).toHaveAttribute("data-selection-material", "frame");
     expect(lens).toHaveAttribute("data-selection-lens-geometry", "position");
     expect(within(navigation).getAllByTestId("selection-lens")).toHaveLength(1);
+    expect(within(navigation).queryByTestId("liquid-glass-lens")).toBeNull();
+    expect(
+      within(navigation).getByRole("button", { name: "系统与安全" }),
+    ).toBeVisible();
+    expect(within(navigation).getByTestId("theme-toggle")).toBeVisible();
   });
 
-  it("keeps one memory lens after collapsing then expanding configuration", async () => {
-    const user = userEvent.setup();
-    renderNavigation("/memory");
+  it("preserves a validated Agent return descriptor across Connections and Knowledge", () => {
+    renderNavigation(
+      "/connections/sources/models?agentReturn=workbuddy&agentSection=mcp",
+    );
 
     const navigation = screen.getByRole("navigation", { name: "主导航" });
-    const toggle = within(navigation).getByRole("button", {
-      name: "配置管理",
+    expect(
+      within(navigation).getByRole("link", { name: "连接与能力" }),
+    ).toHaveAttribute(
+      "href",
+      "/connections/software?target=workbuddy&section=mcp",
+    );
+    expect(
+      within(navigation).getByRole("link", { name: "资料与记忆" }),
+    ).toHaveAttribute(
+      "href",
+      "/knowledge/instructions?agentReturn=workbuddy&agentSection=mcp",
+    );
+  });
+
+  it("supports vertical ArrowDown, ArrowUp, Home and End keyboard wrap across controls", async () => {
+    const user = userEvent.setup();
+    renderNavigation("/workbench");
+
+    const navigation = screen.getByRole("navigation", { name: "主导航" });
+    const workbench = within(navigation).getByRole("link", { name: "工作台" });
+    const knowledge = within(navigation).getByRole("link", {
+      name: "资料与记忆",
     });
-    const memory = within(navigation).getByRole("link", { name: "记忆模块" });
+    const connections = within(navigation).getByRole("link", {
+      name: "连接与能力",
+    });
+    const systemSafety = within(navigation).getByRole("button", {
+      name: "系统与安全",
+    });
+    const themeToggle = within(navigation).getByTestId("theme-toggle");
 
-    expect(memory).toHaveAttribute("aria-current", "page");
-    expect(within(navigation).getAllByTestId("selection-lens")).toHaveLength(1);
-
-    await user.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(memory).toHaveAttribute("aria-current", "page");
-    expect(within(navigation).getAllByTestId("selection-lens")).toHaveLength(1);
-
-    await user.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(memory).toHaveAttribute("aria-current", "page");
-    expect(within(navigation).getAllByTestId("selection-lens")).toHaveLength(1);
-    expect(memory.querySelector("[data-selection-lens-target]")).not.toBeNull();
-  });
-
-  it("supports expand, collapse, and vertical keyboard focus", async () => {
-    const user = userEvent.setup();
-    renderNavigation("/agents");
-
-    const navigation = screen.getByRole("navigation", { name: "主导航" });
-    const toggle = within(navigation).getByRole("button", { name: "配置管理" });
-    const items = screen.getByTestId("configuration-management-items");
-
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(items).toBeVisible();
-
-    await user.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(items).not.toBeVisible();
-    expect(items).toHaveAttribute("hidden");
-    expect(
-      within(navigation).queryByRole("link", { name: "模型管理" }),
-    ).not.toBeInTheDocument();
-
-    toggle.focus();
-    await user.keyboard("{ArrowRight}");
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    await user.keyboard("{ArrowRight}");
-    expect(
-      within(navigation).getByRole("link", { name: "模型管理" }),
-    ).toHaveFocus();
+    workbench.focus();
     await user.keyboard("{ArrowDown}");
-    expect(
-      within(navigation).getByRole("link", { name: "Skills 管理" }),
-    ).toHaveFocus();
-    await user.keyboard("{Escape}");
-    expect(toggle).toHaveFocus();
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-  });
-
-  it("omits closing and closed leaves from arrow and tab order", async () => {
-    const user = userEvent.setup();
-    renderNavigation("/agents");
-
-    const navigation = screen.getByRole("navigation", { name: "主导航" });
-    const toggle = within(navigation).getByRole("button", { name: "配置管理" });
-    const memory = within(navigation).getByRole("link", { name: "记忆模块" });
-    const sessions = within(navigation).getByRole("link", { name: "会话中心" });
-    const agents = within(navigation).getByRole("link", { name: "Agent目录" });
-    const auth = within(navigation).getByRole("link", { name: "账号与认证" });
-
-    await user.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-
-    toggle.focus();
+    expect(knowledge).toHaveFocus();
     await user.keyboard("{ArrowDown}");
-    expect(sessions).toHaveFocus();
-    await user.keyboard("{ArrowUp}");
-    expect(toggle).toHaveFocus();
-    await user.keyboard("{Home}");
-    expect(agents).toHaveFocus();
+    expect(connections).toHaveFocus();
     await user.keyboard("{ArrowDown}");
-    expect(auth).toHaveFocus();
+    expect(systemSafety).toHaveFocus();
     await user.keyboard("{End}");
-    expect(memory).toHaveFocus();
+    expect(themeToggle).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    expect(workbench).toHaveFocus();
+    await user.keyboard("{ArrowUp}");
+    expect(themeToggle).toHaveFocus();
+    await user.keyboard("{Home}");
+    expect(workbench).toHaveFocus();
 
-    toggle.focus();
-    await user.tab();
-    expect(sessions).toHaveFocus();
-    await user.tab();
-    expect(memory).toHaveFocus();
+    // Modified Arrow combos must not be hijacked as sidebar focus navigation
+    await user.keyboard("{Meta>}{ArrowDown}{/Meta}");
+    expect(workbench).toHaveFocus();
   });
 
-  it("collapses instantly when the user prefers reduced motion", async () => {
+  it("omits duplicate native title tooltips in icon-rail mode while keeping accessible names and keyboard focus", async () => {
     const originalMatchMedia = window.matchMedia;
     window.matchMedia = ((query: string) => ({
-      matches: query.includes("prefers-reduced-motion"),
+      matches: query.includes("max-width: 1023px"),
       media: query,
       onchange: null,
       addEventListener() {},
@@ -335,19 +163,28 @@ describe("SideNavigation", () => {
 
     try {
       const user = userEvent.setup();
-      renderNavigation("/agents");
+      renderNavigation("/workbench");
 
-      const toggle = screen.getByRole("button", { name: "配置管理" });
-      const items = screen.getByTestId("configuration-management-items");
+      const navigation = screen.getByRole("navigation", { name: "主导航" });
+      expect(navigation).toHaveAttribute("data-shell-mode", "icon-rail");
+      const workbench = within(navigation).getByRole("link", {
+        name: "工作台",
+      });
+      const knowledge = within(navigation).getByRole("link", {
+        name: "资料与记忆",
+      });
+      const safety = within(navigation).getByRole("button", {
+        name: "系统与安全",
+      });
 
-      await user.click(toggle);
+      expect(workbench).not.toHaveAttribute("title");
+      expect(safety).not.toHaveAttribute("title");
 
-      expect(toggle).toHaveAttribute("aria-expanded", "false");
-      expect(items).not.toBeVisible();
-      expect(items).toHaveAttribute("hidden");
-      expect(
-        screen.queryByRole("link", { name: "模型管理" }),
-      ).not.toBeInTheDocument();
+      act(() => {
+        workbench.focus();
+      });
+      await user.keyboard("{ArrowDown}");
+      expect(knowledge).toHaveFocus();
     } finally {
       window.matchMedia = originalMatchMedia;
     }

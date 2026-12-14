@@ -22,6 +22,24 @@ describe("authentication file-impact boundary", () => {
       accountId: OPENAI_ACCOUNT_ID,
     };
     const preview = connectionPreviewFixture(request);
+    const unbacked = {
+      ...preview,
+      writeTargets: [{ ...writeTarget, backupPath: null }],
+    };
+    expect(parseManagedAuthConnectionPreview(unbacked, request)).toEqual(
+      unbacked,
+    );
+    expect(() =>
+      parseManagedAuthConnectionPreview(
+        {
+          ...preview,
+          writeTargets: [
+            { ...writeTarget, backupPath: null, contents: "secret" },
+          ],
+        },
+        request,
+      ),
+    ).toThrow();
     expect(parseManagedAuthConnectionPreview(preview, request)).toEqual(
       preview,
     );

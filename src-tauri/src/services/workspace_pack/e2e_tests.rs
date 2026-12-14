@@ -159,6 +159,9 @@ async fn spawn_mock_gateway(
 #[tokio::test]
 #[serial_test::serial]
 async fn wave1_e2e_health_probe_clone_and_key_rotation_against_live_loopback_gateway() {
+    let _installed = crate::agent_install::mock_configuration_targets(|_| {
+        crate::agent_install::InstallationInventoryState::Single
+    });
     let home = IsolatedHomeGuard::new("fyagent-e2e-wave1-");
     let state = AppState::new(Arc::new(Database::memory().expect("in-memory db")));
 
@@ -220,13 +223,50 @@ async fn wave1_e2e_health_probe_clone_and_key_rotation_against_live_loopback_gat
     };
     let clone_preview =
         preview_clone_model_config(&state, clone_req.clone()).expect("preview clone");
-    assert_eq!(clone_preview.items.len(), 2);
+    assert_eq!(clone_preview.preview.items.len(), 2);
+    for item in &clone_preview.preview.items {
+        assert!(
+            item.ready,
+            "preview {:?}: {:?}, {:?}",
+            item.target,
+            item.warning,
+            item.headers.as_ref()
+        );
+    }
 
-    let clone_apply = apply_clone_model_config(&state, clone_req).expect("apply clone");
-    assert!(clone_apply
+    // A manual edit on one client invalidates that destination alone.
+    let opencode = home.path().join(".config/opencode/opencode.json");
+    fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+    fs::write(&opencode, r#"{"theme":"some-user-theme"}"#).unwrap();
+    let partial =
+        apply_clone_model_config(&state, clone_req.clone(), &clone_preview.preview_id).unwrap();
+    assert_eq!(partial.outcomes[0].status, BatchTargetStatus::Failed);
+    assert_eq!(
+        fs::read_to_string(&opencode).unwrap(),
+        r#"{"theme":"some-user-theme"}"#
+    );
+    assert_eq!(partial.outcomes[1].status, BatchTargetStatus::Applied);
+    let mut retry = clone_req.clone();
+    retry.destination_targets.truncate(1);
+    let clone_preview = preview_clone_model_config(&state, retry.clone()).unwrap();
+    let clone_apply = apply_clone_model_config(&state, retry.clone(), &clone_preview.preview_id)
+        .expect("apply clone");
+    for item in &clone_apply.outcomes {
+        assert_eq!(
+            item.status,
+            BatchTargetStatus::Applied,
+            "apply {:?}: {:?}, {:?}",
+            item.target,
+            item.receipt.stage,
+            item.receipt.outcome
+        );
+    }
+    let replay =
+        apply_clone_model_config(&state, retry.clone(), &clone_preview.preview_id).unwrap();
+    assert!(replay
         .outcomes
         .iter()
-        .all(|o| o.status == BatchTargetStatus::Applied));
+        .all(|o| o.status == BatchTargetStatus::Failed));
     assert!(home.path().join(".config/opencode/opencode.json").is_file());
     assert!(home.path().join(".omp/agent/models.yml").is_file());
 
@@ -238,6 +278,11 @@ async fn wave1_e2e_health_probe_clone_and_key_rotation_against_live_loopback_gat
         .find(|t| t.target == BatchSetupTargetId::Omp)
         .unwrap();
     assert!(omp_snap.configured && omp_snap.provider_id.is_some());
+    assert!(
+        fs::read_to_string(home.path().join(".omp/agent/models.yml"))
+            .unwrap()
+            .contains("openai-responses")
+    );
 
     let omp_probe = probe_saved_model(
         &state,
@@ -272,7 +317,7 @@ async fn wave1_e2e_health_probe_clone_and_key_rotation_against_live_loopback_gat
             .expect("save custom codex setting");
     }
 
-    // 5. Simulate gateway rotating API key: old probe must now fail with InvalidKey (401).
+    // 5. Simulate gateway rotating API key: old probe must now fail with RemoteUnauthorized (401).
     *active_key.lock().unwrap() = "sk-rotated-e2e-key".to_string();
     let stale_probe = probe_saved_model(
         &state,
@@ -285,9 +330,14 @@ async fn wave1_e2e_health_probe_clone_and_key_rotation_against_live_loopback_gat
     .await
     .expect("probe with stale key");
     assert!(!stale_probe.ok);
-    assert_eq!(stale_probe.category, SavedModelProbeCategory::InvalidKey);
+    assert_eq!(
+        stale_probe.category,
+        SavedModelProbeCategory::RemoteUnauthorized
+    );
     assert_eq!(stale_probe.http_status, Some(401));
 
+    let old_source = preview_clone_model_config(&state, retry.clone()).unwrap();
+    assert!(old_source.preview.items[0].ready);
     // 6. One-click key rotation across Codex, OpenCode, omp restores 200 OK everywhere
     // without wiping Codex custom settings or duplicating `fyagent-fyagent-` in omp.
     let rot_targets = vec![
@@ -318,6 +368,14 @@ async fn wave1_e2e_health_probe_clone_and_key_rotation_against_live_loopback_gat
         .iter()
         .all(|o| o.status == BatchTargetStatus::Applied));
 
+    let previous = apply_clone_model_config(&state, retry.clone(), &old_source.preview_id).unwrap();
+    assert_eq!(previous.outcomes[0].status, BatchTargetStatus::Failed);
+    let mut foreign = retry;
+    foreign.base_url_overrides.insert(
+        BatchSetupTargetId::Opencode,
+        "https://unrelated.example.invalid/v1".into(),
+    );
+    assert!(preview_clone_model_config(&state, foreign).is_err());
     // Verify Codex kept original provider ID + custom `supports_websockets = true`.
     let rotated_codex_id = state
         .db
@@ -369,6 +427,9 @@ async fn wave1_e2e_health_probe_clone_and_key_rotation_against_live_loopback_gat
 #[test]
 #[serial_test::serial]
 fn wave2_e2e_old_pc_to_encrypted_pack_under_100mib_to_fresh_new_pc() {
+    let _installed = crate::agent_install::mock_configuration_targets(|_| {
+        crate::agent_install::InstallationInventoryState::Single
+    });
     let pack_dir = tempfile::tempdir().expect("pack exchange dir");
     let pack_path = pack_dir.path().join("portable-hardware.fyagent-pack");
 
@@ -426,6 +487,9 @@ fn wave2_e2e_old_pc_to_encrypted_pack_under_100mib_to_fresh_new_pc() {
         )
         .expect("save custom template");
 
+        // This export fixture assumes Claude was initialized on the old PC.
+        // A clean user home must not opt an absent target into synchronization.
+        fs::create_dir_all(crate::config::get_claude_config_dir()).unwrap();
         // MCP server with sensitive env token (must be encrypted, NEVER plaintext in pack!)
         McpService::upsert_server(
             &old_state,
@@ -1063,6 +1127,97 @@ fn mcp_import_preserves_existing_rows_when_only_secret_maps_are_missing() {
             }
         }
     }
+}
+
+#[test]
+#[serial_test::serial]
+fn assignment_fence_pack_keeps_pending_mcp_before_directory_creation_and_imports_sibling() {
+    use crate::{
+        app_config::McpTargetId::Codex,
+        services::{
+            batch_toggle::{recorded::Request, BatchToggleOperation},
+            change_snapshot::receipts::{lookup_operation, lose_next_assignment_result, ItemState},
+        },
+    };
+
+    let home = IsolatedHomeGuard::new("fyagent-pack-pending-mcp-");
+    let source = AppState::new(Arc::new(Database::memory().unwrap()));
+    let mut replacement = mcp_row("managed", json!({"command":"packed-tool"}));
+    replacement.apps.claude = true;
+    let sibling = mcp_row("sibling", json!({"command":"independent-tool"}));
+    source.db.save_mcp_server(&replacement).unwrap();
+    source.db.save_mcp_server(&sibling).unwrap();
+    let path = home.path().join("migration.fyagent-pack");
+    export_workspace_pack(
+        &source,
+        WorkspacePackExportRequest {
+            target_path: path.to_str().unwrap().into(),
+            options: mcp_export_options(false),
+            passphrase: None,
+        },
+    )
+    .unwrap();
+    let payload = decode_pack_container(&fs::read(&path).unwrap())
+        .unwrap()
+        .payload;
+    assert_eq!(payload.mcp_servers.len(), 2);
+    assert!(payload.stripped_mcp_maps.unwrap().is_empty());
+
+    let dest = AppState::new(Arc::new(Database::memory().unwrap()));
+    dest.db.ensure_route_incarnation().unwrap();
+    let local = mcp_row("managed", json!({"command":"local-tool"}));
+    dest.db.save_mcp_server(&local).unwrap();
+    let codex = crate::mcp::live_config_path(Codex).unwrap();
+    let claude = crate::config::get_claude_config_dir();
+    let claude_file = crate::config::get_claude_mcp_path();
+    for target in [&codex, &claude, &claude_file] {
+        assert!(target.starts_with(home.path()));
+    }
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    fs::write(&codex, "# local settings\n").unwrap();
+    let request = Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "mcp.bulk".into(),
+        operations: vec![BatchToggleOperation {
+            id: local.id.clone(),
+            target: Codex.as_str().into(),
+            enabled: true,
+            expected_identity: None,
+        }],
+        preconfigure_only: false,
+    };
+    let preview = request.preview(&dest).unwrap();
+    lose_next_assignment_result();
+    assert!(request.execute(&dest, &preview).is_err());
+    let pending = lookup_operation(&request.operation_id).unwrap().unwrap();
+    assert_eq!(pending.state, ItemState::PendingVerification);
+    assert!(pending.items[0].committed);
+    let prior = fs::read(&codex).unwrap();
+    assert!(McpService::live_definition_matches(Codex, &local).unwrap());
+    assert!(!claude.exists());
+    assert!(!claude_file.exists());
+
+    let imported = apply_workspace_pack_import(&dest, mcp_import(&path, None)).unwrap();
+    assert!(
+        !claude.exists(),
+        "blocked replacement created a target root"
+    );
+    assert!(!claude_file.exists());
+    assert_eq!(fs::read(&codex).unwrap(), prior);
+    let kept = dest.db.get_mcp_server(&local.id).unwrap().unwrap();
+    assert_eq!(kept.server, local.server);
+    assert!(kept.apps.codex);
+    assert!(!kept.apps.claude);
+    assert_eq!(imported.mcp_imported, 1, "{:?}", imported.warnings);
+    assert!(imported.warnings.iter().any(|w| w.contains(&local.id)));
+    assert_eq!(
+        dest.db.get_mcp_server(&sibling.id).unwrap().unwrap().server,
+        sibling.server
+    );
+    assert_eq!(
+        lookup_operation(&request.operation_id).unwrap().unwrap(),
+        pending
+    );
 }
 
 #[test]
@@ -1788,4 +1943,130 @@ fn e2e_seven_app_prompts_and_hermes_soul_round_trip_with_second_machine_conflict
             hermes_prompts_b.keys().collect::<Vec<_>>()
         );
     }
+}
+
+#[test]
+#[serial_test::serial]
+fn export_without_extension_creates_exactly_one_archive() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-clean-");
+    let source = AppState::new(Arc::new(Database::memory().unwrap()));
+    let dir = home.path().join("out");
+    fs::create_dir(&dir).unwrap();
+    let outcome = export_workspace_pack(
+        &source,
+        WorkspacePackExportRequest {
+            target_path: dir.join("portable").to_string_lossy().into_owned(),
+            options: mcp_export_options(false),
+            passphrase: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(Path::new(&outcome.path), dir.join("portable.fyagent-pack"));
+    let bytes = fs::read(&outcome.path).unwrap();
+    decode_pack_container(&bytes).unwrap();
+    assert_eq!(
+        export_workspace_pack(
+            &source,
+            WorkspacePackExportRequest {
+                target_path: dir.join("portable").to_string_lossy().into_owned(),
+                options: mcp_export_options(false),
+                passphrase: None,
+            },
+        )
+        .unwrap_err(),
+        "workspace_pack_overwrite_confirmation_required"
+    );
+    assert_eq!(fs::read(&outcome.path).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+#[test]
+#[serial_test::serial]
+fn review_export_does_not_replace_new_archive_during_build() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-new-");
+    let source = AppState::new(Arc::new(Database::memory().unwrap()));
+    let path = home.path().join("A.fyagent-pack");
+    super::CREATE_DURING_BUILD.set(true);
+    let result = export_workspace_pack(
+        &source,
+        WorkspacePackExportRequest {
+            target_path: path.to_string_lossy().into_owned(),
+            options: mcp_export_options(false),
+            passphrase: None,
+        },
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        "workspace_pack_overwrite_confirmation_required"
+    );
+    assert_eq!(fs::read(path).unwrap(), b"external");
+}
+
+#[test]
+#[serial_test::serial]
+fn review_dialog_selection_binds_old_bytes_absence_and_final_name() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("A.fyagent-pack");
+    assert_eq!(
+        super::final_export_path(&root.path().join(".fyagent-pack")),
+        root.path().join(".fyagent-pack.fyagent-pack")
+    );
+    for before in [None, Some(b"before".as_slice())] {
+        if let Some(bytes) = before {
+            fs::write(&file, bytes).unwrap();
+        }
+        super::remember_export_selection(file.clone()).unwrap();
+        fs::write(&file, b"editor").unwrap();
+        let destination = super::selected_destination(&file, &file).unwrap();
+        assert_eq!(
+            destination.publish(b"pack"),
+            Err(crate::config::ExportFailure::ConfirmationRequired)
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"editor");
+    }
+    super::remember_export_selection(file.clone()).unwrap();
+    super::selected_destination(&file, &file)
+        .unwrap()
+        .publish(b"pack")
+        .unwrap();
+    assert!(super::selected_destination(&file, &file).is_err());
+}
+
+#[test]
+#[serial_test::serial]
+fn review501_including_credentials_rejects_missing_or_wrong_passphrase() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-required-");
+    let source = AppState::new(Arc::new(Database::memory().unwrap()));
+    let row = mcp_row(
+        "fixture",
+        json!({"command":"fixture","env":{"TOKEN":"canary-env-448"}}),
+    );
+    McpService::upsert_server(&source, row).unwrap();
+    let path = home.path().join("credentials.fyagent-pack");
+    let export = |passphrase: Option<&str>| {
+        export_workspace_pack(
+            &source,
+            WorkspacePackExportRequest {
+                target_path: path.to_string_lossy().into_owned(),
+                options: mcp_export_options(true),
+                passphrase: passphrase.map(str::to_owned),
+            },
+        )
+    };
+    for missing in [None, Some("   "), Some("short")] {
+        assert!(export(missing).is_err());
+        assert!(!path.exists());
+    }
+    let outcome = export(Some("fixture-passphrase")).unwrap();
+    assert!(outcome.has_encrypted_secrets);
+    assert_no_mcp_canaries(&fs::read(&path).unwrap());
+    let inspect = |passphrase: &str| {
+        inspect_workspace_pack(WorkspacePackInspectRequest {
+            path: outcome.path.clone(),
+            passphrase: Some(passphrase.into()),
+        })
+    };
+    assert!(inspect("other-passphrase").is_err());
+    assert!(!inspect("fixture-passphrase").unwrap().secrets_locked);
 }

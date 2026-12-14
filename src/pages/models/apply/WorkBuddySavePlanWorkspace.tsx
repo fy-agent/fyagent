@@ -12,7 +12,14 @@ export function WorkBuddySavePlanWorkspace(
   return (
     <SavePlanWorkspace
       {...props}
-      create={(request) => ports.changePlans.createWorkBuddySavePlan(request)}
+      create={(request, previous) =>
+        previous
+          ? ports.changePlans.createWorkBuddySavePlan(request, {
+              planId: previous.planId,
+              planDigest: previous.planDigest,
+            })
+          : ports.changePlans.createWorkBuddySavePlan(request)
+      }
       label="保存 WorkBuddy 模型设置"
       title="保存并应用"
       description="请先检查更改内容。只有确认后才会更新 WorkBuddy 模型设置。"

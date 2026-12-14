@@ -18,12 +18,14 @@ interface CatalogMasterDetailProps {
   children: ReactNode;
   className?: string;
   defaultRailWidth?: number;
+  forceStacked?: boolean;
 }
 
 export function CatalogMasterDetail({
   children,
   className,
   defaultRailWidth,
+  forceStacked,
 }: CatalogMasterDetailProps) {
   const panes = Children.toArray(children);
   const rail = panes[0];
@@ -32,6 +34,7 @@ export function CatalogMasterDetail({
   return (
     <SplitPanes
       className={classNames("fy-catalog-master-detail", className)}
+      forceStacked={forceStacked}
       minWidths={CATALOG_MIN_WIDTHS}
       maxWidths={CATALOG_MAX_WIDTHS}
       defaultWidths={

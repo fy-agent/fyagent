@@ -1,7 +1,11 @@
 import type { QueryClient } from "@tanstack/react-query";
+import type { ChangeSnapshotSummary } from "../change-snapshots";
+import { queryReadKeys } from "../queryReads";
+import { PROMPT_APP_IDS } from "../types";
 
+const HISTORY_KEY = ["fyagent", "change-snapshots"] as const;
 const UNDO_INVALIDATION_KEYS: ReadonlyArray<readonly string[]> = [
-  ["fyagent", "change-snapshots"],
+  HISTORY_KEY,
   ["fyagent", "providers"],
   ["fyagent", "provider-mode"],
   ["fyagent", "provider-stack"],
@@ -36,12 +40,25 @@ export function getUndoEpochSnapshot(): number {
 
 export async function invalidateAfterSnapshotUndo(
   queryClient: QueryClient,
+  restored: Pick<ChangeSnapshotSummary, "actionType" | "apps">,
 ): Promise<void> {
   undoEpoch += 1;
   for (const listener of undoListeners) listener();
+  const isPrompt = ["prompt.upsert", "prompt.delete", "prompt.enable"].includes(
+    restored.actionType,
+  );
+  const keys = isPrompt
+    ? [
+        HISTORY_KEY,
+        ...PROMPT_APP_IDS.filter((app) => restored.apps.includes(app)).flatMap(
+          (app) => [
+            queryReadKeys.prompts(app),
+            queryReadKeys.promptLiveFile(app),
+          ],
+        ),
+      ]
+    : UNDO_INVALIDATION_KEYS;
   await Promise.all(
-    UNDO_INVALIDATION_KEYS.map((queryKey) =>
-      queryClient.invalidateQueries({ queryKey }),
-    ),
+    keys.map((queryKey) => queryClient.invalidateQueries({ queryKey })),
   );
 }

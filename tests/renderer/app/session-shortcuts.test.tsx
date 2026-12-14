@@ -140,8 +140,12 @@ async function renderSessions({
     const navigate = useNavigate();
     return (
       <>
-        <button onClick={() => void navigate("/models")}>切到模型</button>
-        <button onClick={() => void navigate("/sessions")}>切回会话</button>
+        <button onClick={() => void navigate("/connections/sources/models")}>
+          切到模型
+        </button>
+        <button onClick={() => void navigate("/workbench/sessions")}>
+          切回会话
+        </button>
         <PersistentPrimaryOutlet />
         <Dialog
           open={externalDialog}
@@ -155,7 +159,7 @@ async function renderSessions({
     );
   }
   const router = createMemoryRouter([{ path: "*", element: <Shell /> }], {
-    initialEntries: ["/sessions"],
+    initialEntries: ["/workbench/sessions"],
   });
   const { PersistentSurface } = await import("@/shared/ui/PersistentSurface");
   const view = render(
@@ -225,7 +229,7 @@ describe("session shortcuts on the production keep-alive page", () => {
       screen.getByRole("button", { name: "导入会话包 (Ctrl+I)" }),
     ).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "导出迁移包 (Ctrl+E)" }),
+      screen.getByRole("button", { name: "导出选中会话 (Ctrl+E)" }),
     ).toBeVisible();
     expect(screen.getByTestId("sessions-page").textContent).not.toContain("⌘");
     winView.unmount();
@@ -236,7 +240,7 @@ describe("session shortcuts on the production keep-alive page", () => {
       screen.getByRole("button", { name: "导入会话包 (⌘I)" }),
     ).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "导出迁移包 (⌘E)" }),
+      screen.getByRole("button", { name: "导出选中会话 (⌘E)" }),
     ).toBeVisible();
   });
 
@@ -244,12 +248,12 @@ describe("session shortcuts on the production keep-alive page", () => {
     {
       platform: "windows" as const,
       modifier: "ctrlKey" as const,
-      exportLabel: "导出迁移包 (Ctrl+E)",
+      exportLabel: "导出选中会话 (Ctrl+E)",
     },
     {
       platform: "macos" as const,
       modifier: "metaKey" as const,
-      exportLabel: "导出迁移包 (⌘E)",
+      exportLabel: "导出选中会话 (⌘E)",
     },
   ])(
     "ignores hidden I/E and keeps selection/search on return ($platform / $modifier)",
@@ -313,12 +317,12 @@ describe("session shortcuts on the production keep-alive page", () => {
     {
       platform: "windows" as const,
       modifier: "ctrlKey" as const,
-      exportLabel: "导出迁移包 (Ctrl+E)",
+      exportLabel: "导出选中会话 (Ctrl+E)",
     },
     {
       platform: "macos" as const,
       modifier: "metaKey" as const,
-      exportLabel: "导出迁移包 (⌘E)",
+      exportLabel: "导出选中会话 (⌘E)",
     },
   ])(
     "opens the existing export preview for the selected session ($platform / $modifier)",
@@ -473,7 +477,7 @@ describe("session shortcuts on the production keep-alive page", () => {
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
     expect(path).toHaveValue("C:/fixture/unsaved-package.json");
     await act(async () => {
-      await router.navigate("/models");
+      await router.navigate("/connections/sources/models");
     });
     await screen.findByRole("textbox", { name: "模型页输入" });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();

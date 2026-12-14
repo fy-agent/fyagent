@@ -175,14 +175,19 @@
   padding: 13px;
   overflow: auto;
   resize: none;
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-control);
   border-radius: var(--fy-radius-control);
   outline: 0;
-  color: var(--fy-text);
+  color: var(--fy-text-primary);
   font-family: ui-monospace, Consolas, monospace;
   font-size: 13px;
   line-height: 1.6;
-  background: var(--fy-surface-soft);
+  background: var(--fy-surface-input);
+}
+
+.fy-memory-editor-textarea:read-only:not(:disabled) {
+  background: var(--fy-surface-subtle);
+  border-style: dashed;
 }
 
 .fy-memory-editor-textarea:focus-visible {
@@ -237,5 +242,22 @@
 @media (max-width: 760px) {
   .fy-memory-editor-textarea {
     min-height: 160px;
+  }
+}
+
+/* At high zoom, keeping the header fixed can leave less than one button
+   visible. Scroll the inbox and header together without nesting scrollers. */
+@media (max-height: 280px) {
+  .fy-memory-page:has(> .fy-feature-workspace > .fy-workbench-memory) {
+    overflow-y: auto;
+  }
+
+  .fy-memory-page
+    > .fy-feature-tab-panel[data-layout="workspace"]:has(
+      > .fy-workbench-memory
+    ),
+  .fy-memory-page .fy-workbench-memory {
+    flex: none;
+    overflow: visible;
   }
 }

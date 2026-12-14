@@ -8,6 +8,30 @@ records.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.19] - 2026-12-14
+
+### Added
+
+- Add project workspaces, a first-task wizard, and clear paths to review
+  deliverables and continue previous work.
+- Add tool list previews with budget hints so available tools can be viewed
+  without running them.
+- Add account sign-in entry points and recovery options.
+
+### Changed
+
+- Require per-project confirmation before updating managed sections in rule
+  files, and show batch assignment previews before applying changes.
+- Update storage handling with migration and snapshot undo so changes can be
+  reverted when needed.
+
+### Fixed
+
+- Check unknown action results before submitting again to prevent duplicate
+  submissions.
+- Protect read-only rule files from modification and preserve handwritten
+  sections during rule updates.
+
 ## [0.4.18] - 2026-12-01
 
 ### Added

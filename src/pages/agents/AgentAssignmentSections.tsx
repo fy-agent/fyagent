@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 
 import type {
   McpTargetId,
@@ -9,15 +9,22 @@ import {
   buildSkillSearchText,
 } from "../../shared/features/helpers";
 import {
-  useAuthoritativeAssignmentMutation,
-  type AuthoritativeAssignmentOutcome,
-} from "../../shared/features/authoritative-assignment";
+  mcpAssignmentItem,
+  skillAssignmentItem,
+} from "../../shared/features/assignment-items";
+import {
+  getBulkAssignmentPendingLocksSnapshot,
+  type BulkAssignmentItem,
+  type BulkAssignmentKind,
+} from "../../shared/features/bulk-assignment";
+import { useSingleAssignmentAction } from "../../shared/features/controls/useAssignmentActions";
+import { useAssignmentRecovery } from "../../shared/features/controls/useAssignmentRecovery";
 import {
   useInstalledSkills,
   useMcpServers,
 } from "../../shared/features/queries";
 import { useFeatures } from "../../shared/features/provider";
-import type { McpServer } from "../../shared/features/types";
+import type { InstalledSkill, McpServer } from "../../shared/features/types";
 import { FeatureSearch } from "../../shared/ui/FeatureSearch";
 import { WorkBuddyTrustDialog } from "../../shared/ui/WorkBuddyTrustDialog";
 import { Button } from "../../shared/ui/Button";
@@ -30,81 +37,160 @@ import {
 
 import { AgentSectionHeader } from "./AgentSectionHeader";
 
-type Feedback = {
-  tone: "info" | "warning";
-  text: string;
-  reason?: string;
-};
+type AssignmentEntry = Extract<
+  ProductDirectoryEntry,
+  { assignmentId: McpTargetId }
+>;
+type Catalogue = InstalledSkill[] | Record<string, McpServer>;
 
-function formatAssignmentFailureReason(
-  outcome: Extract<AuthoritativeAssignmentOutcome, { status: "rejected" }>,
-): string {
-  let stageText = "更新失败";
-  if (outcome.stage === "mutate") {
-    stageText = "后端拒绝";
-  } else if (outcome.stage === "readback") {
-    stageText = "读取失败";
-  } else if (outcome.stage === "mismatch") {
-    stageText = "状态不一致";
-  }
+function asItems(data: Catalogue) {
+  return Array.isArray(data)
+    ? data.map(skillAssignmentItem)
+    : Object.values(data).map(mcpAssignmentItem);
+}
 
-  const reasonDetail = outcome.reason ? `：${outcome.reason}` : "";
-  const recoveryDetail =
-    outcome.observedValue !== undefined
-      ? `（当前实际状态：${outcome.observedValue ? "已启用" : "已停用"}）`
-      : "";
-
-  return `${stageText}${reasonDetail}。${recoveryDetail}`
-    .replace("。。", "。")
-    .trim();
+function useAgentAssignment(
+  kind: BulkAssignmentKind,
+  entry: AssignmentEntry,
+  refetch: (options: { throwOnError: true }) => Promise<{ data?: Catalogue }>,
+  data: Catalogue,
+  onWorkBuddyConfirmed?: () => void,
+) {
+  const { ports } = useFeatures();
+  const writeLockRef = useRef(false);
+  const activeId = useRef<string>();
+  const target = entry.assignmentId;
+  const [busy, setBusy] = useState(false);
+  const [lastId, setLastId] = useState<string>();
+  const [confirmed, setConfirmed] = useState<boolean>();
+  const readPage = useCallback(async () => {
+    const result = await refetch({ throwOnError: true });
+    return asItems(result.data ?? []);
+  }, [refetch]);
+  const recovery = useAssignmentRecovery(
+    kind,
+    ports.changeSnapshots,
+    readPage,
+    (changes) => {
+      if (
+        kind === "MCP" &&
+        target === "workbuddy" &&
+        changes.some((op) => op.target === "workbuddy" && op.enabled)
+      )
+        onWorkBuddyConfirmed?.();
+    },
+  );
+  const actions = useSingleAssignmentAction<BulkAssignmentItem>({
+    kind,
+    ports,
+    recovery,
+    writeLockRef,
+    setBusy,
+    readItems: async () => {
+      const items = asItems(
+        kind === "MCP"
+          ? await ports.mcp.getAll()
+          : await ports.skills.getInstalled(),
+      );
+      // Absence cannot prove a successful disable. Require the affected
+      // resource and an explicit target flag on both reads of this action.
+      const id = activeId.current;
+      if (
+        id &&
+        typeof items.find((item) => item.id === id)?.apps[target] !== "boolean"
+      ) {
+        throw new Error("Missing assignment observation");
+      }
+      return items;
+    },
+    toBulkItem: (item) => item,
+    refresh: async () => {
+      await readPage();
+    },
+    onConfirmed: setConfirmed,
+    onWorkBuddyConfirmed,
+  });
+  const label = kind === "MCP" ? "MCP" : "Skill";
+  // An interrupted submit can precede native inbox discovery, even across
+  // a section switch. Keep a read-only check available for that local lock.
+  const pending = Object.values(getBulkAssignmentPendingLocksSnapshot()).find(
+    (lock) =>
+      lock.kind === kind &&
+      lock.target === target &&
+      !recovery.owns(lock.operationId),
+  );
+  const feedback = lastId && actions.feedbackByServer[lastId];
+  return {
+    busy,
+    pendingId: busy ? lastId : undefined,
+    disabled: (id: string) =>
+      busy ||
+      actions.verifyingPending ||
+      recovery.blocked ||
+      actions.getLockedTargetsForServer(id).includes(target),
+    toggle: (item: BulkAssignmentItem, enabled: boolean) => {
+      if (writeLockRef.current || actions.verifyingPending || recovery.blocked)
+        return;
+      setLastId(item.id);
+      setConfirmed(undefined);
+      activeId.current = item.id;
+      void actions.toggleSingle(item, target, enabled, "apply").finally(() => {
+        activeId.current = undefined;
+      });
+    },
+    notice: (
+      <>
+        {recovery.notice}
+        {!busy && pending && (
+          <InlineNotice tone="warning">
+            {pending.itemId === lastId && feedback ? (
+              <p>{feedback.text}</p>
+            ) : (
+              <p>无法确认 {label} 设置是否已更新。请先核对分配结果。</p>
+            )}
+            <p>相关开关已锁定，刷新核对不会重复提交。</p>
+            <Button
+              disabled={recovery.blocked || actions.verifyingPending}
+              onClick={() => {
+                setLastId(pending.itemId);
+                setConfirmed(undefined);
+                void actions.verifyPendingForServer(
+                  pending.itemId,
+                  asItems(data),
+                );
+              }}
+            >
+              刷新核对
+            </Button>
+          </InlineNotice>
+        )}
+        {!busy &&
+          (!pending && confirmed !== undefined ? (
+            <InlineNotice tone="info">{`已在 ${entry.displayName} 中${confirmed ? "启用" : "停用"}此 ${label}。`}</InlineNotice>
+          ) : feedback && lastId !== pending?.itemId ? (
+            <InlineNotice tone={feedback.tone}>{feedback.text}</InlineNotice>
+          ) : null)}
+      </>
+    ),
+  };
 }
 
 export function AgentSkillsSection({
   entry,
   onOpenManagement,
 }: {
-  entry: Extract<ProductDirectoryEntry, { assignmentId: McpTargetId }>;
+  entry: AssignmentEntry;
   onOpenManagement: () => void;
 }) {
-  const { ports } = useFeatures();
   const query = useInstalledSkills();
   const [search, setSearch] = useState("");
-  const [feedback, setFeedback] = useState<Feedback | null>(null);
   const skills = query.data ?? [];
   const normalizedSearch = search.trim().toLocaleLowerCase();
   const filtered = skills.filter((skill) =>
     buildSkillSearchText(skill).toLocaleLowerCase().includes(normalizedSearch),
   );
 
-  const assignment = useAuthoritativeAssignmentMutation({
-    mutate: (skillId: string, enabled: boolean) =>
-      ports.skills.toggleApp(skillId, entry.assignmentId, enabled),
-    reread: async () => {
-      const readback = await query.refetch();
-      return { data: readback.data, error: readback.error };
-    },
-    readValue: (snapshot, skillId: string) =>
-      snapshot?.find((skill) => skill.id === skillId)?.apps[entry.assignmentId],
-  });
-
-  const toggle = async (skillId: string, enabled: boolean) => {
-    setFeedback(null);
-    const outcome = await assignment.run(skillId, enabled);
-    if (outcome.status === "confirmed") {
-      setFeedback({
-        tone: "info",
-        text: enabled
-          ? `已在 ${entry.displayName} 中启用此 Skill。`
-          : `已在 ${entry.displayName} 中停用此 Skill。`,
-      });
-    } else if (outcome.status === "rejected") {
-      setFeedback({
-        tone: "warning",
-        text: "无法确认 Skill 设置是否已更新。请刷新后重试。",
-        reason: formatAssignmentFailureReason(outcome),
-      });
-    }
-  };
+  const assignment = useAgentAssignment("Skills", entry, query.refetch, skills);
 
   return (
     <section
@@ -123,18 +209,7 @@ export function AgentSkillsSection({
         ariaLabel={`搜索 ${entry.displayName} 的 Skills`}
         disabled={query.isPending}
       />
-      {feedback ? (
-        <InlineNotice tone={feedback.tone}>
-          {feedback.reason ? (
-            <>
-              <div>{feedback.text}</div>
-              <div>{feedback.reason}</div>
-            </>
-          ) : (
-            feedback.text
-          )}
-        </InlineNotice>
-      ) : null}
+      {assignment.notice}
       {assignment.busy ? (
         <InlineNotice tone="info">正在保存 Skill 设置…</InlineNotice>
       ) : null}
@@ -192,10 +267,13 @@ export function AgentSkillsSection({
                 <div className="fy-agent-assignment-card-action">
                   <Switch
                     checked={isAssigned}
-                    disabled={assignment.busy}
+                    disabled={
+                      assignment.disabled(skill.id) ||
+                      skill.readOnlyTargets?.includes(entry.assignmentId)
+                    }
                     label={`在 ${entry.displayName} 中使用 ${skill.name}`}
                     onCheckedChange={(enabled) =>
-                      void toggle(skill.id, enabled)
+                      assignment.toggle(skillAssignmentItem(skill), enabled)
                     }
                   />
                 </div>
@@ -217,13 +295,11 @@ export function AgentMcpSection({
   entry,
   onOpenManagement,
 }: {
-  entry: Extract<ProductDirectoryEntry, { assignmentId: McpTargetId }>;
+  entry: AssignmentEntry;
   onOpenManagement: () => void;
 }) {
-  const { ports } = useFeatures();
   const query = useMcpServers();
   const [search, setSearch] = useState("");
-  const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [workbuddyTrustOpen, setWorkbuddyTrustOpen] = useState(false);
   const trustOriginRef = useRef<HTMLElement | null>(null);
   const servers = Object.values(query.data ?? {});
@@ -232,38 +308,13 @@ export function AgentMcpSection({
     buildMcpSearchText(server).toLocaleLowerCase().includes(normalizedSearch),
   );
 
-  const assignment = useAuthoritativeAssignmentMutation({
-    mutate: (serverId: string, enabled: boolean) =>
-      ports.mcp.toggleApp(serverId, entry.assignmentId, enabled),
-    reread: async () => {
-      const readback = await query.refetch();
-      return { data: readback.data, error: readback.error };
-    },
-    readValue: (snapshot, serverId: string) =>
-      snapshot?.[serverId]?.apps[entry.assignmentId],
-  });
-
-  const toggle = async (serverId: string, enabled: boolean) => {
-    setFeedback(null);
-    const outcome = await assignment.run(serverId, enabled);
-    if (outcome.status === "confirmed") {
-      setFeedback({
-        tone: "info",
-        text: enabled
-          ? `已在 ${entry.displayName} 中启用此 MCP。`
-          : `已在 ${entry.displayName} 中停用此 MCP。`,
-      });
-      if (entry.assignmentId === "workbuddy" && enabled) {
-        setWorkbuddyTrustOpen(true);
-      }
-    } else if (outcome.status === "rejected") {
-      setFeedback({
-        tone: "warning",
-        text: "无法确认 MCP 设置是否已更新。请刷新后重试。",
-        reason: formatAssignmentFailureReason(outcome),
-      });
-    }
-  };
+  const assignment = useAgentAssignment(
+    "MCP",
+    entry,
+    query.refetch,
+    query.data ?? {},
+    () => setWorkbuddyTrustOpen(true),
+  );
 
   return (
     <section
@@ -282,18 +333,7 @@ export function AgentMcpSection({
         ariaLabel={`搜索 ${entry.displayName} 的 MCP`}
         disabled={query.isPending}
       />
-      {feedback ? (
-        <InlineNotice tone={feedback.tone}>
-          {feedback.reason ? (
-            <>
-              <div>{feedback.text}</div>
-              <div>{feedback.reason}</div>
-            </>
-          ) : (
-            feedback.text
-          )}
-        </InlineNotice>
-      ) : null}
+      {assignment.notice}
       {assignment.busy ? (
         <InlineNotice tone="info">正在保存 MCP 设置…</InlineNotice>
       ) : null}
@@ -352,10 +392,10 @@ export function AgentMcpSection({
                   <Switch
                     dialogOriginRef={trustOriginRef}
                     checked={isAssigned}
-                    disabled={assignment.busy}
+                    disabled={assignment.disabled(server.id)}
                     label={`在 ${entry.displayName} 中使用 ${server.name}`}
                     onCheckedChange={(enabled) =>
-                      void toggle(server.id, enabled)
+                      assignment.toggle(mcpAssignmentItem(server), enabled)
                     }
                   />
                 </div>

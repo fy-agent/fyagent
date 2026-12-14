@@ -7,14 +7,17 @@ export function CopyablePath({
   value,
   label = "安装目录",
   revealValue = true,
+  disabled = false,
 }: {
   value: string;
   label?: string;
   revealValue?: boolean;
+  disabled?: boolean;
 }) {
   const { notify } = useFeatures();
   const [copied, setCopied] = useState(false);
-  const actionLabel = copied ? `已复制${label}` : `复制${label}`;
+  const showCopied = copied && !disabled;
+  const actionLabel = showCopied ? `已复制${label}` : `复制${label}`;
 
   useEffect(() => {
     if (!copied) return;
@@ -38,8 +41,12 @@ export function CopyablePath({
           {value}
         </code>
       ) : null}
-      <Button aria-label={actionLabel} onClick={() => void copyPath()}>
-        {copied ? "已复制" : "复制"}
+      <Button
+        disabled={disabled}
+        aria-label={actionLabel}
+        onClick={() => void copyPath()}
+      >
+        {showCopied ? "已复制" : "复制"}
       </Button>
     </div>
   );

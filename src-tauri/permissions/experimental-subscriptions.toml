@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-experimental-subscriptions"
+description = "Read native subscription policy, show experimental controls consent to one reviewed account and target, or disconnect it."
+commands.allow = ["get_experimental_subscriptions", "set_experimental_subscriptions_visible", "accept_experimental_subscription", "disconnect_experimental_subscription", "list_experimental_subscription_bindings", "pause_experimental_subscription"]

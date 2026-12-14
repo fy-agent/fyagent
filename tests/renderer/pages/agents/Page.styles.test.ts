@@ -62,18 +62,15 @@ describe("shared catalog presentation styles", () => {
     expect(pageCss).not.toMatch(
       /\.fy-(?:agents|models)-page\s*\{[^}]*(?:gap|padding-top)\s*:/s,
     );
-    expect(
-      rule(
-        splitCss,
+    const splitViewports = rule(
+      splitCss.replace(/\r\n/g, "\n"),
+      [
         ".fy-content-viewport:has(> :not([hidden]) .fy-split-page)",
-      ),
-    ).toMatch(/overflow:\s*hidden;/);
-    expect(
-      rule(
-        splitCss,
-        ".fy-content-viewport:has(> :not([hidden]) .fy-split-page)",
-      ),
-    ).toMatch(/scrollbar-gutter:\s*stable;/);
+        ".fy-workspace-stage:has(> :not([hidden]) .fy-split-page)",
+      ].join(",\n"),
+    );
+    expect(splitViewports).toMatch(/overflow:\s*hidden;/);
+    expect(splitViewports).toMatch(/scrollbar-gutter:\s*stable;/);
     expect(catalogCss).toMatch(
       /\.fy-catalog-rail,\s*\.fy-catalog-pane\s*\{[^}]*overflow:\s*auto;/s,
     );

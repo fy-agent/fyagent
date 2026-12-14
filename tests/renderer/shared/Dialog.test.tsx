@@ -324,4 +324,132 @@ describe("shared desktop dialog", () => {
     );
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+
+  it("pins header and close button outside the scrolling content region without stealing initial focus", async () => {
+    const user = userEvent.setup();
+    const onOpenChange = vi.fn();
+
+    render(
+      <Dialog
+        originRef={undefined}
+        open
+        title="长内容弹窗"
+        description="标题与关闭按钮必须保持固定"
+        onOpenChange={onOpenChange}
+        actions={<Button onClick={() => onOpenChange(false)}>确定</Button>}
+      >
+        <input aria-label="首项输入" />
+        <div style={{ height: 1200 }}>长正文内容</div>
+      </Dialog>,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "长内容弹窗" });
+    const header = dialog.querySelector(".fy-control-dialog-header");
+    const scrollRegion = dialog.querySelector(".fy-control-dialog-content");
+    const body = dialog.querySelector(".fy-control-dialog-body");
+    const closeBtn = screen.getByRole("button", { name: "关闭窗口" });
+
+    expect(header).not.toBeNull();
+    expect(scrollRegion).not.toBeNull();
+    expect(body).not.toBeNull();
+    expect(scrollRegion!.contains(header)).toBe(false);
+    expect(header!.contains(closeBtn)).toBe(true);
+    expect(scrollRegion!.contains(body)).toBe(true);
+
+    // Initial focus must land on body control, not the header close button.
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "首项输入" })).toHaveFocus(),
+    );
+
+    await user.click(closeBtn);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("disables the fixed header close button while ConfirmDialog is pending", async () => {
+    const user = userEvent.setup();
+    const onCancel = vi.fn();
+
+    render(
+      <ConfirmDialog
+        open
+        pending
+        title="处理中确认"
+        description="提交过程中禁止关闭"
+        onCancel={onCancel}
+        onConfirm={vi.fn()}
+      />,
+    );
+
+    const closeBtn = screen.getByRole("button", { name: "关闭窗口" });
+    expect(closeBtn).toBeDisabled();
+    await user.click(closeBtn);
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it("falls back to live originRef when the original trigger unmounts while the dialog is open", async () => {
+    const user = userEvent.setup();
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+
+    function ResponsiveTriggerFixture({ compact }: { compact: boolean }) {
+      const [open, setOpen] = useState(false);
+      const [originRef] = useState<{ current: HTMLElement | null }>({
+        current: null,
+      });
+
+      return (
+        <>
+          {compact ? (
+            <Button
+              key="compact"
+              ref={(node) => {
+                if (compact) originRef.current = node;
+              }}
+              onClick={() => setOpen(true)}
+            >
+              更多 ▾
+            </Button>
+          ) : (
+            <Button
+              key="wide"
+              ref={(node) => {
+                if (!compact) originRef.current = node;
+              }}
+              onClick={() => setOpen(true)}
+            >
+              一键配置主流大模型
+            </Button>
+          )}
+          <Dialog
+            open={open}
+            onOpenChange={setOpen}
+            originRef={originRef}
+            title="跨断点弹窗"
+          >
+            <Button onClick={() => setOpen(false)}>关闭测试</Button>
+          </Dialog>
+        </>
+      );
+    }
+
+    const { rerender } = render(<ResponsiveTriggerFixture compact />);
+    await user.click(screen.getByRole("button", { name: "更多 ▾" }));
+    expect(screen.getByRole("dialog", { name: "跨断点弹窗" })).toBeVisible();
+
+    // Unmount original trigger and mount wide trigger while dialog stays open
+    rerender(<ResponsiveTriggerFixture compact={false} />);
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await act(async () => {
+      frames.splice(0).forEach((callback) => callback(0));
+    });
+
+    expect(
+      screen.getByRole("button", { name: "一键配置主流大模型" }),
+    ).toHaveFocus();
+  });
 });

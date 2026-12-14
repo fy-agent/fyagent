@@ -1,10 +1,42 @@
 import type { ChangePlanErrorCode } from "../change-plans";
 
+export type CredentialChangePlanErrorCode =
+  | "credential_read_failed"
+  | "managed_binding_unavailable"
+  | "invalid_configuration"
+  | "missing_api_key"
+  | "secret_dependency_unavailable";
+
+export const CREDENTIAL_CHANGE_PLAN_ERROR_CODES =
+  new Set<CredentialChangePlanErrorCode>([
+    "credential_read_failed",
+    "managed_binding_unavailable",
+    "invalid_configuration",
+    "missing_api_key",
+    "secret_dependency_unavailable",
+  ]);
+
+export function isCredentialChangePlanErrorCode(
+  code: string | null | undefined,
+): code is CredentialChangePlanErrorCode {
+  return (
+    typeof code === "string" &&
+    CREDENTIAL_CHANGE_PLAN_ERROR_CODES.has(
+      code as CredentialChangePlanErrorCode,
+    )
+  );
+}
+
 export const CHANGE_PLAN_ERROR_CODES = new Set<ChangePlanErrorCode>([
   "unsupported_operation",
   "invalid_target",
   "target_not_found",
   "target_already_current",
+  "proxy_route_required",
+  "credential_read_failed",
+  "managed_binding_unavailable",
+  "invalid_configuration",
+  "missing_api_key",
   "secret_dependency_unavailable",
   "invalid_digest",
   "expired",
@@ -24,10 +56,19 @@ export function isActiveJobStatus(status: string): boolean {
 export function changePlanErrorCode(error: unknown): ChangePlanErrorCode {
   const candidate =
     typeof error === "string"
-      ? error
+      ? error.trim()
       : typeof error === "object" && error !== null && "code" in error
-        ? error.code
-        : null;
+        ? typeof error.code === "string"
+          ? error.code.trim()
+          : null
+        : error instanceof Error
+          ? error.message.trim()
+          : typeof error === "object" &&
+              error !== null &&
+              "message" in error &&
+              typeof error.message === "string"
+            ? error.message.trim()
+            : null;
   return typeof candidate === "string" &&
     CHANGE_PLAN_ERROR_CODES.has(candidate as ChangePlanErrorCode)
     ? (candidate as ChangePlanErrorCode)

@@ -41,8 +41,13 @@ import {
   AgentLifecycleActionSlot,
   type AgentLifecycleActionSlotView,
 } from "./AgentLifecycleActionSlot";
-import { applyCommittedAgentDirectoryOrder } from "./agentDirectoryOrder";
 import {
+  applyCommittedAgentDirectoryOrder,
+  groupAgentDirectoryEntries,
+  hasPendingAgentDirectoryReorder,
+} from "./agentDirectoryOrder";
+import {
+  isAgentExistenceProven,
   observeAgentDirectoryRow,
   type AgentDirectoryRowObservation,
 } from "./agentDirectoryScanProjection";
@@ -56,6 +61,7 @@ import {
   jobStageCopy,
   useAgentLifecycleAction,
   type AgentLifecycleActionView,
+  type AgentLifecyclePrimaryAction,
 } from "./useAgentLifecycleAction";
 import { AgentAuthStatusPanel } from "./AgentAuthStatusPanel";
 import { AgentInstallConfirmation } from "./AgentInstallConfirmation";
@@ -64,7 +70,23 @@ import { getAgentIntro } from "./intros";
 function isInstalledReadiness(
   data: AgentInstallReadiness | undefined,
 ): boolean {
-  return data?.configurationEligibility.state === "eligible";
+  return isAgentExistenceProven(data?.installState);
+}
+
+function confirmedDirectoryUpdateVersion(
+  readiness: AgentInstallReadiness | undefined,
+): string | null {
+  if (!readiness || !isAgentExistenceProven(readiness.installState)) {
+    return null;
+  }
+  if (readiness.updateState !== "update_available") {
+    return null;
+  }
+  const remote = readiness.remoteVersion?.trim() ?? "";
+  if (!remote) return null;
+  const local = readiness.localVersion?.trim() ?? "";
+  if (local && local === remote) return null;
+  return remote;
 }
 
 function scanButtonLabel(
@@ -107,8 +129,13 @@ function rowStatusBadge(observation: AgentDirectoryRowObservation): {
 }
 
 function configurationObservationCopy(
-  readiness: AgentInstallReadiness | undefined,
+  entryId: AgentCatalogId,
+  observation: AgentDirectoryRowObservation,
 ): string | null {
+  if (entryId === "omp" && observation.kind === "not_installed") {
+    return "可提前配置，安装后生效。";
+  }
+  const readiness = observation.readiness;
   if (!readiness || readiness.configurationEligibility.state !== "eligible")
     return null;
   const evidence = readiness.configurationEligibility.evidence;
@@ -192,6 +219,7 @@ function DirectoryCardShell({
   const statusBadge = rowStatusBadge(observation);
   const configurable = observation.configurable && !lifecycleBusy;
   const officialOnly = isOfficialOnlyAgent(entry.id);
+  const observationCopy = configurationObservationCopy(entry.id, observation);
   const description =
     entry.id === "omp"
       ? (getAgentIntro("omp")?.paragraphs[0] ?? entry.description)
@@ -220,9 +248,9 @@ function DirectoryCardShell({
           ) : null}
         </div>
         <p className="fy-agent-directory-description">{description}</p>
-        {configurationObservationCopy(observation.readiness) ? (
+        {observationCopy ? (
           <p className="fy-agent-directory-card-feedback" data-tone="info">
-            {configurationObservationCopy(observation.readiness)}
+            {observationCopy}
           </p>
         ) : null}
         {authSlot}
@@ -290,10 +318,15 @@ function GenericDirectoryCard({
   const [pickingTarget, setPickingTarget] = useDialogState<true>(null);
   const [selectedTarget, setSelectedTarget] =
     useState<AgentInstallationTarget | null>(null);
-  const primaryAction = deriveAgentLifecyclePrimaryAction(
+  const rawPrimaryAction = deriveAgentLifecyclePrimaryAction(
     entry.id,
     observation.readiness ?? null,
   );
+  const updateVersion = confirmedDirectoryUpdateVersion(observation.readiness);
+  const primaryAction: AgentLifecyclePrimaryAction | null =
+    rawPrimaryAction === "update" && updateVersion === null
+      ? null
+      : rawPrimaryAction;
   const inventory = useAgentInstallationInventory(
     entry.id,
     primaryAction !== null,
@@ -319,6 +352,10 @@ function GenericDirectoryCard({
       );
     },
   });
+  const effectivePrimaryAction: AgentLifecyclePrimaryAction | null =
+    lifecycle.primaryAction === "update" && updateVersion === null
+      ? null
+      : lifecycle.primaryAction;
   const scanningCopy = directoryBusyCopy(observation);
   const targetStatus =
     primaryAction === null
@@ -356,6 +393,8 @@ function GenericDirectoryCard({
             observation={observation}
             scanningCopy={scanningCopy}
             lifecycle={lifecycle}
+            effectivePrimaryAction={effectivePrimaryAction}
+            updateVersion={updateVersion}
             targetStatus={targetStatus}
             originRef={pickerOriginRef}
             onConfigure={openTargetPicker}
@@ -379,16 +418,16 @@ function GenericDirectoryCard({
                 className="fy-control-button-primary"
                 disabled={
                   selectedTarget === null ||
-                  !lifecycle.primaryAction ||
+                  !effectivePrimaryAction ||
                   !selectedTarget.eligibleActions.includes(
-                    lifecycle.primaryAction,
+                    effectivePrimaryAction,
                   )
                 }
                 onClick={() => {
-                  if (!lifecycle.primaryAction || !selectedTarget) return;
+                  if (!effectivePrimaryAction || !selectedTarget) return;
                   setPickingTarget(null);
                   void lifecycle.prepare(
-                    lifecycle.primaryAction,
+                    effectivePrimaryAction,
                     selectedTarget,
                   );
                 }}
@@ -402,7 +441,7 @@ function GenericDirectoryCard({
         {pickingTarget ? (
           <LifecycleTargetPicker
             id={`agent-directory-target-${entry.id}`}
-            action={lifecycle.primaryAction ?? "install"}
+            action={effectivePrimaryAction ?? "install"}
             targets={eligibleTargets}
             value={selectedTarget?.targetId ?? null}
             onChange={setSelectedTarget}
@@ -427,6 +466,7 @@ function genericLifecycleSlotView(
   observation: AgentDirectoryRowObservation,
   scanningCopy: string | null,
   lifecycle: AgentLifecycleActionView,
+  effectivePrimaryAction: AgentLifecyclePrimaryAction | null,
   targetStatus:
     | "not_needed"
     | "loading"
@@ -446,10 +486,10 @@ function genericLifecycleSlotView(
   if (lifecycle.canRetry) {
     return { kind: "retry", onClick: () => void lifecycle.retry() };
   }
-  if (scanningCopy && !lifecycle.primaryAction) {
+  if (scanningCopy && !effectivePrimaryAction) {
     return { kind: "status", label: scanningCopy };
   }
-  if (lifecycle.primaryAction) {
+  if (effectivePrimaryAction) {
     if (targetStatus === "loading") {
       return { kind: "status", label: "正在读取安装目标" };
     }
@@ -458,7 +498,7 @@ function genericLifecycleSlotView(
     }
     return {
       kind: "primary",
-      action: lifecycle.primaryAction,
+      action: effectivePrimaryAction,
       onClick: () => void lifecycle.runPrimary(),
     };
   }
@@ -475,6 +515,8 @@ function GenericLifecycleSlot({
   observation,
   scanningCopy,
   lifecycle,
+  effectivePrimaryAction,
+  updateVersion,
   targetStatus,
   originRef,
   onConfigure,
@@ -482,6 +524,8 @@ function GenericLifecycleSlot({
   observation: AgentDirectoryRowObservation;
   scanningCopy: string | null;
   lifecycle: AgentLifecycleActionView;
+  effectivePrimaryAction: AgentLifecyclePrimaryAction | null;
+  updateVersion: string | null;
   targetStatus:
     | "not_needed"
     | "loading"
@@ -491,17 +535,33 @@ function GenericLifecycleSlot({
   originRef: DialogOriginRef;
   onConfigure: () => void;
 }) {
+  const view = genericLifecycleSlotView(
+    observation,
+    scanningCopy,
+    lifecycle,
+    effectivePrimaryAction,
+    targetStatus,
+    originRef,
+    onConfigure,
+  );
+  if (view.kind === "primary" && view.action === "update" && updateVersion) {
+    return (
+      <div className="fy-agent-directory-lifecycle-host">
+        <Button
+          className={
+            !observation.configurable ? "fy-control-button-primary" : undefined
+          }
+          onClick={view.onClick}
+        >
+          更新到 {updateVersion}
+        </Button>
+      </div>
+    );
+  }
   return (
     <AgentLifecycleActionSlot
       emphasizePrimary={!observation.configurable}
-      view={genericLifecycleSlotView(
-        observation,
-        scanningCopy,
-        lifecycle,
-        targetStatus,
-        originRef,
-        onConfigure,
-      )}
+      view={view}
     />
   );
 }
@@ -522,6 +582,7 @@ function CodexDirectoryCard({
   onCancel: () => Promise<void>;
 }) {
   const scanningCopy = directoryBusyCopy(observation);
+  const updateVersion = confirmedDirectoryUpdateVersion(observation.readiness);
   const error = projection.error
     ? codexInstallerErrorCopy(projection.error)
     : null;
@@ -544,6 +605,7 @@ function CodexDirectoryCard({
           scanningCopy={scanningCopy}
           observation={observation}
           projection={projection}
+          updateVersion={updateVersion}
           onRun={onRun}
           onCancel={onCancel}
         />
@@ -589,25 +651,42 @@ function CodexLifecycleSlot({
   scanningCopy,
   observation,
   projection,
+  updateVersion,
   onRun,
   onCancel,
 }: {
   scanningCopy: string | null;
   observation: AgentDirectoryRowObservation;
   projection: CodexDirectoryActionProjection;
+  updateVersion: string | null;
   onRun: () => Promise<void>;
   onCancel: () => Promise<void>;
 }) {
+  const view = codexLifecycleSlotView(
+    scanningCopy,
+    observation,
+    projection,
+    onRun,
+    onCancel,
+  );
+  if (view.kind === "primary" && view.action === "update" && updateVersion) {
+    return (
+      <div className="fy-agent-directory-lifecycle-host">
+        <Button
+          className={
+            !observation.configurable ? "fy-control-button-primary" : undefined
+          }
+          onClick={view.onClick}
+        >
+          更新到 {updateVersion}
+        </Button>
+      </div>
+    );
+  }
   return (
     <AgentLifecycleActionSlot
       emphasizePrimary={!observation.configurable}
-      view={codexLifecycleSlotView(
-        scanningCopy,
-        observation,
-        projection,
-        onRun,
-        onCancel,
-      )}
+      view={view}
     />
   );
 }
@@ -632,10 +711,22 @@ export function AgentDirectory({
   const { state, start, applyReadiness } = scanController;
   const scanning = state.status === "scanning";
   const complete = state.status === "complete";
-  const visibleEntries = applyCommittedAgentDirectoryOrder(
-    entries,
-    state.committedOrderIds,
-  ).filter((entry) => !selectedAgentId || entry.id === selectedAgentId);
+  const selectedEntries = selectedAgentId
+    ? applyCommittedAgentDirectoryOrder(
+        entries,
+        state.committedLayout?.orderIds ?? state.committedOrderIds,
+      ).filter((entry) => entry.id === selectedAgentId)
+    : [];
+  const groupedSections = selectedAgentId
+    ? []
+    : groupAgentDirectoryEntries(
+        entries,
+        state.committedLayout,
+        state.committedOrderIds,
+      );
+  const pendingReorder =
+    !selectedAgentId &&
+    hasPendingAgentDirectoryReorder(state, state.committedLayout);
   const hasSuccessfulResults = Object.keys(state.results).length > 0;
   const currentReadiness = state.currentSuccessIds
     .map((id) => state.results[id])
@@ -656,6 +747,32 @@ export function AgentDirectory({
     }
   }, [applyReadiness, installer, ports.agentInstallReadiness]);
 
+  const renderCard = (entry: AgentCatalogEntry) => {
+    const observation = observeAgentDirectoryRow(entry.id, state);
+    if (entry.id === "codex") {
+      return (
+        <CodexDirectoryCard
+          key={entry.id}
+          entry={entry}
+          observation={observation}
+          projection={codexProjection}
+          onConfigure={onConfigure}
+          onRun={runCodexAndReread}
+          onCancel={installer.cancel}
+        />
+      );
+    }
+    return (
+      <GenericDirectoryCard
+        key={entry.id}
+        entry={entry}
+        observation={observation}
+        onConfigure={onConfigure}
+        onReadinessChange={(data) => applyReadiness(entry.id, data)}
+      />
+    );
+  };
+
   return (
     <section className="fy-agent-directory" aria-label="AI 软件目录">
       <header className="fy-agent-directory-header">
@@ -663,7 +780,7 @@ export function AgentDirectory({
           <div className="fy-agent-directory-title-group">
             <h1 ref={headingRef} tabIndex={-1}>
               {selectedAgentId
-                ? `设置 ${visibleEntries[0]?.displayName ?? "AI 软件"}`
+                ? `设置 ${selectedEntries[0]?.displayName ?? "AI 软件"}`
                 : "我的 AI 软件"}
             </h1>
           </div>
@@ -707,33 +824,52 @@ export function AgentDirectory({
         </InlineNotice>
       ) : null}
 
-      <div className="fy-agent-directory-list">
-        {visibleEntries.map((entry) => {
-          const observation = observeAgentDirectoryRow(entry.id, state);
-          if (entry.id === "codex") {
+      {pendingReorder && !allFailed ? (
+        <InlineNotice tone="info">
+          扫描状态已原位更新，未调整卡片位置；点击「重新扫描」后将按最新状态重新分组。
+        </InlineNotice>
+      ) : null}
+
+      {selectedAgentId ? (
+        <div className="fy-agent-directory-list">
+          {selectedEntries.map(renderCard)}
+        </div>
+      ) : (
+        <div className="fy-agent-directory-groups">
+          {groupedSections.map((group) => {
+            const headingId = `fy-agent-directory-group-${group.id}`;
             return (
-              <CodexDirectoryCard
-                key={entry.id}
-                entry={entry}
-                observation={observation}
-                projection={codexProjection}
-                onConfigure={onConfigure}
-                onRun={runCodexAndReread}
-                onCancel={installer.cancel}
-              />
+              <section
+                key={group.id}
+                className="fy-agent-directory-group"
+                data-group={group.id}
+                aria-labelledby={headingId}
+              >
+                <div className="fy-agent-directory-group-header">
+                  <h2 id={headingId} className="fy-agent-directory-group-title">
+                    {group.label}
+                  </h2>
+                  <span
+                    className="fy-agent-directory-group-count"
+                    aria-label={`${group.label} ${group.entries.length} 个`}
+                  >
+                    {group.entries.length}
+                  </span>
+                </div>
+                {group.entries.length > 0 ? (
+                  <div className="fy-agent-directory-list">
+                    {group.entries.map(renderCard)}
+                  </div>
+                ) : (
+                  <p className="fy-agent-directory-group-empty">
+                    当前分组暂无软件
+                  </p>
+                )}
+              </section>
             );
-          }
-          return (
-            <GenericDirectoryCard
-              key={entry.id}
-              entry={entry}
-              observation={observation}
-              onConfigure={onConfigure}
-              onReadinessChange={(data) => applyReadiness(entry.id, data)}
-            />
-          );
-        })}
-      </div>
+          })}
+        </div>
+      )}
       <CodexInstallConfirmation installer={installer} />
     </section>
   );

@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
+import { initialRead } from "./initialRead";
 
+import { directoryEntry } from "../../../features/directory";
 import type { FeaturePorts } from "../../../features/ports";
 import {
   AGENT_CAPABILITY_IDS,
@@ -26,30 +28,6 @@ import {
   type ExternalAgentRuntimeStatus,
 } from "../../../features/types";
 import { hasExactKeys, isOneOf, isRecord } from "./validation";
-
-const EXPECTED_AGENT_LINK_IDS = {
-  qoderwork: ["product", "download", "terms"],
-  "trae-work": ["product", "download", "terms"],
-  workbuddy: ["product", "download", "terms"],
-  grokbuild: ["product", "docs", "download", "license"],
-  codex: ["product", "desktop", "download", "terms"],
-  "claude-code": ["product", "download", "terms"],
-  opencode: ["product", "desktop", "license", "terms"],
-  omp: ["product", "docs", "download", "license"],
-} as const satisfies Readonly<
-  Record<AgentCatalogId, readonly AgentOfficialLinkId[]>
->;
-
-const EXPECTED_AGENT_VARIANT_IDS = {
-  qoderwork: "qoderwork-cn",
-  "trae-work": "trae-work-cn",
-  workbuddy: "workbuddy",
-  grokbuild: "grokbuild",
-  codex: "codex",
-  "claude-code": "claude-code",
-  opencode: "opencode",
-  omp: "omp",
-} as const;
 
 function isReviewedDate(value: unknown): value is string {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value))
@@ -127,6 +105,7 @@ function parseAgentCatalogEntry(
   value: unknown,
   expectedId: AgentCatalogId,
 ): AgentCatalogEntry {
+  const entry = directoryEntry(expectedId);
   if (
     !isRecord(value) ||
     !hasExactKeys(value, [
@@ -138,7 +117,7 @@ function parseAgentCatalogEntry(
       "capabilities",
     ]) ||
     value.id !== expectedId ||
-    value.variantId !== EXPECTED_AGENT_VARIANT_IDS[expectedId] ||
+    value.variantId !== entry.variantId ||
     typeof value.displayName !== "string" ||
     value.displayName.trim().length === 0 ||
     value.displayName.trim() !== value.displayName ||
@@ -161,7 +140,7 @@ function parseAgentCatalogEntry(
     linkLabels.add(link.label);
   }
 
-  const expectedLinkIds = EXPECTED_AGENT_LINK_IDS[expectedId];
+  const expectedLinkIds = entry.officialLinkIds;
   if (
     officialLinks.length !== expectedLinkIds.length ||
     officialLinks.some((link, index) => link.id !== expectedLinkIds[index])
@@ -175,7 +154,7 @@ function parseAgentCatalogEntry(
 
   return {
     id: expectedId,
-    variantId: EXPECTED_AGENT_VARIANT_IDS[expectedId],
+    variantId: entry.variantId,
     displayName: value.displayName,
     description: value.description,
     officialLinks,
@@ -311,7 +290,9 @@ export function createAgentFeaturePorts(): Pick<
   return {
     catalog: {
       get: async () =>
-        parseAgentCatalog(await invoke<unknown>("get_agent_catalog")),
+        parseAgentCatalog(
+          await initialRead(invoke<unknown>("get_agent_catalog")),
+        ),
     },
     externalAgents: {
       getStatus: async (agentId) => {

@@ -1,7 +1,7 @@
 import {
   parseFileDisplayPath,
-  parseFileWriteTarget,
-  type FileWriteTarget,
+  parseAuthWriteTarget,
+  type AuthWriteTarget,
 } from "./file-writes";
 
 export const MANAGED_AUTH_CONTRACT_VERSION = 1 as const;
@@ -73,9 +73,27 @@ export const MANAGED_AUTH_CONNECTION_ACTIONS = [
   "restart",
   "open_consumer",
   "switch_to_official",
+  "adopt_external",
+  "reapply_account",
 ] as const;
 export type ManagedAuthConnectionAction =
   (typeof MANAGED_AUTH_CONNECTION_ACTIONS)[number];
+
+export function isCodexDriftAction(
+  action: ManagedAuthConnectionAction,
+): action is "adopt_external" | "reapply_account" {
+  return action === "adopt_external" || action === "reapply_account";
+}
+
+export function connectionActionNeedsAccount(
+  action: ManagedAuthConnectionAction,
+) {
+  return (
+    action === "connect_account" ||
+    action === "switch_account" ||
+    action === "reapply_account"
+  );
+}
 
 export const MANAGED_AUTH_REQUEST_MODES = [
   "official_subscription",
@@ -100,7 +118,15 @@ export type ManagedAuthCredentialManager =
 export const MANAGED_AUTH_REASON_CODES = [
   "native_only",
   "observer_unavailable",
+  "opencode_store_busy",
+  "opencode_store_read_only",
+  "opencode_store_unsupported",
+  "opencode_store_corrupt",
+  "opencode_store_ambiguous",
   "operation_conflict",
+  "refresh_outcome_unknown",
+  "refresh_paused",
+  "refresh_rate_limited",
   "requires_reauth",
   "migration_blocked",
   "secret_unavailable",
@@ -111,6 +137,7 @@ export const MANAGED_AUTH_REASON_CODES = [
   "target_changed",
   "pending_restart",
   "external_change_detected",
+  "codex_exit_required",
   "provider_not_supported",
   "callback_unavailable",
   "device_code_expired",
@@ -128,6 +155,7 @@ export const MANAGED_AUTH_LOGIN_STAGES = [
   "opening_browser",
   "awaiting_user",
   "exchanging_code",
+  "awaiting_confirmation",
   "saving_account",
   "connecting_consumer",
   "verifying",
@@ -149,6 +177,7 @@ export type ManagedAuthMutationOutcome =
 
 export const MANAGED_AUTH_QUOTA_STATUSES = [
   "available",
+  "stale",
   "unavailable",
   "requires_reauth",
   "native_refresh_required",
@@ -182,7 +211,19 @@ export interface ManagedAuthQuotaWindow {
   resetsAt: string | null;
 }
 
+const ACCOUNT_PLANS = [
+  "ChatGPT Free",
+  "ChatGPT Go",
+  "ChatGPT Plus",
+  "ChatGPT Pro",
+  "ChatGPT Team",
+  "ChatGPT Business",
+  "ChatGPT Enterprise",
+  "ChatGPT Edu",
+] as const;
+
 export interface ManagedAuthAccountQuota {
+  planSummary?: (typeof ACCOUNT_PLANS)[number];
   contractVersion: typeof MANAGED_AUTH_CONTRACT_VERSION;
   accountId: string;
   provider: ManagedAuthQuotaProvider;
@@ -200,7 +241,16 @@ export interface ManagedAuthProviderSummary {
   reasonCodes: ManagedAuthReasonCode[];
 }
 
+export interface ManagedAuthBillingIdentity {
+  workspaceLabel: string;
+  memberTag: string;
+}
+
 export interface ManagedAuthAccountSummary {
+  billingIdentity?: ManagedAuthBillingIdentity;
+  proxyReady?: boolean;
+  quotaRevision?: string;
+  reauthConsumers?: ManagedAuthConsumer[];
   accountId: string;
   revision: string;
   provider: ManagedAuthProvider;
@@ -235,6 +285,16 @@ export interface ManagedAuthConnectionSummary {
   reasonCodes: ManagedAuthReasonCode[];
 }
 
+export interface LoginReview {
+  confirmationId: string;
+  memberLabel: string;
+  memberTag: string;
+  workspaceLabel: string;
+  replacesExisting: boolean;
+  verifiedMember: boolean;
+  matchesExpected: boolean;
+}
+
 export interface ManagedAuthLoginSessionSnapshot {
   contractVersion: typeof MANAGED_AUTH_CONTRACT_VERSION;
   sessionId: string;
@@ -246,6 +306,7 @@ export interface ManagedAuthLoginSessionSnapshot {
   canCancel: boolean;
   canRetry: boolean;
   canSwitchToDeviceCode: boolean;
+  review?: LoginReview;
   officialHost: string;
   userCode: string | null;
   verificationUri: string | null;
@@ -288,7 +349,7 @@ export interface ManagedAuthConnectionActionPreview {
   expectedRevision: string;
   action: ManagedAuthConnectionAction;
   accountId: string | null;
-  writeTargets: FileWriteTarget[];
+  writeTargets: AuthWriteTarget[];
   preservedPaths: string[];
   canApply: boolean;
   reasonCodes: ManagedAuthReasonCode[];
@@ -311,7 +372,16 @@ export interface ManagedAuthAccountRemovalPreview {
   reasonCodes: ManagedAuthReasonCode[];
 }
 
+export interface ManagedAuthRemovalReceipt {
+  refresh: "completed" | "unknown";
+  connections: "completed" | "unknown" | "not_started";
+  nativeSignOut: "not_requested";
+  local: "completed" | "unknown" | "not_started";
+  serverRevocation: "unsupported";
+}
+
 export interface ManagedAuthMutationResult {
+  removal?: ManagedAuthRemovalReceipt;
   contractVersion: typeof MANAGED_AUTH_CONTRACT_VERSION;
   operationId: string;
   outcome: ManagedAuthMutationOutcome;
@@ -329,6 +399,10 @@ export interface ManagedAuthPort {
   getLoginSession(sessionId: string): Promise<ManagedAuthLoginSessionSnapshot>;
   cancelLogin(sessionId: string): Promise<ManagedAuthLoginSessionSnapshot>;
   reopenLogin(sessionId: string): Promise<ManagedAuthLoginSessionSnapshot>;
+  confirmLogin(
+    sessionId: string,
+    confirmationId: string,
+  ): Promise<ManagedAuthLoginSessionSnapshot>;
   switchLoginMethod(
     sessionId: string,
     method: ManagedAuthLoginMethod,
@@ -527,10 +601,43 @@ function parseProviderSummary(value: unknown): ManagedAuthProviderSummary {
   };
 }
 
-function parseAccount(value: unknown): ManagedAuthAccountSummary {
+function parseBillingIdentity(
+  value: unknown,
+  accountId: string,
+): ManagedAuthBillingIdentity {
   if (
     !isRecord(value) ||
+    !hasExactKeys(value, ["workspaceLabel", "memberTag"]) ||
+    typeof value.workspaceLabel !== "string" ||
+    !/^[0-9a-f]{8}$/u.test(value.workspaceLabel) ||
+    value.memberTag !== accountId.slice(-8)
+  ) {
+    dataError();
+  }
+  return { workspaceLabel: value.workspaceLabel, memberTag: value.memberTag };
+}
+
+function parseAccount(value: unknown): ManagedAuthAccountSummary {
+  if (!isRecord(value)) dataError();
+  const hasBilling = Object.prototype.hasOwnProperty.call(
+    value,
+    "billingIdentity",
+  );
+  const hasProxy = Object.prototype.hasOwnProperty.call(value, "proxyReady");
+  if (
+    ((hasBilling || hasProxy) &&
+      value.provider !== "openai" &&
+      value.provider !== "xai") ||
+    (hasProxy && typeof value.proxyReady !== "boolean") ||
     !hasExactKeys(value, [
+      ...(hasBilling ? ["billingIdentity"] : []),
+      ...(hasProxy ? ["proxyReady"] : []),
+      ...(Object.prototype.hasOwnProperty.call(value, "quotaRevision")
+        ? ["quotaRevision"]
+        : []),
+      ...(Object.prototype.hasOwnProperty.call(value, "reauthConsumers")
+        ? ["reauthConsumers"]
+        : []),
       "accountId",
       "revision",
       "provider",
@@ -554,8 +661,31 @@ function parseAccount(value: unknown): ManagedAuthAccountSummary {
   ) {
     dataError();
   }
+  const accountId = parseAccountId(value.accountId);
   return {
-    accountId: parseAccountId(value.accountId),
+    ...(hasBilling
+      ? {
+          billingIdentity: parseBillingIdentity(
+            value.billingIdentity,
+            accountId,
+          ),
+        }
+      : {}),
+    ...(typeof value.proxyReady === "boolean"
+      ? { proxyReady: value.proxyReady }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(value, "reauthConsumers")
+      ? {
+          reauthConsumers: parseUniqueEnumList(
+            value.reauthConsumers,
+            MANAGED_AUTH_CONSUMERS,
+          ),
+        }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(value, "quotaRevision")
+      ? { quotaRevision: parseRevision(value.quotaRevision) }
+      : {}),
+    accountId,
     revision: parseRevision(value.revision),
     provider: value.provider,
     login: parseBoundedText(value.login, 160),
@@ -627,7 +757,7 @@ function parseConnection(value: unknown): ManagedAuthConnectionSummary {
   ) {
     dataError();
   }
-  return {
+  const connection: ManagedAuthConnectionSummary = {
     connectionId: parseConnectionId(value.connectionId),
     revision: parseRevision(value.revision),
     consumer: value.consumer,
@@ -651,6 +781,37 @@ function parseConnection(value: unknown): ManagedAuthConnectionSummary {
       MANAGED_AUTH_REASON_CODES,
     ),
   };
+  if (
+    connection.allowedActions.some(isCodexDriftAction) &&
+    !codexExternalLogin(connection)
+  )
+    dataError();
+  return connection;
+}
+
+export function codexExternalLogin(
+  connection: ManagedAuthConnectionSummary,
+): "changed" | "retained" | null {
+  if (
+    connection.consumer !== "codex" ||
+    connection.provider !== "openai" ||
+    connection.credentialManager !== "codex" ||
+    connection.accountId !== null ||
+    connection.authStatus !== "disconnected" ||
+    connection.reasonCodes.includes("native_projection_unavailable")
+  )
+    return null;
+  if (connection.reasonCodes.includes("external_change_detected"))
+    return "changed";
+  // A retained login is no longer an unresolved conflict. It cannot be adopted again.
+  return connection.reasonCodes.length === 1 &&
+    connection.reasonCodes[0] === "native_only" &&
+    connection.officialSessionPreserved === true &&
+    connection.allowedActions.every(
+      (action) => action === "refresh" || action === "reapply_account",
+    )
+    ? "retained"
+    : null;
 }
 
 const OFFICIAL_HOST: Record<ManagedAuthProvider, string> = {
@@ -684,6 +845,43 @@ function parseVerificationUri(
   return parsed.toString();
 }
 
+function parseLoginReview(value: unknown): LoginReview {
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, [
+      "confirmationId",
+      "memberLabel",
+      "memberTag",
+      "workspaceLabel",
+      "verifiedMember",
+      "matchesExpected",
+      "replacesExisting",
+    ]) ||
+    typeof value.memberTag !== "string" ||
+    !/^[0-9a-f]{8}$/u.test(value.memberTag) ||
+    typeof value.memberLabel !== "string" ||
+    !/^(?:账号 [0-9a-f]{8}|[\p{L}\p{N}]•••@[a-zA-Z0-9.-]{1,100})$/u.test(
+      value.memberLabel,
+    ) ||
+    typeof value.workspaceLabel !== "string" ||
+    !/^[0-9a-f]{8}$/u.test(value.workspaceLabel) ||
+    typeof value.verifiedMember !== "boolean" ||
+    typeof value.matchesExpected !== "boolean" ||
+    typeof value.replacesExisting !== "boolean" ||
+    (!value.verifiedMember && value.replacesExisting)
+  )
+    dataError();
+  return {
+    confirmationId: parseSessionId(value.confirmationId),
+    memberLabel: value.memberLabel,
+    memberTag: value.memberTag,
+    workspaceLabel: value.workspaceLabel,
+    verifiedMember: value.verifiedMember,
+    matchesExpected: value.matchesExpected,
+    replacesExisting: value.replacesExisting,
+  };
+}
+
 export function parseManagedAuthLoginSession(
   value: unknown,
 ): ManagedAuthLoginSessionSnapshot {
@@ -708,6 +906,7 @@ export function parseManagedAuthLoginSession(
       "connectionId",
       "reasonCode",
       "terminal",
+      ...(value.stage === "awaiting_confirmation" ? ["review"] : []),
     ]) ||
     value.contractVersion !== MANAGED_AUTH_CONTRACT_VERSION ||
     !isOneOf(value.provider, MANAGED_AUTH_PROVIDERS) ||
@@ -742,6 +941,10 @@ export function parseManagedAuthLoginSession(
           /^[A-Z0-9-]{4,32}$/u.test(value.userCode)
         ? value.userCode
         : dataError();
+  const review =
+    value.stage === "awaiting_confirmation"
+      ? parseLoginReview(value.review)
+      : undefined;
   const terminalStages: ManagedAuthLoginStage[] = [
     "completed",
     "partial",
@@ -750,20 +953,32 @@ export function parseManagedAuthLoginSession(
     "expired",
   ];
   const terminal = terminalStages.includes(value.stage);
+  const cancellable =
+    !terminal &&
+    value.stage !== "saving_account" &&
+    value.stage !== "verifying";
   const retryStages: ManagedAuthLoginStage[] = ["failed", "expired"];
   if (
     value.terminal !== terminal ||
-    value.canCancel === terminal ||
+    value.canCancel !== cancellable ||
     value.canRetry !== retryStages.includes(value.stage) ||
     value.canSwitchToDeviceCode !==
       (value.provider === "openai" &&
         value.method === "browser_loopback" &&
-        !terminal) ||
+        cancellable &&
+        !review) ||
+    (review &&
+      (userCode !== null ||
+        verificationUri !== null ||
+        expiresAt !== null ||
+        value.reasonCode !== null)) ||
     (value.method === "browser_loopback" &&
       (userCode !== null || verificationUri !== null || expiresAt !== null)) ||
     (value.method === "device_code" &&
       !terminal &&
       value.stage !== "preparing" &&
+      !review &&
+      cancellable &&
       (userCode === null || verificationUri === null || expiresAt === null)) ||
     (value.purpose === "save_only" && value.consumer !== null) ||
     (value.purpose === "connect_consumer" && value.consumer === null) ||
@@ -791,6 +1006,7 @@ export function parseManagedAuthLoginSession(
     canCancel: value.canCancel,
     canRetry: value.canRetry,
     canSwitchToDeviceCode: value.canSwitchToDeviceCode,
+    ...(review ? { review } : {}),
     officialHost: value.officialHost,
     userCode,
     verificationUri,
@@ -963,12 +1179,13 @@ export function parseManagedAuthConnectionPreview(
     value.accountId !== request.accountId ||
     !Array.isArray(value.writeTargets) ||
     value.writeTargets.length > 4 ||
+    (request.action === "adopt_external" && value.writeTargets.length !== 0) ||
     !Array.isArray(value.preservedPaths) ||
     value.preservedPaths.length > 4 ||
     typeof value.canApply !== "boolean"
   )
     dataError();
-  const writeTargets = value.writeTargets.map(parseFileWriteTarget);
+  const writeTargets = value.writeTargets.map(parseAuthWriteTarget);
   const preservedPaths = value.preservedPaths.map(parseFileDisplayPath);
   if (
     new Set(writeTargets.map((target) => target.path)).size !==
@@ -994,6 +1211,42 @@ export function parseManagedAuthConnectionPreview(
   };
 }
 
+function parseRemovalReceipt(
+  value: unknown,
+  outcome: ManagedAuthMutationOutcome,
+): ManagedAuthRemovalReceipt {
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, [
+      "refresh",
+      "connections",
+      "nativeSignOut",
+      "local",
+      "serverRevocation",
+    ]) ||
+    !isOneOf(value.refresh, ["completed", "unknown"] as const) ||
+    !isOneOf(value.connections, [
+      "completed",
+      "unknown",
+      "not_started",
+    ] as const) ||
+    !isOneOf(value.local, ["completed", "unknown", "not_started"] as const) ||
+    value.nativeSignOut !== "not_requested" ||
+    value.serverRevocation !== "unsupported" ||
+    (value.refresh === "completed") !== (value.connections !== "not_started") ||
+    (value.connections === "completed") !== (value.local !== "not_started") ||
+    (outcome === "completed") !== (value.local === "completed")
+  )
+    dataError();
+  return {
+    refresh: value.refresh,
+    connections: value.connections,
+    nativeSignOut: value.nativeSignOut,
+    local: value.local,
+    serverRevocation: value.serverRevocation,
+  };
+}
+
 export function parseManagedAuthMutationResult(
   value: unknown,
 ): ManagedAuthMutationResult {
@@ -1005,6 +1258,7 @@ export function parseManagedAuthMutationResult(
       "outcome",
       "overview",
       "pendingRestartConsumers",
+      ...("removal" in value ? ["removal"] : []),
       "reasonCode",
     ]) ||
     value.contractVersion !== MANAGED_AUTH_CONTRACT_VERSION ||
@@ -1034,6 +1288,9 @@ export function parseManagedAuthMutationResult(
     outcome: value.outcome,
     overview: parseManagedAuthOverview(value.overview),
     pendingRestartConsumers,
+    ...("removal" in value
+      ? { removal: parseRemovalReceipt(value.removal, value.outcome) }
+      : {}),
     reasonCode: value.reasonCode,
   };
 }
@@ -1083,10 +1340,16 @@ export function parseManagedAuthAccountQuota(
       "status",
       "reasonCode",
       "windows",
+      ...(Object.prototype.hasOwnProperty.call(value, "planSummary")
+        ? ["planSummary"]
+        : []),
     ]) ||
     value.contractVersion !== MANAGED_AUTH_CONTRACT_VERSION ||
     value.accountId !== accountId ||
     !isOneOf(value.provider, MANAGED_AUTH_QUOTA_PROVIDERS) ||
+    (Object.prototype.hasOwnProperty.call(value, "planSummary") &&
+      (value.provider !== "openai" ||
+        !isOneOf(value.planSummary, ACCOUNT_PLANS))) ||
     !isIsoTimestamp(value.checkedAt) ||
     !isOneOf(value.status, MANAGED_AUTH_QUOTA_STATUSES) ||
     (value.reasonCode !== null &&
@@ -1105,6 +1368,10 @@ export function parseManagedAuthAccountQuota(
   if (
     (value.status === "available" &&
       (value.reasonCode !== null || windows.length === 0)) ||
+    (value.status === "stale" &&
+      (windows.length === 0 ||
+        (value.reasonCode !== "observer_unavailable" &&
+          value.reasonCode !== "refresh_rate_limited"))) ||
     (value.status === "native_refresh_required" &&
       (value.reasonCode !== null || windows.length > 0)) ||
     ((value.status === "unavailable" || value.status === "requires_reauth") &&
@@ -1119,6 +1386,9 @@ export function parseManagedAuthAccountQuota(
     checkedAt: value.checkedAt,
     status: value.status,
     reasonCode: value.reasonCode,
+    ...(isOneOf(value.planSummary, ACCOUNT_PLANS)
+      ? { planSummary: value.planSummary }
+      : {}),
     windows,
   };
 }
@@ -1203,9 +1473,7 @@ export function assertManagedAuthConnectionActionRequest(
     (request.accountId !== null &&
       (typeof request.accountId !== "string" ||
         !ACCOUNT_ID_PATTERN.test(request.accountId))) ||
-    (
-      ["connect_account", "switch_account"] as ManagedAuthConnectionAction[]
-    ).includes(request.action) !==
+    connectionActionNeedsAccount(request.action) !==
       (request.accountId !== null)
   ) {
     requestError();
@@ -1216,6 +1484,15 @@ export function assertManagedAuthConnectionActionRequest(
     action: request.action,
     accountId: request.accountId,
   };
+}
+
+export function assertManagedAuthConnectionPreviewId(
+  action: ManagedAuthConnectionAction,
+  previewId?: string | null,
+): string | null {
+  return previewId == null && !isCodexDriftAction(action)
+    ? null
+    : requestSessionId(previewId);
 }
 
 export function assertManagedAuthAccountMutation(

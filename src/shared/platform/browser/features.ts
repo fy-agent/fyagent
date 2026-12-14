@@ -1,10 +1,15 @@
 import { createIdleUpdaterSnapshot } from "../../features/app-updater-contract";
-import type {
-  ChangeSnapshotsPort,
-  ChangeSnapshotSummary,
+import { createBrowserPaletteImportPort } from "./paletteImport";
+import {
+  isChangeSnapshotId,
+  type ChangeSnapshotsPort,
+  type ChangeSnapshotSummary,
+  type PendingAssignment,
 } from "../../features/change-snapshots";
 import type { FeaturePorts } from "../../features/ports";
 import type { UsageQuotaPort } from "../../features/usage-quota";
+import type { WorkbenchTaskPort } from "../../features/workbench-task";
+import { isValidUuid } from "../../features/workbench-scope";
 
 export const NATIVE_ONLY_ERROR = "此操作仅在 FyAgent 桌面应用中可用";
 
@@ -17,6 +22,7 @@ const BROWSER_CONFLICT_SNAPSHOT_ID = "11111111-1111-4111-8111-111111111102";
 function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
   const now = Date.now();
   let previewSequence = 10;
+  let conflictReviewId: string | undefined;
   const snapshots: ChangeSnapshotSummary[] = [
     {
       snapshotId: "11111111-1111-4111-8111-111111111101",
@@ -76,14 +82,27 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
     const suffix = previewSequence.toString(16).padStart(12, "0");
     return `11111111-1111-4111-8111-${suffix}`;
   };
+  const recordedOperations = new Map<string, PendingAssignment>();
+  const rememberOperation = (record: PendingAssignment) => {
+    recordedOperations.set(record.operationId, record);
+    if (recordedOperations.size > 128) {
+      const oldest = recordedOperations.keys().next().value;
+      if (oldest !== undefined) recordedOperations.delete(oldest);
+    }
+  };
 
   return {
+    previewInterruptedConfig: rejectNativeOnly,
+    keepInterruptedConfig: rejectNativeOnly,
+    previewLegacyCleanup: rejectNativeOnly,
+    confirmLegacyCleanup: rejectNativeOnly,
     list: async (limit = 30) =>
       snapshots.slice(0, Math.max(1, limit)).map(cloneSummary),
     undo: async (
       snapshotId,
       forceOverwriteExternal = false,
       expectedConflictPaths,
+      expectedConflictReviewId,
     ) => {
       const target = snapshots.find((item) => item.snapshotId === snapshotId);
       if (!target) {
@@ -100,12 +119,16 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
         const currentConflicts = ["~/.claude/settings.json"];
         const acknowledged =
           forceOverwriteExternal &&
-          (expectedConflictPaths === undefined ||
-            currentConflicts.every((item) =>
-              expectedConflictPaths.includes(item),
-            ));
+          conflictReviewId !== undefined &&
+          expectedConflictReviewId === conflictReviewId &&
+          expectedConflictPaths?.length === currentConflicts.length &&
+          currentConflicts.every((item) =>
+            expectedConflictPaths.includes(item),
+          );
         if (!acknowledged) {
+          conflictReviewId = nextPreviewSnapshotId();
           return {
+            conflictReviewId,
             status: "conflict",
             snapshot: cloneSummary(target),
             conflictPaths: currentConflicts,
@@ -120,6 +143,23 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
         conflictPaths: [],
       };
     },
+    assign: rejectNativeOnly,
+    verifyAssignment: rejectNativeOnly,
+    pendingAssignments: async () => [],
+    acknowledgeAssignment: async (operationId) => {
+      if (!isChangeSnapshotId(operationId)) {
+        throw new Error("暂时无法核对上一次分配，请刷新后再试");
+      }
+      const recorded = recordedOperations.get(operationId);
+      if (!recorded) return null;
+      recordedOperations.delete(operationId);
+      return {
+        ...recorded,
+        operations: recorded.operations.map((op) => ({ ...op })),
+        changedIndices: [...recorded.changedIndices],
+      };
+    },
+    lookupAssignment: rejectNativeOnly,
     batchToggleSkillApp: async (args) => {
       const ops = args.operations?.length
         ? args.operations
@@ -146,6 +186,22 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
         canUndo: true,
         undoneAt: null,
       });
+      if (isChangeSnapshotId(args.operationId)) {
+        rememberOperation({
+          operationId: args.operationId,
+          targetId: "skill.bulk",
+          operations: ops.map(({ id, target, enabled }) => ({
+            id,
+            target,
+            enabled,
+          })),
+          changedIndices: ops.map((_, index) => index),
+          missingCount: 0,
+          preconfigureOnly: false,
+          state: "confirmed",
+          snapshotId,
+        });
+      }
       return { snapshotId };
     },
     batchToggleMcpApp: async (args) => {
@@ -174,7 +230,56 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
         canUndo: true,
         undoneAt: null,
       });
+      if (isChangeSnapshotId(args.operationId)) {
+        rememberOperation({
+          operationId: args.operationId,
+          targetId: "mcp.bulk",
+          operations: ops.map(({ id, target, enabled }) => ({
+            id,
+            target,
+            enabled,
+          })),
+          changedIndices: ops.map((_, index) => index),
+          missingCount: 0,
+          preconfigureOnly: false,
+          state: "confirmed",
+          snapshotId,
+        });
+      }
       return { snapshotId };
+    },
+  };
+}
+
+function createBrowserWorkbenchTaskPort(
+  isProjectBound = false,
+): WorkbenchTaskPort {
+  return {
+    isProjectBound,
+    getSource: rejectNativeOnly,
+    submitTask: rejectNativeOnly,
+    lookupResult: rejectNativeOnly,
+    readReview: rejectNativeOnly,
+    acknowledgeReview: rejectNativeOnly,
+    getDraft: rejectNativeOnly,
+    saveDraft: rejectNativeOnly,
+    clearDraft: rejectNativeOnly,
+    recordMetric: rejectNativeOnly,
+    observeFirstUse: rejectNativeOnly,
+    readFirstUseSample: rejectNativeOnly,
+    selectionRewrite: {
+      read: rejectNativeOnly,
+      save: rejectNativeOnly,
+      prepare: rejectNativeOnly,
+      generate: rejectNativeOnly,
+      replace: rejectNativeOnly,
+      undo: rejectNativeOnly,
+    },
+    forProject: (scope: string) => {
+      if (!isValidUuid(scope)) {
+        throw new Error("unsafe_input");
+      }
+      return createBrowserWorkbenchTaskPort(true);
     },
   };
 }
@@ -225,6 +330,10 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       saveExport: rejectNativeOnly,
       cancel: rejectNativeOnly,
     },
+    credentialVault: {
+      status: rejectNativeOnly,
+      perform: rejectNativeOnly,
+    },
     databaseRecovery: {
       list: rejectNativeOnly,
       restore: rejectNativeOnly,
@@ -236,6 +345,14 @@ export function createBrowserFeaturePorts(): FeaturePorts {
     catalog: {
       get: rejectNativeOnly,
     },
+    experimentalSubscriptions: {
+      listBindings: rejectNativeOnly,
+      pause: rejectNativeOnly,
+      disconnect: rejectNativeOnly,
+      get: rejectNativeOnly,
+      setVisible: rejectNativeOnly,
+      accept: rejectNativeOnly,
+    },
     managedAuth: {
       getOverview: rejectNativeOnly,
       getAccountQuota: rejectNativeOnly,
@@ -243,6 +360,7 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       getLoginSession: rejectNativeOnly,
       cancelLogin: rejectNativeOnly,
       reopenLogin: rejectNativeOnly,
+      confirmLogin: rejectNativeOnly,
       switchLoginMethod: rejectNativeOnly,
       setDefaultAccount: rejectNativeOnly,
       previewAccountRemoval: rejectNativeOnly,
@@ -274,6 +392,7 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       cancelChangeJob: rejectNativeOnly,
       getChangeJob: rejectNativeOnly,
       listRecoverableChangeJobs: rejectNativeOnly,
+      readChangePlanReceipts: rejectNativeOnly,
     },
     changeSnapshots: createBrowserChangeSnapshotsPort(),
     externalAgents: {
@@ -327,6 +446,7 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       openLogDirectory: rejectNativeOnly,
       subscribeJobUpdates: rejectNativeOnly,
     },
+    byokBackup: { read: rejectNativeOnly, update: rejectNativeOnly },
     providers: {
       getAll: rejectNativeOnly,
       add: rejectNativeOnly,
@@ -356,6 +476,9 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       listCustomGatewayTemplates: async () => [],
       saveCustomGatewayTemplate: rejectNativeOnly,
       deleteCustomGatewayTemplate: rejectNativeOnly,
+      getProviderHeaderSummary: rejectNativeOnly,
+      retryProviderHeaders: rejectNativeOnly,
+      probeCodexDraft: rejectNativeOnly,
       probeSavedModel: rejectNativeOnly,
       fetchModels: rejectNativeOnly,
       checkReachability: rejectNativeOnly,
@@ -425,6 +548,8 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       installFromZip: rejectNativeOnly,
     },
     mcp: {
+      probeRuntimes: rejectNativeOnly,
+      create: rejectNativeOnly,
       getAll: async () => ({}),
       upsert: rejectNativeOnly,
       delete: rejectNativeOnly,
@@ -465,6 +590,41 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       installOfficialNpm: rejectNativeOnly,
       installNative: rejectNativeOnly,
     },
+    workbenchContext: { inspect: rejectNativeOnly },
+    stateDiagnostics: { read: rejectNativeOnly },
+    paletteImport: createBrowserPaletteImportPort(),
+    workbenchRules: { preview: rejectNativeOnly, confirm: rejectNativeOnly },
+    workbenchHandoff: { preview: rejectNativeOnly, prepare: rejectNativeOnly },
+    workbenchTeam: {
+      read: rejectNativeOnly,
+      preview: rejectNativeOnly,
+      accept: rejectNativeOnly,
+      revoke: rejectNativeOnly,
+    },
+    workbenchMethods: {
+      read: rejectNativeOnly,
+      update: rejectNativeOnly,
+      preview: rejectNativeOnly,
+      previewExport: rejectNativeOnly,
+      export: rejectNativeOnly,
+      import: rejectNativeOnly,
+    },
+    toolCatalog: {
+      readDrift: rejectNativeOnly,
+      read: rejectNativeOnly,
+      probe: rejectNativeOnly,
+    },
+    workbenchMemory: { read: rejectNativeOnly, update: rejectNativeOnly },
+    projectHome: {
+      read: rejectNativeOnly,
+      create: rejectNativeOnly,
+      select: rejectNativeOnly,
+      removeIndex: rejectNativeOnly,
+      saveNextStep: rejectNativeOnly,
+      openItem: rejectNativeOnly,
+      exportHistory: rejectNativeOnly,
+    },
+    workbenchTask: createBrowserWorkbenchTaskPort(),
     sessions: {
       listSessions: rejectNativeOnly,
       getSessionMessages: rejectNativeOnly,

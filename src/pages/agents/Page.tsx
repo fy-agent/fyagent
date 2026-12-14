@@ -1,6 +1,8 @@
-import { lazy, Suspense, useEffect, useRef } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
+import { useActiveProject } from "../../shared/features/active-project";
+import { ProjectTaskScope } from "../../shared/features/provider";
 import { PRODUCT_DIRECTORY } from "../../shared/features/directory";
 import { appendAgentReturnToPath } from "../../shared/features/agent-navigation";
 import {
@@ -15,7 +17,11 @@ import { EmptyState, InlineNotice, Spinner } from "../../shared/ui/primitives";
 import { AgentConfiguration } from "./AgentConfiguration";
 import { AgentDirectory } from "./AgentDirectory";
 import { AGENT_SECTION_IDS, type AgentSection } from "./agentSections";
-import { useAgentDirectoryScan } from "./useAgentDirectoryScan";
+import { SelectionRewriteDrawer } from "./first-use/SelectionRewriteDrawer";
+import {
+  observeAgentDirectoryRow,
+  useAgentDirectoryScan,
+} from "./useAgentDirectoryScan";
 import "./Page.css";
 
 const FirstUseGuide = lazy(() =>
@@ -53,7 +59,11 @@ export function AgentsPage() {
   const showGuide =
     showDirectory && !setupEntry && guideQuery.data === "pending";
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const rewriteOriginRef = useRef<HTMLElement | null>(null);
   const guideWasShown = useRef(false);
+  const [rewriteOpen, setRewriteOpen] = useState(false);
+  const project = useActiveProject(visible && (showGuide || rewriteOpen));
+  const scope = project.data?.scope ?? null;
   useFrontendReady(
     !catalogQuery.isPending &&
       !guideLoading &&
@@ -102,6 +112,10 @@ export function AgentsPage() {
     setSearchParams,
     visible,
   ]);
+
+  if ((!visible || showGuide || !showDirectory || setupEntry) && rewriteOpen) {
+    setRewriteOpen(false);
+  }
 
   const returnToDirectory = () => {
     setSearchParams({});
@@ -156,37 +170,77 @@ export function AgentsPage() {
             </EmptyState>
           }
         >
-          <FirstUseGuide
-            entries={entries}
-            onConfigure={({ agentId, intent }) =>
-              setSearchParams(
-                intent === "keep"
-                  ? { target: agentId, section: "models", intent: "keep" }
-                  : { setup: agentId },
-              )
-            }
-          />
+          {project.isPending ? (
+            <Spinner label="正在读取本机环境" />
+          ) : (
+            <ProjectTaskScope key={scope ?? "unbound"} scope={scope}>
+              <FirstUseGuide
+                entries={entries}
+                onConfigure={({ agentId, intent }) =>
+                  setSearchParams(
+                    intent === "keep"
+                      ? { target: agentId, section: "models", intent: "keep" }
+                      : { setup: agentId },
+                  )
+                }
+              />
+            </ProjectTaskScope>
+          )}
         </Suspense>
       ) : showDirectory ? (
-        <AgentDirectory
-          headingRef={headingRef}
-          entries={entries}
-          scanController={scanController}
-          selectedAgentId={setupEntry?.agentId}
-          onBack={setupEntry ? returnToDirectory : undefined}
-          onConfigure={(agentId) => {
-            if (setupEntry?.agentId === agentId) {
-              navigate(
-                appendAgentReturnToPath(
-                  `/models?target=${encodeURIComponent(setupEntry.modelTarget)}`,
-                  { agentId, section: "models" },
-                ),
-              );
-              return;
-            }
-            setSearchParams({ target: agentId, section: "models" });
-          }}
-        />
+        <>
+          <AgentDirectory
+            headingRef={headingRef}
+            entries={entries}
+            scanController={scanController}
+            selectedAgentId={setupEntry?.agentId}
+            onBack={setupEntry ? returnToDirectory : undefined}
+            onConfigure={(agentId) => {
+              if (setupEntry?.agentId === agentId) {
+                navigate(
+                  appendAgentReturnToPath(
+                    `/models?target=${encodeURIComponent(setupEntry.modelTarget)}`,
+                    { agentId, section: "models" },
+                  ),
+                );
+                return;
+              }
+              setSearchParams({ target: agentId, section: "models" });
+            }}
+          />
+          {!setupEntry ? (
+            <section
+              className="fy-agent-directory"
+              aria-label="独立划词改写入口"
+            >
+              <div className="fy-agent-directory-header">
+                <div className="fy-agent-directory-title-group">
+                  <p>需要润色局部文字时，可手动打开独立的划词改写编辑器。</p>
+                </div>
+                <Button
+                  disabled={!visible}
+                  onClick={(event) => {
+                    rewriteOriginRef.current = event.currentTarget;
+                    setRewriteOpen(true);
+                  }}
+                >
+                  划词改写
+                </Button>
+              </div>
+            </section>
+          ) : null}
+          {rewriteOpen && project.isPending ? (
+            <Spinner label="正在读取本机环境" />
+          ) : (
+            <ProjectTaskScope key={scope ?? "unbound"} scope={scope}>
+              <SelectionRewriteDrawer
+                open={rewriteOpen}
+                onOpenChange={setRewriteOpen}
+                originRef={rewriteOriginRef}
+              />
+            </ProjectTaskScope>
+          )}
+        </>
       ) : catalogEntry && directoryEntry ? (
         <AgentConfiguration
           key={directoryEntry.agentId}
@@ -195,6 +249,10 @@ export function AgentsPage() {
           installReadiness={
             scanController.state.results[directoryEntry.agentId]
           }
+          installObservation={observeAgentDirectoryRow(
+            directoryEntry.agentId,
+            scanController.state,
+          )}
           section={section}
           keepingCurrent={searchParams.get("intent") === "keep"}
           onBack={returnToDirectory}

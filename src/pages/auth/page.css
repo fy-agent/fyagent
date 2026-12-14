@@ -196,12 +196,12 @@
 .fy-auth-filter-row button {
   min-height: 28px;
   padding: 3px 10px;
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-control);
   border-radius: var(--fy-radius-pill);
   color: var(--fy-text-secondary);
   font: inherit;
   font-size: 11px;
-  background: var(--fy-surface-soft);
+  background: var(--fy-surface-primary);
   cursor: pointer;
 }
 
@@ -291,6 +291,11 @@
   border-radius: var(--fy-radius-item);
 }
 
+:root[data-theme="dark"] .fy-auth-provider-mark:has(> img) {
+  background: var(--fy-brand-badge-surface);
+  border-color: var(--fy-brand-badge-border);
+}
+
 .fy-auth-provider-mark img,
 .fy-auth-provider-mark svg {
   display: block;
@@ -315,6 +320,7 @@
   display: grid;
   align-content: start;
   gap: 14px;
+  padding-bottom: 56px;
 }
 
 .fy-auth-detail-header,
@@ -451,11 +457,11 @@
   min-width: 0;
   min-height: 150px;
   padding: 14px;
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-control);
   border-radius: var(--fy-radius-item);
-  color: var(--fy-text);
+  color: var(--fy-text-primary);
   text-align: left;
-  background: var(--fy-surface-soft);
+  background: var(--fy-surface-subtle);
   cursor: pointer;
 }
 
@@ -467,7 +473,13 @@
 
 .fy-auth-login-options button:disabled {
   cursor: not-allowed;
-  opacity: 0.55;
+  border-color: var(--fy-border-control);
+  color: var(--fy-text-disabled);
+  background: var(--fy-surface-inset);
+}
+
+.fy-auth-login-options button:disabled small {
+  color: var(--fy-text-disabled);
 }
 
 .fy-auth-login-options button > span:last-child,
@@ -705,6 +717,44 @@
     max-width: 100%;
     overflow-wrap: anywhere;
     font-size: 19px;
+  }
+}
+
+/* At compact shell heights the header and summary can leave less than one
+   button row. Keep them in the same scroll area as the active tab. */
+@media (max-height: 420px) {
+  .fy-feature-page.fy-split-page.fy-auth-page {
+    overflow: auto;
+  }
+
+  .fy-auth-page .fy-auth-view-panel[data-layout="workspace"]:not([hidden]),
+  .fy-auth-page .fy-auth-master-detail {
+    flex: none;
+    overflow: visible;
+  }
+
+  /* The resizable group sets height and clipping inline, even when stacked. */
+  .fy-auth-master-detail .fy-split-group {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+  }
+
+  .fy-auth-master-detail[data-stacked="true"]
+    .fy-split-group
+    > :not(.fy-split-resize-handle) {
+    flex: none !important;
+  }
+
+  .fy-auth-master-detail .fy-split-pane {
+    height: auto;
+    overflow: visible !important;
+  }
+
+  .fy-auth-master-detail .fy-split-pane > * {
+    height: auto;
+    min-height: 0;
+    overflow: visible;
   }
 }
 

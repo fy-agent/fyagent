@@ -638,7 +638,7 @@ pub(super) fn build_claude_quick_setup_live_projection(
     Ok(current)
 }
 
-fn write_quick_setup_codex_live(provider: &Provider) -> Result<(), AppError> {
+pub(super) fn write_quick_setup_codex_live(provider: &Provider) -> Result<(), AppError> {
     let config_path = crate::codex_config::get_codex_config_path();
     let current_config = if config_path.exists() {
         std::fs::read_to_string(&config_path).map_err(|error| AppError::io(&config_path, error))?
@@ -653,6 +653,23 @@ fn write_quick_setup_codex_live(provider: &Provider) -> Result<(), AppError> {
         .ok_or_else(|| {
             AppError::Config("Codex Quick Setup projection is missing config".to_string())
         })?;
+    if let Some(projection) = provider
+        .meta
+        .as_ref()
+        .and_then(|m| m.native_header_projection.as_ref())
+    {
+        let text = projection
+            .patch(
+                current_live
+                    .get("config")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                patched_config,
+            )
+            .map_err(|e| AppError::Message(e.safe_code()))?;
+        return crate::codex_config::write_codex_live_config_atomic(Some(&text));
+    }
+    super::headers::guard_direct(provider).map_err(|e| AppError::Message(e.safe_code()))?;
     crate::codex_config::write_codex_live_config_atomic(Some(patched_config))
 }
 

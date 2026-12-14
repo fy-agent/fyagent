@@ -1,0 +1,41 @@
+.fy-selection-rewrite,
+.fy-selection-rewrite section {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+}
+
+.fy-selection-rewrite .fy-control-textarea {
+  resize: vertical;
+  min-height: 7em;
+  width: 100%;
+}
+
+.fy-selection-rewrite p {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.fy-selection-rewrite-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.fy-selection-rewrite section {
+  padding: 12px;
+  border: 1px solid var(--fy-border-control);
+  border-radius: var(--fy-radius-panel);
+  background: var(--fy-surface-inset);
+}
+
+.fy-selection-diff del {
+  color: var(--fy-danger-text);
+  background: var(--fy-danger-surface);
+}
+
+.fy-selection-diff ins {
+  color: var(--fy-success);
+  background: var(--fy-status-ok-bg);
+}

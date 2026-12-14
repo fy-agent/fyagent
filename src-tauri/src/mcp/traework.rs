@@ -47,7 +47,7 @@ fn backup_mcp_path() -> PathBuf {
     trae_user_dir().join("mcp.json.backup")
 }
 
-fn should_sync_traework_mcp() -> bool {
+pub(super) fn should_sync_traework_mcp() -> bool {
     trae_user_dir().exists() || canonical_mcp_path().exists()
 }
 

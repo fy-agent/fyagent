@@ -134,16 +134,40 @@ string_enum!(ChangeResultCode {
     ReadbackUnavailable,
     RecoveryRequired
 });
+// Closed preflight causes, independent of the legacy persisted capability.
+string_enum!(SecretDependencyReason {
+    CredentialReadFailed,
+    ManagedBindingUnavailable,
+    InvalidConfiguration,
+    MissingApiKey
+});
+impl From<SecretDependencyReason> for ChangePlanErrorCode {
+    fn from(reason: SecretDependencyReason) -> Self {
+        match reason {
+            SecretDependencyReason::CredentialReadFailed => Self::CredentialReadFailed,
+            SecretDependencyReason::ManagedBindingUnavailable => Self::ManagedBindingUnavailable,
+            SecretDependencyReason::InvalidConfiguration => Self::InvalidConfiguration,
+            SecretDependencyReason::MissingApiKey => Self::MissingApiKey,
+        }
+    }
+}
+
 string_enum!(ChangePlanErrorCode {
     UnsupportedOperation,
     InvalidTarget,
     TargetNotFound,
     TargetAlreadyCurrent,
+    CredentialReadFailed,
+    ManagedBindingUnavailable,
+    InvalidConfiguration,
+    MissingApiKey,
     SecretDependencyUnavailable,
     InvalidDigest,
     Expired,
     Consumed,
     Stale,
+    RepreviewRequired,
+    ProxyRouteRequired,
     PlanNotFound,
     JobNotFound,
     Internal
@@ -234,6 +258,8 @@ pub struct ChangePartialResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangePlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_header_preview: Option<crate::services::provider::headers::HeaderPreview>,
     pub plan_id: String,
     pub operation: ChangeOperation,
     pub target_provider_id: String,
@@ -252,6 +278,29 @@ pub struct ChangePlan {
     pub restart_expectation: RestartRequirement,
     pub risks: Vec<ChangePlanRisk>,
     pub evidence_note: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChangeReceiptQuery {
+    pub operation: ChangeOperation,
+    pub plan_id: Option<String>,
+    pub before_plan_id: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeReceipt {
+    pub operation: ChangeOperation,
+    pub target_provider_name: String,
+    pub job: ChangeJobSnapshot,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeReceiptPage {
+    pub items: Vec<ChangeReceipt>,
+    pub next_before_plan_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -455,6 +504,7 @@ mod tests {
         assert_eq!(fixture["contractVersion"], CHANGE_PLAN_CONTRACT_VERSION);
 
         let plan = ChangePlan {
+            request_header_preview: None,
             plan_id: "plan-1".into(),
             operation: ChangeOperation::CodexProviderSwitch,
             target_provider_id: "provider-1".into(),

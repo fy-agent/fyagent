@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::services::provider::headers::{self, HeaderContext, HeaderDraft, ResolvedHeaders};
 use reqwest::{header, Client};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -33,6 +34,8 @@ const DEFAULT_USER_AGENT: &str = concat!("FyAgent/", env!("CARGO_PKG_VERSION"));
 pub enum SavedModelProbeCategory {
     Ok,
     InvalidKey,
+    RemoteUnauthorized,
+    RemoteForbidden,
     QuotaExhausted,
     EndpointOrModelMismatch,
     NetworkUnreachable,
@@ -86,9 +89,13 @@ type ProbeVerdict = (SavedModelProbeCategory, &'static str);
 
 fn classify_http_failure(status: u16) -> ProbeVerdict {
     match status {
-        401 | 403 => (
-            SavedModelProbeCategory::InvalidKey,
-            "鉴权失败：API Key 无效、已过期或无该模型权限",
+        401 => (
+            SavedModelProbeCategory::RemoteUnauthorized,
+            "服务未接受当前凭据，请检查凭据后重试",
+        ),
+        403 => (
+            SavedModelProbeCategory::RemoteForbidden,
+            "服务拒绝访问，请检查账号或模型权限",
         ),
         402 | 429 => (
             SavedModelProbeCategory::QuotaExhausted,
@@ -105,22 +112,87 @@ fn classify_http_failure(status: u16) -> ProbeVerdict {
     }
 }
 
+#[cfg(test)]
 pub async fn probe_saved_model(
     state: &AppState,
     request: SavedModelProbeRequest,
 ) -> Result<SavedModelProbeResult, String> {
-    let model_id = request.model_id.trim().to_string();
-    if model_id.is_empty() || model_id.len() > 256 {
-        return Err("无效的模型 ID".to_string());
-    }
+    probe_saved_model_with_headers(state, request, None, None).await
+}
 
+pub(crate) async fn probe_saved_model_with_headers(
+    state: &AppState,
+    request: SavedModelProbeRequest,
+    context: Option<&HeaderContext>,
+    draft: Option<&HeaderDraft>,
+) -> Result<SavedModelProbeResult, String> {
+    let model_id = request.model_id.trim();
+    if model_id.is_empty() || model_id.len() > 256 {
+        return Err("无效的模型 ID".to_owned());
+    }
     let spec = resolve_saved_probe_spec(
         state,
         &request.target,
         request.provider_id.as_deref(),
-        &model_id,
+        model_id,
     )?;
-    execute_lightweight_probe(spec).await
+    let resolved = if matches!(request.target, BatchSetupTargetId::Codex) {
+        let id = match &request.provider_id {
+            Some(id) if !id.trim().is_empty() => id.trim().to_owned(),
+            _ => state
+                .db
+                .get_current_provider("codex")
+                .map_err(|_| "storage")?
+                .ok_or("stale")?,
+        };
+        let stored = state
+            .db
+            .get_provider_by_id(&id, "codex")
+            .map_err(|_| "storage")?
+            .ok_or("stale")?;
+        match (context, draft) {
+            (Some(context), Some(draft)) if draft.provider_id == id => Some(
+                headers::resolve_draft(state, context, draft, &spec.url, spec.api_key.is_some())
+                    .map_err(|e| e.safe_code())?,
+            ),
+            (Some(context), None) => headers::resolve_saved(&state.db, context, &stored, &spec.url)
+                .map_err(|e| e.safe_code())?,
+            (None, None) => {
+                headers::guard_direct(&stored).map_err(|e| e.safe_code())?;
+                None
+            }
+            _ => return Err("invalid_input".into()),
+        }
+    } else if draft.is_some() {
+        return Err("unsupported_client".into());
+    } else {
+        None
+    };
+    execute_lightweight_probe(spec, resolved.as_ref()).await
+}
+
+pub(crate) async fn probe_codex_draft(
+    base_url: &str,
+    api_key: String,
+    model_id: String,
+    protocol: ApiProtocol,
+    resolved: &ResolvedHeaders,
+) -> Result<SavedModelProbeResult, String> {
+    if model_id.trim().is_empty()
+        || model_id.len() > 256
+        || matches!(protocol, ApiProtocol::Anthropic)
+    {
+        return Err("invalid_input".into());
+    }
+    let spec = build_validated_spec(
+        BatchSetupTargetId::Codex,
+        base_url,
+        Some(api_key),
+        protocol,
+        AnthropicAuthMode::ApiKeyHeader,
+        model_id,
+    )?;
+    execute_lightweight_probe(spec, Some(resolved)).await
 }
 
 fn build_validated_spec(
@@ -677,12 +749,15 @@ fn classify_error_envelope(body: &Value) -> ProbeVerdict {
         {
             return classify_http_failure(429);
         }
+        if ["forbidden", "permission denied", "permission error"]
+            .iter()
+            .any(|hint| text.contains(hint))
+        {
+            return classify_http_failure(403);
+        }
         if [
             "authentication",
             "unauthorized",
-            "forbidden",
-            "permission denied",
-            "permission error",
             "invalid api key",
             "incorrect api key",
             "invalid key",
@@ -811,6 +886,7 @@ fn finish_probe(
 
 async fn execute_lightweight_probe(
     spec: ResolvedProbeSpec,
+    resolved: Option<&ResolvedHeaders>,
 ) -> Result<SavedModelProbeResult, String> {
     let mut builder = Client::builder()
         .timeout(QUICK_PROBE_TIMEOUT)
@@ -821,9 +897,16 @@ async fn execute_lightweight_probe(
     let client = builder
         .build()
         .map_err(|_| "无法初始化网络探测客户端".to_string())?;
-    let request = build_probe_request(&client, &spec)?;
+    let mut request = build_probe_request(&client, &spec)?
+        .build()
+        .map_err(|_| "invalid_input")?;
+    if let Some(headers) = resolved {
+        headers
+            .attach(&spec.url, request.headers_mut())
+            .map_err(|e| e.safe_code())?;
+    }
     let start = Instant::now();
-    let (verdict, status) = match request.send().await {
+    let (verdict, status) = match client.execute(request).await {
         Ok(resp) => {
             let status = resp.status().as_u16();
             (classify_response(spec.protocol, resp).await, Some(status))
@@ -968,11 +1051,13 @@ mod tests {
 
     #[test]
     fn classifies_wrapped_errors_without_exposing_gateway_text() {
-        use SavedModelProbeCategory::{EndpointOrModelMismatch, InvalidKey, QuotaExhausted};
+        use SavedModelProbeCategory::{
+            EndpointOrModelMismatch, QuotaExhausted, RemoteForbidden, RemoteUnauthorized,
+        };
         for (body, category) in [
             (
                 json!({"error":{"type":"authentication_error","message":"invalid api key sk-private"}}),
-                InvalidKey,
+                RemoteUnauthorized,
             ),
             (
                 json!({"error":{"code":"insufficient_quota"}}),
@@ -984,9 +1069,9 @@ mod tests {
             ),
             (
                 json!({"success":false,"code":401,"message":"bad key"}),
-                InvalidKey,
+                RemoteUnauthorized,
             ),
-            (json!({"code":"403","msg":"sk-private"}), InvalidKey),
+            (json!({"code":"403","msg":"sk-private"}), RemoteForbidden),
             (json!({"code":429,"message":"sk-private"}), QuotaExhausted),
             (
                 json!({"code":404,"msg":"<html>sk-private</html>"}),
@@ -994,7 +1079,7 @@ mod tests {
             ),
             (
                 json!({"choices":[{}],"error":"invalid_api_key sk-private"}),
-                InvalidKey,
+                RemoteUnauthorized,
             ),
             (
                 json!({"choices":[{}],"success":false}),
@@ -1159,14 +1244,31 @@ mod tests {
     }
 
     #[test]
+    fn review501_remote_denials_are_distinct_and_preserve_transport_status() {
+        let reports = [401, 403].map(|status| {
+            let failure = finish_probe(classify_http_failure(status), Some(status), 42);
+            let dto = serde_json::to_value(failure).unwrap();
+            assert_eq!(dto["httpStatus"], status);
+            assert_eq!(dto["verificationStage"], "configured_only");
+            assert_eq!(dto["ok"], false);
+            dto["category"].clone()
+        });
+        assert_eq!(
+            json!(reports),
+            json!(["remote_unauthorized", "remote_forbidden"])
+        );
+        assert!(serde_json::from_value::<SavedModelProbeCategory>(json!("invalid_key")).is_ok());
+    }
+
+    #[test]
     fn classifies_non_success_http_statuses() {
         assert_eq!(
             classify_http_failure(401).0,
-            SavedModelProbeCategory::InvalidKey
+            SavedModelProbeCategory::RemoteUnauthorized
         );
         assert_eq!(
             classify_http_failure(403).0,
-            SavedModelProbeCategory::InvalidKey
+            SavedModelProbeCategory::RemoteForbidden
         );
         assert_eq!(
             classify_http_failure(402).0,

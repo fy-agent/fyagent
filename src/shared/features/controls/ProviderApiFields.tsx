@@ -160,7 +160,7 @@ export function ProviderApiFields({
           </Button>
           <small>
             只回填名称、地址、模型与协议，需重新填写
-            Key。保存会更新本页配置；切换已保存 Codex 来源请进入账号与来源。
+            Key。保存会更新本页配置；切换已保存 Codex 来源请进入账号与认证。
           </small>
         </div>
       )}

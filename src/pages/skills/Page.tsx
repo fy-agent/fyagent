@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { classNames } from "../../shared/design-system/classNames";
 import {
@@ -37,8 +37,32 @@ import {
   Spinner,
   TooltipProvider,
 } from "../../shared/ui/primitives";
+import {
+  AssignmentTargets,
+  PreconfigureDialog,
+  AssignmentFeedback,
+} from "../../shared/features/controls/AssignmentTargets";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
+import {
+  settleMatrix,
+  verifyMatrixValue,
+} from "../../shared/features/controls/matrixVerification";
+import {
+  matchesInstalledSkill,
+  skillMatrixIdentity,
+  skillAssignmentItem as bulkItem,
+  skillReadbackIdentity,
+} from "../../shared/features/assignment-items";
+import { useAssignmentRecovery } from "../../shared/features/controls/useAssignmentRecovery";
 import { BulkAssignmentDialog } from "../../shared/features/controls/BulkAssignmentDialog";
+import {
+  executeTrackedAssignment,
+  publishAssignmentUndo,
+  resolveFreshTargetInstallState,
+  useBulkAssignmentActions,
+  useSingleAssignmentAction,
+  rejectUninstalledMatrixTargets,
+} from "../../shared/features/controls/useAssignmentActions";
 import {
   resolvePendingMatrixChanges,
   ResourceAssignmentMatrix,
@@ -51,12 +75,15 @@ import {
   type ResourceMatrixTarget,
 } from "../../shared/features/controls/ResourceAssignmentMatrix";
 import {
-  executeBatchAssignmentWithSnapshot,
-  type BulkAssignmentItem,
+  createBulkAssignmentOperationId,
+  getBulkAssignmentInFlightLocksSnapshot,
+  getBulkAssignmentPendingLocksSnapshot,
   type BulkAssignmentPlan,
-  type BulkAssignmentResult,
 } from "../../shared/features/bulk-assignment";
-import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
+import {
+  isChangeSnapshotId,
+  type BatchToggleAssignmentResult,
+} from "../../shared/features/change-snapshots";
 import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import {
   InstallTargetDialog,
@@ -77,64 +104,34 @@ import {
   invalidations,
   isMarketSkill,
   type DialogName,
-  type DiscoverySkill,
   type SkillsInstalledLayout,
   type SkillsTab,
 } from "./skillsShared";
 
 import "./page.css";
 
-function skillMatrixIdentity(skill: InstalledSkill): string {
-  return JSON.stringify({
-    ...skill,
-    apps: undefined,
-    readOnly: undefined,
-    readOnlyTargets: undefined,
-  });
-}
-
-function skillReadbackIdentity(skill: InstalledSkill): string {
-  return JSON.stringify({
-    ...skill,
-    apps: undefined,
-    readOnly: undefined,
-    readOnlyTargets: undefined,
-    path: undefined,
-    contentHash: undefined,
-    installedAt: undefined,
-    updatedAt: undefined,
+function installedItems(
+  created: InstalledSkill[],
+  observed: InstalledSkill[],
+  first: SkillTargetId,
+) {
+  const seen = new Set<string>();
+  return created.map((skill) => {
+    const matches = observed.filter((other) => other.id === skill.id);
+    const current = matches[0];
+    if (
+      seen.has(skill.id) ||
+      matches.length !== 1 ||
+      !matchesInstalledSkill(skill, current, first)
+    )
+      throw new UserFacingError("安装的 Skill 已变化，请重新核对。");
+    seen.add(skill.id);
+    return bulkItem(current);
   });
 }
 
 function skillDirectoryTail(directory: string): string {
   return directory.split(/[/\\]/).filter(Boolean).at(-1)?.toLowerCase() ?? "";
-}
-
-function matchesDiscoverySkill(
-  entry: InstalledSkill,
-  skill: DiscoverySkill,
-  slug: string,
-): boolean {
-  const normalizedSlug = slug.toLowerCase();
-  const normalizedOwner = skill.repoOwner.toLowerCase();
-  const normalizedRepo = skill.repoName.toLowerCase();
-  const targetDir = skillDirectoryTail(
-    skill.directory || skill.slug || skill.repoName,
-  );
-  if (entry.id.toLowerCase() === `skillhub:${normalizedSlug}`) {
-    return (
-      !entry.repoOwner || entry.repoOwner.toLowerCase() === normalizedOwner
-    );
-  }
-  const entryOwner = (entry.repoOwner ?? "").toLowerCase();
-  const entryRepo = (entry.repoName ?? "").toLowerCase();
-  const entryDir = skillDirectoryTail(entry.directory);
-  return (
-    entryOwner !== "" &&
-    entryOwner === normalizedOwner &&
-    entryRepo === normalizedRepo &&
-    (!targetDir || entryDir === targetDir)
-  );
 }
 
 export function SkillsPage() {
@@ -167,7 +164,7 @@ export function SkillsPage() {
   const installedQuery = useInstalledSkills();
   const updatesQuery = useSkillUpdates(false);
   const targetInstallStates = useAssignmentTargetInstallStates(
-    tab === "installed" && layoutMode === "matrix",
+    bulkOpen || tab === "installed",
   );
   const installed = useMemo(
     () => installedQuery.data ?? [],
@@ -226,14 +223,14 @@ export function SkillsPage() {
   const convergedId = convergeSelection(filtered, selectedId);
   const selected = filtered.find((skill) => skill.id === convergedId) ?? null;
 
-  const refreshAll = async () => {
+  const refreshAll = useCallback(async () => {
     await Promise.all([
       ...invalidations.map((queryKey) =>
         queryClient.invalidateQueries({ queryKey }),
       ),
       ...(updatesQuery.data === undefined ? [] : [updatesQuery.refetch()]),
     ]);
-  };
+  }, [queryClient, updatesQuery]);
   const write = async (
     title: string,
     operation: () => Promise<void>,
@@ -263,21 +260,6 @@ export function SkillsPage() {
       writeLock.current = false;
     }
   };
-  const toggle = (
-    skill: InstalledSkill,
-    app: SkillTargetId,
-    enabled: boolean,
-  ) =>
-    write("分配已更新", async () => {
-      const accepted = await ports.skills.toggleApp(skill.id, app, enabled);
-      const observed = (await ports.skills.getInstalled()).find(
-        (entry) => entry.id === skill.id,
-      );
-      if (accepted === false || observed?.apps[app] !== enabled)
-        throw new UserFacingError(
-          "分配未确认，可能存在部分写入。请刷新后重试。",
-        );
-    });
   const checkUpdates = async () => {
     try {
       const result = await updatesQuery.refetch({ throwOnError: true });
@@ -320,70 +302,85 @@ export function SkillsPage() {
         );
       }
     });
-  const bulkItem = (skill: InstalledSkill): BulkAssignmentItem => ({
-    id: skill.id,
-    name: skill.name,
-    apps: skill.apps,
-    identity: skillMatrixIdentity(skill),
-    // Native first assignment adopts observed entries: path/hash/times become SSOT metadata.
-    allowAdoption: skill.contentHash == null,
-    readbackIdentity: skillReadbackIdentity(skill),
-    // These observation-only fields are supplied by the I17 command wrapper.
-    readOnly: (skill as InstalledSkill & { readOnly?: boolean }).readOnly,
-    readOnlyTargets: (skill as InstalledSkill & { readOnlyTargets?: string[] })
-      .readOnlyTargets,
+  const readBulkSkillItems = useCallback(
+    async () => (await ports.skills.getInstalled()).map(bulkItem),
+    [ports.skills],
+  );
+  const refetchPage = installedQuery.refetch;
+  const readPage = useCallback(
+    async () =>
+      ((await refetchPage({ throwOnError: true })).data ?? []).map(bulkItem),
+    [refetchPage],
+  );
+  const recovery = useAssignmentRecovery(
+    "Skills",
+    ports.changeSnapshots,
+    readPage,
+  );
+  const assignmentBusy = busy || recovery.blocked;
+  // The directory scan can outlive the render or the page that started it.
+  const installBlocked = useRef(recovery.blocked);
+  useLayoutEffect(() => {
+    installBlocked.current = recovery.blocked;
+    return () => {
+      installBlocked.current = true;
+    };
+  }, [recovery.blocked]);
+  const bulkActions = useBulkAssignmentActions({
+    kind: "Skills",
+    assignTargetId: "skill.bulk",
+    ports,
+    recovery,
+    writeLockRef: writeLock,
+    setBusy,
+    readItems: readBulkSkillItems,
+    refresh: refreshAll,
   });
-  const executeAssignment = async (
-    plan: BulkAssignmentPlan,
-    onResult: (result: BulkAssignmentResult) => void,
-  ) => {
-    if (writeLock.current)
-      throw new UserFacingError("另一项操作仍在执行，请稍后重新预览。");
-    writeLock.current = true;
-    setBusy(true);
-    try {
-      const outcome = await executeBatchAssignmentWithSnapshot(
-        plan,
-        async () => (await ports.skills.getInstalled()).map(bulkItem),
-        (args) =>
-          ports.changeSnapshots.batchToggleSkillApp(
-            args.expectedIdentities
-              ? {
-                  operations: args.ids.map((id) => ({
-                    id,
-                    target: args.target,
-                    enabled: args.enabled,
-                    ...(args.expectedIdentities?.[id]
-                      ? { expectedIdentity: args.expectedIdentities[id] }
-                      : {}),
-                  })),
-                }
-              : args,
-          ),
-        onResult,
-      );
-      if (isChangeSnapshotId(outcome.snapshotId)) {
-        const count =
-          outcome.changedCount > 0 ? outcome.changedCount : plan.items.length;
-        notifyUndoableChange({
-          snapshotId: outcome.snapshotId,
-          summary: `${plan.enabled ? "批量分配" : "取消分配"} ${count} 个 Skill`,
-          apps: [plan.target],
-        });
+  const singleToggle = useSingleAssignmentAction<InstalledSkill>({
+    kind: "Skills",
+    ports,
+    recovery,
+    writeLockRef: writeLock,
+    setBusy,
+    readItems: readBulkSkillItems,
+    toBulkItem: bulkItem,
+    refresh: refreshAll,
+  });
+  const toggle = (
+    skill: InstalledSkill,
+    app: SkillTargetId,
+    enabled: boolean,
+  ) => void singleToggle.toggleSingle(skill, app, enabled);
+  const assignmentPanel = selected && (
+    <AssignmentTargets
+      key={selected.id}
+      item={bulkItem(selected)}
+      installed={targetInstallStates}
+      targets={SKILL_TARGETS}
+      busy={assignmentBusy}
+      locked={singleToggle.getLockedTargetsForServer(selected.id)}
+      originRef={dialogOriginRef}
+      onToggle={(id, enabled, intent) =>
+        void singleToggle.toggleSingle(selected, id, enabled, intent)
       }
-    } finally {
-      try {
-        await refreshAll();
-      } finally {
-        setBusy(false);
-        writeLock.current = false;
-      }
-    }
-  };
+    >
+      {(targets, disabledTargets) => (
+        <AssignmentPanel
+          dialogOriginRef={dialogOriginRef}
+          apps={selected.apps}
+          disabled={assignmentBusy}
+          disabledTargets={disabledTargets}
+          labelSuffix="Skill 分配"
+          onToggle={(app, enabled) => toggle(selected, app, enabled)}
+          targets={targets}
+        />
+      )}
+    </AssignmentTargets>
+  );
   const applyMatrixChanges = async (
     changes: readonly ResourceMatrixChange[],
   ): Promise<ResourceMatrixApplyOutcome> => {
-    if (writeLock.current) {
+    if (writeLock.current || recovery.blocked) {
       throw new UserFacingError("另一项操作仍在执行，请稍后重试。");
     }
     writeLock.current = true;
@@ -394,7 +391,7 @@ export function SkillsPage() {
     const skippedItems: ResourceMatrixSkippedChange[] = [];
     try {
       let latest = await ports.skills.getInstalled();
-      const pendingOps: Array<{
+      const requestedOps: Array<{
         change: ResourceMatrixChange;
         target: SkillTargetId;
         current: InstalledSkill;
@@ -452,8 +449,18 @@ export function SkillsPage() {
           });
           continue;
         }
-        if (Boolean(current.apps[target]) === change.enabled) {
-          applied += 1;
+        if (
+          change.verifyOnly ||
+          Boolean(current.apps[target]) === change.enabled
+        ) {
+          const failure = await verifyMatrixValue(
+            ports,
+            "skill.bulk",
+            target,
+            change,
+            bulkItem(current),
+          );
+          if (failure) failed.push(failure);
           continue;
         }
         let parsedIdentity: Record<string, unknown> | undefined;
@@ -465,7 +472,7 @@ export function SkillsPage() {
         } catch {
           parsedIdentity = undefined;
         }
-        pendingOps.push({
+        requestedOps.push({
           change,
           target,
           current,
@@ -474,11 +481,19 @@ export function SkillsPage() {
         });
       }
 
+      const pendingOps = await rejectUninstalledMatrixTargets(
+        ports,
+        requestedOps,
+        failed,
+      );
       if (pendingOps.length > 0) {
+        const operationId = createBulkAssignmentOperationId();
         let writeErrorMessage: string | null = null;
-        let snapshotId: string | null = null;
+        let uncommitted = false;
+        let response: BatchToggleAssignmentResult | undefined;
         try {
-          const response = await ports.changeSnapshots.batchToggleSkillApp({
+          response = await ports.changeSnapshots.batchToggleSkillApp({
+            operationId,
             operations: pendingOps.map(
               ({ change, target, parsedIdentity }) => ({
                 id: change.itemId,
@@ -488,8 +503,13 @@ export function SkillsPage() {
               }),
             ),
           });
-          snapshotId = response.snapshotId ?? null;
         } catch (error) {
+          uncommitted = Boolean(
+            error &&
+              typeof error === "object" &&
+              "outcome" in error &&
+              error.outcome === "uncommitted",
+          );
           writeErrorMessage = errorMessage(error);
         }
 
@@ -506,29 +526,80 @@ export function SkillsPage() {
           }
         }
 
+        const inspected = pendingOps.map(
+          ({ change, target, current, currentIdentity }) => {
+            const observed = readbackOk
+              ? latest.find((entry) => entry.id === change.itemId)
+              : undefined;
+            const observedIdentity = observed
+              ? skillMatrixIdentity(observed)
+              : undefined;
+            const identityValid =
+              observed !== undefined &&
+              (observedIdentity === currentIdentity ||
+                (current.contentHash == null &&
+                  skillReadbackIdentity(observed) ===
+                    skillReadbackIdentity(current)));
+
+            return { change, target, observed, identityValid };
+          },
+        );
+        const received = writeErrorMessage === null && readbackOk;
+        const mismatch = inspected.some(
+          ({ change, target, observed, identityValid }) =>
+            !identityValid || observed?.apps[target] !== change.enabled,
+        );
+        const result = uncommitted
+          ? null
+          : await settleMatrix(
+              recovery,
+              "skill.bulk",
+              operationId,
+              pendingOps,
+              response,
+              received,
+              mismatch,
+            );
+        const snapshotId =
+          result === null
+            ? response?.snapshotId
+            : typeof result === "object" && !result.recovering
+              ? result.snapshotId
+              : null;
         const confirmedApps = new Set<SkillTargetId>();
         let batchConfirmed = 0;
 
-        for (const { change, target, current, currentIdentity } of pendingOps) {
-          const observed = readbackOk
-            ? latest.find((entry) => entry.id === change.itemId)
-            : undefined;
-          const observedIdentity = observed
-            ? skillMatrixIdentity(observed)
-            : undefined;
-          const identityValid =
-            observed !== undefined &&
-            (observedIdentity === currentIdentity ||
-              (current.contentHash == null &&
-                skillReadbackIdentity(observed) ===
-                  skillReadbackIdentity(current)));
-
+        for (const [
+          index,
+          { change, target, observed, identityValid },
+        ] of inspected.entries()) {
+          if (result === "pending_verification") {
+            failed.push({
+              itemId: change.itemId,
+              targetId: target,
+              pendingVerification: true,
+              reason: "未能确认分配结果，请重新读取后再操作。",
+            });
+            continue;
+          }
+          if (result === "conflict") {
+            failed.push({
+              itemId: change.itemId,
+              itemName: change.itemName,
+              targetId: target,
+              targetLabel: change.targetLabel,
+              reason: "分配结果与当前配置不一致。请核对后重新预览。",
+              ...(received ? { drifted: true } : {}),
+            });
+            continue;
+          }
+          if (result !== null && !result.changed.has(index)) continue;
           if (
-            writeErrorMessage === null &&
-            readbackOk &&
-            observed &&
-            identityValid &&
-            Boolean(observed.apps[target]) === change.enabled
+            result !== null ||
+            (received &&
+              observed &&
+              identityValid &&
+              Boolean(observed.apps[target]) === change.enabled)
           ) {
             applied += 1;
             batchConfirmed += 1;
@@ -578,7 +649,7 @@ export function SkillsPage() {
     }
   };
   const pickAndInstallZip = async () => {
-    if (writeLock.current) return;
+    if (writeLock.current || recovery.blocked) return;
     writeLock.current = true;
     setBusy(true);
     let path: string | null;
@@ -604,16 +675,31 @@ export function SkillsPage() {
     singleSuccessTitle,
     targets,
     installFirst,
-    fallbackSkills,
   }: {
     subject: string;
     singleSuccessTitle: string;
     targets: readonly SkillTargetId[];
     installFirst: (first: SkillTargetId) => Promise<InstalledSkill[]>;
-    fallbackSkills?: () => Promise<InstalledSkill[]>;
   }) => {
     const [first, ...rest] = targets;
     if (!first) return;
+    // The IDs of a ZIP are not known until installation. Avoid repeating
+    // the first installation while a requested destination is unresolved.
+    const checkTargets = () => {
+      if (
+        installBlocked.current ||
+        [
+          ...Object.values(getBulkAssignmentPendingLocksSnapshot()),
+          ...Object.values(getBulkAssignmentInFlightLocksSnapshot()),
+        ].some(
+          (lock) =>
+            lock.kind === "Skills" &&
+            targets.some((target) => target === lock.target),
+        )
+      )
+        throw new UserFacingError("请先核对上次的分配结果，再安装到这些软件。");
+    };
+    checkTargets();
     setInstallTarget(first);
 
     // Snapshot unmanaged local directories BEFORE installFirst() registers the
@@ -640,73 +726,166 @@ export function SkillsPage() {
         // inspection fails.
         unmanagedByDir = null;
       }
+      // Another page can submit while the directory scan is in flight.
+      checkTargets();
     }
 
     const created = await installFirst(first);
 
-    const installedTargets: SkillTargetId[] = [];
-    const skippedExisting: SkillTargetId[] = [];
+    if (!created.length) {
+      notify({
+        tone: "info",
+        title: rest.length
+          ? "未向其余软件分配 Skill"
+          : `${subject}已存在，已跳过重复安装`,
+        ...(rest.length
+          ? {
+              description:
+                "首目标已存在同名目录或未返回新安装的 Skill，其余软件未同步。请在「已安装」列表中核对后分配。",
+            }
+          : {}),
+      });
+      return;
+    }
+
+    const installedTargets: SkillTargetId[] = [first];
     const skippedConflict: SkillTargetId[] = [];
     const failedTargets: SkillTargetId[] = [];
 
-    let resolvedSkills: InstalledSkill[];
-    if (created.length > 0) {
-      installedTargets.push(first);
-      resolvedSkills = created;
-    } else {
-      skippedExisting.push(first);
-      resolvedSkills = fallbackSkills ? await fallbackSkills() : [];
-    }
-
-    if (rest.length > 0) {
-      if (resolvedSkills.length === 0) {
-        failedTargets.push(...rest);
-      } else {
-        for (const extraTarget of rest) {
-          if (unmanagedByDir === null) {
+    const destinations = rest.filter((target) => {
+      if (!unmanagedByDir) {
+        failedTargets.push(target);
+        return false;
+      }
+      if (
+        created.some((skill) =>
+          unmanagedByDir.get(skillDirectoryTail(skill.directory))?.has(target),
+        )
+      ) {
+        skippedConflict.push(target);
+        return false;
+      }
+      return true;
+    });
+    if (destinations.length) {
+      let items: BulkAssignmentPlan["items"];
+      try {
+        items = installedItems(
+          created,
+          await ports.skills.getInstalled(),
+          first,
+        );
+      } catch {
+        notify({
+          tone: "info",
+          title: "未能核对刚安装的 Skill",
+          description: `未完成：${destinations.map(skillTargetLabel).join("、")}。请在「已安装」中核对后重新分配，无需重复安装。`,
+        });
+        return;
+      }
+      for (const [index, extraTarget] of destinations.entries()) {
+        try {
+          const plan: BulkAssignmentPlan = {
+            items,
+            target: extraTarget,
+            enabled: true,
+            operationId: createBulkAssignmentOperationId(),
+          };
+          if (items.every((item) => item.apps[extraTarget] === true)) {
+            if (await bulkActions.onVerifyUnchanged(plan))
+              installedTargets.push(extraTarget);
+            else failedTargets.push(extraTarget);
+            continue;
+          }
+          if (
+            items.some((item) => item.readOnlyTargets?.includes(extraTarget)) ||
+            (await resolveFreshTargetInstallState(ports, extraTarget)) !==
+              "installed"
+          ) {
             failedTargets.push(extraTarget);
             continue;
           }
-          const hasLocalConflict = resolvedSkills.some((skill) => {
-            const dirKey = skillDirectoryTail(skill.directory);
-            return Boolean(
-              dirKey && unmanagedByDir.get(dirKey)?.has(extraTarget),
-            );
-          });
-          if (hasLocalConflict) {
-            skippedConflict.push(extraTarget);
-            continue;
-          }
-          try {
-            for (const skill of resolvedSkills) {
-              const accepted = await ports.skills.toggleApp(
-                skill.id,
-                extraTarget,
-                true,
+          let linked = new Set<string>();
+          const outcome = await executeTrackedAssignment(
+            "Skills",
+            plan,
+            ports,
+            async () => {
+              const observed = await readBulkSkillItems();
+              linked = new Set(
+                observed
+                  .filter((item) => item.readOnlyTargets?.includes(extraTarget))
+                  .map((item) => item.id),
               );
-              if (accepted === false) {
-                throw new UserFacingError("目标同步未确认");
-              }
-            }
-            installedTargets.push(extraTarget);
-          } catch {
-            failedTargets.push(extraTarget);
+              return observed;
+            },
+            recovery,
+          );
+          if (!outcome || outcome.pendingVerificationCount) {
+            notify({
+              tone: "info",
+              title: `${skillTargetLabel(extraTarget)} 的分配结果待核对`,
+              description:
+                "已暂停后续分配。请在已安装列表核对结果，无需重复安装。",
+            });
+            return;
           }
+          const complete =
+            outcome.results.length === items.length &&
+            outcome.results.every(
+              (row) => row.status === "confirmed" || row.status === "unchanged",
+            );
+          let presented = false;
+          const present = () => {
+            presented = true;
+            publishAssignmentUndo("Skills", plan, outcome);
+            return complete
+              ? null
+              : {
+                  tone: "warning" as const,
+                  text: "部分分配未完成，请核对最新状态后重新预览。",
+                };
+          };
+          if (outcome.present) outcome.present(present);
+          else present();
+          if (!presented) return;
+          if (outcome.conflictCount) {
+            failedTargets.push(...destinations.slice(index));
+            break;
+          }
+          if (!complete) {
+            failedTargets.push(extraTarget);
+            continue;
+          }
+          installedTargets.push(extraTarget);
+          // Carry forward only this confirmed projection. A managed link
+          // becomes read-only, but unrelated drift must fail the next pre-read.
+          const confirmed = new Set(
+            outcome.results
+              .filter((row) => row.status === "confirmed")
+              .map((row) => row.id),
+          );
+          items = items.map((item) => ({
+            ...item,
+            apps: { ...item.apps, [extraTarget]: true },
+            ...(confirmed.has(item.id) && linked.has(item.id)
+              ? {
+                  readOnlyTargets: [
+                    ...(item.readOnlyTargets ?? []),
+                    extraTarget,
+                  ],
+                }
+              : {}),
+          }));
+        } catch {
+          failedTargets.push(extraTarget);
         }
       }
     }
 
-    const parts: string[] = [];
-    if (installedTargets.length > 0) {
-      parts.push(
-        `已完成：${installedTargets.map(skillTargetLabel).join("、")}`,
-      );
-    }
-    if (skippedExisting.length > 0) {
-      parts.push(
-        `已存在跳过：${skippedExisting.map(skillTargetLabel).join("、")}`,
-      );
-    }
+    const parts = [
+      `已完成：${installedTargets.map(skillTargetLabel).join("、")}`,
+    ];
     if (skippedConflict.length > 0) {
       parts.push(
         `存在同名本地目录已跳过（未覆盖）：${skippedConflict.map(skillTargetLabel).join("、")}（可先通过「导入本地 Skill」收录后再分配）`,
@@ -717,38 +896,19 @@ export function SkillsPage() {
     }
 
     if (failedTargets.length > 0) {
-      const hint =
-        skippedExisting.length > 0 && resolvedSkills.length === 0
-          ? "首目标已存在同名目录或未返回新安装的 Skill，未能同步其余软件；请在「已安装」列表中直接分配目标软件。"
-          : `部分软件安装未完成。${parts.join("；")}。`;
-      throw new UserFacingError(hint);
+      notify({
+        tone: "info",
+        title: "部分软件安装未完成",
+        description: `${parts.join("；")}。请在「已安装」中核对后重新分配。`,
+      });
+      return;
     }
 
     if (skippedConflict.length > 0) {
       notify({
         tone: "info",
-        title:
-          installedTargets.length > 0
-            ? `${subject}已安装到 ${installedTargets.map(skillTargetLabel).join("、")}（部分跳过）`
-            : `${subject}未覆盖同名本地目录`,
+        title: `${subject}已安装到 ${installedTargets.map(skillTargetLabel).join("、")}（部分跳过）`,
         description: `${parts.join("；")}。`,
-      });
-      return;
-    }
-
-    if (installedTargets.length === 0 && skippedExisting.length > 0) {
-      notify({
-        tone: "info",
-        title: `${subject}已存在，已跳过重复安装`,
-      });
-      return;
-    }
-
-    if (skippedExisting.length > 0) {
-      notify({
-        tone: "success",
-        title: `${subject}已同步到 ${installedTargets.map(skillTargetLabel).join("、")}`,
-        description: `${skippedExisting.map(skillTargetLabel).join("、")} 已存在同名 Skill，已跳过重复安装。`,
       });
       return;
     }
@@ -789,14 +949,14 @@ export function SkillsPage() {
             导入本地 Skill
           </Button>
           <Button
-            disabled={busy}
+            disabled={assignmentBusy}
             dialogOriginRef={dialogOriginRef}
             onClick={() => void pickAndInstallZip()}
           >
             从 ZIP 安装
           </Button>
           <Button
-            disabled={busy || !installed.length}
+            disabled={assignmentBusy || !installed.length}
             dialogOriginRef={dialogOriginRef}
             onClick={() => setBulkOpen(true)}
           >
@@ -872,6 +1032,7 @@ export function SkillsPage() {
           </p>
         </>
       )}
+      {recovery.notice}
       <AnimatePresence>
         {bulkOpen && (
           <BulkAssignmentDialog
@@ -880,8 +1041,12 @@ export function SkillsPage() {
             originRef={dialogOriginRef}
             busy={busy}
             items={installed.map(bulkItem)}
+            targetInstallStates={targetInstallStates}
             onClose={() => setBulkOpen(false)}
-            onExecute={executeAssignment}
+            onExecute={bulkActions.onExecute}
+            onVerifyUnchanged={bulkActions.onVerifyUnchanged}
+            onVerifyPending={bulkActions.onVerifyPending}
+            onRefresh={bulkActions.onRefresh}
           />
         )}
       </AnimatePresence>
@@ -970,13 +1135,26 @@ export function SkillsPage() {
                   项未提交草稿，切回「分配矩阵」可继续核对或应用。
                 </InlineNotice>
               ) : null}
+              {layoutMode === "detail" && selected && (
+                <AssignmentFeedback
+                  item={bulkItem(selected)}
+                  actions={singleToggle}
+                  items={installed.map(bulkItem)}
+                  busy={assignmentBusy}
+                />
+              )}
               {layoutMode === "matrix" ? (
                 <TooltipProvider delayDuration={250} skipDelayDuration={100}>
                   <ResourceAssignmentMatrix
                     kind="Skills"
-                    items={matrixItems}
+                    items={matrixItems.map((item) => ({
+                      ...item,
+                      lockedTargets: singleToggle.getLockedTargetsForServer(
+                        item.id,
+                      ),
+                    }))}
                     targets={matrixTargets}
-                    busy={busy}
+                    busy={assignmentBusy}
                     draft={matrixDraft}
                     onDraftChange={setMatrixDraft}
                     onSelectItem={(itemId) => {
@@ -1013,6 +1191,11 @@ export function SkillsPage() {
                           {skill.description && (
                             <span>{skill.description}</span>
                           )}
+                          {skill.preconfiguredTargets?.length ? (
+                            <span>
+                              {skill.preconfiguredTargets.length} 个预配置
+                            </span>
+                          ) : null}
                         </FeatureListItem>
                       ))}
                     </FeatureList>
@@ -1036,22 +1219,12 @@ export function SkillsPage() {
                         setConfirm({ kind: "uninstall", skill: selected })
                       }
                       showAssignment={!wideLayout}
+                      assignmentPanel={assignmentPanel}
                     />
                   )}
                   {selected && wideLayout && (
                     <section className="fy-feature-panel fy-feature-assign-scroll">
-                      <AssignmentPanel
-                        apps={selected.apps}
-                        disabled={busy}
-                        disabledTargets={SKILL_TARGETS.filter((target) =>
-                          selected.readOnlyTargets?.includes(target.id),
-                        ).map((target) => target.id)}
-                        labelSuffix="Skill 分配"
-                        onToggle={(app, enabled) =>
-                          toggle(selected, app, enabled)
-                        }
-                        targets={SKILL_TARGETS}
-                      />
+                      {assignmentPanel}
                       <hr />
                     </section>
                   )}
@@ -1069,7 +1242,7 @@ export function SkillsPage() {
         unmountOnExit
       >
         <SkillDiscovery
-          busy={busy}
+          busy={assignmentBusy}
           defaultTarget={installTarget}
           onInstall={(skill, targets) =>
             write(
@@ -1083,12 +1256,6 @@ export function SkillsPage() {
                     targets,
                     installFirst: (first) =>
                       ports.skills.installSkillHub(slug, first),
-                    fallbackSkills: async () => {
-                      const list = await ports.skills.getInstalled();
-                      return list.filter((entry) =>
-                        matchesDiscoverySkill(entry, skill, slug),
-                      );
-                    },
                   });
                 } else {
                   const spec = {
@@ -1168,6 +1335,12 @@ export function SkillsPage() {
           />
         )}
       </AnimatePresence>
+      <PreconfigureDialog
+        kind="Skill"
+        busy={busy}
+        actions={singleToggle}
+        originRef={dialogOriginRef}
+      />
       <ConfirmDialog
         originRef={dialogOriginRef}
         open={confirm !== null}

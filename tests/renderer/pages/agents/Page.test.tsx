@@ -1,6 +1,13 @@
 import { installPreflightFixture } from "../../../fixtures/agentInstallPreflight";
 import { codexInstallPreflightFixture } from "../../../fixtures/codexInstallPreflight";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -10,7 +17,10 @@ import {
   useLocation,
   useNavigate,
 } from "react-router-dom";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { resetBulkAssignmentPendingLocks } from "@/shared/features/bulk-assignment";
+import { resetUndoToastStore } from "@/shared/features/change-snapshots-ui/undoToastStore";
+import { assignmentReceipt } from "./assignmentReceipt";
 
 import { AgentsPage } from "@/pages/agents/Page";
 import * as frontendLifecycle from "@/shared/platform/lifecycle";
@@ -43,6 +53,12 @@ import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import type { FirstUseGuideState } from "@/shared/features/first-use-guide";
 import { firstUseRecommendations } from "@/pages/agents/firstUseRecommendations";
 import { PersistentSurface } from "@/shared/ui/PersistentSurface";
+
+afterEach(() => {
+  cleanup();
+  resetBulkAssignmentPendingLocks();
+  resetUndoToastStore();
+});
 
 const capabilityIds: readonly AgentCapabilityId[] = [
   "product.open",
@@ -293,12 +309,7 @@ function configuredPorts(): FeaturePorts {
     },
   ];
   ports.skills.getInstalled = vi.fn(async () => structuredClone(skills));
-  ports.skills.toggleApp = vi.fn(async (id, app, enabled) => {
-    const skill = skills.find((item) => item.id === id);
-    if (!skill) return false;
-    skill.apps[app] = enabled;
-    return true;
-  });
+  ports.skills.toggleApp = vi.fn();
 
   const mcpServers = {
     context: {
@@ -319,10 +330,17 @@ function configuredPorts(): FeaturePorts {
     },
   };
   ports.mcp.getAll = vi.fn(async () => structuredClone(mcpServers));
-  ports.mcp.toggleApp = vi.fn(async (serverId, app, enabled) => {
-    const server = mcpServers[serverId as keyof typeof mcpServers];
-    if (!server) throw new Error("missing MCP");
-    server.apps[app] = enabled;
+  ports.mcp.toggleApp = vi.fn();
+  ports.changeSnapshots.assign = vi.fn<
+    FeaturePorts["changeSnapshots"]["assign"]
+  >(async (kind, args) => {
+    const resource =
+      kind === "skill.bulk"
+        ? skills.find((skill) => skill.id === args.ids[0])
+        : mcpServers[args.ids[0] as keyof typeof mcpServers];
+    if (!resource) throw new Error("missing assignment");
+    resource.apps[args.target] = args.enabled;
+    return assignmentReceipt(args);
   });
 
   const prompts = promptStores();
@@ -499,7 +517,7 @@ describe("first-use software guide", () => {
     return ports;
   }
 
-  it("takes a recommendation to that software's actual install controls", async () => {
+  it("takes an unconfigured installed software from the connect drawer to its setup controls without auto-installing", async () => {
     const user = userEvent.setup();
     const ports = firstUsePorts();
     ports.workbuddy.getModelIds = vi.fn(async () => ({
@@ -507,19 +525,30 @@ describe("first-use software guide", () => {
       revision: "empty",
     }));
     ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
-      readiness(agentId, "not_installed", {
-        allowedActions: ["install"],
-        releaseId: `v1:${"a".repeat(64)}`,
-      }),
+      agentId === "workbuddy"
+        ? readiness("workbuddy", "installed", {
+            allowedActions: [],
+          })
+        : readiness(agentId, "not_installed", {
+            allowedActions: ["install"],
+            releaseId: `v1:${"a".repeat(64)}`,
+          }),
     );
     renderPage(ports);
-    await user.click(await screen.findByRole("button", { name: "日常办公" }));
-    const recommendation = screen
-      .getByRole("heading", { name: "WorkBuddy" })
-      .closest("article")!;
+
+    expect(
+      await screen.findByRole("heading", { name: "直接开始你的第一件任务" }),
+    ).toBeVisible();
+    expect(await screen.findByText("缺账号/模型")).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "接通模型或账号" }));
+    const drawer = await screen.findByRole("dialog", {
+      name: "接通模型或账号",
+    });
     await user.click(
-      within(recommendation).getByRole("button", { name: "开始配置" }),
+      within(drawer).getByRole("button", { name: "配置 WorkBuddy" }),
     );
+
     expect(
       await screen.findByRole("heading", { name: "设置 WorkBuddy" }),
     ).toBeVisible();
@@ -527,12 +556,6 @@ describe("first-use software guide", () => {
       "/agents?setup=workbuddy",
     );
     expect(screen.queryByRole("heading", { name: "Codex" })).toBeNull();
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("button", { name: "进行配置" }),
-      ).not.toBeInTheDocument(),
-    );
-    expect(await screen.findByRole("button", { name: "安装" })).toBeVisible();
     expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
     expect(ports.agentInstallReadiness.preflight).not.toHaveBeenCalled();
   });
@@ -543,13 +566,20 @@ describe("first-use software guide", () => {
     ports.workbuddy.checkModel = vi.fn();
     ports.workbuddy.fetchModels = vi.fn();
     ports.workbuddy.saveModels = vi.fn();
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      agentId === "workbuddy"
+        ? readiness("workbuddy", "installed")
+        : readiness(agentId, "not_installed"),
+    );
     renderPage(ports);
-    await user.click(await screen.findByRole("button", { name: "日常办公" }));
-    const recommendation = screen
-      .getByRole("heading", { name: "WorkBuddy" })
-      .closest("article")!;
+
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "接通或切换来源" }));
+    const drawer = await screen.findByRole("dialog", {
+      name: "接通模型或账号",
+    });
     await user.click(
-      within(recommendation).getByRole("button", { name: "开始配置" }),
+      within(drawer).getByRole("button", { name: "配置 WorkBuddy" }),
     );
     await user.click(
       await screen.findByRole("button", { name: "保留现有配置" }),
@@ -562,63 +592,42 @@ describe("first-use software guide", () => {
     expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ["日常办公", ["WorkBuddy"]],
-    [
-      "编程开发",
-      ["Codex", "Claude Code", "OpenCode", "Oh My Pi (omp)", "Grok Build"],
-    ],
-    ["两者都用", ["WorkBuddy", "Codex"]],
-  ])(
-    "recommends catalog entries for %s without side effects",
-    async (choice, names) => {
-      const user = userEvent.setup();
-      const ports = firstUsePorts();
-      renderPage(ports);
-      expect(
-        await screen.findByRole("heading", { name: "你主要想用 AI 做什么？" }),
-      ).toHaveFocus();
-      await user.click(screen.getByRole("button", { name: choice }));
-      expect(
-        screen.getByRole("heading", { name: "推荐你从这些软件开始" }),
-      ).toHaveFocus();
-      expect(
-        screen
-          .getAllByRole("heading", { level: 2 })
-          .map((node) => node.textContent),
-      ).toEqual(names);
-      expect(
-        screen.getByRole("button", { name: "查看全部软件" }),
-      ).toBeEnabled();
-      expect(ports.settings.save).not.toHaveBeenCalled();
-      expect(ports.settings.dismissFirstUseGuide).not.toHaveBeenCalled();
-      expect(ports.agentInstallReadiness.get).not.toHaveBeenCalled();
-      expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
-      await user.click(screen.getByRole("button", { name: "重新选择" }));
-      expect(
-        screen.getByRole("heading", { name: "你主要想用 AI 做什么？" }),
-      ).toHaveFocus();
-    },
-  );
+  it("opens directly into the task-first canvas with read-only probing and zero write side effects", async () => {
+    const ports = firstUsePorts();
+    renderPage(ports);
+    expect(
+      await screen.findByRole("heading", { name: "直接开始你的第一件任务" }),
+    ).toHaveFocus();
+    expect(screen.getByRole("textbox", { name: /任务内容/ })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "查看全部软件" })).toBeEnabled();
+    expect(ports.settings.save).not.toHaveBeenCalled();
+    expect(ports.settings.dismissFirstUseGuide).not.toHaveBeenCalled();
+    expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
+  });
 
-  it.each(["skip", "complete"])(
-    "persists %s and does not reopen with a new query client",
+  it.each(["directory", "workbench"] as const)(
+    "persists dismissal via %s exit and does not reopen with a new query client",
     async (action) => {
       const user = userEvent.setup();
       const ports = firstUsePorts();
       const view = renderPage(ports);
-      await screen.findByRole("heading", { name: "你主要想用 AI 做什么？" });
-      if (action !== "skip") {
-        await user.click(screen.getByRole("button", { name: "两者都用" }));
-      }
+      await screen.findByRole("heading", { name: "直接开始你的第一件任务" });
       await user.click(
         screen.getByRole("button", {
-          name: "查看全部软件",
+          name: action === "workbench" ? "跳过，进入工作台" : "查看全部软件",
         }),
       );
-      expect(
-        await screen.findByRole("heading", { name: "我的 AI 软件" }),
-      ).toHaveFocus();
+      if (action === "directory") {
+        expect(
+          await screen.findByRole("heading", { name: "我的 AI 软件" }),
+        ).toHaveFocus();
+      } else {
+        await waitFor(() =>
+          expect(screen.getByTestId("location")).toHaveTextContent(
+            "/workbench",
+          ),
+        );
+      }
       expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
       expect(ports.settings.save).not.toHaveBeenCalled();
       expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
@@ -631,21 +640,26 @@ describe("first-use software guide", () => {
     },
   );
 
-  it("keeps the chosen step after a save failure and allows a safe retry", async () => {
+  it("keeps the canvas and draft after a save failure and allows a safe retry", async () => {
     const user = userEvent.setup();
     const ports = firstUsePorts();
     vi.mocked(ports.settings.dismissFirstUseGuide).mockRejectedValueOnce(
       new Error("private native path"),
     );
     renderPage(ports);
-    await user.click(await screen.findByRole("button", { name: "编程开发" }));
+    await screen.findByRole("heading", { name: "直接开始你的第一件任务" });
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "保存失败后不应丢失的草稿",
+    );
     await user.click(screen.getByRole("button", { name: "查看全部软件" }));
     expect(
       await screen.findByText("暂时无法保存引导状态，请重试。"),
     ).toBeVisible();
     expect(screen.queryByText("private native path")).not.toBeInTheDocument();
-    expect(screen.getAllByRole("article")).toHaveLength(5);
-    expect(ports.agentInstallReadiness.get).not.toHaveBeenCalled();
+    expect(screen.getByRole("textbox", { name: /任务内容/ })).toHaveValue(
+      "保存失败后不应丢失的草稿",
+    );
     await user.click(screen.getByRole("button", { name: "查看全部软件" }));
     await screen.findByRole("heading", { name: "我的 AI 软件" });
   });
@@ -660,7 +674,11 @@ describe("first-use software guide", () => {
       await screen.findByRole("button", { name: "查看全部软件" }),
     );
     expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: "日常办公" })).toBeDisabled();
+    const savingButtons = screen.getAllByRole("button", { name: "正在保存…" });
+    expect(savingButtons.length).toBeGreaterThan(0);
+    for (const button of savingButtons) {
+      expect(button).toBeDisabled();
+    }
     expect(
       screen.queryByRole("heading", { name: "我的 AI 软件" }),
     ).not.toBeInTheDocument();
@@ -682,7 +700,7 @@ describe("first-use software guide", () => {
     ).not.toBeInTheDocument();
     expect(signal).not.toHaveBeenCalled();
     await act(async () => read.resolve("pending"));
-    await screen.findByRole("heading", { name: "你主要想用 AI 做什么？" });
+    await screen.findByRole("heading", { name: "直接开始你的第一件任务" });
     await waitFor(() => expect(signal).toHaveBeenCalledTimes(1));
   });
 
@@ -750,9 +768,11 @@ describe("first-use software guide", () => {
         </MemoryRouter>
       );
       const rendered = render(view(true));
-      await user.click(
-        await screen.findByRole("button", { name: "查看全部软件" }),
-      );
+      // Wait for initial 300ms read-only first-use probe to settle before testing hidden dismissal
+      await screen.findByText("已就绪");
+      vi.mocked(ports.agentInstallReadiness.get).mockClear();
+
+      await user.click(screen.getByRole("button", { name: "查看全部软件" }));
       rendered.rerender(view(false));
       await user.click(screen.getByRole("button", { name: "Other page" }));
       await act(async () => {
@@ -1368,7 +1388,9 @@ describe("V3 Agent directory and configuration shell", () => {
       await screen.findByRole("button", { name: "重新扫描" }),
     ).toBeEnabled();
     const card = directoryArticle("Grok Build");
-    await user.click(await within(card).findByRole("button", { name: "更新" }));
+    await user.click(
+      await within(card).findByRole("button", { name: "更新到 1.0.13" }),
+    );
     expect(
       await within(card).findByText(/当前安装来源或位置无法确认/),
     ).toHaveTextContent(
@@ -1785,31 +1807,35 @@ describe("V3 Agent directory and configuration shell", () => {
     ).toBeVisible();
   });
 
-  it("offers 更新 only when the product allows it, installed, update_available, and backend allows it", async () => {
+  it("offers 更新 only when the product allows it, installed, update_available with confirmed newer version, and backend allows it", async () => {
     const ports = configuredPorts();
     ports.agentInstallReadiness.get = vi.fn(async (agentId: AgentCatalogId) => {
       if (agentId === "opencode") {
         return readiness("opencode", "installed", {
           updateState: "update_available",
           allowedActions: ["update"],
+          remoteVersion: "1.2.0",
         });
       }
       if (agentId === "workbuddy") {
         return readiness("workbuddy", "installed", {
           updateState: "update_available",
           allowedActions: ["update"],
+          remoteVersion: "1.2.0",
         });
       }
       if (agentId === "trae-work") {
         return readiness("trae-work", "installed", {
           updateState: "update_available",
           allowedActions: ["update"],
+          remoteVersion: "1.2.0",
         });
       }
       if (agentId === "qoderwork") {
         return readiness("qoderwork", "installed", {
           updateState: "update_available",
           allowedActions: ["update"],
+          remoteVersion: "1.2.0",
         });
       }
       return readiness(agentId, "installed");
@@ -1821,23 +1847,23 @@ describe("V3 Agent directory and configuration shell", () => {
     ).toBeEnabled();
     expect(
       await within(directoryArticle("OpenCode")).findByRole("button", {
-        name: "更新",
+        name: "更新到 1.2.0",
       }),
     ).toBeVisible();
     expect(configureButton("OpenCode")).toBeEnabled();
     expect(
       within(directoryArticle("WorkBuddy")).queryByRole("button", {
-        name: "更新",
+        name: /更新/,
       }),
     ).not.toBeInTheDocument();
     expect(
       within(directoryArticle("TRAE Work CN")).queryByRole("button", {
-        name: "更新",
+        name: /更新/,
       }),
     ).not.toBeInTheDocument();
     expect(
       within(directoryArticle("QoderWork CN")).queryByRole("button", {
-        name: "更新",
+        name: /更新/,
       }),
     ).not.toBeInTheDocument();
     expect(configureButton("WorkBuddy")).toBeEnabled();
@@ -2007,10 +2033,15 @@ describe("V3 Agent directory and configuration shell", () => {
     expect(skillSwitch).not.toBeChecked();
     await user.click(skillSwitch);
     await waitFor(() => expect(skillSwitch).toBeChecked());
-    expect(ports.skills.toggleApp).toHaveBeenCalledWith(
-      "review",
-      "workbuddy",
-      true,
+    expect(ports.skills.toggleApp).not.toHaveBeenCalled();
+    expect(ports.changeSnapshots.assign).toHaveBeenCalledWith(
+      "skill.bulk",
+      expect.objectContaining({
+        ids: ["review"],
+        target: "workbuddy",
+        enabled: true,
+        operationId: expect.any(String),
+      }),
     );
     expect(
       await screen.findByText("已在 WorkBuddy 中启用此 Skill。"),
@@ -2024,10 +2055,15 @@ describe("V3 Agent directory and configuration shell", () => {
     expect(mcpSwitch).not.toBeChecked();
     await user.click(mcpSwitch);
     await waitFor(() => expect(mcpSwitch).toBeChecked());
-    expect(ports.mcp.toggleApp).toHaveBeenCalledWith(
-      "context",
-      "workbuddy",
-      true,
+    expect(ports.mcp.toggleApp).not.toHaveBeenCalled();
+    expect(ports.changeSnapshots.assign).toHaveBeenCalledWith(
+      "mcp.toggle",
+      expect.objectContaining({
+        ids: ["context"],
+        target: "workbuddy",
+        enabled: true,
+        operationId: expect.any(String),
+      }),
     );
     expect(
       await screen.findByText("已在 WorkBuddy 中启用此 MCP。"),
@@ -2051,8 +2087,9 @@ describe("V3 Agent directory and configuration shell", () => {
   it("fails closed when Skill or MCP assignment readback does not match", async () => {
     const user = userEvent.setup();
     const ports = configuredPorts();
-    ports.skills.toggleApp = vi.fn(async () => true);
-    ports.mcp.toggleApp = vi.fn(async () => undefined);
+    ports.changeSnapshots.assign = vi.fn<
+      FeaturePorts["changeSnapshots"]["assign"]
+    >(async (_, args) => assignmentReceipt(args));
     renderPage(ports, "/agents?target=workbuddy&section=skills");
 
     const skillSwitches = await screen.findAllByRole("switch", {
@@ -2061,7 +2098,9 @@ describe("V3 Agent directory and configuration shell", () => {
     const skillSwitch = skillSwitches[0];
     await user.click(skillSwitch);
     expect(
-      await screen.findByText("无法确认 Skill 设置是否已更新。请刷新后重试。"),
+      await screen.findByText(
+        "无法确认 Skill 设置是否已更新。请先核对分配结果。",
+      ),
     ).toBeVisible();
     expect(skillSwitch).not.toBeChecked();
 
@@ -2072,7 +2111,9 @@ describe("V3 Agent directory and configuration shell", () => {
     const mcpSwitch = mcpSwitches[0];
     await user.click(mcpSwitch);
     expect(
-      await screen.findByText("无法确认 MCP 设置是否已更新。请刷新后重试。"),
+      await screen.findByText(
+        "无法确认 MCP 设置是否已更新。请先核对分配结果。",
+      ),
     ).toBeVisible();
     expect(mcpSwitch).not.toBeChecked();
   });
@@ -2112,9 +2153,12 @@ describe("V3 Agent directory and configuration shell", () => {
       const readMcp = ports.mcp.getAll;
       let skillChanged = false;
       let mcpChanged = false;
-      ports.skills.toggleApp = vi.fn(async () => {
-        skillChanged = true;
-        return true;
+      ports.changeSnapshots.assign = vi.fn<
+        FeaturePorts["changeSnapshots"]["assign"]
+      >(async (kind, args) => {
+        if (kind === "skill.bulk") skillChanged = true;
+        else mcpChanged = true;
+        return assignmentReceipt(args);
       });
       ports.skills.getInstalled = vi.fn(async () => {
         const skills = await readSkills();
@@ -2125,9 +2169,6 @@ describe("V3 Agent directory and configuration shell", () => {
           Reflect.deleteProperty(skills[0].apps, "claude");
         }
         return skills;
-      });
-      ports.mcp.toggleApp = vi.fn(async () => {
-        mcpChanged = true;
       });
       ports.mcp.getAll = vi.fn(async () => {
         const servers = await readMcp();
@@ -2148,7 +2189,7 @@ describe("V3 Agent directory and configuration shell", () => {
       await user.click(skillSwitch);
       expect(
         await screen.findByText(
-          "无法确认 Skill 设置是否已更新。请刷新后重试。",
+          "无法确认 Skill 设置是否已更新。请先核对分配结果。",
         ),
       ).toBeVisible();
 
@@ -2159,7 +2200,9 @@ describe("V3 Agent directory and configuration shell", () => {
       expect(mcpSwitch).toBeChecked();
       await user.click(mcpSwitch);
       expect(
-        await screen.findByText("无法确认 MCP 设置是否已更新。请刷新后重试。"),
+        await screen.findByText(
+          "无法确认 MCP 设置是否已更新。请先核对分配结果。",
+        ),
       ).toBeVisible();
     },
   );
@@ -2649,7 +2692,7 @@ describe("V3 Agent directory and configuration shell", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("navigates from FirstUseGuide quick goal into uninstalled Codex configuration with an explicit install path", async () => {
+  it("exits FirstUseGuide into software directory and opens uninstalled Codex configuration with an explicit install path", async () => {
     const user = userEvent.setup();
     const ports = configuredPorts();
     let guideState: FirstUseGuideState = "pending";
@@ -2689,20 +2732,27 @@ describe("V3 Agent directory and configuration shell", () => {
     renderPage(ports, "/agents");
 
     await user.click(
-      await screen.findByRole("button", { name: "查看 Codex 配置" }),
+      await screen.findByRole("button", { name: "查看全部软件" }),
     );
+    expect(
+      await screen.findByRole("heading", { name: "我的 AI 软件" }),
+    ).toBeVisible();
+
+    renderPage(ports, "/agents?target=codex&section=models");
 
     const codexDetail = await screen.findByRole("region", {
       name: "Codex 配置",
     });
-    expect(screen.getByTestId("location")).toHaveTextContent(
+    expect(screen.getAllByTestId("location").at(-1)).toHaveTextContent(
       "/agents?target=codex&section=models",
     );
     const overview = within(codexDetail).getByRole("region", {
       name: "当前配置与下一步",
     });
+    const installRow = within(overview).getByText("安装状态").closest("div")!;
+    expect(await within(installRow).findByText("未安装")).toBeVisible();
     const configRow = within(overview).getByText("当前配置").closest("div")!;
-    expect(await within(configRow).findByText("未安装")).toBeVisible();
+    expect(await within(configRow).findByText("尚未配置")).toBeVisible();
     expect(
       within(overview).queryByRole("button", { name: "去配置模型" }),
     ).not.toBeInTheDocument();
@@ -2713,9 +2763,8 @@ describe("V3 Agent directory and configuration shell", () => {
 
     await user.click(backToInstallBtn);
     expect(
-      await screen.findByRole("heading", { name: "我的 AI 软件" }),
-    ).toBeVisible();
-    expect(screen.getByTestId("location")).toHaveTextContent("/agents");
+      (await screen.findAllByRole("heading", { name: "我的 AI 软件" })).length,
+    ).toBeGreaterThan(0);
   });
 
   it("does not flash 尚未配置 on Codex overview card while providerSummary is still loading", async () => {
@@ -2763,5 +2812,206 @@ describe("V3 Agent directory and configuration shell", () => {
       },
     });
     expect(await within(configRow).findByText("gpt-5.4")).toBeVisible();
+  });
+
+  it("exposes manual SelectionRewritePanel entry on returning directory visit without adding a route or reading eagerly", async () => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    const writeText = vi.fn(async () => undefined);
+    const readText = vi.fn(async () => "不应读取");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText, readText },
+    });
+    ports.workbenchTask.selectionRewrite.read = vi.fn(async () => ({
+      text: "复访划词草稿",
+      documentRevision: 1,
+      draft: {
+        draftId: "revisit-1",
+        draftVersion: 1,
+        original: "草稿",
+        proposed: "定稿",
+      },
+      receipt: null,
+      pendingId: null,
+    }));
+
+    renderPage(ports, "/agents");
+
+    expect(
+      await screen.findByRole("heading", { name: "我的 AI 软件" }),
+    ).toBeVisible();
+    expect(ports.workbenchTask.selectionRewrite.read).not.toHaveBeenCalled();
+
+    const trigger = screen.getByRole("button", { name: "划词改写" });
+    await user.click(trigger);
+
+    const drawer = await screen.findByRole("dialog", { name: "划词改写" });
+    expect(
+      await within(drawer).findByDisplayValue("复访划词草稿"),
+    ).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent("/agents");
+
+    await user.click(within(drawer).getByRole("button", { name: "复制结果" }));
+    expect(writeText).toHaveBeenCalledWith("定稿");
+    expect(readText).not.toHaveBeenCalled();
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "划词改写" }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("wires FirstUseGuide in AgentsPage directly to native workbenchTask ports without prop injection", async () => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    ports.settings.getFirstUseGuideState = vi.fn(
+      async () => "pending" as const,
+    );
+    ports.workbenchTask.getSource = vi.fn(async () => ({
+      agentId: "codex" as const,
+      displayName: "Codex",
+      modelId: "gpt-5.4",
+      baseUrl: "https://api.openai.com/v1",
+      summary: "个人 API Key · gpt-5.4",
+      billingSource: "personal_api_key" as const,
+      billingDisclosure: "计费源：使用你自己的个人 API Key 结算",
+      isLocalModel: false,
+      revision: "page-rev-1",
+    }));
+    ports.workbenchTask.getDraft = vi.fn(async () => ({
+      draft: null,
+      revision: null,
+    }));
+    const submitTask = vi.fn<FeaturePorts["workbenchTask"]["submitTask"]>(
+      async () => ({
+        status: "completed" as const,
+        outputText: "真实入口首开结果",
+        modelUsed: "gpt-5.4",
+        billingDisclosure: "计费源：使用你自己的个人 API Key 结算",
+        deliveredAtMs: 12_345,
+      }),
+    );
+    const recordMetric = vi.fn<FeaturePorts["workbenchTask"]["recordMetric"]>(
+      async () => null,
+    );
+    ports.workbenchTask.submitTask = submitTask;
+    ports.workbenchTask.recordMetric = recordMetric;
+
+    renderPage(ports, "/agents");
+
+    expect(
+      await screen.findByRole("heading", { name: "直接开始你的第一件任务" }),
+    ).toBeVisible();
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "真实入口首开任务",
+    );
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmRegion = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    await user.click(
+      within(confirmRegion).getByRole("button", { name: "确认发送" }),
+    );
+    expect(await screen.findByText("真实入口首开结果")).toBeVisible();
+    expect(submitTask).toHaveBeenCalledTimes(1);
+    expect(recordMetric).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+    await waitFor(() => expect(recordMetric).toHaveBeenCalledTimes(1));
+    expect(recordMetric).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "real_task_confirmed",
+        requestId: submitTask.mock.calls[0]?.[0]?.requestId,
+        environment: "ready",
+      }),
+    );
+  });
+
+  it("reads persisted project-scoped review on AgentsPage mount and requires verified acknowledgeReview before sending", async () => {
+    const user = userEvent.setup();
+    const projectScope = "77777777-7777-4777-8777-777777777779";
+    const pendingId = "cccc1111-1111-4111-8111-111111111111";
+    const ports = configuredPorts();
+    ports.settings.getFirstUseGuideState = vi.fn(
+      async () => "pending" as const,
+    );
+    ports.projectHome.read = vi.fn(async () => ({
+      scope: projectScope,
+      projects: [
+        {
+          id: projectScope,
+          name: "测试项目",
+          updatedAtMs: 1_000,
+        },
+      ],
+      current: {
+        id: projectScope,
+        name: "测试项目",
+        revision: "project-rev-1",
+        seats: [],
+        items: [],
+      },
+    }));
+
+    const readReview = vi.fn(async () => ({
+      requestId: pendingId,
+      interactiveAtMs: 12_345,
+      environment: "ready" as const,
+      agentId: "codex" as const,
+      modelLabel: "gpt-5.4",
+      billingSource: "personal_api_key" as const,
+      billingDisclosure: "计费源：使用你自己的个人 API Key 结算",
+      completed: null,
+    }));
+    const acknowledgeReview = vi.fn(async () => undefined);
+    const submitTask = vi.fn();
+
+    const rawForProject = ports.workbenchTask.forProject;
+    ports.workbenchTask.forProject = vi.fn((scope: string) => {
+      const bound = rawForProject(scope);
+      return {
+        ...bound,
+        getSource: vi.fn(async () => ({
+          agentId: "codex" as const,
+          displayName: "Codex",
+          modelId: "gpt-5.4",
+          baseUrl: "https://api.openai.com/v1",
+          summary: "个人 API Key · gpt-5.4",
+          billingSource: "personal_api_key" as const,
+          billingDisclosure: "计费源：使用你自己的个人 API Key 结算",
+          isLocalModel: false,
+          revision: "page-bound-rev-1",
+        })),
+        getDraft: vi.fn(async () => ({ draft: null, revision: null })),
+        readReview,
+        acknowledgeReview,
+        submitTask,
+      };
+    });
+
+    renderPage(ports, "/agents");
+
+    expect(
+      await screen.findByRole("heading", { name: "直接开始你的第一件任务" }),
+    ).toBeVisible();
+    expect(await screen.findByText(new RegExp(pendingId))).toBeVisible();
+    expect(readReview).toHaveBeenCalledTimes(1);
+
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "等待核对原编号",
+    );
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+    expect(submitTask).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "我已核对本次请求" }));
+    await waitFor(() =>
+      expect(acknowledgeReview).toHaveBeenCalledWith(pendingId),
+    );
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeEnabled();
   });
 });

@@ -1,0 +1,3 @@
+{"file":".trellis/spec/backend/managed-auth.md","reason":"凭据代次与刷新权"}
+{"file":".trellis/spec/backend/managed-auth-consumers.md","reason":"Codex 文件投影和回读"}
+{"file":".trellis/spec/backend/database-persistence.md","reason":"交接事务"}

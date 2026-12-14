@@ -36,10 +36,14 @@ export function PresetBrowser({
   const selected = items.find((item) => item.id === selectedId) ?? items[0];
 
   return (
-    <div className="fy-prompts-preset-browser" aria-label="FDE 预设库">
+    <div
+      className="fy-prompts-preset-browser"
+      role="region"
+      aria-label="项目交付模板库"
+    >
       <div className="fy-feature-toolbar fy-prompts-search-toolbar">
         <FeatureSearch
-          ariaLabel="搜索 FDE 预设"
+          ariaLabel="搜索项目交付模板"
           placeholder="搜索领域、系统或交付任务"
           value={search}
           onValueChange={setSearch}
@@ -74,7 +78,7 @@ export function PresetBrowser({
           >
             <section
               className="fy-feature-panel fy-prompts-library-pane"
-              aria-label="FDE 预设列表"
+              aria-label="项目交付模板列表"
             >
               <div className="fy-prompts-library-head">
                 <h2>领域预设 · {items.length}</h2>
@@ -100,7 +104,7 @@ export function PresetBrowser({
             </section>
             <section
               className="fy-feature-panel fy-prompts-editor-pane"
-              aria-label="FDE 预设预览"
+              aria-label="项目交付模板预览"
             >
               <header className="fy-prompts-editor-head">
                 <div className="fy-prompts-editor-header-info">
@@ -132,7 +136,7 @@ export function PresetBrowser({
         </div>
       ) : (
         <EmptyState
-          title="没有匹配的 FDE 预设"
+          title="没有匹配的项目交付模板"
           actions={
             <Button
               onClick={() => {

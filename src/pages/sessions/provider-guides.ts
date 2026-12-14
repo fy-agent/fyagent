@@ -39,8 +39,8 @@ const PROVIDER_STARTUP_GUIDES: Record<string, ProviderOpenGuide> = {
   grokbuild: {
     channel: "Grok Build 本地配置",
     instructions:
-      "恢复数据已写入 Grok 本地存储。可在对应工程中启动 grok 客户端查看。",
-    nextStepHint: "在目标工程目录启动 Grok 客户端即可继续对话。",
+      "恢复数据已写入 Grok Build 本地存储。可在对应工程中启动 Grok Build查看。",
+    nextStepHint: "在目标工程目录启动 Grok Build即可继续对话。",
   },
   openclaw: {
     channel: "OpenClaw 任务通道",

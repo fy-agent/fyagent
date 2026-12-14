@@ -54,6 +54,18 @@ interface SyncFeedback {
   errors?: string[];
 }
 
+const NO_LOG_SOURCE_CODES = new Set([
+  "no_log_source",
+  "no_local_logs",
+  "no_usage_records",
+]);
+
+function isNoLogSourceReason(
+  reason: { code: string } | null | undefined,
+): boolean {
+  return Boolean(reason && NO_LOG_SOURCE_CODES.has(reason.code));
+}
+
 let nextPanelOpenSessionId = 0;
 function allocatePanelOpenSessionId(): number {
   nextPanelOpenSessionId += 1;
@@ -715,13 +727,149 @@ export function UsageQuotaPanel({
 
   const dashboard: UsageDashboard | undefined = dashboardQuery.data;
   const trends = useMemo(() => dashboard?.trends ?? [], [dashboard]);
+  const summary = dashboard?.summary;
+
+  const sourceSyncTimestamps = useMemo(
+    () => (dashboard?.sources ?? []).map((s) => s.lastSyncCompletedAt),
+    [dashboard],
+  );
+  const { nowMs, markFreshNow } = useFreshnessClock(
+    sourceSyncTimestamps,
+    enabled,
+  );
+
+  const sourceStats = useMemo(() => {
+    const rawSources = dashboard?.sources ?? [];
+    let available = 0;
+    let stale = 0;
+    let unavailable = 0;
+    let latestSync: number | null = null;
+    const sources: UsageDashboard["sources"] = [];
+    for (const src of rawSources) {
+      let availability = src.availability;
+      let reason = src.reason;
+      if (
+        availability === "available" &&
+        isStaleTimestamp(src.lastSyncCompletedAt, nowMs)
+      ) {
+        availability = "stale";
+        reason = reason ?? {
+          code: "stale_reading",
+          message: "距上次成功同步已超过 15 分钟",
+        };
+      }
+      if (availability === "available") available += 1;
+      else if (availability === "stale") stale += 1;
+      else unavailable += 1;
+      if (
+        src.lastSyncCompletedAt !== null &&
+        (latestSync === null || src.lastSyncCompletedAt > latestSync)
+      ) {
+        latestSync = src.lastSyncCompletedAt;
+      }
+      sources.push({
+        ...src,
+        availability,
+        reason,
+      });
+    }
+    const allUnavailable = sources.length > 0 && available === 0 && stale === 0;
+    return {
+      sources,
+      available,
+      stale,
+      unavailable,
+      latestSync,
+      allUnavailable,
+      primaryUnavailableReason: allUnavailable
+        ? (sources.find((s) => s.reason)?.reason?.message ?? null)
+        : null,
+    };
+  }, [dashboard, nowMs]);
+
+  const isPureNoLogEmpty = useMemo(() => {
+    if (
+      dashboardQuery.isPending ||
+      dashboardQuery.isError ||
+      !summary ||
+      normalizedApp !== null ||
+      normalizedModel !== null
+    ) {
+      return false;
+    }
+    if (
+      syncFeedback &&
+      (syncFeedback.tone === "error" || syncFeedback.tone === "warning")
+    ) {
+      return false;
+    }
+    const sources = sourceStats.sources;
+    const allSourcesNoLog =
+      sources.length > 0
+        ? sources.every(
+            (src) =>
+              src.availability === "unavailable" &&
+              src.lastRecordedAt === null &&
+              isNoLogSourceReason(src.reason),
+          )
+        : summary.totalTokens.value === null &&
+          isNoLogSourceReason(summary.totalTokens.reason);
+    if (!allSourcesNoLog) return false;
+
+    const summaryHasUsage =
+      (summary.requests.value !== null && summary.requests.value > 0) ||
+      (summary.totalTokens.value !== null && summary.totalTokens.value > 0);
+    if (summaryHasUsage) return false;
+
+    const summaryReasonIsError =
+      (summary.totalTokens.value === null &&
+        !isNoLogSourceReason(summary.totalTokens.reason)) ||
+      (summary.requests.value === null &&
+        !isNoLogSourceReason(summary.requests.reason));
+    if (summaryReasonIsError) return false;
+
+    return !trends.some((point) => {
+      const hasUsage =
+        (point.metrics.totalTokens.value !== null &&
+          point.metrics.totalTokens.value > 0) ||
+        (point.metrics.requests.value !== null &&
+          point.metrics.requests.value > 0);
+      const hasError =
+        point.metrics.totalTokens.value === null &&
+        !isNoLogSourceReason(point.metrics.totalTokens.reason);
+      return hasUsage || hasError;
+    });
+  }, [
+    dashboardQuery.isPending,
+    dashboardQuery.isError,
+    summary,
+    normalizedApp,
+    normalizedModel,
+    syncFeedback,
+    sourceStats.sources,
+    trends,
+  ]);
+
+  const allTrendPointsUnavailable = useMemo(
+    () =>
+      trends.length > 0 &&
+      trends.every((point) => {
+        const metric =
+          chartMetric === "tokens"
+            ? point.metrics.totalTokens
+            : point.metrics.estimatedCostUsd;
+        return metric.value === null;
+      }),
+    [trends, chartMetric],
+  );
 
   const effectiveSelectedDate = useMemo(() => {
+    if (isPureNoLogEmpty || allTrendPointsUnavailable) return null;
     if (selectedDate && trends.some((point) => point.date === selectedDate)) {
       return selectedDate;
     }
     return pickDefaultTrendDate(trends);
-  }, [selectedDate, trends]);
+  }, [isPureNoLogEmpty, allTrendPointsUnavailable, selectedDate, trends]);
 
   const dayBreakdownQuery = useQuery({
     queryKey: featureKeys.usageQuotaDayBreakdown(
@@ -735,7 +883,11 @@ export function UsageQuotaPanel({
         appType: normalizedApp,
         model: normalizedModel,
       }),
-    enabled: enabled && effectiveSelectedDate !== null,
+    enabled:
+      enabled &&
+      !isPureNoLogEmpty &&
+      !allTrendPointsUnavailable &&
+      effectiveSelectedDate !== null,
     retry: false,
     refetchOnWindowFocus: false,
   });
@@ -785,15 +937,6 @@ export function UsageQuotaPanel({
       queryClient.removeQueries({ queryKey: channelsQueryKey });
     };
   }, [enabled, queryClient, channelsQueryKey]);
-
-  const sourceSyncTimestamps = useMemo(
-    () => (dashboard?.sources ?? []).map((s) => s.lastSyncCompletedAt),
-    [dashboard],
-  );
-  const { nowMs, markFreshNow } = useFreshnessClock(
-    sourceSyncTimestamps,
-    enabled,
-  );
 
   const handleSync = async () => {
     setSyncBusy(true);
@@ -846,55 +989,6 @@ export function UsageQuotaPanel({
     }
   };
 
-  const sourceStats = useMemo(() => {
-    const rawSources = dashboard?.sources ?? [];
-    let available = 0;
-    let stale = 0;
-    let unavailable = 0;
-    let latestSync: number | null = null;
-    const sources: UsageDashboard["sources"] = [];
-    for (const src of rawSources) {
-      let availability = src.availability;
-      let reason = src.reason;
-      if (
-        availability === "available" &&
-        isStaleTimestamp(src.lastSyncCompletedAt, nowMs)
-      ) {
-        availability = "stale";
-        reason = reason ?? {
-          code: "stale_reading",
-          message: "距上次成功同步已超过 15 分钟",
-        };
-      }
-      if (availability === "available") available += 1;
-      else if (availability === "stale") stale += 1;
-      else unavailable += 1;
-      if (
-        src.lastSyncCompletedAt !== null &&
-        (latestSync === null || src.lastSyncCompletedAt > latestSync)
-      ) {
-        latestSync = src.lastSyncCompletedAt;
-      }
-      sources.push({
-        ...src,
-        availability,
-        reason,
-      });
-    }
-    const allUnavailable = sources.length > 0 && available === 0 && stale === 0;
-    return {
-      sources,
-      available,
-      stale,
-      unavailable,
-      latestSync,
-      allUnavailable,
-      primaryUnavailableReason: allUnavailable
-        ? (sources.find((s) => s.reason)?.reason?.message ?? null)
-        : null,
-    };
-  }, [dashboard, nowMs]);
-
   const maxChartValue = useMemo(() => {
     let max = 0;
     for (const point of trends) {
@@ -908,12 +1002,68 @@ export function UsageQuotaPanel({
   }, [trends, chartMetric]);
 
   const activePoint = useMemo(() => {
+    if (isPureNoLogEmpty || allTrendPointsUnavailable) return null;
     const targetDate = hoveredDate ?? effectiveSelectedDate;
     if (!targetDate) return null;
     return trends.find((point) => point.date === targetDate) ?? null;
-  }, [hoveredDate, effectiveSelectedDate, trends]);
+  }, [
+    isPureNoLogEmpty,
+    allTrendPointsUnavailable,
+    hoveredDate,
+    effectiveSelectedDate,
+    trends,
+  ]);
 
-  const summary = dashboard?.summary;
+  const sourcesDrawerNode =
+    sourcesExpanded && sourceStats.sources.length > 0 ? (
+      <div className="fy-uq-sources-drawer" data-testid="uq-sources-detail">
+        <ul className="fy-uq-sources-list">
+          {sourceStats.sources.map((src) => {
+            const syncText = formatTimestampShort(src.lastSyncCompletedAt);
+            const recordText = formatTimestampShort(src.lastRecordedAt);
+            const statusLabel =
+              src.availability === "available"
+                ? "可用"
+                : src.availability === "stale"
+                  ? "已过期"
+                  : "不可用";
+            const statusTone =
+              src.availability === "available"
+                ? "accent"
+                : src.availability === "stale"
+                  ? "warning"
+                  : "neutral";
+            const sourceKind = getUsageSourceKind(src.sourceId);
+            const timingText =
+              sourceKind === "proxy"
+                ? recordText
+                  ? `实时记录 · 最新记录 ${recordText}`
+                  : "实时记录"
+                : sourceKind === "daily_rollup"
+                  ? recordText
+                    ? `按日归档 · 最新记录 ${recordText}`
+                    : "按日归档"
+                  : `${syncText ? `同步 ${syncText}` : "未同步"}${recordText ? ` · 最新记录 ${recordText}` : ""}`;
+            return (
+              <li key={src.sourceId} className="fy-uq-source-row">
+                <div className="fy-uq-source-main">
+                  <span className="fy-uq-source-app">
+                    {formatUsageSourceLabel(src.appType, src.sourceId)}
+                  </span>
+                  <Badge tone={statusTone}>{statusLabel}</Badge>
+                  <span className="fy-uq-source-times fy-uq-num">
+                    {timingText}
+                  </span>
+                </div>
+                {src.reason ? (
+                  <p className="fy-uq-source-reason">{src.reason.message}</p>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+    ) : null;
 
   return (
     <div className="fy-uq-panel" data-testid="usage-quota-panel">
@@ -925,83 +1075,85 @@ export function UsageQuotaPanel({
         </InlineNotice>
       ) : null}
 
-      {/* ── Filter & Sync Toolbar ── */}
-      <div className="fy-uq-toolbar">
-        <div
-          className="fy-uq-range-group"
-          role="group"
-          aria-label="统计时间范围"
-        >
-          {USAGE_RANGE_OPTIONS.map((option) => (
-            <button
-              key={option.days}
-              type="button"
-              className={classNames(
-                "fy-uq-segment-btn",
-                days === option.days && "is-active",
-              )}
-              aria-pressed={days === option.days}
-              onClick={() => setDays(option.days)}
-            >
-              {option.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="fy-uq-filters">
-          <select
-            className="fy-control-select fy-uq-select"
-            aria-label="软件筛选"
-            value={appType}
-            onChange={(event) => setAppType(event.target.value)}
+      {/* ── Filter & Sync Toolbar (hidden when purely no_log_source empty) ── */}
+      {!isPureNoLogEmpty ? (
+        <div className="fy-uq-toolbar">
+          <div
+            className="fy-uq-range-group"
+            role="group"
+            aria-label="统计时间范围"
           >
-            {USAGE_APP_OPTIONS.map((opt) => (
-              <option key={opt.value || "all"} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-
-          <div className="fy-uq-model-input-wrap">
-            <Input
-              aria-label="模型筛选"
-              list={modelListId}
-              value={modelInput}
-              placeholder="全部模型（可输入筛选）"
-              onChange={(event) => handleModelInputChange(event.target.value)}
-              className="fy-uq-model-input"
-            />
-            {modelInput.length > 0 ? (
+            {USAGE_RANGE_OPTIONS.map((option) => (
               <button
+                key={option.days}
                 type="button"
-                className="fy-uq-clear-btn"
-                aria-label="清除模型筛选"
-                onClick={() => applyModelImmediately("")}
+                className={classNames(
+                  "fy-uq-segment-btn",
+                  days === option.days && "is-active",
+                )}
+                aria-pressed={days === option.days}
+                onClick={() => setDays(option.days)}
               >
-                <XIcon size={12} aria-hidden="true" />
+                {option.label}
               </button>
-            ) : null}
-            <datalist id={modelListId}>
-              {discoveredModels.map((item) => (
-                <option key={item} value={item} />
-              ))}
-            </datalist>
+            ))}
           </div>
-        </div>
 
-        <Button
-          className="fy-uq-sync-btn"
-          disabled={syncBusy}
-          onClick={() => void handleSync()}
-        >
-          <ArrowsClockwiseIcon
-            size={15}
-            className={classNames(syncBusy && "fy-uq-spin")}
-            aria-hidden="true"
-          />
-          <span>{syncBusy ? "同步中…" : "同步本机日志"}</span>
-        </Button>
-      </div>
+          <div className="fy-uq-filters">
+            <select
+              className="fy-control-select fy-uq-select"
+              aria-label="软件筛选"
+              value={appType}
+              onChange={(event) => setAppType(event.target.value)}
+            >
+              {USAGE_APP_OPTIONS.map((opt) => (
+                <option key={opt.value || "all"} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+
+            <div className="fy-uq-model-input-wrap">
+              <Input
+                aria-label="模型筛选"
+                list={modelListId}
+                value={modelInput}
+                placeholder="全部模型（可输入筛选）"
+                onChange={(event) => handleModelInputChange(event.target.value)}
+                className="fy-uq-model-input"
+              />
+              {modelInput.length > 0 ? (
+                <button
+                  type="button"
+                  className="fy-uq-clear-btn"
+                  aria-label="清除模型筛选"
+                  onClick={() => applyModelImmediately("")}
+                >
+                  <XIcon size={12} aria-hidden="true" />
+                </button>
+              ) : null}
+              <datalist id={modelListId}>
+                {discoveredModels.map((item) => (
+                  <option key={item} value={item} />
+                ))}
+              </datalist>
+            </div>
+          </div>
+
+          <Button
+            className="fy-uq-sync-btn"
+            disabled={syncBusy}
+            onClick={() => void handleSync()}
+          >
+            <ArrowsClockwiseIcon
+              size={15}
+              className={classNames(syncBusy && "fy-uq-spin")}
+              aria-hidden="true"
+            />
+            <span>{syncBusy ? "同步中…" : "同步本机日志"}</span>
+          </Button>
+        </div>
+      ) : null}
 
       {syncFeedback ? (
         <InlineNotice tone={syncFeedback.tone}>
@@ -1049,6 +1201,50 @@ export function UsageQuotaPanel({
           <Spinner label="正在加载用量总览" />
           <span>正在加载本机用量总览…</span>
         </div>
+      ) : isPureNoLogEmpty ? (
+        <section
+          className="fy-uq-no-log-empty"
+          data-testid="uq-no-log-empty"
+          aria-label="暂无本机用量日志"
+        >
+          <div className="fy-uq-no-log-copy">
+            <h3 className="fy-uq-section-title">暂无本机用量日志</h3>
+            <p className="fy-uq-no-log-desc">
+              当前未检测到已记录的本机 AI 软件日志。使用支持的 AI
+              软件产生对话后，点击「同步本机日志」即可查看用量趋势与明细。
+            </p>
+          </div>
+          <div className="fy-uq-no-log-actions">
+            <Button
+              className="fy-control-button-primary fy-uq-sync-btn"
+              disabled={syncBusy}
+              onClick={() => void handleSync()}
+            >
+              <ArrowsClockwiseIcon
+                size={15}
+                className={classNames(syncBusy && "fy-uq-spin")}
+                aria-hidden="true"
+              />
+              <span>{syncBusy ? "同步中…" : "同步本机日志"}</span>
+            </Button>
+            {sourceStats.sources.length > 0 ? (
+              <button
+                type="button"
+                className="fy-uq-link-btn"
+                aria-expanded={sourcesExpanded}
+                onClick={() => setSourcesExpanded((prev) => !prev)}
+              >
+                <span>{sourcesExpanded ? "收起明细" : "来源明细"}</span>
+                {sourcesExpanded ? (
+                  <CaretUpIcon size={12} aria-hidden="true" />
+                ) : (
+                  <CaretDownIcon size={12} aria-hidden="true" />
+                )}
+              </button>
+            ) : null}
+          </div>
+          {sourcesDrawerNode}
+        </section>
       ) : summary ? (
         <>
           <section className="fy-uq-kpi-grid" aria-label="核心用量指标">
@@ -1165,7 +1361,9 @@ export function UsageQuotaPanel({
                   <div className="fy-uq-kpi-value fy-uq-num">
                     {formatUsdCost(summary.estimatedCostUsd.value)}
                   </div>
-                  <p className="fy-uq-kpi-caption">基于本地记录估算</p>
+                  <p className="fy-uq-kpi-caption">
+                    本地估算，实际费用请核对网关账单
+                  </p>
                 </>
               ) : (
                 <>
@@ -1223,62 +1421,7 @@ export function UsageQuotaPanel({
             </article>
           </section>
 
-          {sourcesExpanded && sourceStats.sources.length > 0 ? (
-            <div
-              className="fy-uq-sources-drawer"
-              data-testid="uq-sources-detail"
-            >
-              <ul className="fy-uq-sources-list">
-                {sourceStats.sources.map((src) => {
-                  const syncText = formatTimestampShort(
-                    src.lastSyncCompletedAt,
-                  );
-                  const recordText = formatTimestampShort(src.lastRecordedAt);
-                  const statusLabel =
-                    src.availability === "available"
-                      ? "可用"
-                      : src.availability === "stale"
-                        ? "已过期"
-                        : "不可用";
-                  const statusTone =
-                    src.availability === "available"
-                      ? "accent"
-                      : src.availability === "stale"
-                        ? "warning"
-                        : "neutral";
-                  const sourceKind = getUsageSourceKind(src.sourceId);
-                  const timingText =
-                    sourceKind === "proxy"
-                      ? recordText
-                        ? `实时记录 · 最新记录 ${recordText}`
-                        : "实时记录"
-                      : sourceKind === "daily_rollup"
-                        ? recordText
-                          ? `按日归档 · 最新记录 ${recordText}`
-                          : "按日归档"
-                        : `${syncText ? `同步 ${syncText}` : "未同步"}${recordText ? ` · 最新记录 ${recordText}` : ""}`;
-                  return (
-                    <li key={src.sourceId} className="fy-uq-source-row">
-                      <div className="fy-uq-source-main">
-                        <span className="fy-uq-source-app">
-                          {formatUsageSourceLabel(src.appType, src.sourceId)}
-                        </span>
-                        <Badge tone={statusTone}>{statusLabel}</Badge>
-                        <span className="fy-uq-source-times fy-uq-num">
-                          {timingText}
-                        </span>
-                      </div>
-                      {src.reason ? (
-                        <p className="fy-uq-source-reason">
-                          {src.reason.message}
-                        </p>
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          ) : null}
+          {sourcesDrawerNode}
 
           {/* ── Daily Trends Bar Chart ── */}
           <section className="fy-uq-trend-section" aria-label="每日趋势">
@@ -1351,6 +1494,13 @@ export function UsageQuotaPanel({
 
             {trends.length === 0 ? (
               <p className="fy-uq-empty-hint">所选范围内暂无趋势数据</p>
+            ) : allTrendPointsUnavailable ? (
+              <p
+                className="fy-uq-empty-hint"
+                data-testid="uq-trend-unavailable-hint"
+              >
+                当前所选指标暂未采集到可用趋势数据，请查看上方来源明细或点击「同步本机日志」重试。
+              </p>
             ) : (
               <div
                 className="fy-uq-chart"
@@ -1382,12 +1532,20 @@ export function UsageQuotaPanel({
                           ),
                         )
                       : 0;
+                  const compactTickStep =
+                    trends.length > 10
+                      ? Math.max(5, Math.ceil(trends.length / 5))
+                      : 1;
+                  const compactTailGap = Math.max(
+                    4,
+                    Math.ceil(compactTickStep * 0.7),
+                  );
                   const showAxisLabel =
                     trends.length <= 10 ||
                     index === 0 ||
                     index === trends.length - 1 ||
-                    index % 5 === 0 ||
-                    isSelected;
+                    (index % compactTickStep === 0 &&
+                      trends.length - 1 - index >= compactTailGap);
                   const valueDescription =
                     metric.value === null
                       ? `${UNAVAILABLE_LABEL}（${metric.reason.message}）`
@@ -1461,7 +1619,9 @@ export function UsageQuotaPanel({
                 })}
               </div>
             )}
-            {chartMetric === "tokens" && trends.length > 0 ? (
+            {chartMetric === "tokens" &&
+            trends.length > 0 &&
+            !allTrendPointsUnavailable ? (
               <div className="fy-uq-chart-legend" aria-hidden="true">
                 <span className="fy-uq-legend-item">
                   <span className="fy-uq-legend-swatch is-total" />
@@ -1497,7 +1657,7 @@ export function UsageQuotaPanel({
           <div className="fy-uq-quota-section-title">
             <h3 className="fy-uq-section-title">套餐额度与余额</h3>
             <span className="fy-uq-section-hint">
-              各渠道独立查询，单渠道异常不影响其他读数
+              订阅窗口显示剩余额度，网关账单以服务商为准
             </span>
           </div>
           <Button

@@ -9,7 +9,8 @@ Change Job observation, cache/cancellation lifetime, or terminal readback.
 Primary Renderer owners are:
 
 - `src/shared/features/change-plans-ui/ApplyWorkspace.tsx`,
-  `ChangePlanWorkspace.tsx`, `useChangeJob.ts`, `changePlanErrors.ts`, and
+  `ChangePlanWorkspace.tsx`, `ChangePlanReceipts.tsx`, `useChangeJob.ts`,
+  `changePlanErrors.ts`, and
   `view-model.ts` for shared presentation, source switching, job observation,
   error projection, and evidence-correct status;
 - `src/pages/models/apply/SavePlanWorkspace.tsx` plus the Codex/WorkBuddy
@@ -35,6 +36,15 @@ type ConfirmChangePlanInput = {
   readonly planId: string;
   readonly planDigest: string;
 };
+```
+
+The manual GUI read is independent of the live observer.
+
+```text
+ChangePlansPort.readChangePlanReceipts(input: ChangePlanReceiptQuery)
+  -> Promise<ChangePlanReceiptPage>
+read_change_plan_receipts({ input: { operation, planId?, beforePlanId? } })
+  -> { items: Array<{ operation, targetProviderName, job }>, nextBeforePlanId: string | null }
 ```
 
 The shared job observer is:
@@ -66,23 +76,22 @@ and `SavePlanWorkspace` never forwards its request to apply.
 
 ### Default silent snapshots and focused confirmation
 
-Ordinary model configuration saves across managed clients (Codex, WorkBuddy,
-Claude Code, OpenCode, Grok Build, and Oh My Pi) apply directly by default,
-backed by silent atomic local snapshots (`~/.fyagent/change-snapshots`), a
-10-second one-click Undo Toast (`notifyUndoableChange`), and the TopBar Change
+Model configuration saves retain atomic local snapshots
+(`~/.fyagent/change-snapshots`), a 10-second Undo Toast for eligible changes
+(`notifyUndoableChange`), and the TopBar Change
 History timeline (`#464`). Single low-risk Skill/MCP switches apply directly
 through ordinary save without an Undo Toast, while bulk Skill/MCP assignments
 use explicit preview-then-confirm (`预览所选 -> 确认执行` or matrix draft apply)
 and record an atomic batch snapshot with undo support.
 
-`SavePlanWorkspace` and `ChangePlanWorkspace` are used for in-progress queued or
-running jobs (`planned` / `running`), elevated-risk plans requiring pre-apply
-review (for example, `hasElevatedPlanRisk(nextPlan)`), preview/apply recovery
-states, and explicit saved Codex source switching in Auth. When a Codex or
-WorkBuddy form save enters `SavePlanWorkspace` before apply due to elevated risk
-or preview recovery, keep the submitted draft while previewing and return to
-that draft when the workspace closes without applying. Neither preview creation
-nor cancellation writes files.
+Codex and WorkBuddy plan creation opens a single confirmation workspace,
+including plans with only notices, informational risks, or no warnings.
+Show the affected software, permission changes and billing source before
+enabling explicit confirmation. WorkBuddy subscription consent authorizes
+selection only. It never submits the model configuration. Keep the submitted
+draft on close. Preview and cancellation must make zero configuration writes.
+Use the same workspace for progress and recovery, and keep saved Codex source
+switching in Auth.
 
 When a confirmation workspace is shown before admission, display the concise
 operation summary, deduplicated native write scope, and actionable warnings.
@@ -94,8 +103,8 @@ After admission, show the job progress and readback result; do not ask the user
 to regenerate a consumed plan while its job is running. When post-admission
 readback or settlement fails, surface a one-click read-only check/retry action;
 when saved-source apply throws before admission is known (`admissionUnknown`),
-lock subsequent switches and instruct the user to reopen FyAgent to inspect the
-current configuration.
+keep subsequent writes locked. Provide an exact read for that plan, then
+direct the user to reopen FyAgent and inspect current configuration.
 
 ### File-impact disclosure
 
@@ -132,14 +141,14 @@ apply still sends only the existing opaque plan identity/digest.
   [Renderer and Build Input Security](./security-boundaries.md).
 - `ApplyWorkspace` and each owning controller use synchronous refs in addition
   to rendered disabled state, so two same-tick activations admit one operation.
-- Closing or unmounting increments the owning request generation and rejects
-  late UI replies. It removes that observer; it does not cancel an already
-  admitted native job.
+- Closing or unmounting invalidates late UI replies. The native job may
+  continue. A detached receipt or lost reply can still reach the owning
+  write guard via `onUnobservedApply` without sending the draft or reviving
+  the closed preview. Unknown admission must never trigger a write retry.
 - Saved-source switching treats an apply exception before admission can be
   classified (`admissionUnknown`) as unknown authority. It locks later
-  source/account writes and prompts the user to reopen FyAgent to inspect the
-  configuration (without offering an in-place `重新检查` button in that state);
-  it never automatically repeats the write.
+  source/account writes and offers `查看本次结果` followed by a separate
+  configuration check. A receipt cannot unlock a pending change or retry it.
 - An immediate `getChangeJob` after successful admission is part of the
   explicit busy operation. It is not a second polling scheduler.
 
@@ -169,6 +178,36 @@ apply still sends only the existing opaque plan identity/digest.
   add per-job defaults, custom eviction timers, `setInterval`, or a parallel
   promise cache.
 
+### Reading accepted GUI operations
+
+- The sole saved-source history lives in Auth. The Codex save view includes
+  header approvals. WorkBuddy has independent model and subscription histories.
+  Opening the records never reads an account, requests a credential, runs a
+  probe, enables a feature, or sends a configuration write. Workbench palette
+  imports retain their own project-scoped lookup.
+- An explicit click requests exactly one operation family. No ID requests the
+  first page. `beforePlanId` requests older records. At most ten rows are valid.
+  A non-null next cursor equals the last plan ID of a full page. `planId`
+  requests only that operation's plan and yields zero or one row with a null
+  cursor. These optional fields are mutually exclusive. Reject extra fields,
+  malformed opaque IDs, repeated plans/jobs, mixed families (including
+  remaining effects from a different operation) and invalid cursors.
+- Every selected row is re-read by its plan ID. Compare plan, idempotency key,
+  target, job/execution identity when known, and ordered resources. Reject an
+  older revision or event sequence. Drop late values on dismissal, hiding,
+  selection or operation change. Recoverable-job discovery cannot identify
+  which submission lost its response. Completed records must be discoverable
+  even if the recoverable list is empty.
+- Use native acceptance time, a sanitized target and closed result labels.
+  Never display internal IDs, request headers, raw diagnostics or private URL
+  components. For `recovered_target_reached`, evidence confirms local settings
+  only. Direct the user to check the target application.
+- Keep reads independent of automatic job observation and product callbacks.
+  No read calls apply, cancels a job, commits a draft, offers undo, changes
+  consent, settles a write guard or replaces a pending confirmation. A lost
+  response focuses the result heading on the save surface. Tab reaches the
+  exact read. Escape closes the record dialog and restores its trigger.
+
 ### Terminal reconciliation and recovery
 
 - Product owners reconcile terminal jobs against their authoritative resources
@@ -189,28 +228,27 @@ apply still sends only the existing opaque plan identity/digest.
 
 ## 4. Validation & Error Matrix
 
-| Condition                                                                                                                      | Required result                                                                                                      |
-| ------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
-| Apply receives anything beyond parsed `planId + planDigest`                                                                    | Reject the design; native paths, secrets, commands, and write bodies stay out of Renderer apply.                     |
-| Confirm is activated twice before React commits disabled state                                                                 | Admit one operation through the synchronous plan/controller lock.                                                    |
-| Workspace is hidden or inactive                                                                                                | Pause automatic reads; keep the native job and last parsed snapshot.                                                 |
-| A slow automatic read exceeds 1,000 ms                                                                                         | Share the in-flight Query request; do not overlap interval reads.                                                    |
-| One of several observers closes                                                                                                | Preserve a read still owned by another visible observer.                                                             |
-| Canceled observer's IPC result arrives late                                                                                    | Reject acceptance with `CancelledError`; do not overwrite current authority.                                         |
-| Snapshot revision is lower than cached authority                                                                               | Retain the newer snapshot.                                                                                           |
-| Job read fails                                                                                                                 | Cache only a closed error code, retain the last snapshot, and stop automatic polling.                                |
-| Final observer leaves                                                                                                          | Cancel obsolete acceptance and make the zero-retention job query collectible.                                        |
-| Saved-source apply admission is unknown                                                                                        | Lock subsequent source/account writes and prompt reopening FyAgent to inspect configuration; no local `重新检查` button or automatic apply retry. |
-| Terminal owner readback fails                                                                                                  | Keep the operation visible and offer a one-click read-only reconciliation retry (`重新检查`) rather than an inescapable dead end.                 |
-| A raw diagnostic, credential or executable write request escapes its owning draft into a cache, route, ordinary display or log | Security regression; parsed native `writeTargets` remain explicitly allowed display metadata, never apply authority. |
+| Condition                                                                                                                      | Required result                                                                                                                   |
+| ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| Apply receives anything beyond parsed `planId + planDigest`                                                                    | Reject the design; native paths, secrets, commands, and write bodies stay out of Renderer apply.                                  |
+| Confirm is activated twice before React commits disabled state                                                                 | Admit one operation through the synchronous plan/controller lock.                                                                 |
+| Workspace is hidden or inactive                                                                                                | Pause automatic reads; keep the native job and last parsed snapshot.                                                              |
+| A slow automatic read exceeds 1,000 ms                                                                                         | Share the in-flight Query request; do not overlap interval reads.                                                                 |
+| One of several observers closes                                                                                                | Preserve a read still owned by another visible observer.                                                                          |
+| Canceled observer's IPC result arrives late                                                                                    | Reject acceptance with `CancelledError`; do not overwrite current authority.                                                      |
+| Snapshot revision is lower than cached authority                                                                               | Retain the newer snapshot.                                                                                                        |
+| Job read fails                                                                                                                 | Cache only a closed error code, retain the last snapshot, and stop automatic polling.                                             |
+| Final observer leaves                                                                                                          | Cancel obsolete acceptance and make the zero-retention job query collectible.                                                     |
+| Saved-source apply admission is unknown                                                                                        | Keep the write guard, offer the exact read and advise inspecting current configuration. Never retry the write.                    |
+| Exact operation absent, mismatched, stale or unreadable                                                                        | Show uncertainty with a read-only refresh. Never substitute the first or most recent item.                                        |
+| Terminal owner readback fails                                                                                                  | Keep the operation visible and offer a one-click read-only reconciliation retry (`重新检查`) rather than an inescapable dead end. |
+| A raw diagnostic, credential or executable write request escapes its owning draft into a cache, route, ordinary display or log | Security regression; parsed native `writeTargets` remain explicitly allowed display metadata, never apply authority.              |
 
 ## 5. Good / Base / Bad Cases
 
-- **Good:** Models creates a typed Codex/WorkBuddy plan from the mounted draft,
-  applies `{planId, planDigest}` directly when ready without elevated risk (and
-  renders `SavePlanWorkspace` while queued/running, on elevated risk, or on
-  recovery), observes the parsed job through `useChangeJob`, and commits state
-  only after owner readback.
+- **Good:** Models displays the parsed preview in `SavePlanWorkspace`, sends
+  `{planId, planDigest}` once on confirmation, observes the job through
+  `useChangeJob`, and commits state only after owner readback.
 - **Good:** Auth switches a saved Codex source, keeps the admitted job visible
   after `currentId` changes, then rereads both Provider and account authority.
 - **Base:** a persistent route is hidden while a native job continues. Query
@@ -232,6 +270,11 @@ mise run build:renderer
 ```
 
 Required assertion owners:
+
+- `tests/renderer/platform/changePlanReceiptsPort.test.ts` covers narrow IPC
+  and rejected page/query shapes. `tests/renderer/pages/models/apply/ChangePlanReceipts.test.tsx`
+  covers lost responses, remount with a newer operation, bounded navigation,
+  redaction, late replies, keyboard return and zero business callbacks.
 
 - `tests/renderer/pages/models/apply/useChangeJob.test.tsx`: slow-read single flight,
   terminal/error stop, hidden cancellation/resume, concurrent observers,

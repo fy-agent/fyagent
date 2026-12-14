@@ -1,3 +1,12 @@
+import type { StateDiagnosticsPort } from "./state-diagnostics";
+import type { PaletteImportPort } from "./palette-import";
+import type { WorkbenchRulesPort } from "./workbench-rules";
+import type { WorkbenchHandoffPort } from "./workbench-handoff";
+import type { WorkbenchTeamPort } from "./workbench-team";
+import type { WorkbenchMethodsPort } from "./workbench-methods";
+import type { ToolCatalogPort } from "./tool-catalog";
+import type { WorkbenchMemoryPort } from "./workbench-memory";
+import type { WorkbenchContextPort } from "./workbench-context";
 import type { Provider } from "../../domain/configuration/types";
 import type {
   AppModeView,
@@ -112,12 +121,22 @@ import type {
 } from "./types";
 import type { AgentInstallReadinessPort } from "./agent-install-readiness";
 import type { AgentAuthPort } from "./agent-auth";
+import type {
+  ExperimentalSubscriptionsPort,
+  XaiManagedModelsScope,
+} from "./experimental-subscriptions";
 import type { ManagedAuthPort } from "./managed-auth";
 import type { ChangePlansPort } from "./change-plans";
 import type { ChangeSnapshotsPort } from "./change-snapshots";
+import type { CredentialVaultPort } from "./credential-vault";
 import type { GrokToolingPort } from "./grok-tooling";
+import type { CodexDraftProbeRequest, FetchModelsOptions } from "./models";
 import type { OmpModelsPort } from "./omp";
+import type { HeaderDraft, HeaderSummary } from "./provider-headers";
 import type { UsageQuotaPort } from "./usage-quota";
+import type { ProjectHomePort } from "./project-home";
+import type { WorkbenchTaskPort } from "./workbench-task";
+import type { WriteRequest } from "./write-receipts";
 
 export interface AgentCatalogPort {
   get(): Promise<AgentCatalogResult>;
@@ -217,6 +236,7 @@ export interface ProvidersPort {
   ): Promise<BatchProviderPreviewResult>;
   applyBatchSetup(
     request: BatchProviderApplyRequest,
+    write?: WriteRequest,
   ): Promise<BatchProviderApplyResult>;
   getModelHealthOverview(): Promise<ModelHealthOverview>;
   previewCloneModelConfig(
@@ -224,6 +244,7 @@ export interface ProvidersPort {
   ): Promise<BatchProviderPreviewResult>;
   applyCloneModelConfig(
     request: CloneModelConfigRequest,
+    previewId: string,
   ): Promise<BatchProviderApplyResult>;
   previewApiKeyRotation(
     request: ApiKeyRotationPreviewRequest,
@@ -236,8 +257,14 @@ export interface ProvidersPort {
     request: SaveCustomGatewayTemplateRequest,
   ): Promise<CustomGatewayTemplate>;
   deleteCustomGatewayTemplate(id: string): Promise<boolean>;
+  getProviderHeaderSummary(providerId: string): Promise<HeaderSummary>;
+  retryProviderHeaders(): Promise<HeaderSummary>;
+  probeCodexDraft(
+    request: CodexDraftProbeRequest,
+  ): Promise<SavedModelProbeResult>;
   probeSavedModel(
     request: SavedModelProbeRequest,
+    requestHeaderDraft?: HeaderDraft,
   ): Promise<SavedModelProbeResult>;
   getSummary(app: ProviderAppId): Promise<ProviderSummaryQueryData>;
   getProxyRestorePreview(
@@ -247,8 +274,13 @@ export interface ProvidersPort {
   applyQuickSetupWithResult(
     request: ProviderQuickSetupRequest,
     app: ProviderAppId,
+    write?: WriteRequest,
   ): Promise<ProviderMutationResult<ProviderSwitchResult>>;
-  fetchModels(baseUrl: string, apiKey: string): Promise<FetchedModelRef[]>;
+  fetchModels(
+    baseUrl: string,
+    apiKey: string,
+    options?: FetchModelsOptions,
+  ): Promise<FetchedModelRef[]>;
   checkReachability(baseUrl: string): Promise<ReachabilityResult>;
   checkModel(request: ModelProbeRequest): Promise<ModelProbeResult>;
   getModelProbeStatus(requestId: string): Promise<ModelProbeSnapshot>;
@@ -257,7 +289,10 @@ export interface ProvidersPort {
   bindManagedProxy(
     request: BindManagedProxyRequest,
   ): Promise<BindManagedProxyResult>;
-  fetchXaiManagedModels(accountId: string): Promise<WorkBuddyFetchModelsResult>;
+  fetchXaiManagedModels(
+    accountId: string,
+    scope?: XaiManagedModelsScope,
+  ): Promise<WorkBuddyFetchModelsResult>;
 }
 
 export interface WorkBuddyPort {
@@ -289,6 +324,7 @@ export interface OpenCodeModelsPort {
   ): Promise<FetchedModelList>;
   saveModels(
     request: OpenCodeSaveModelsRequest,
+    write?: WriteRequest,
   ): Promise<OpenCodeSaveModelsResult>;
   checkReachability(baseUrl: string): Promise<ReachabilityResult>;
   checkModel(request: ModelProbeRequest): Promise<ModelProbeResult>;
@@ -346,8 +382,13 @@ export interface SkillsPort {
 }
 
 export interface McpPort {
+  probeRuntimes(): Promise<{ node: boolean; npx: boolean }>;
+  create(server: McpServer): Promise<void>;
   getAll(): Promise<McpServersMap>;
-  upsert(server: McpServer): Promise<void>;
+  upsert(
+    server: McpServer,
+    expected: { original: McpServer; retainOnly: McpTargetId[] },
+  ): Promise<void>;
   delete(id: string): Promise<boolean>;
   toggleApp(
     serverId: string,
@@ -393,9 +434,11 @@ export interface FeaturePorts {
   usageQuota: UsageQuotaPort;
   appUpdater: import("./app-updater").AppUpdaterPort;
   configPack: import("./config-pack").ConfigPackPort;
+  credentialVault: CredentialVaultPort;
   databaseRecovery: import("./database-recovery").DatabaseRecoveryPort;
   catalog: AgentCatalogPort;
   agentAuth: AgentAuthPort;
+  experimentalSubscriptions: ExperimentalSubscriptionsPort;
   managedAuth: ManagedAuthPort;
   agentInstallReadiness: AgentInstallReadinessPort;
   changePlans: ChangePlansPort;
@@ -405,6 +448,7 @@ export interface FeaturePorts {
   externalMcp: ExternalMcpPort;
   traeWork: TraeWorkPort;
   codexDesktop: CodexDesktopPort;
+  byokBackup: import("./byok-backup").ByokBackupPort;
   providers: ProvidersPort;
   workbuddy: WorkBuddyPort;
   opencodeModels: OpenCodeModelsPort;
@@ -417,4 +461,15 @@ export interface FeaturePorts {
   workspaceTransfer: import("./workspace-transfer").WorkspaceTransferPort;
   settings: SettingsPort;
   tooling: GrokToolingPort;
+  workbenchContext: WorkbenchContextPort;
+  stateDiagnostics: StateDiagnosticsPort;
+  paletteImport: PaletteImportPort;
+  workbenchRules: WorkbenchRulesPort;
+  workbenchMemory: WorkbenchMemoryPort;
+  workbenchMethods: WorkbenchMethodsPort;
+  workbenchTeam: WorkbenchTeamPort;
+  workbenchHandoff: WorkbenchHandoffPort;
+  toolCatalog: ToolCatalogPort;
+  projectHome: ProjectHomePort;
+  workbenchTask: WorkbenchTaskPort;
 }
