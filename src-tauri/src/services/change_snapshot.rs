@@ -142,6 +142,14 @@ thread_local! {
     static USER_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+pub(super) fn assert_user_scope() {
+    assert!(
+        USER_SCOPE.get(),
+        "private file operation outside the snapshot user scope"
+    );
+}
+
 pub(super) fn as_user<R>(operation: impl FnOnce() -> Result<R, AppError>) -> Result<R, AppError> {
     #[cfg(test)]
     let _scope = {

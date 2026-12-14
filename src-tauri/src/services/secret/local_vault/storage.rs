@@ -24,26 +24,39 @@ pub(in crate::services::secret) struct PrivateFiles {
     _lease: PrivateLease,
 }
 
+// Keep only filesystem work inside the same verified user scope as the
+// private directory. Never hold it across cryptography or provider callbacks.
+fn as_store_user<T>(operation: impl FnOnce() -> Result<T, VaultError>) -> Result<T, VaultError> {
+    crate::services::change_snapshot::as_user(|| Ok(operation()))
+        .map_err(|_| VaultError::Storage)?
+}
+
 impl PrivateFiles {
     pub(in crate::services::secret) fn open(path: &Path) -> Result<Self, VaultError> {
-        config::validate_user_file_path(&path.join(DATA)).map_err(|_| VaultError::Storage)?;
-        let lease = private_lease(path).map_err(|e| match e {
-            crate::error::AppError::Io { source, .. }
-                if source.kind() == std::io::ErrorKind::WouldBlock
-                    || source.raw_os_error() == Some(32) =>
-            {
-                VaultError::Busy
-            }
-            _ => VaultError::Storage,
-        })?;
-        let parent = config::Parent::open(path, false).map_err(|_| VaultError::Storage)?;
-        Ok(Self {
-            path: path.to_owned(),
-            parent,
-            _lease: lease,
+        as_store_user(|| {
+            #[cfg(test)]
+            crate::services::change_snapshot::assert_user_scope();
+            config::validate_user_file_path(&path.join(DATA)).map_err(|_| VaultError::Storage)?;
+            let lease = private_lease(path).map_err(|e| match e {
+                crate::error::AppError::Io { source, .. }
+                    if source.kind() == std::io::ErrorKind::WouldBlock
+                        || source.raw_os_error() == Some(32) =>
+                {
+                    VaultError::Busy
+                }
+                _ => VaultError::Storage,
+            })?;
+            let parent = config::Parent::open(path, false).map_err(|_| VaultError::Storage)?;
+            Ok(Self {
+                path: path.to_owned(),
+                parent,
+                _lease: lease,
+            })
         })
     }
     fn checked(&self, name: &str) -> Result<PathBuf, VaultError> {
+        #[cfg(test)]
+        crate::services::change_snapshot::assert_user_scope();
         self.parent
             .verify(&self.path)
             .map_err(|_| VaultError::Storage)?;
@@ -55,6 +68,9 @@ impl PrivateFiles {
         &self,
         name: &str,
     ) -> Result<Option<Vec<u8>>, VaultError> {
+        as_store_user(|| self.read_owned(name))
+    }
+    fn read_owned(&self, name: &str) -> Result<Option<Vec<u8>>, VaultError> {
         let path = self.checked(name)?;
         let data = config::read_user_file_limited(&path, LIMIT).map_err(|_| VaultError::Storage)?;
         self.checked(name)?;
@@ -65,66 +81,75 @@ impl PrivateFiles {
         name: &str,
         bytes: &[u8],
     ) -> Result<(), VaultError> {
-        if bytes.len() as u64 > LIMIT {
-            return Err(VaultError::Storage);
-        }
-        let path = self.checked(name)?;
-        // Atomic, 0600 from creation, fsync, no rolling backup or undo sidecar.
-        config::write_backup_file(&path, bytes).map_err(|_| VaultError::Storage)?;
-        if self.read(name)?.as_deref() != Some(bytes) {
-            return Err(VaultError::Integrity);
-        }
-        Ok(())
+        as_store_user(|| {
+            if bytes.len() as u64 > LIMIT {
+                return Err(VaultError::Storage);
+            }
+            let path = self.checked(name)?;
+            // Atomic, 0600 from creation, fsync, no rolling backup or undo sidecar.
+            config::write_backup_file(&path, bytes).map_err(|_| VaultError::Storage)?;
+            if self.read_owned(name)?.as_deref() != Some(bytes) {
+                return Err(VaultError::Integrity);
+            }
+            Ok(())
+        })
     }
     pub(in crate::services::secret) fn remove(
         &self,
         name: &str,
         expected: &[u8],
     ) -> Result<(), VaultError> {
-        let path = self.checked(name)?;
-        let id = self
-            .parent
-            .identity(&path)
-            .map_err(|_| VaultError::Storage)?
-            .ok_or(VaultError::Stale)?;
-        if self.read(name)?.as_deref() != Some(expected) {
-            return Err(VaultError::Stale);
-        }
-        self.parent
-            .remove_checked(&path, id)
-            .map_err(|_| VaultError::Storage)?;
-        if self.read(name)?.is_some() {
-            return Err(VaultError::Storage);
-        }
-        Ok(())
+        as_store_user(|| {
+            let path = self.checked(name)?;
+            let id = self
+                .parent
+                .identity(&path)
+                .map_err(|_| VaultError::Storage)?
+                .ok_or(VaultError::Stale)?;
+            if self.read_owned(name)?.as_deref() != Some(expected) {
+                return Err(VaultError::Stale);
+            }
+            self.parent
+                .remove_checked(&path, id)
+                .map_err(|_| VaultError::Storage)?;
+            if self.read_owned(name)?.is_some() {
+                return Err(VaultError::Storage);
+            }
+            Ok(())
+        })
     }
     // High-water markers are append-only and independent from both the
     // encrypted file and its replaceable metadata. Reject a gap or rollback.
     fn epoch(&self) -> Result<u64, VaultError> {
-        let mut max = 1;
-        let mut count = 1u64;
-        for entry in std::fs::read_dir(&self.path).map_err(|_| VaultError::Storage)? {
-            let name = entry.map_err(|_| VaultError::Storage)?.file_name();
-            if let Some(s) = name
-                .to_str()
-                .and_then(|s| s.strip_prefix("epoch-"))
-                .and_then(|s| s.strip_suffix(".revoked"))
-            {
-                let value = s.parse::<u64>().map_err(|_| VaultError::Integrity)?;
-                if value < 2
-                    || s != value.to_string()
-                    || self.read(&marker(value))?.as_deref() != Some(value.to_be_bytes().as_slice())
+        as_store_user(|| {
+            #[cfg(test)]
+            crate::services::change_snapshot::assert_user_scope();
+            let mut max = 1;
+            let mut count = 1u64;
+            for entry in std::fs::read_dir(&self.path).map_err(|_| VaultError::Storage)? {
+                let name = entry.map_err(|_| VaultError::Storage)?.file_name();
+                if let Some(s) = name
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("epoch-"))
+                    .and_then(|s| s.strip_suffix(".revoked"))
                 {
-                    return Err(VaultError::Integrity);
+                    let value = s.parse::<u64>().map_err(|_| VaultError::Integrity)?;
+                    if value < 2
+                        || s != value.to_string()
+                        || self.read_owned(&marker(value))?.as_deref()
+                            != Some(value.to_be_bytes().as_slice())
+                    {
+                        return Err(VaultError::Integrity);
+                    }
+                    max = max.max(value);
+                    count = count.checked_add(1).ok_or(VaultError::Integrity)?;
                 }
-                max = max.max(value);
-                count = count.checked_add(1).ok_or(VaultError::Integrity)?;
             }
-        }
-        if count != max {
-            return Err(VaultError::Integrity);
-        }
-        Ok(max)
+            if count != max {
+                return Err(VaultError::Integrity);
+            }
+            Ok(max)
+        })
     }
 }
 
