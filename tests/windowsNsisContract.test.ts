@@ -474,7 +474,7 @@ function assertBoundedLifecycleProcessContract(source: string): void {
       powershellCaseBody(
         source,
         "default-uninstall-user-data-preservation",
-        "  # CASE: preexisting-runtime-extra-ace-negative",
+        "  # CASE: preexisting-runtime-extra-ace-preserved",
       ),
       `Invoke-NsisUninstall \`
     -InstallDirectory $defaultInstallDir \`
@@ -502,7 +502,7 @@ function assertBoundedLifecycleProcessContract(source: string): void {
     }
   }
   if (
-    (executable.match(/Invoke-NsisUninstall `$/gmu) ?? []).length !== 3 ||
+    (executable.match(/Invoke-NsisUninstall `$/gmu) ?? []).length !== 4 ||
     executable.includes("$defaultUninstaller") ||
     executable.includes("$customUninstaller")
   ) {
@@ -803,6 +803,94 @@ describe("Windows NSIS installer contract", () => {
       expect(mutated).not.toBe(lifecycle);
       expect(() => assertLifecycleContract(mutated)).toThrow(
         /Invoke-NsisProcess invocation set drifted/u,
+      );
+    }
+  });
+
+  it("checks clean install without provisioning the retired machine runtime", () => {
+    const lifecycle = fs.readFileSync(LIFECYCLE, "utf8");
+    const install = powershellFunctionBlock(
+      lifecycle,
+      "Assert-InstalledState",
+      "Assert-UninstalledState",
+    );
+    expect(install).not.toContain("Assert-StrictRuntimeRoot");
+    expect(install).toContain("Assert-NoMachineRuntime");
+    const drift = lifecycle.replace(
+      "    Assert-NoMachineRuntime",
+      "    # Assert-NoMachineRuntime",
+    );
+    expect(drift).not.toBe(lifecycle);
+    expect(() => assertLifecycleContract(drift)).toThrow(
+      /retired machine runtime/u,
+    );
+  });
+
+  it.each(["extra-ace", "unknown-content", "no-delete-share"])(
+    "keeps the %s preimage without blocking installation or uninstall",
+    (kind) => {
+      const lifecycle = fs.readFileSync(LIFECYCLE, "utf8");
+      const name = `preexisting-runtime-${kind}-preserved`;
+      const call = `-ShouldSucceed $true -CaseName '${name}'`;
+      expect(lifecycle).toContain(call);
+      expect(() =>
+        assertLifecycleContract(
+          lifecycle.replace(call, call.replace("$true", "$false")),
+        ),
+      ).toThrow(/unexpected arguments or outcome/u);
+      const omitted = lifecycle.replace(
+        `Complete-PreservedRuntimeCase -CaseName '${name}'`,
+        "# removed",
+      );
+      expect(omitted).not.toBe(lifecycle);
+      expect(() => assertLifecycleContract(omitted)).toThrow(/preservation/u);
+    },
+  );
+
+  it("requires mixed-content checks on both sides of uninstall", () => {
+    const lifecycle = fs.readFileSync(LIFECYCLE, "utf8");
+    for (const marker of [
+      "-Evidence $unknownEvidence -MixedContent",
+      "Assert-LegacyRuntimeUnchanged -Evidence $Evidence",
+      "[IO.File]::WriteAllText($lock, 'lock-before-uninstall')",
+      "-UserSentinels $userSentinels `\n    -PreserveLegacyRuntime",
+    ]) {
+      const omitted = lifecycle.replace(marker, "");
+      expect(omitted).not.toBe(lifecycle);
+      expect(() => assertLifecycleContract(omitted)).toThrow(/preservation/u);
+    }
+  });
+
+  it("holds the legacy directory through both operations and checks it after close", () => {
+    const lifecycle = fs.readFileSync(LIFECYCLE, "utf8");
+    expect(lifecycle).toContain("FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,");
+    expect(lifecycle).toContain("FILE_SHARE_READ | FILE_SHARE_WRITE,");
+    const pinned = powershellCaseBody(
+      lifecycle,
+      "preexisting-runtime-no-delete-share-preserved",
+      "  # CASE: trusted-legacy-runtime-cleanup",
+    );
+    const close = pinned.indexOf("::CloseHandle($pinnedHandle)");
+    expect(close).toBeGreaterThan(
+      pinned.indexOf("Complete-PreservedRuntimeCase"),
+    );
+    expect(
+      pinned.lastIndexOf(
+        "Assert-LegacyRuntimeUnchanged -Evidence $pinnedEvidence",
+      ),
+    ).toBeGreaterThan(close);
+  });
+
+  it("bounds cleanup of only the temporary uninstaller after exit", () => {
+    const lifecycle = fs.readFileSync(LIFECYCLE, "utf8");
+    for (const marker of [
+      "if ($attempt -ge 5) { throw }",
+      "Start-Sleep -Milliseconds (100 -shl $attempt)",
+    ]) {
+      const omitted = lifecycle.replace(marker, "");
+      expect(omitted).not.toBe(lifecycle);
+      expect(() => assertLifecycleContract(omitted)).toThrow(
+        /bounded temporary uninstaller cleanup/u,
       );
     }
   });

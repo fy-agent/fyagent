@@ -2078,24 +2078,24 @@ function assertResolvedInstallerLifecycleCalls(source) {
   const expectedCalls = new Map([
     ["default-install", { arguments: "@('/S')", shouldSucceed: "$true" }],
     [
-      "preexisting-runtime-extra-ace-negative",
+      "preexisting-runtime-extra-ace-preserved",
       {
         arguments: "@('/S', \"/D=$customInstallDir\")",
-        shouldSucceed: "$false",
+        shouldSucceed: "$true",
       },
     ],
     [
-      "preexisting-runtime-unknown-content-negative",
+      "preexisting-runtime-unknown-content-preserved",
       {
         arguments: "@('/S', \"/D=$customInstallDir\")",
-        shouldSucceed: "$false",
+        shouldSucceed: "$true",
       },
     ],
     [
-      "preexisting-runtime-no-delete-share-negative",
+      "preexisting-runtime-no-delete-share-preserved",
       {
         arguments: "@('/S', \"/D=$customInstallDir\")",
-        shouldSucceed: "$false",
+        shouldSucceed: "$true",
       },
     ],
     [
@@ -2199,10 +2199,10 @@ export function assertLifecycleContract(source) {
     "DisplayVersion",
     "RegistryView]::Registry64",
     "CASE: default-install",
-    "CASE: preexisting-runtime-extra-ace-negative",
-    "CASE: preexisting-runtime-unknown-content-negative",
-    "CASE: preexisting-runtime-no-delete-share-negative",
-    "CASE: trusted-legacy-runtime-rebuild",
+    "CASE: preexisting-runtime-extra-ace-preserved",
+    "CASE: preexisting-runtime-unknown-content-preserved",
+    "CASE: preexisting-runtime-no-delete-share-preserved",
+    "CASE: trusted-legacy-runtime-cleanup",
     "CASE: custom-space-unicode-silent-D",
     "CASE: webview2-signed-space-unicode-verify",
     "CASE: webview2-current-user-fake-root-negative",
@@ -2292,11 +2292,60 @@ export function assertLifecycleContract(source) {
     ),
     "native fake-root cleanup must independently remove both CurrentUser certificates",
   );
+  const executable = powerShellExecutableProjection(source).replace(
+    /[ \t]+/gu,
+    " ",
+  );
   contract(
-    /function Assert-FailedRuntimeBootstrapLeftNoInstallWrites[\s\S]*?Test-Path -LiteralPath \$CandidateInstallDirectory/u.test(
-      source,
-    ),
-    "rejected machine-runtime cases must prove the final directory was never created",
+    executable.includes(
+      "function Assert-NoMachineRuntime {\n if (Test-Path -LiteralPath (Join-Path $env:ProgramData 'FyAgent')) {\n throw ",
+    ) &&
+      (
+        executable.match(
+          /if \(-not \$PreserveLegacyRuntime\) \{\n Assert-NoMachineRuntime\n \}/gu,
+        ) ?? []
+      ).length === 2 &&
+      !executable.includes("Assert-FailedRuntimeBootstrapLeftNoInstallWrites"),
+    "clean install and removal must check the retired machine runtime is absent",
+  );
+  assertOrdered(
+    executable,
+    [
+      "-FilePath $copiedUninstaller",
+      "for ($attempt = 0; ; $attempt++) {",
+      "Remove-Item -LiteralPath $copiedUninstaller -Force -ErrorAction Stop",
+      "if ($attempt -ge 5) { throw }",
+      "Start-Sleep -Milliseconds (100 -shl $attempt)",
+      "Remove-Item -LiteralPath $copyRoot -Force -ErrorAction Stop",
+    ],
+    "bounded temporary uninstaller cleanup",
+  );
+  for (const [kind, evidence] of [
+    ["extra-ace", "$unsafeEvidence"],
+    ["unknown-content", "$unknownEvidence -MixedContent"],
+    ["no-delete-share", "$pinnedEvidence"],
+  ]) {
+    const name = `preexisting-runtime-${kind}-preserved`;
+    contract(
+      executable.includes(
+        `Complete-PreservedRuntimeCase -CaseName '${name}' -Evidence ${evidence}`,
+      ),
+      `native lifecycle is missing the ${kind} preservation check`,
+    );
+  }
+  assertOrdered(
+    executable,
+    [
+      "function Complete-PreservedRuntimeCase {",
+      "Assert-InstalledState -InstallDirectory $customInstallDir -ExpectedArchitecture $Architecture -ExpectedVersion $AppVersion -PreserveLegacyRuntime",
+      "Assert-LegacyRuntimeUnchanged -Evidence $Evidence",
+      "[IO.File]::WriteAllText($state, 'state-before-uninstall')",
+      "[IO.File]::WriteAllText($lock, 'lock-before-uninstall')",
+      "Invoke-NsisUninstall -InstallDirectory $customInstallDir",
+      "Assert-UninstalledState -InstallDirectory $customInstallDir -UserSentinels $userSentinels -PreserveLegacyRuntime",
+      "Assert-LegacyRuntimeUnchanged -Evidence $Evidence",
+    ],
+    "legacy runtime preservation through installation and uninstall",
   );
   contract(
     !source.includes("Remove-Item -LiteralPath $userProfileFyagentDirectory"),

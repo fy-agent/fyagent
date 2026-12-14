@@ -11,7 +11,7 @@
     ],
     [
       "scripts/release/verify-windows-nsis-contract.mjs",
-      "90f010fa2ec6ae5d5c2aac9d4d2cc87e8112998e1cc410ef4440cddf48dfd816"
+      "3c5f8f2d0dee0b03d7fd7561647dead54f80c08a5bab5c7f30ffd30932573cda"
     ],
     [
       "scripts/release/windows-signing.mjs",
