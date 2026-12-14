@@ -296,7 +296,13 @@ test("OpenCode applies an existing ChatGPT subscription through its own revision
 
 test("saved Grok subscription can be selected for Claude and continued through the Codex source plan", async ({
   page,
+  browserName,
 }) => {
+  // Keep both consents and the final source change in one renderer session.
+  test.slow(
+    browserName === "webkit",
+    "WebKit runs two independent consent dialogs and a cross-page change plan",
+  );
   await installRichTauriFeatureFixture(page);
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/models?target=claude");
@@ -371,6 +377,11 @@ test("saved Grok subscription can be selected for Claude and continued through t
     section.getByText("已保存 Codex 订阅配置", { exact: true }),
   ).toBeVisible();
   await expect(section.getByText(/尚未启用新配置/)).toBeVisible();
+  expect(
+    (await featureFixtureCalls(page)).filter(
+      (call) => call.command === "apply_change_plan",
+    ),
+  ).toEqual([]);
   await section.getByRole("button", { name: "继续预览 Codex 配置" }).click();
   await expect(page).toHaveURL(
     /#\/connections\/sources\/auth\?consumer=codex&view=connections$/,

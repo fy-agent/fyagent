@@ -297,16 +297,27 @@ for (const { delay, failure } of [
             Array.isArray(frames) &&
             frames.some((frame) => "width" in frame)
           ) {
-            const started = performance.now();
+            // The animation starts on the document timeline. A busy frame can
+            // dispatch this callback much later than that frame's timestamp.
+            const timeline = animation.timeline;
+            let started: number | null = null;
+            void animation.ready.then(
+              () => {
+                if (typeof animation.startTime === "number")
+                  started = animation.startTime;
+              },
+              () => undefined, // The finished promise records cancellation.
+            );
             const row = { elapsed: 0, outcome: "running" };
             window.__dialogOriginTracks.push(row);
             void animation.finished.then(
               () => {
-                row.elapsed = performance.now() - started;
-                row.outcome = "finished";
+                const ended = timeline?.currentTime;
+                if (typeof ended === "number" && started !== null)
+                  row.elapsed = ended - started;
+                row.outcome = animation.playState;
               },
               () => {
-                row.elapsed = performance.now() - started;
                 row.outcome = "cancelled";
               },
             );
