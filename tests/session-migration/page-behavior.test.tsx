@@ -319,7 +319,7 @@ describe("session migration page batch export behavior", () => {
     configureSupportedImport(ports, []);
     const restore = vi
       .fn<(request: RestoreRequest) => Promise<RestoreAttempt[]>>()
-      .mockRejectedValueOnce({ code: "targetStoreUnidentified" })
+      .mockRejectedValueOnce(new Error("IPC timeout"))
       .mockResolvedValueOnce([]);
     ports.sessions.restoreSessionPackage = restore;
     ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
@@ -328,11 +328,8 @@ describe("session migration page batch export behavior", () => {
 
     const dialog = await executePageImport(user);
     expect(
-      await within(dialog).findByText(/无法识别目标存储身份/u),
+      await within(dialog).findByText("目标恢复调用 · 未收到完整结果"),
     ).toBeVisible();
-    expect(
-      within(dialog).queryByText(/完成首次初始化/u),
-    ).not.toBeInTheDocument();
     const [request] = restore.mock.calls[0];
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -1803,5 +1800,425 @@ describe("session migration page batch export behavior", () => {
         .length,
     ).toBeGreaterThanOrEqual(2);
     expect(screen.queryByText(/可能存在部分写入/u)).not.toBeInTheDocument();
+  });
+});
+
+const UNRESOLVED_TOAST = "目标恢复调用 · 未收到完整结果";
+const SLOT_OWNER_REQUEST_ID = "44444444-4444-4444-8444-444444444444";
+
+function lastRestoreRequest(
+  ports: ReturnType<typeof pagePorts>,
+): RestoreRequest | undefined {
+  return vi.mocked(ports.sessions.restoreSessionPackage).mock.calls[0]?.[0];
+}
+
+describe("issue #493 page deadlock recovery", () => {
+  it("does not record an unresolved restore after a missing target directory and imports after one directory pick", async () => {
+    const user = userEvent.setup();
+    const pkg = sessionPackageSchema.parse(sessionPackageSample());
+    const settledFailure = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "56565656-5656-4565-8565-565656565656",
+        requestId: "00000000-0000-4000-8000-000000000056",
+        origin: pkg.sessions[0].origin,
+        snapshotId: pkg.sessions[0].snapshotId,
+        stage: "failed",
+      }),
+    );
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    configureSupportedImport(ports, []);
+    ports.sessions.listRestoreAttempts = vi.fn(async () => [settledFailure]);
+    ports.sessions.pickDirectory = vi.fn(async () => "D:\\work\\demo");
+    const restore = vi
+      .fn<(request: RestoreRequest) => Promise<RestoreAttempt[]>>()
+      .mockRejectedValueOnce(
+        JSON.stringify({
+          code: "targetDirectoryNotFound",
+          detail: { path: "D:\\missing" },
+        }),
+      )
+      .mockImplementationOnce(async (request) => [
+        restoreAttemptSchema.parse(
+          restoreAttemptSample({
+            requestId: request.requestId,
+            snapshotId: request.snapshotIds[0],
+            targetWorkspace: request.targetWorkspace,
+            stage: "nativeReadbackVerified",
+          }),
+        ),
+      ]);
+    ports.sessions.restoreSessionPackage = restore;
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    const dialog = await executePageImport(user);
+    const workspace = within(dialog).getByLabelText("绑定目标机器工作区目录：");
+    await waitFor(() => expect(workspace).toHaveFocus());
+    expect(within(dialog).getByText(/目标工作区目录不存在/u)).toBeVisible();
+    expect(screen.queryByText(UNRESOLVED_TOAST)).not.toBeInTheDocument();
+    expect(screen.queryByText(/可能存在部分写入/u)).not.toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "选择目录" }));
+    expect(workspace).toHaveValue("D:\\work\\demo");
+    await user.click(
+      within(dialog).getByRole("button", { name: "确认恢复至目标软件" }),
+    );
+    expect(
+      await within(dialog).findByText("已恢复到 Codex", {
+        exact: true,
+        selector: "strong",
+      }),
+    ).toBeVisible();
+    expect(restore).toHaveBeenCalledTimes(2);
+    expect(restore.mock.calls[1][0].targetWorkspace).toBe("D:\\work\\demo");
+    expect(ports.sessions.readSessionPackage).toHaveBeenCalledTimes(1);
+
+    await user.click(within(dialog).getByRole("button", { name: "完成" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    expect(
+      await screen.findByText("恢复失败", {
+        selector: ".fy-attempt-stage-badge",
+        exact: true,
+      }),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("写入结果待核对", {
+        selector: ".fy-attempt-stage-badge",
+        exact: true,
+      }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("explains a store identity rejection without first-launch guidance or an unresolved lock", async () => {
+    const user = userEvent.setup();
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    configureSupportedImport(ports, []);
+    ports.sessions.restoreSessionPackage = vi.fn(async () => {
+      throw { code: "targetStoreUnidentified" };
+    });
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    const dialog = await executePageImport(user);
+    expect(
+      await within(dialog).findByText(/无法识别目标存储身份/u),
+    ).toBeVisible();
+    expect(
+      within(dialog).queryByText(/完成首次初始化/u),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(UNRESOLVED_TOAST)).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "确认恢复至目标软件" }),
+    ).toBeEnabled();
+    expect(
+      within(dialog).getByLabelText("绑定目标机器工作区目录："),
+    ).toBeEnabled();
+  });
+
+  it("clears the unresolved toast when the dialog review finds the existing default-slot receipt", async () => {
+    const user = userEvent.setup();
+    const pkg = sessionPackageSchema.parse(sessionPackageSample());
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    configureSupportedImport(ports, []);
+    ports.sessions.restoreSessionPackage = vi.fn(async () => {
+      throw new Error("IPC timeout");
+    });
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
+    ports.sessions.listRestoreAttempts = vi.fn(async () => {
+      const request = lastRestoreRequest(ports);
+      if (!request) return [];
+      return [
+        restoreAttemptSchema.parse(
+          restoreAttemptSample({
+            attemptId: "abababab-abab-4bab-8bab-abababababab",
+            requestId: SLOT_OWNER_REQUEST_ID,
+            requestKind: "defaultImport",
+            origin: pkg.sessions[0].origin,
+            snapshotId: request.snapshotIds[0],
+            stage: "nativeReadbackVerified",
+          }),
+        ),
+      ];
+    });
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    const dialog = await executePageImport(user);
+    await waitFor(() =>
+      expect(screen.getAllByText(UNRESOLVED_TOAST).length).toBeGreaterThan(1),
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "重新核对导入结果" }),
+    );
+    expect(
+      await within(dialog).findByText("已恢复到 Codex", {
+        exact: true,
+        selector: "strong",
+      }),
+    ).toBeVisible();
+    await waitFor(() =>
+      expect(screen.queryByText(UNRESOLVED_TOAST)).not.toBeInTheDocument(),
+    );
+    expect(ports.sessions.restoreSessionPackage).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears the unresolved toast when the detail-pane review finds the existing default-slot receipt", async () => {
+    const user = userEvent.setup();
+    const pkg = sessionPackageSchema.parse(sessionPackageSample());
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    configureSupportedImport(ports, []);
+    ports.sessions.restoreSessionPackage = vi.fn(async () => {
+      throw new Error("IPC timeout");
+    });
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
+    ports.sessions.listRestoreAttempts = vi.fn(async () => {
+      const request = lastRestoreRequest(ports);
+      if (!request) return [];
+      return [
+        restoreAttemptSchema.parse(
+          restoreAttemptSample({
+            attemptId: "bcbcbcbc-bcbc-4cbc-8cbc-bcbcbcbcbcbc",
+            requestId: SLOT_OWNER_REQUEST_ID,
+            requestKind: "defaultImport",
+            origin: pkg.sessions[0].origin,
+            snapshotId: request.snapshotIds[0],
+            stage: "failed",
+          }),
+        ),
+      ];
+    });
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    await executePageImport(user);
+    await waitFor(() =>
+      expect(screen.getAllByText(UNRESOLVED_TOAST).length).toBeGreaterThan(1),
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await user.click(
+      await screen.findByText("写入结果待核对", {
+        exact: true,
+        selector: ".fy-attempt-stage-badge",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+    await waitFor(() =>
+      expect(screen.queryByText(UNRESOLVED_TOAST)).not.toBeInTheDocument(),
+    );
+    expect(
+      await screen.findByText("恢复失败", {
+        exact: true,
+        selector: ".fy-attempt-stage-badge",
+      }),
+    ).toBeVisible();
+    expect(ports.sessions.restoreSessionPackage).toHaveBeenCalledTimes(1);
+  });
+
+  it("dismisses the unresolved toast once detail-pane readback verifies the written receipt", async () => {
+    const user = userEvent.setup();
+    const pkg = sessionPackageSchema.parse(sessionPackageSample());
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    configureSupportedImport(ports, []);
+    ports.sessions.restoreSessionPackage = vi.fn(async () => {
+      throw new Error("IPC timeout");
+    });
+    let stage: RestoreStage = "nativeWritten";
+    const ownReceipt = () => {
+      const request = lastRestoreRequest(ports);
+      if (!request) return [];
+      return [
+        restoreAttemptSchema.parse(
+          restoreAttemptSample({
+            attemptId: "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd",
+            requestId: request.requestId,
+            origin: pkg.sessions[0].origin,
+            snapshotId: request.snapshotIds[0],
+            targetWorkspace: request.targetWorkspace,
+            stage,
+          }),
+        ),
+      ];
+    };
+    ports.sessions.listRestoreAttempts = vi.fn(async () => ownReceipt());
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
+    ports.sessions.verifyNativeReadback = vi.fn(async () => {
+      stage = "nativeReadbackVerified";
+      return ownReceipt()[0];
+    });
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    await executePageImport(user);
+    await waitFor(() =>
+      expect(screen.getAllByText(UNRESOLVED_TOAST).length).toBeGreaterThan(1),
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByText(UNRESOLVED_TOAST, { exact: true })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await user.click(
+      await screen.findByText("已写入目标存储 · 待读回验证", {
+        exact: true,
+        selector: ".fy-attempt-stage-badge",
+      }),
+    );
+    await waitFor(() =>
+      expect(ports.sessions.verifyNativeReadback).toHaveBeenCalledTimes(1),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText(UNRESOLVED_TOAST)).not.toBeInTheDocument(),
+    );
+    expect(screen.getAllByText("已恢复到 Codex").length).toBeGreaterThan(0);
+    expect(ports.sessions.restoreSessionPackage).toHaveBeenCalledTimes(1);
+  });
+
+  it("does NOT dismiss the unresolved toast from stale cached failed attempts when listRestoreAttempts fails during detail-pane readback of a two-session batch", async () => {
+    const user = userEvent.setup();
+    const pkg = sessionPackageSchema.parse(sessionPackageSample());
+    const secondSession = structuredClone(pkg.sessions[0]);
+    secondSession.snapshotId = `fys1:${"d".repeat(64)}`;
+    secondSession.title = "第二条会话";
+    pkg.sessions.push(secondSession);
+
+    const cachedSecondFailed = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "dededede-dede-4ede-8ede-dededededede",
+        requestId: SLOT_OWNER_REQUEST_ID,
+        requestKind: "defaultImport",
+        origin: secondSession.origin,
+        snapshotId: secondSession.snapshotId,
+        stage: "failed",
+      }),
+    );
+
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    configureSupportedImport(ports, []);
+    ports.sessions.readSessionPackage = vi.fn(async () => ({
+      package: pkg,
+      attempts: [],
+    }));
+    ports.sessions.restoreSessionPackage = vi.fn(async () => {
+      throw new Error("IPC timeout");
+    });
+
+    let firstStage: RestoreStage = "nativeWritten";
+    let listShouldFail = false;
+    const buildReceipts = () => {
+      const request = lastRestoreRequest(ports);
+      if (!request) return [cachedSecondFailed];
+      const firstReceipt = restoreAttemptSchema.parse(
+        restoreAttemptSample({
+          attemptId: "efefefef-efef-4fef-8fef-efefefefefef",
+          requestId: request.requestId,
+          requestKind: "defaultImport",
+          origin: pkg.sessions[0].origin,
+          snapshotId: request.snapshotIds[0],
+          targetWorkspace: request.targetWorkspace,
+          stage: firstStage,
+        }),
+      );
+      return [firstReceipt, cachedSecondFailed];
+    };
+    ports.sessions.listRestoreAttempts = vi.fn(async () => {
+      if (listShouldFail) throw new Error("db list unavailable");
+      return buildReceipts();
+    });
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
+    ports.sessions.verifyNativeReadback = vi.fn(async () => {
+      firstStage = "nativeReadbackVerified";
+      return buildReceipts()[0];
+    });
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    await executePageImport(user);
+    await waitFor(() =>
+      expect(screen.getAllByText(UNRESOLVED_TOAST).length).toBeGreaterThan(1),
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+
+    // Make listRestoreAttempts fail right before verifying attempt 1 so only
+    // stale cachedSecondFailed sits in queryClient cache.
+    listShouldFail = true;
+    await user.click(
+      await screen.findByText("已写入目标存储 · 待读回验证", {
+        exact: true,
+        selector: ".fy-attempt-stage-badge",
+      }),
+    );
+    await waitFor(() =>
+      expect(ports.sessions.verifyNativeReadback).toHaveBeenCalledTimes(1),
+    );
+    // Unresolved error toast MUST NOT be cleared using stale cachedSecondFailed
+    expect(screen.getByText(UNRESOLVED_TOAST, { exact: true })).toBeVisible();
+  });
+
+  it("keeps the unresolved page toast visible when detail-pane review only sees a non-terminal foreign default-slot row (packageVerified)", async () => {
+    const user = userEvent.setup();
+    const pkg = sessionPackageSchema.parse(sessionPackageSample());
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    configureSupportedImport(ports, []);
+    ports.sessions.restoreSessionPackage = vi.fn(async () => {
+      throw new Error("IPC timeout");
+    });
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
+    ports.sessions.listRestoreAttempts = vi.fn(async () => {
+      const request = lastRestoreRequest(ports);
+      if (!request) return [];
+      return [
+        restoreAttemptSchema.parse(
+          restoreAttemptSample({
+            attemptId: "f1f1f1f1-f1f1-41f1-81f1-f1f1f1f1f1f1",
+            requestId: SLOT_OWNER_REQUEST_ID,
+            requestKind: "defaultImport",
+            origin: pkg.sessions[0].origin,
+            snapshotId: request.snapshotIds[0],
+            stage: "packageVerified",
+          }),
+        ),
+      ];
+    });
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    await executePageImport(user);
+    await waitFor(() =>
+      expect(screen.getAllByText(UNRESOLVED_TOAST).length).toBeGreaterThan(1),
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await user.click(
+      await screen.findByText("迁移包已核验", {
+        exact: true,
+        selector: ".fy-attempt-stage-badge",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+    await waitFor(() =>
+      expect(ports.sessions.reconcileRestoreAttempts).toHaveBeenCalledTimes(1),
+    );
+    expect(screen.getByText(UNRESOLVED_TOAST, { exact: true })).toBeVisible();
   });
 });

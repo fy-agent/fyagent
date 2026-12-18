@@ -47,7 +47,10 @@ import {
 import {
   canRetryRestoreRequest,
   hasUnconfirmedRestore,
+  isCoveredByRestoreRequest,
+  isPreClaimRestoreRejection,
   readFailureFeedback,
+  receiptsForRestoreRequest,
   restoreAttemptFeedback,
   unresolvedRestoreFeedback,
   type SessionFailureFeedback,
@@ -129,12 +132,40 @@ function isCoveredByUnresolvedRequest(
   activeContext: ActiveRestoreContext | null,
 ): boolean {
   if (!activeContext?.unresolved) return false;
-  if (attempt.requestId === activeContext.request.requestId) return true;
+  return isCoveredByRestoreRequest(attempt, activeContext.request);
+}
+
+function isCompleteRestoreSelection(
+  request: RestoreRequest | null,
+  returnedAttempts: RestoreAttempt[],
+): boolean {
+  if (!request || request.snapshotIds.length === 0) return false;
+  return request.snapshotIds.every((id) =>
+    returnedAttempts.some(
+      (attempt) =>
+        attempt.snapshotId === id &&
+        attempt.targetProviderId === request.targetProviderId,
+    ),
+  );
+}
+
+function isRequestReconciliationResolved(
+  request: RestoreRequest | null,
+  matchingAttempts: RestoreAttempt[],
+): boolean {
+  if (!request || !isCompleteRestoreSelection(request, matchingAttempts)) {
+    return false;
+  }
+  const selectedSet = new Set(request.snapshotIds);
+  const relevant = matchingAttempts.filter(
+    (attempt) =>
+      selectedSet.has(attempt.snapshotId) &&
+      attempt.targetProviderId === request.targetProviderId,
+  );
   return (
-    activeContext.request.requestKind === "defaultImport" &&
-    attempt.requestKind === "defaultImport" &&
-    attempt.targetProviderId === activeContext.request.targetProviderId &&
-    activeContext.request.snapshotIds.includes(attempt.snapshotId)
+    relevant.length > 0 &&
+    !hasUnconfirmedRestore(relevant) &&
+    !relevant.some((attempt) => attempt.stage === "needsReconciliation")
   );
 }
 
@@ -720,39 +751,24 @@ export function SessionsPage() {
     }
   }, [dismissToast]);
 
-  const isCompleteRestoreSelection = (
-    request: RestoreRequest | null,
-    returnedAttempts: RestoreAttempt[],
-  ) => {
-    if (!request || request.snapshotIds.length === 0) return false;
-    return request.snapshotIds.every((id) =>
-      returnedAttempts.some(
-        (attempt) =>
-          attempt.snapshotId === id &&
-          attempt.targetProviderId === request.targetProviderId,
-      ),
-    );
-  };
-
-  const isRequestReconciliationResolved = (
-    request: RestoreRequest | null,
-    matchingAttempts: RestoreAttempt[],
-  ) => {
-    if (!request || !isCompleteRestoreSelection(request, matchingAttempts)) {
-      return false;
-    }
-    const selectedSet = new Set(request.snapshotIds);
-    const relevant = matchingAttempts.filter(
-      (attempt) =>
-        selectedSet.has(attempt.snapshotId) &&
-        attempt.targetProviderId === request.targetProviderId,
-    );
-    return (
-      relevant.length > 0 &&
-      !hasUnconfirmedRestore(relevant) &&
-      !relevant.some((attempt) => attempt.stage === "needsReconciliation")
-    );
-  };
+  // The unresolved toast belongs to one request. Dismiss it as soon as its
+  // covering receipts are complete and settled, so it never sits beside the
+  // success notice for the same import.
+  const dismissResolvedRestoreToast = useCallback(
+    (receipts: RestoreAttempt[]) => {
+      const activeContext = lastRestoreContextRef.current;
+      if (!activeContext?.unresolved) return;
+      if (
+        isRequestReconciliationResolved(
+          activeContext.request,
+          receiptsForRestoreRequest(receipts, activeContext.request),
+        )
+      ) {
+        clearLastRestoreToast();
+      }
+    },
+    [clearLastRestoreToast],
+  );
 
   const handleRestore = async (request: RestoreRequest) => {
     clearLastRestoreToast();
@@ -765,6 +781,9 @@ export function SessionsPage() {
     try {
       res = await ports.sessions.restoreSessionPackage(request);
     } catch (err) {
+      // A rejection before any receipt was claimed wrote nothing. The dialog
+      // keeps the draft editable; there is no request left to reconcile.
+      if (isPreClaimRestoreRejection(err)) throw err;
       const nextContext: ActiveRestoreContext = {
         packageKey: currentImportPackageKeyRef.current,
         request,
@@ -855,6 +874,7 @@ export function SessionsPage() {
 
       clearAttemptReadbackError(attempt.attemptId);
       verifyingAttemptIdsRef.current.add(attempt.attemptId);
+      let reread = false;
       setVerifyingAttemptIds((prev) => {
         const next = new Set(prev);
         next.add(attempt.attemptId);
@@ -864,6 +884,22 @@ export function SessionsPage() {
         const updated = await ports.sessions.verifyNativeReadback(
           attempt.attemptId,
         );
+        if (
+          isCoveredByUnresolvedRequest(updated, lastRestoreContextRef.current)
+        ) {
+          let receipts: RestoreAttempt[];
+          try {
+            receipts = mergeRestoreAttempts(await refreshRestoreAttempts(), [
+              updated,
+            ]);
+            reread = true;
+          } catch {
+            // Never consult stale cached attempts after a lost reply: only the
+            // freshly returned verification receipt is authoritative here.
+            receipts = [updated];
+          }
+          dismissResolvedRestoreToast(receipts);
+        }
         if (updated.stage === "nativeReadbackVerified") {
           clearAttemptReadbackError(attempt.attemptId);
           const providerLabel =
@@ -924,7 +960,12 @@ export function SessionsPage() {
           description: feedback.message,
         });
       } finally {
-        await refreshRestoreAttempts().catch(() => undefined);
+        if (!reread) {
+          const refreshed = await refreshRestoreAttempts().catch(
+            () => undefined,
+          );
+          if (refreshed) dismissResolvedRestoreToast(refreshed);
+        }
         verifyingAttemptIdsRef.current.delete(attempt.attemptId);
         setVerifyingAttemptIds((prev) => {
           if (!prev.has(attempt.attemptId)) return prev;
@@ -937,6 +978,7 @@ export function SessionsPage() {
     [
       activeAttempt,
       clearAttemptReadbackError,
+      dismissResolvedRestoreToast,
       notify,
       ports.sessions,
       refreshRestoreAttempts,
@@ -1270,19 +1312,7 @@ export function SessionsPage() {
           onReviewRestoreWithFeedback={(attempt) =>
             void handleReviewRestore()
               .then((receipts) => {
-                const activeContext = lastRestoreContextRef.current;
-                if (!activeContext?.unresolved) return;
-                const matchingActiveReceipts = receipts.filter(
-                  (item) => item.requestId === activeContext.request.requestId,
-                );
-                if (
-                  isRequestReconciliationResolved(
-                    activeContext.request,
-                    matchingActiveReceipts,
-                  )
-                ) {
-                  clearLastRestoreToast();
-                }
+                dismissResolvedRestoreToast(receipts);
               })
               .catch((error) => {
                 if (attempt) {
@@ -1354,7 +1384,10 @@ export function SessionsPage() {
               activeContext.request.requestId === resolvedRequestId &&
               isRequestReconciliationResolved(
                 activeContext.request,
-                resolvedAttempts,
+                receiptsForRestoreRequest(
+                  resolvedAttempts,
+                  activeContext.request,
+                ),
               ))
           ) {
             clearLastRestoreToast();
