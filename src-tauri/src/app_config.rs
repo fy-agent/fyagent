@@ -2,30 +2,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::str::FromStr;
 
+mod assignment_flags;
+#[cfg(test)]
+mod assignment_tests;
 mod legacy_mcp;
 use crate::config::legacy::LegacySkills;
 use crate::services::skill::SkillStore;
 
 /// MCP 服务器应用状态（标记应用到哪些客户端）
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
 pub struct McpApps {
-    #[serde(default)]
     pub claude: bool,
-    #[serde(default)]
     pub codex: bool,
-    #[serde(default)]
     pub gemini: bool,
-    #[serde(default)]
     pub grokbuild: bool,
-    #[serde(default)]
     pub opencode: bool,
-    #[serde(default)]
     pub hermes: bool,
-    #[serde(default)]
     pub workbuddy: bool,
-    #[serde(default)]
     pub qoderwork: bool,
-    #[serde(default, rename = "trae-work")]
+    #[serde(rename = "trae-work")]
     pub trae_work: bool,
 }
 
@@ -323,25 +318,17 @@ impl TryFrom<&SkillTargetId> for AppType {
 }
 
 /// Skill 应用启用状态（标记 Skill 应用到哪些客户端）
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
 pub struct SkillApps {
-    #[serde(default)]
     pub claude: bool,
-    #[serde(default)]
     pub codex: bool,
-    #[serde(default)]
     pub gemini: bool,
-    #[serde(default)]
     pub grokbuild: bool,
-    #[serde(default)]
     pub opencode: bool,
-    #[serde(default)]
     pub hermes: bool,
-    #[serde(default)]
     pub qoderwork: bool,
-    #[serde(default, rename = "trae-work")]
+    #[serde(rename = "trae-work")]
     pub trae_work: bool,
-    #[serde(default)]
     pub workbuddy: bool,
 }
 
@@ -863,6 +850,7 @@ impl MultiAppConfig {
             ));
         }
 
+        legacy_mcp::check_targets(content, &value)?;
         let has_skills_in_config = value
             .as_object()
             .is_some_and(|map| map.contains_key("skills"));

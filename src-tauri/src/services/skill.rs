@@ -25,15 +25,18 @@ mod assignment;
 mod assignment_tree;
 pub(crate) mod bulk_assignment;
 mod curated;
+pub(crate) mod deepseek_harness;
 mod discovery;
 mod marketplace;
 mod migration;
+pub(crate) mod omp;
 mod pack_import;
 mod preview;
 mod preview_fetch;
 mod preview_repository;
 mod preview_skillhub;
 mod repository;
+pub(crate) mod scoped;
 mod update;
 
 pub use curated::{get_curated_skill_scenes, CuratedSkillScene};
@@ -78,10 +81,10 @@ pub(crate) fn skill_state_write_guard() -> RwLockWriteGuard<'static, ()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SyncMethod {
-    /// 自动选择：优先 symlink，失败时回退到 copy
+    /// 自动同步为普通目录，后续可以继续管理和取消分配。
     #[default]
     Auto,
-    /// 符号链接（推荐，节省磁盘空间）
+    /// 显式选择符号链接。已有链接按只读处理。
     Symlink,
     /// 文件复制（兼容模式）
     Copy,
@@ -1643,7 +1646,7 @@ impl SkillService {
         // 3. 文件移动完成后才持久化设置
         crate::settings::set_skill_storage_location(target)?;
 
-        // 4. 刷新所有应用目录的 symlink（指向新 SSOT）
+        // 4. 从新 SSOT 刷新各应用的 Skill 目录
         for app in SkillTargetId::all() {
             let _ = assignment::sync_to_target_unlocked(db, &app);
         }
@@ -2258,12 +2261,9 @@ impl SkillService {
 
     /// 同步 Skill 到应用目录（使用 symlink 或 copy）
     ///
-    /// 根据配置和平台选择最佳同步方式：
-    /// - Auto: 优先尝试 symlink，失败时回退到 copy
-    /// - Symlink: 仅使用 symlink
-    /// - Copy: 仅使用文件复制
+    /// 固定复制目标始终使用普通目录。其他目标仅在明确选择 Symlink 时创建链接。
     pub fn sync_to_app_dir(directory: &str, app: &SkillTargetId) -> Result<()> {
-        Self::sync_skill_projection_inner(directory, app, false, false)
+        Self::sync_skill_projection_inner(directory, app, false, false, Self::get_sync_method())
     }
 
     fn sync_skill_projection(
@@ -2271,7 +2271,13 @@ impl SkillService {
         app: &SkillTargetId,
         previously_enabled: bool,
     ) -> Result<()> {
-        Self::sync_skill_projection_inner(directory, app, previously_enabled, !app.requires_copy())
+        Self::sync_skill_projection_inner(
+            directory,
+            app,
+            previously_enabled,
+            !app.requires_copy(),
+            Self::get_sync_method(),
+        )
     }
 
     fn sync_skill_projection_inner(
@@ -2279,6 +2285,7 @@ impl SkillService {
         app: &SkillTargetId,
         previously_enabled: bool,
         allow_current_link: bool,
+        sync_method: SyncMethod,
     ) -> Result<()> {
         // directory 可能来自被污染的 DB 行（如同步导入的远端快照），join 前必须校验。
         let directory = Self::require_valid_directory(directory)?;
@@ -2308,31 +2315,9 @@ impl SkillService {
 
         fs::create_dir_all(&app_dir)?;
 
-        let sync_method = Self::get_sync_method();
-
         match sync_method {
-            SyncMethod::Auto => {
-                if dest.exists() && !Self::is_symlink(&dest) {
-                    Self::replace_dest_with_copy(&source, &dest, &directory, previously_enabled)?;
-                    log::debug!("Skill {directory} 已通过复制同步到 {app:?}");
-                    return Ok(());
-                }
-
-                // 优先尝试 symlink
-                match Self::create_symlink(&source, &dest) {
-                    Ok(()) => {
-                        log::debug!("Skill {directory} 已通过 symlink 同步到 {app:?}");
-                        return Ok(());
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "Symlink 创建失败，将回退到文件复制: {} -> {}. 错误: {err:#}",
-                            source.display(),
-                            dest.display()
-                        );
-                    }
-                }
-                // Fallback 到 copy
+            // 所有已有链接均受只读保护，自动创建链接会使新分配无法正常停用。
+            SyncMethod::Auto | SyncMethod::Copy => {
                 Self::replace_dest_with_copy(&source, &dest, &directory, previously_enabled)?;
                 log::debug!("Skill {directory} 已通过复制同步到 {app:?}");
             }
@@ -2342,10 +2327,6 @@ impl SkillService {
                 }
                 Self::create_symlink(&source, &dest)?;
                 log::debug!("Skill {directory} 已通过 symlink 同步到 {app:?}");
-            }
-            SyncMethod::Copy => {
-                Self::replace_dest_with_copy(&source, &dest, &directory, previously_enabled)?;
-                log::debug!("Skill {directory} 已通过复制同步到 {app:?}");
             }
         }
 
@@ -6955,8 +6936,7 @@ mod tests {
                 db.save_skill(&poisoned_skill(&id, &directory))
                     .expect("seed skill");
 
-                // Symlink mode must create a real link or fail this fixture;
-                // Auto's privilege-dependent fallback must not hide the contract.
+                // Explicit Symlink must create a real link on targets that support it.
                 SkillService::toggle_target(&db, &id, &target, true).unwrap_or_else(|err| {
                     panic!("assign {} ({method:?}) failed: {err}", target.as_str())
                 });

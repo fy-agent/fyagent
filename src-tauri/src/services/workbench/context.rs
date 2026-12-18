@@ -72,8 +72,11 @@ impl Workspace {
             prefer_project: &req.prefer_project,
             team: team.lease(),
         };
-        let inspection = policy::inspect(&doc.library.items, &doc.library.floors, &context)
-            .map_err(|_| Stale)?;
+        let items = doc
+            .library
+            .for_task(self, &source.revision, &req.prompt_text);
+        let inspection =
+            policy::inspect(&items, &doc.library.floors, &context).map_err(|_| Stale)?;
         if excluded
             .iter()
             .any(|key| !inspection.visible.iter().any(|m| m.id == *key))

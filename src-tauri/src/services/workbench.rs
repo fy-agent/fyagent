@@ -4,6 +4,7 @@ pub(crate) mod catalog;
 pub(crate) mod context;
 mod delivery;
 mod draft;
+pub(crate) mod experience;
 mod first_use;
 pub(crate) mod handoff;
 pub(crate) mod memory;
