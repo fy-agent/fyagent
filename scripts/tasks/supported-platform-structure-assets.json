@@ -363,7 +363,7 @@
     ],
     [
       "src-tauri/src/services/managed_auth/providers/openai.rs",
-      "de41bcbd010fa789b04d0967fd67b1d94904af95f6747979a8bbe82bbccf92c6"
+      "eacfb2b9ebe730f8e2354f6df92c1f5c128fee05da0be5b5ce81a62b8f1c7976"
     ],
     [
       "src-tauri/src/services/managed_auth/subscription_tests.rs",
