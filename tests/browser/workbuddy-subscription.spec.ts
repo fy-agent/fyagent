@@ -76,9 +76,9 @@ async function expectDefaultHidden(page: Page) {
   await expect(
     page.getByRole("button", { name: "账号订阅", exact: true }),
   ).toHaveCount(0);
-  await expect(
-    page.getByRole("region", { name: "账号订阅设置" }),
-  ).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "账号订阅设置" })).toHaveCount(
+    0,
+  );
   const calls = await featureFixtureCalls(page);
   expect(
     calls.filter(
@@ -100,7 +100,9 @@ async function enableExperimentalSubscriptions(page: Page) {
     .click();
   const aboutDialog = page.getByRole("dialog", { name: "关于 FyAgent" });
   await expect(aboutDialog).toBeVisible();
-  await aboutDialog.locator("summary", { hasText: "系统与安全" }).click();
+  const details = aboutDialog.locator("details", { hasText: "系统与安全" });
+  await details.locator("summary", { hasText: "系统与安全" }).click();
+  await expect(details).toHaveJSProperty("open", true);
   const toggle = aboutDialog.getByRole("switch", {
     name: "显示实验性订阅",
     exact: true,
@@ -110,9 +112,7 @@ async function enableExperimentalSubscriptions(page: Page) {
   await expect(toggle).not.toBeChecked();
   await toggle.click();
   await expect(toggle).toBeChecked();
-  await aboutDialog
-    .getByRole("button", { name: "关闭", exact: true })
-    .click();
+  await aboutDialog.getByRole("button", { name: "关闭", exact: true }).click();
   await expect(aboutDialog).toHaveCount(0);
 }
 
@@ -459,8 +459,35 @@ for (const source of sources) {
     await expectIsolated(page);
   });
 
+  test(`WorkBuddy ${source.provider}: stale preflight rejection releases lock and keeps draft without cross-Agent writes`, async ({
+    page,
+  }) => {
+    await installRichTauriFeatureFixture(page, {
+      workBuddySubscription: "stale",
+    });
+    const section = await preview(page, source);
+    await section.getByRole("button", { name: "应用更改" }).click();
+    await expect(
+      section.getByRole("status").getByText("订阅设置未保存", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      section.getByText("当前配置待确认", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      section.getByText("WorkBuddy 订阅配置已保存", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      section.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
+    ).toBeEnabled();
+    expect(
+      (await featureFixtureCalls(page)).filter(
+        (c) => c.command === "apply_change_plan",
+      ),
+    ).toHaveLength(1);
+    await expectIsolated(page);
+  });
+
   for (const scenario of [
-    "stale",
     "readback_failed",
     "wrong_account",
     "wrong_route",
@@ -475,7 +502,9 @@ for (const source of sources) {
       const section = await preview(page, source);
       await section.getByRole("button", { name: "应用更改" }).click();
       await expect(
-        section.getByRole("status").getByText("当前配置待确认", { exact: true }),
+        section
+          .getByRole("status")
+          .getByText("当前配置待确认", { exact: true }),
       ).toBeVisible();
       await expect(
         section.getByText("WorkBuddy 订阅配置已保存", { exact: true }),
