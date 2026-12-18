@@ -1702,6 +1702,126 @@ describe("PromptsPage native business management", () => {
     expect(stores.codex[0].enabled).toBe(true);
   });
 
+  it("#495 keeps an already-enabled target enabled when a partial enable failure is retried as 仅保存草稿", async () => {
+    const { ports, stores } = statefulPorts({
+      claude: [prompt("existing", "Existing")],
+      codex: [],
+    });
+    const baseEnable = ports.prompts.enable;
+    ports.prompts.enable = vi.fn(async (targetApp, id) => {
+      if (targetApp === "codex") throw new Error("codex enable busy");
+      return baseEnable(targetApp, id);
+    });
+    const user = userEvent.setup();
+    renderPrompts(ports);
+    await screen.findByRole("heading", { name: "Existing" });
+
+    await user.click(screen.getByRole("button", { name: "新建提示词" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "新建 Claude Code 提示词",
+    });
+    await user.type(
+      within(dialog).getByRole("textbox", { name: "名称" }),
+      "跨端规范",
+    );
+    await user.type(
+      within(dialog).getByRole("textbox", { name: "内容" }),
+      "统一编码规范正文",
+    );
+    await user.click(within(dialog).getByRole("checkbox", { name: "Codex" }));
+    await user.click(
+      within(dialog).getByRole("button", { name: "保存并启用" }),
+    );
+    expect(await within(dialog).findByText(/部分软件同步失败/)).toBeVisible();
+    const claudeCopy = stores.claude.find((item) => item.name === "跨端规范");
+    expect(claudeCopy?.enabled).toBe(true);
+    const claudeUpsertsBefore = vi
+      .mocked(ports.prompts.upsert)
+      .mock.calls.filter(([target]) => target === "claude").length;
+
+    // Lazy retry: keep both targets checked and only save the failed one as a draft.
+    await user.click(
+      within(dialog).getByRole("button", { name: "仅保存草稿" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+
+    expect(
+      stores.claude.find((item) => item.id === claudeCopy?.id)?.enabled,
+    ).toBe(true);
+    expect(
+      vi
+        .mocked(ports.prompts.upsert)
+        .mock.calls.filter(([target]) => target === "claude"),
+    ).toHaveLength(claudeUpsertsBefore);
+    expect(stores.codex).toHaveLength(1);
+    expect(stores.codex[0].enabled).toBe(false);
+  });
+
+  it("#495 updates content AND preserves enabled state on an already-enabled target when draft is edited before retrying as 仅保存草稿", async () => {
+    const { ports, stores } = statefulPorts({
+      claude: [prompt("existing", "Existing")],
+      codex: [],
+    });
+    const baseEnable = ports.prompts.enable;
+    ports.prompts.enable = vi.fn(async (targetApp, id) => {
+      if (targetApp === "codex") throw new Error("codex enable busy");
+      return baseEnable(targetApp, id);
+    });
+    const user = userEvent.setup();
+    renderPrompts(ports);
+    await screen.findByRole("heading", { name: "Existing" });
+
+    await user.click(screen.getByRole("button", { name: "新建提示词" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "新建 Claude Code 提示词",
+    });
+    const nameInput = within(dialog).getByRole("textbox", { name: "名称" });
+    const contentInput = within(dialog).getByRole("textbox", { name: "内容" });
+    await user.type(nameInput, "跨端规范");
+    await user.type(contentInput, "初版正文 v1");
+    await user.click(within(dialog).getByRole("checkbox", { name: "Codex" }));
+    await user.click(
+      within(dialog).getByRole("button", { name: "保存并启用" }),
+    );
+    expect(await within(dialog).findByText(/部分软件同步失败/)).toBeVisible();
+    const claudeCopy = stores.claude.find((item) => item.name === "跨端规范");
+    expect(claudeCopy?.enabled).toBe(true);
+    expect(claudeCopy?.content).toBe("初版正文 v1");
+
+    // User edits title & content after Claude succeeded, then clicks 仅保存草稿.
+    await user.clear(nameInput);
+    await user.type(nameInput, "跨端规范 v2");
+    await user.clear(contentInput);
+    await user.type(contentInput, "修订正文 v2");
+    await user.click(
+      within(dialog).getByRole("button", { name: "仅保存草稿" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+
+    // Claude must have updated v2 content, ZERO duplicates, AND remain enabled: true!
+    const claudeEntries = stores.claude.filter(
+      (item) => item.id !== "existing",
+    );
+    expect(claudeEntries).toHaveLength(1);
+    expect(claudeEntries[0]).toMatchObject({
+      id: claudeCopy?.id,
+      name: "跨端规范 v2",
+      content: "修订正文 v2",
+      enabled: true,
+    });
+    // Codex gets the updated v2 content saved as a draft.
+    expect(stores.codex).toHaveLength(1);
+    expect(stores.codex[0]).toMatchObject({
+      name: "跨端规范 v2",
+      content: "修订正文 v2",
+      enabled: false,
+    });
+  });
+
   it("treats sync-target changes as unsaved changes on Esc and restores focus into editor on discard cancel (P2-2 & P2-3)", async () => {
     const { ports } = statefulPorts({
       claude: [prompt("claude-one", "Claude rule")],

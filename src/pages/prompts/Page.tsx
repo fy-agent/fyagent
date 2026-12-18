@@ -208,7 +208,14 @@ function PromptsWorkspace({
   const discardOriginRef = useRef<HTMLElement | null>(null);
   const editorContentRef = useRef<HTMLTextAreaElement | null>(null);
   const sessionTargetsRef = useRef<
-    Map<PromptAppId, { id: string; completedAction: PromptSaveAction | null }>
+    Map<
+      PromptAppId,
+      {
+        id: string;
+        completedAction: PromptSaveAction | null;
+        enabledInSession: boolean;
+      }
+    >
   >(new Map());
   const queryClient = useQueryClient();
   const { ports, notify } = useFeatures();
@@ -331,27 +338,28 @@ function PromptsWorkspace({
     setRefreshWarning(false);
     const targetApp = app;
     try {
-      await operation();
-    } catch (error) {
-      const message = errorMessage(error);
-      setWriteError(`${failureTitle}：${message}`);
-      if (notifyFailure)
-        notify({ tone: "error", title: failureTitle, description: message });
+      try {
+        await operation();
+      } catch (error) {
+        const message = errorMessage(error);
+        setWriteError(`${failureTitle}：${message}`);
+        if (notifyFailure)
+          notify({ tone: "error", title: failureTitle, description: message });
+        return "failed";
+      }
+
+      const refreshed = await refresh(targetApp);
+      if (!refreshed) {
+        setRefreshWarning(true);
+        notify({ tone: "error", title: REFRESH_WARNING });
+        return "refresh-failed";
+      }
+      notify({ tone: "success", title });
+      return "refreshed";
+    } finally {
       setBusy(false);
       writeLock.current = false;
-      return "failed";
     }
-
-    const refreshed = await refresh(targetApp);
-    setBusy(false);
-    writeLock.current = false;
-    if (!refreshed) {
-      setRefreshWarning(true);
-      notify({ tone: "error", title: REFRESH_WARNING });
-      return "refresh-failed";
-    }
-    notify({ tone: "success", title });
-    return "refreshed";
   };
 
   const nativeUnavailable =
@@ -513,120 +521,147 @@ function PromptsWorkspace({
     setDialogError(null);
     setRefreshWarning(false);
 
-    // Check live enabled state on the current app right before saving so a
-    // stale dialog-open snapshot never re-enables this prompt over a newer one.
-    let liveEnabledOnCurrent = false;
-    if (editingPrompt !== null && targets.includes(app)) {
-      try {
-        const freshList = await ports.prompts.getAll(app);
-        const freshCurrent = freshList.find(
-          (item) => item.id === editingPrompt.id,
-        );
-        liveEnabledOnCurrent = Boolean(freshCurrent?.enabled);
-      } catch {
-        setBusy(false);
-        writeLock.current = false;
-        setDialogError("无法确认当前启用状态，请稍后重试保存。");
-        return;
-      }
-    }
-
-    const now = Math.floor(Date.now() / 1000);
     const attemptedTargets = new Set<PromptAppId>();
     const succeeded: PromptAppId[] = [];
+    const preservedEnabledTargets: PromptAppId[] = [];
     const failed: Array<{ target: PromptAppId; message: string }> = [];
     let savedCurrentPromptId: string | null = null;
+    let allRefreshed = true;
 
-    for (const targetApp of targets) {
-      const existingSession = sessionTargetsRef.current.get(targetApp);
-      if (existingSession?.completedAction === action) {
-        succeeded.push(targetApp);
-        if (targetApp === app) savedCurrentPromptId = existingSession.id;
-        continue;
+    try {
+      // Check live enabled state on the current app right before saving so a
+      // stale dialog-open snapshot never re-enables this prompt over a newer one.
+      let liveEnabledOnCurrent = false;
+      if (editingPrompt !== null && targets.includes(app)) {
+        try {
+          const freshList = await ports.prompts.getAll(app);
+          const freshCurrent = freshList.find(
+            (item) => item.id === editingPrompt.id,
+          );
+          liveEnabledOnCurrent = Boolean(freshCurrent?.enabled);
+        } catch {
+          setDialogError("无法确认当前启用状态，请稍后重试保存。");
+          return;
+        }
       }
 
-      const isCurrentEdit = targetApp === app && editingPrompt !== null;
-      const targetId =
-        existingSession?.id ??
-        (isCurrentEdit ? editingPrompt.id : createPromptId());
-      const targetCreatedAt = isCurrentEdit
-        ? (editingPrompt.createdAt ?? now)
-        : now;
-      sessionTargetsRef.current.set(targetApp, {
-        id: targetId,
-        completedAction: null,
-      });
-      attemptedTargets.add(targetApp);
+      const now = Math.floor(Date.now() / 1000);
 
-      try {
-        if (action === "save-current") {
-          await ports.prompts.upsert(targetApp, {
-            id: targetId,
-            name: trimmedName,
-            description: trimmedDesc,
-            content: trimmedContent,
-            enabled: isCurrentEdit ? liveEnabledOnCurrent : false,
-            createdAt: targetCreatedAt,
-            updatedAt: now,
-          });
-        } else if (action === "save-draft") {
-          await ports.prompts.upsert(targetApp, {
-            id: targetId,
-            name: trimmedName,
-            description: trimmedDesc,
-            content: trimmedContent,
-            enabled: isCurrentEdit ? liveEnabledOnCurrent : false,
-            createdAt: targetCreatedAt,
-            updatedAt: now,
-          });
-        } else {
-          if (isCurrentEdit && liveEnabledOnCurrent) {
-            await ports.prompts.upsert(targetApp, {
-              id: targetId,
-              name: trimmedName,
-              description: trimmedDesc,
-              content: trimmedContent,
-              enabled: true,
-              createdAt: targetCreatedAt,
-              updatedAt: now,
-            });
-          } else {
-            await ports.prompts.upsert(targetApp, {
-              id: targetId,
-              name: trimmedName,
-              description: trimmedDesc,
-              content: trimmedContent,
-              enabled: false,
-              createdAt: targetCreatedAt,
-              updatedAt: now,
-            });
-            await ports.prompts.enable(targetApp, targetId);
+      for (const targetApp of targets) {
+        const existingSession = sessionTargetsRef.current.get(targetApp);
+        // An unchanged draft already saved and enabled on this target in this
+        // session must not be downgraded by a later draft-only retry.
+        if (
+          existingSession?.completedAction === action ||
+          existingSession?.completedAction === "save-and-enable"
+        ) {
+          if (
+            existingSession.completedAction === "save-and-enable" ||
+            existingSession.enabledInSession
+          ) {
+            preservedEnabledTargets.push(targetApp);
+          }
+          succeeded.push(targetApp);
+          if (targetApp === app) savedCurrentPromptId = existingSession.id;
+          continue;
+        }
+
+        const isCurrentEdit = targetApp === app && editingPrompt !== null;
+        const targetId =
+          existingSession?.id ??
+          (isCurrentEdit ? editingPrompt.id : createPromptId());
+        const targetCreatedAt = isCurrentEdit
+          ? (editingPrompt.createdAt ?? now)
+          : now;
+        let preserveEnabled = isCurrentEdit && liveEnabledOnCurrent;
+        // If this target was enabled earlier in this session and the user then
+        // edited the draft, check live state before writing so a draft-only
+        // retry updates content in place without disabling the live prompt.
+        if (!preserveEnabled && existingSession?.enabledInSession) {
+          try {
+            const freshTargetList = await ports.prompts.getAll(targetApp);
+            preserveEnabled = Boolean(
+              freshTargetList.find((item) => item.id === targetId)?.enabled,
+            );
+          } catch (error) {
+            failed.push({ target: targetApp, message: errorMessage(error) });
+            continue;
           }
         }
         sessionTargetsRef.current.set(targetApp, {
           id: targetId,
-          completedAction: action,
+          completedAction: null,
+          enabledInSession: preserveEnabled,
         });
-        succeeded.push(targetApp);
-        if (targetApp === app) savedCurrentPromptId = targetId;
-      } catch (error) {
-        failed.push({ target: targetApp, message: errorMessage(error) });
+        attemptedTargets.add(targetApp);
+
+        try {
+          if (action === "save-current" || action === "save-draft") {
+            await ports.prompts.upsert(targetApp, {
+              id: targetId,
+              name: trimmedName,
+              description: trimmedDesc,
+              content: trimmedContent,
+              enabled: preserveEnabled,
+              createdAt: targetCreatedAt,
+              updatedAt: now,
+            });
+            sessionTargetsRef.current.set(targetApp, {
+              id: targetId,
+              completedAction: preserveEnabled ? "save-and-enable" : action,
+              enabledInSession: preserveEnabled,
+            });
+            if (preserveEnabled) preservedEnabledTargets.push(targetApp);
+          } else {
+            if (preserveEnabled) {
+              await ports.prompts.upsert(targetApp, {
+                id: targetId,
+                name: trimmedName,
+                description: trimmedDesc,
+                content: trimmedContent,
+                enabled: true,
+                createdAt: targetCreatedAt,
+                updatedAt: now,
+              });
+            } else {
+              await ports.prompts.upsert(targetApp, {
+                id: targetId,
+                name: trimmedName,
+                description: trimmedDesc,
+                content: trimmedContent,
+                enabled: false,
+                createdAt: targetCreatedAt,
+                updatedAt: now,
+              });
+              await ports.prompts.enable(targetApp, targetId);
+            }
+            sessionTargetsRef.current.set(targetApp, {
+              id: targetId,
+              completedAction: "save-and-enable",
+              enabledInSession: true,
+            });
+            preservedEnabledTargets.push(targetApp);
+          }
+          succeeded.push(targetApp);
+          if (targetApp === app) savedCurrentPromptId = targetId;
+        } catch (error) {
+          failed.push({ target: targetApp, message: errorMessage(error) });
+        }
       }
-    }
 
-    // Refresh EVERY touched target (including targets where upsert succeeded
-    // before enable failed) so cached libraries stay truthful.
-    const targetsToRefresh = [...attemptedTargets];
-    let allRefreshed = true;
-    if (targetsToRefresh.length > 0) {
-      const refreshResults = await Promise.all(
-        targetsToRefresh.map((targetApp) => refresh(targetApp)),
-      );
-      allRefreshed = refreshResults.every(Boolean);
+      // Refresh EVERY touched target (including targets where upsert succeeded
+      // before enable failed) so cached libraries stay truthful.
+      const targetsToRefresh = [...attemptedTargets];
+      if (targetsToRefresh.length > 0) {
+        const refreshResults = await Promise.all(
+          targetsToRefresh.map((targetApp) => refresh(targetApp)),
+        );
+        allRefreshed = refreshResults.every(Boolean);
+      }
+    } finally {
+      setBusy(false);
+      writeLock.current = false;
     }
-
-    setBusy(false);
-    writeLock.current = false;
 
     if (failed.length > 0) {
       const failedLabels = failed
@@ -659,6 +694,9 @@ function PromptsWorkspace({
 
     const multi = targets.length > 1;
     const targetSummary = targets.map((id) => APP_LABELS[id]).join("、");
+    const preservedEnabledSummary = preservedEnabledTargets
+      .map((id) => APP_LABELS[id])
+      .join("、");
     const successTitle =
       action === "save-current"
         ? "提示词已保存"
@@ -667,15 +705,16 @@ function PromptsWorkspace({
             ? `提示词已保存并启用（${targetSummary}）`
             : "提示词已保存并启用"
           : multi &&
-              editingPrompt !== null &&
-              targets.includes(app) &&
-              liveEnabledOnCurrent
-            ? `已保存 ${APP_LABELS[app]} 提示词，其余软件已存为草稿`
-            : multi
-              ? `提示词草稿已保存到 ${targetSummary}`
-              : editorSeed.mode === "new"
-                ? "提示词已创建"
-                : "提示词已保存";
+              preservedEnabledTargets.length > 0 &&
+              preservedEnabledTargets.length < targets.length
+            ? `已保存 ${preservedEnabledSummary} 提示词，其余软件已存为草稿`
+            : multi && preservedEnabledTargets.length === targets.length
+              ? "提示词已保存"
+              : multi
+                ? `提示词草稿已保存到 ${targetSummary}`
+                : editorSeed.mode === "new"
+                  ? "提示词已创建"
+                  : "提示词已保存";
     notify({ tone: "success", title: successTitle });
   };
 

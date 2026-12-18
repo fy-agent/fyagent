@@ -220,6 +220,17 @@ function clampImportFlagsToPreview(
   };
 }
 
+function relockImportPreview(
+  preview: WorkspacePackImportPreview | null,
+): WorkspacePackImportPreview | null {
+  if (
+    !preview?.manifest.hasEncryptedSecrets ||
+    (preview.secretsLocked && preview.decryptedApiKeyTargets.length === 0)
+  )
+    return preview;
+  return { ...preview, secretsLocked: true, decryptedApiKeyTargets: [] };
+}
+
 function PathMappingFields({
   value,
   onChange,
@@ -308,6 +319,8 @@ function defaultExportOptions(): WorkspacePackExportOptions {
 
 function useTransferPreview<Request>(context: string | null) {
   const generation = useRef(0);
+  const pendingRef = useRef(false);
+  const pendingContextRef = useRef<string | null>(null);
   const [state, setState] = useState<
     | { status: "pending"; token: number }
     | { status: "failed"; error: string }
@@ -323,6 +336,7 @@ function useTransferPreview<Request>(context: string | null) {
   }
 
   const invalidate = () => {
+    pendingRef.current = false;
     setState(null);
   };
 
@@ -331,6 +345,9 @@ function useTransferPreview<Request>(context: string | null) {
     load: (request: Request) => Promise<RemotePushPreviewResult>,
     fallbackError: string,
   ) => {
+    if (pendingRef.current && pendingContextRef.current === context) return;
+    pendingRef.current = true;
+    pendingContextRef.current = context;
     const token = ++generation.current;
     setState({ status: "pending", token });
     let settled: NonNullable<typeof state>;
@@ -342,6 +359,10 @@ function useTransferPreview<Request>(context: string | null) {
         status: "failed",
         error: err instanceof Error ? err.message : fallbackError,
       };
+    } finally {
+      if (generation.current === token) {
+        pendingRef.current = false;
+      }
     }
     setState((current) =>
       current?.status === "pending" && current.token === token
@@ -434,6 +455,31 @@ export function WorkspaceTransferDialog({
   const [importBusy, setImportBusy] = useState<ImportBusyState>(false);
   const [importError, setImportError] = useState<string | null>(null);
   const importInspectGenerationRef = useRef(0);
+  const importBusyRef = useRef<ImportBusyState>(false);
+  const importPassphraseInputRef = useRef<HTMLInputElement>(null);
+  // Clearing the in-memory passphrase revokes any unlock derived from it. Keep
+  // the verified pack and selections so a retry only needs the passphrase.
+  const clearImportPassphrase = useCallback(() => {
+    setImportPassphrase("");
+    setImportPreview((current) => relockImportPreview(current));
+    if (importBusyRef.current === "unlocking") {
+      importInspectGenerationRef.current += 1;
+      importBusyRef.current = false;
+      setImportBusy(false);
+    }
+  }, []);
+
+  const wasOpenRef = useRef(open);
+  useEffect(() => {
+    if (wasOpenRef.current && !open) {
+      setExportPassphrase("");
+      clearImportPassphrase();
+      setExportRun((current) =>
+        current.kind === "confirm_overwrite" ? { kind: "idle" } : current,
+      );
+    }
+    wasOpenRef.current = open;
+  }, [open, clearImportPassphrase]);
 
   // ── SSH push state ──
   const sshHostsQuery = useQuery({
@@ -469,6 +515,9 @@ export function WorkspaceTransferDialog({
   );
   const [sshActionBusy, setSshBusy] = useState(false);
   const [sshActionError, setSshError] = useState<string | null>(null);
+  const sshProfileLockRef = useRef(false);
+  const sshTestLockRef = useRef(false);
+  const sshApplyLockRef = useRef(false);
 
   // ── WSL sync state ──
   const wslDistrosQuery = useQuery({
@@ -490,6 +539,7 @@ export function WorkspaceTransferDialog({
   );
   const [wslActionBusy, setWslBusy] = useState(false);
   const [wslActionError, setWslError] = useState<string | null>(null);
+  const wslApplyLockRef = useRef(false);
 
   const wslStatus = wslDistrosQuery.data;
   const effectiveWslDistro =
@@ -794,10 +844,11 @@ export function WorkspaceTransferDialog({
   };
 
   const handleInspectExportedPath = async (targetPath: string) => {
-    if (importBusy) return;
+    if (importBusyRef.current) return;
     const key = normalizeExportPathKey(targetPath);
-    setTab("import");
     const generation = ++importInspectGenerationRef.current;
+    importBusyRef.current = "inspecting";
+    setTab("import");
     setImportBusy("inspecting");
     setImportInspectingPath(targetPath);
     setImportPath(null);
@@ -842,6 +893,7 @@ export function WorkspaceTransferDialog({
       });
     } finally {
       if (generation === importInspectGenerationRef.current) {
+        importBusyRef.current = false;
         setImportInspectingPath(null);
         setImportBusy(false);
       }
@@ -863,18 +915,20 @@ export function WorkspaceTransferDialog({
   };
 
   const handlePickImportFile = async () => {
-    if (importBusy) return;
+    if (importBusyRef.current) return;
+    importBusyRef.current = "picking";
     setImportBusy("picking");
+    let inspectGeneration: number | null = null;
     try {
       const pickedPath = await ports.workspaceTransfer.pickImportFile();
       if (!pickedPath) {
         // User cancelled file selection: keep any previously verified pack A intact.
-        setImportBusy(false);
         return;
       }
 
       // A new file B was selected: immediately clear/isolate old pack A preview & submittable path.
-      const generation = ++importInspectGenerationRef.current;
+      inspectGeneration = ++importInspectGenerationRef.current;
+      importBusyRef.current = "inspecting";
       setImportBusy("inspecting");
       setImportInspectingPath(pickedPath);
       setImportPath(null);
@@ -888,43 +942,47 @@ export function WorkspaceTransferDialog({
           path: pickedPath,
           passphrase: null,
         });
-        if (generation !== importInspectGenerationRef.current) return;
+        if (inspectGeneration !== importInspectGenerationRef.current) return;
         const verifiedPath = preview.path || pickedPath;
         setImportPath(verifiedPath);
         setImportPreview(preview);
         setImportFlags(initialImportFlagsForPreview(preview));
       } catch (err) {
-        if (generation !== importInspectGenerationRef.current) return;
+        if (inspectGeneration !== importInspectGenerationRef.current) return;
         setImportPath(null);
         setImportPreview(null);
         setImportError(
           err instanceof Error ? err.message : "无法读取或校验该迁移包。",
         );
-      } finally {
-        if (generation === importInspectGenerationRef.current) {
-          setImportInspectingPath(null);
-          setImportBusy(false);
-        }
       }
     } catch (err) {
-      setImportBusy(false);
       setImportError(
         err instanceof Error ? err.message : "打开迁移包文件失败。",
       );
+    } finally {
+      if (
+        inspectGeneration === null ||
+        inspectGeneration === importInspectGenerationRef.current
+      ) {
+        importBusyRef.current = false;
+        setImportInspectingPath(null);
+        setImportBusy(false);
+      }
     }
   };
 
   const handleUnlockImportPassphrase = async () => {
     if (
+      importBusyRef.current ||
       !importPath ||
       !importPreview ||
-      !importPassphrase.trim() ||
-      importBusy
+      !importPassphrase.trim()
     ) {
       return;
     }
     const targetPath = importPath;
     const generation = ++importInspectGenerationRef.current;
+    importBusyRef.current = "unlocking";
     setImportBusy("unlocking");
     setImportError(null);
     setImportOutcome(null);
@@ -944,6 +1002,7 @@ export function WorkspaceTransferDialog({
       );
     } finally {
       if (generation === importInspectGenerationRef.current) {
+        importBusyRef.current = false;
         setImportBusy(false);
       }
     }
@@ -966,7 +1025,14 @@ export function WorkspaceTransferDialog({
     selectedImportCategoryCount > 0;
 
   const handleApplyImport = async () => {
-    if (!canApplyImport || !importPath || !importPreview) return;
+    if (
+      importBusyRef.current ||
+      !canApplyImport ||
+      !importPath ||
+      !importPreview
+    )
+      return;
+    importBusyRef.current = "applying";
     setImportBusy("applying");
     setImportError(null);
     try {
@@ -980,7 +1046,7 @@ export function WorkspaceTransferDialog({
         ...sanitizedFlags,
       });
       setImportOutcome(outcome);
-      setImportPassphrase("");
+      clearImportPassphrase();
       await Promise.all([
         queryClient.invalidateQueries({
           queryKey: featureKeys.modelHealthOverview,
@@ -1022,6 +1088,7 @@ export function WorkspaceTransferDialog({
         ]),
       ]);
     } catch (err) {
+      clearImportPassphrase();
       const detail =
         err instanceof Error
           ? err.message.trim()
@@ -1034,6 +1101,7 @@ export function WorkspaceTransferDialog({
           : "导入未全部完成，部分配置可能已写入，请检查或使用备份恢复。",
       );
     } finally {
+      importBusyRef.current = false;
       setImportBusy(false);
     }
   };
@@ -1107,6 +1175,7 @@ export function WorkspaceTransferDialog({
   };
 
   const handleSaveProfile = async () => {
+    if (sshProfileLockRef.current) return;
     if (!sshHost.trim()) {
       setSshError("请先填写 SSH 主机名再保存常用主机。");
       return;
@@ -1117,6 +1186,7 @@ export function WorkspaceTransferDialog({
       return;
     }
     const trimmedName = profileName.trim() || sshHost.trim();
+    sshProfileLockRef.current = true;
     setProfileSaving(true);
     setSshError(null);
     try {
@@ -1139,11 +1209,14 @@ export function WorkspaceTransferDialog({
         err instanceof Error ? err.message : "保存常用 SSH 主机失败。",
       );
     } finally {
+      sshProfileLockRef.current = false;
       setProfileSaving(false);
     }
   };
 
   const handleDeleteProfile = async (profile: SshPushProfile) => {
+    if (sshProfileLockRef.current) return;
+    sshProfileLockRef.current = true;
     setProfileSaving(true);
     setSshError(null);
     try {
@@ -1159,11 +1232,13 @@ export function WorkspaceTransferDialog({
         err instanceof Error ? err.message : "删除常用 SSH 主机失败。",
       );
     } finally {
+      sshProfileLockRef.current = false;
       setProfileSaving(false);
     }
   };
 
   const handleTestSsh = async () => {
+    if (sshTestLockRef.current || sshApplyLockRef.current) return;
     if (!sshHost.trim()) {
       setSshError("请先选择或填写 SSH 主机名。");
       return;
@@ -1173,6 +1248,7 @@ export function WorkspaceTransferDialog({
       setSshError(validated.error);
       return;
     }
+    sshTestLockRef.current = true;
     setSshBusy(true);
     setSshError(null);
     try {
@@ -1183,11 +1259,13 @@ export function WorkspaceTransferDialog({
     } catch (err) {
       setSshError(err instanceof Error ? err.message : "测试 SSH 连接失败。");
     } finally {
+      sshTestLockRef.current = false;
       setSshBusy(false);
     }
   };
 
   const handlePreviewSsh = async () => {
+    if (sshApplyLockRef.current) return;
     if (!sshHost.trim()) {
       setSshError("请先选择或填写 SSH 主机名。");
       return;
@@ -1212,7 +1290,14 @@ export function WorkspaceTransferDialog({
   };
 
   const handleApplySsh = async () => {
-    if (!sshPlan.accepted) return;
+    if (
+      sshApplyLockRef.current ||
+      sshTestLockRef.current ||
+      sshBusy ||
+      !sshPlan.accepted
+    )
+      return;
+    sshApplyLockRef.current = true;
     setSshBusy(true);
     setSshError(null);
     try {
@@ -1223,6 +1308,7 @@ export function WorkspaceTransferDialog({
     } catch (err) {
       setSshError(err instanceof Error ? err.message : "远程配置推送失败。");
     } finally {
+      sshApplyLockRef.current = false;
       setSshBusy(false);
     }
   };
@@ -1234,6 +1320,7 @@ export function WorkspaceTransferDialog({
   };
 
   const handlePreviewWsl = async () => {
+    if (wslApplyLockRef.current) return;
     if (!effectiveWslDistro) {
       setWslError("请先选择或填写目标 WSL 发行版名称。");
       return;
@@ -1253,7 +1340,8 @@ export function WorkspaceTransferDialog({
   };
 
   const handleApplyWsl = async () => {
-    if (!wslPlan.accepted) return;
+    if (wslApplyLockRef.current || wslBusy || !wslPlan.accepted) return;
+    wslApplyLockRef.current = true;
     setWslBusy(true);
     setWslError(null);
     try {
@@ -1264,13 +1352,14 @@ export function WorkspaceTransferDialog({
     } catch (err) {
       setWslError(err instanceof Error ? err.message : "同步到 WSL 失败。");
     } finally {
+      wslApplyLockRef.current = false;
       setWslBusy(false);
     }
   };
 
   const handleClose = () => {
     setExportPassphrase("");
-    setImportPassphrase("");
+    clearImportPassphrase();
     setExportRun((current) =>
       current.kind === "confirm_overwrite" ? { kind: "idle" } : current,
     );
@@ -1298,16 +1387,27 @@ export function WorkspaceTransferDialog({
         importPreview.strictSessionCount,
       )
     : "";
+  // Never present keys as unlocked unless this session still holds the
+  // passphrase that apply will send.
+  const effectiveSecretsLocked = importPreview
+    ? importPreview.secretsLocked ||
+      (importPreview.manifest.hasEncryptedSecrets && !importPassphrase.trim())
+    : false;
 
   return (
     <Dialog
       open={open}
       size="wide"
       originRef={originRef}
+      initialFocusRef={
+        tab === "import" && effectiveSecretsLocked && !importBusy
+          ? importPassphraseInputRef
+          : undefined
+      }
       onOpenChange={(next) => {
         if (!next) {
           setExportPassphrase("");
-          setImportPassphrase("");
+          clearImportPassphrase();
           setExportRun((current) =>
             current.kind === "confirm_overwrite" ? { kind: "idle" } : current,
           );
@@ -1959,15 +2059,25 @@ export function WorkspaceTransferDialog({
                     {importSummaryText || "无可导入项"}
                   </p>
 
-                  {importPreview.secretsLocked ? (
+                  {effectiveSecretsLocked ? (
                     <div className="fy-transfer-field-row">
                       <label className="fy-transfer-field">
                         <span>该迁移包包含加密 API Key，请输入口令解锁</span>
                         <Input
+                          ref={importPassphraseInputRef}
                           type="password"
+                          disabled={Boolean(importBusy)}
                           value={importPassphrase}
                           onChange={(e) => {
+                            if (importBusyRef.current === "unlocking") {
+                              importInspectGenerationRef.current += 1;
+                              importBusyRef.current = false;
+                              setImportBusy(false);
+                            }
                             setImportPassphrase(e.target.value);
+                            setImportPreview((current) =>
+                              relockImportPreview(current),
+                            );
                             setImportError(null);
                           }}
                           placeholder="输入导出时设置的迁移口令"

@@ -253,6 +253,7 @@ export function OmpModelsPanel({
     const isCurrent = () =>
       mountedRef.current && currentBlock.current === session;
     if (review && !record) return;
+    writeLockRef.current = true;
     setPendingSave(null);
     setBusy(true);
     try {
@@ -292,6 +293,7 @@ export function OmpModelsPanel({
         setRecheckFeedback(result);
       }
     } finally {
+      writeLockRef.current = false;
       if (mountedRef.current) setBusy(false);
     }
   };
@@ -462,20 +464,8 @@ export function OmpModelsPanel({
     }
   };
 
-  const handleSave = async () => {
-    if (!read || writeLockRef.current || busy || !editable || effectiveBlocked)
-      return;
-    const nextErrors = validateOmpDraft(draft, selectedProvider, read);
-    if (Object.keys(nextErrors).length > 0) {
-      setErrors(nextErrors);
-      return;
-    }
-    writeLockRef.current = true;
-    setBusy(true);
-    setNotice(null);
-    setOutcomeView(null);
-    setShowOutcomeDetails(false);
-    setRecheckFeedback(null);
+  const previewAndApplySave = async () => {
+    if (!read) return;
     const rev = commit.captureRevision();
     const session = currentBlock.current;
     const expectedRevision = `${read.modelsRevision}|${read.configRevision}`;
@@ -497,14 +487,10 @@ export function OmpModelsPanel({
                 : "保存 omp 配置前校验失败",
         });
       }
-      writeLockRef.current = false;
-      if (mountedRef.current) setBusy(false);
       return;
     }
     if (!mountedRef.current || currentBlock.current !== session) {
-      writeLockRef.current = false;
       if (mountedRef.current) {
-        setBusy(false);
         setNotice({
           tone: "warning",
           title: "配置状态已变化，请核对后重新保存。",
@@ -517,8 +503,6 @@ export function OmpModelsPanel({
       if (mountedRef.current) {
         setPendingSave({ request, preview, revision: rev, write });
       }
-      writeLockRef.current = false;
-      if (mountedRef.current) setBusy(false);
       return;
     }
     if (preview.changedFiles.length === 0) {
@@ -528,12 +512,36 @@ export function OmpModelsPanel({
           title: "配置未变化，无需修改文件。",
         });
       }
-      writeLockRef.current = false;
-      if (mountedRef.current) setBusy(false);
       return;
     }
+    await applyOmpPreview(preview, write, rev);
+  };
+
+  const handleSave = async () => {
+    if (
+      !read ||
+      writeLockRef.current ||
+      busy ||
+      !editable ||
+      effectiveBlocked ||
+      read.modelsFileStatus === "legacyJsonOnly" ||
+      read.modelsFileStatus === "invalidYaml" ||
+      read.configFileStatus === "invalidYaml"
+    )
+      return;
+    const nextErrors = validateOmpDraft(draft, selectedProvider, read);
+    if (Object.keys(nextErrors).length > 0) {
+      setErrors(nextErrors);
+      return;
+    }
+    writeLockRef.current = true;
+    setBusy(true);
+    setNotice(null);
+    setOutcomeView(null);
+    setShowOutcomeDetails(false);
+    setRecheckFeedback(null);
     try {
-      await applyOmpPreview(preview, write, rev);
+      await previewAndApplySave();
     } finally {
       writeLockRef.current = false;
       if (mountedRef.current) setBusy(false);

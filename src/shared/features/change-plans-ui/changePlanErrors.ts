@@ -49,6 +49,33 @@ export const CHANGE_PLAN_ERROR_CODES = new Set<ChangePlanErrorCode>([
 
 export const JOB_REFRESH_INTERVAL_MS = 1000;
 
+// Apply rejections that the native admission check returns before any job or
+// write exists. `consumed`, `job_not_found` and `internal` may hide an earlier
+// admission, so they never qualify.
+const PREFLIGHT_REJECTION_CODES = new Set<ChangePlanErrorCode>([
+  "unsupported_operation",
+  "invalid_target",
+  "target_not_found",
+  "target_already_current",
+  "proxy_route_required",
+  "credential_read_failed",
+  "managed_binding_unavailable",
+  "invalid_configuration",
+  "missing_api_key",
+  "secret_dependency_unavailable",
+  "invalid_digest",
+  "expired",
+  "stale",
+  "repreview_required",
+  "plan_not_found",
+]);
+
+export function isPreflightRejectionCode(
+  code: ChangePlanErrorCode | null | undefined,
+): boolean {
+  return code != null && PREFLIGHT_REJECTION_CODES.has(code);
+}
+
 export function isActiveJobStatus(status: string): boolean {
   return status === "planned" || status === "running";
 }

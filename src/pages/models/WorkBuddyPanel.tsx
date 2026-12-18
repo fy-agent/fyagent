@@ -125,6 +125,7 @@ export function WorkBuddyPanel({
   const submittedSourceModeRef = useRef<"api" | "subscription">("api");
   const [subscriptionWriting, setSubscriptionWriting] = useState(false);
   const [localWritesBlocked, setLocalWritesBlocked] = useState(false);
+  const localWritesBlockedRef = useRef(false);
   const [planWriting, setPlanWriting] = useState(false);
   const writesPaused = writesBlocked || localWritesBlocked;
   // A later recheck must not revive a plan started before the block.
@@ -165,12 +166,45 @@ export function WorkBuddyPanel({
     message?: string;
   } | null>(null);
   const writeLock = useRef(false);
+  const notifiedUndoSnapshotsRef = useRef<Set<string>>(new Set());
   const submittedRevisionRef = useRef(0);
   const mountedRef = useRef(true);
   const baseUrlInputRef = useRef<HTMLInputElement>(null);
   const apiKeyInputRef = useRef<HTMLInputElement>(null);
   const manualModelsInputRef = useRef<HTMLInputElement>(null);
   const draftCommit = useModelsDraftCommit();
+
+  // If the owning page lifts a propagated write block after recheck, release
+  // the local shadow guard too so recovery in PresetBatchDrawer works.
+  const prevWritesBlockedRef = useRef(writesBlocked);
+  useEffect(() => {
+    if (prevWritesBlockedRef.current && !writesBlocked) {
+      localWritesBlockedRef.current = false;
+      setLocalWritesBlocked(false);
+      if (busy === null && !subscriptionWriting) {
+        writeLock.current = false;
+      }
+    }
+    prevWritesBlockedRef.current = writesBlocked;
+  }, [writesBlocked, busy, subscriptionWriting]);
+
+  const notifyWorkBuddyUndoOnce = (
+    snapshotId: string | null | undefined,
+    summary: string,
+  ) => {
+    if (
+      !isChangeSnapshotId(snapshotId) ||
+      notifiedUndoSnapshotsRef.current.has(snapshotId)
+    ) {
+      return;
+    }
+    notifiedUndoSnapshotsRef.current.add(snapshotId);
+    notifyUndoableChange({
+      snapshotId,
+      summary,
+      apps: ["workbuddy"],
+    });
+  };
 
   const reportPlanWriting = (pending: boolean) => {
     onPlanWriting?.(pending);
@@ -181,7 +215,10 @@ export function WorkBuddyPanel({
     onBlockWrites?.();
     if (!mountedRef.current) return;
     writeLock.current = true;
-    if (!onBlockWrites) setLocalWritesBlocked(true);
+    localWritesBlockedRef.current = true;
+    // Keep a local guard as well: dismissing the workspace must never reopen
+    // writes while the page-level block is still propagating or absent.
+    setLocalWritesBlocked(true);
   };
 
   const markDraftChanged = () => {
@@ -429,7 +466,8 @@ export function WorkBuddyPanel({
   };
 
   const startSave = () => {
-    if (writeLock.current || writesPaused) return;
+    if (writeLock.current || writesPaused || localWritesBlockedRef.current)
+      return;
     const draftIds = collectDraftIds();
     const hasDraft = draftIds.length > 0;
     if (!hasDraft) {
@@ -477,7 +515,8 @@ export function WorkBuddyPanel({
     request: WorkBuddySaveRequest,
     submittedRevision: number,
   ) => {
-    if (writeLock.current || writesPaused) return;
+    if (writeLock.current || writesPaused || localWritesBlockedRef.current)
+      return;
     const generation = writeGeneration.current;
     writeLock.current = true;
     submittedRevisionRef.current = submittedRevision;
@@ -528,7 +567,9 @@ export function WorkBuddyPanel({
     setWorkBuddySavePlan(null);
     setWorkBuddySavePreviewError(null);
     setWorkBuddyWriteTargets([]);
-    writeLock.current = false;
+    if (!writesBlocked && !localWritesBlockedRef.current) {
+      writeLock.current = false;
+    }
     if (mountedRef.current) setBusy(null);
   };
 
@@ -556,13 +597,7 @@ export function WorkBuddyPanel({
       });
     } else if (job.status === "succeeded" || job.status === "warning") {
       markFirstUseGuideCompleted(queryClient, ports);
-      if (isChangeSnapshotId(job.snapshotId)) {
-        notifyUndoableChange({
-          snapshotId: job.snapshotId,
-          summary: "保存 WorkBuddy 模型配置",
-          apps: ["workbuddy"],
-        });
-      }
+      notifyWorkBuddyUndoOnce(job.snapshotId, "保存 WorkBuddy 模型配置");
     }
   };
 
@@ -573,6 +608,11 @@ export function WorkBuddyPanel({
     if (unconfirmed) blockUnconfirmed();
     const applied =
       !unconfirmed && (job.status === "succeeded" || job.status === "warning");
+    // The native snapshot exists once the job is applied. Offer undo now so
+    // leaving during the reread below cannot drop it.
+    if (applied) {
+      notifyWorkBuddyUndoOnce(job.snapshotId, "保存 WorkBuddy 模型配置");
+    }
     void (async () => {
       const rereadConfirmed = await refreshAuthoritativeState();
       if (!mountedRef.current) return;
@@ -589,13 +629,6 @@ export function WorkBuddyPanel({
       if (applied) {
         markFirstUseGuideCompleted(queryClient, ports);
         if (rereadConfirmed) {
-          if (isChangeSnapshotId(job.snapshotId)) {
-            notifyUndoableChange({
-              snapshotId: job.snapshotId,
-              summary: "保存 WorkBuddy 模型配置",
-              apps: ["workbuddy"],
-            });
-          }
           if (
             sourceModeRef.current === submittedSourceMode &&
             draftCommit.isCurrentRevision(submittedRevision)
@@ -633,7 +666,8 @@ export function WorkBuddyPanel({
   };
 
   const deleteExistingModel = async (modelId: string) => {
-    if (writeLock.current || writesPaused) return;
+    if (writeLock.current || writesPaused || localWritesBlockedRef.current)
+      return;
     const generation = writeGeneration.current;
     writeLock.current = true;
     setBusy("delete");
@@ -671,13 +705,7 @@ export function WorkBuddyPanel({
       switch (result.state) {
         case "saved":
           setPendingDeleteId(null);
-          if (isChangeSnapshotId(result.snapshotId)) {
-            notifyUndoableChange({
-              snapshotId: result.snapshotId,
-              summary: "更新 WorkBuddy 模型配置",
-              apps: ["workbuddy"],
-            });
-          }
+          notifyWorkBuddyUndoOnce(result.snapshotId, "更新 WorkBuddy 模型配置");
           notice = { tone: "info", title: "已删除该模型配置" };
           break;
         case "concurrent_modification":
@@ -821,7 +849,13 @@ export function WorkBuddyPanel({
               : []
           }
           onBeginWrite={() => {
-            if (writeLock.current || writesPaused || !active) return false;
+            if (
+              writeLock.current ||
+              writesPaused ||
+              localWritesBlockedRef.current ||
+              !active
+            )
+              return false;
             writeLock.current = true;
             setSubscriptionWriting(true);
             return true;
@@ -907,7 +941,10 @@ export function WorkBuddyPanel({
           plan={workBuddySavePlan}
           previewError={workBuddySavePreviewError}
           onApplyError={(code) => {
-            writeLock.current = false;
+            if (!writesBlocked && !localWritesBlockedRef.current) {
+              writeLock.current = false;
+            }
+            if (!mountedRef.current) return;
             if (isCredentialChangePlanErrorCode(code)) {
               handleWorkBuddySaveDismiss();
               presentCredentialError(code);

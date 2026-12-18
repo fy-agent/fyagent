@@ -393,6 +393,7 @@ export function ProviderPanel({
   const submittedScopeKeyRef = useRef("");
   const activeRef = useRef(active);
   const submittedRevisionRef = useRef(0);
+  const notifiedUndoSnapshotsRef = useRef<Set<string>>(new Set());
   const submittedSnapshotRef = useRef<{
     name: string;
     baseUrl: string;
@@ -1780,34 +1781,57 @@ export function ProviderPanel({
     }
   }, []);
 
-  const handleUnobservedCodexApply = (job: ChangeJobSnapshot | null) => {
-    if (!job || isActiveJobStatus(job.status) || hasUnconfirmedAuthority(job)) {
-      onBlockWrites(app);
-      if (mountedRef.current) {
-        setNotice({
-          tone: "error",
-          title: "无法确认当前设置",
-          description:
-            "为避免覆盖现有设置，已暂停继续保存。请重新打开页面并检查当前配置。",
-        });
-      }
-    } else if (job.status === "succeeded" || job.status === "warning") {
-      markFirstUseGuideCompleted(queryClient, ports);
-      if (isChangeSnapshotId(job.snapshotId)) {
-        notifyUndoableChange({
-          snapshotId: job.snapshotId,
-          summary: "保存 Codex 模型配置",
-          apps: ["codex"],
-        });
-      }
+  const notifyCodexUndoOnce = useCallback((snapshotId: string | undefined) => {
+    if (
+      !isChangeSnapshotId(snapshotId) ||
+      notifiedUndoSnapshotsRef.current.has(snapshotId)
+    ) {
+      return;
     }
-    if (job) {
-      void queryClient.invalidateQueries({
-        queryKey: featureKeys.providerSummary(app),
-      });
-      void refreshProviderModes();
-    }
-  };
+    notifiedUndoSnapshotsRef.current.add(snapshotId);
+    notifyUndoableChange({
+      snapshotId,
+      summary: "保存 Codex 模型配置",
+      apps: ["codex"],
+    });
+  }, []);
+
+  const handleUnobservedCodexApply = useCallback(
+    (job: ChangeJobSnapshot | null) => {
+      if (
+        !job ||
+        isActiveJobStatus(job.status) ||
+        hasUnconfirmedAuthority(job)
+      ) {
+        onBlockWrites(app);
+        if (mountedRef.current) {
+          setNotice({
+            tone: "error",
+            title: "无法确认当前设置",
+            description:
+              "为避免覆盖现有设置，已暂停继续保存。请重新打开页面并检查当前配置。",
+          });
+        }
+      } else if (job.status === "succeeded" || job.status === "warning") {
+        markFirstUseGuideCompleted(queryClient, ports);
+        notifyCodexUndoOnce(job.snapshotId);
+      }
+      if (job) {
+        void queryClient.invalidateQueries({
+          queryKey: featureKeys.providerSummary(app),
+        });
+        void refreshProviderModes();
+      }
+    },
+    [
+      app,
+      notifyCodexUndoOnce,
+      onBlockWrites,
+      ports,
+      queryClient,
+      refreshProviderModes,
+    ],
+  );
 
   const handleCodexSaveTerminal = useCallback(
     (job: ChangeJobSnapshot) => {
@@ -1829,12 +1853,17 @@ export function ProviderPanel({
         } catch {
           refreshed = null;
         }
-        if (!mountedRef.current) return;
         const connectionConfirmed = confirmsSubmittedConnection(
           refreshed && !refreshed.isError ? refreshed.data : undefined,
           providerId,
           submittedSnapshotRef.current,
         );
+        // Offer undo once the reread confirms the saved connection, even if
+        // the user left the page while that reread was in flight.
+        if (applied && connectionConfirmed) {
+          notifyCodexUndoOnce(job.snapshotId);
+        }
+        if (!mountedRef.current) return;
         const liveDescription = job.liveConfigChanged
           ? "重启或新建会话后即可使用新的设置。"
           : "请在应用中刷新或新建会话后查看更改。";
@@ -1875,13 +1904,6 @@ export function ProviderPanel({
             description: `${liveDescription} 请刷新状态后确认当前配置。`,
           });
           return;
-        }
-        if (isChangeSnapshotId(job.snapshotId)) {
-          notifyUndoableChange({
-            snapshotId: job.snapshotId,
-            summary: "保存 Codex 模型配置",
-            apps: ["codex"],
-          });
         }
         if (
           currentScopeKey() === submittedScopeKey &&
@@ -1938,6 +1960,7 @@ export function ProviderPanel({
       focusSavedReceipt,
       headerLoadState,
       loadCodexHeaderSummary,
+      notifyCodexUndoOnce,
       onBlockWrites,
       ports,
       providerId,
@@ -2005,13 +2028,13 @@ export function ProviderPanel({
         const finalJob =
           refreshed.revision < outcome.job.revision ? outcome.job : refreshed;
         const unconfirmed = hasUnconfirmedAuthority(finalJob);
-        if (
-          unconfirmed ||
-          (!mountedRef.current && isActiveJobStatus(finalJob.status))
-        ) {
+        if (!mountedRef.current) {
+          handleUnobservedCodexApply(finalJob);
+          return;
+        }
+        if (unconfirmed) {
           onBlockWrites(app);
         }
-        if (!mountedRef.current) return;
         const consumedPlan: ChangePlan = {
           ...codexSavePlan,
           status: "consumed",
@@ -2059,6 +2082,7 @@ export function ProviderPanel({
       codexSaveRequest,
       handleCodexSaveDismiss,
       handleCodexSaveTerminal,
+      handleUnobservedCodexApply,
       handlePlanCredentialFailure,
       headerRows,
       onBlockWrites,
@@ -2240,6 +2264,7 @@ export function ProviderPanel({
             onConfirmWithHeaderApproval={handleConfirmWithHeaderApproval}
             onRecheckUnknownHeaders={() => void handleRecheckUnknownHeaders()}
             onApplyError={(code) => {
+              if (!mountedRef.current) return;
               codexVault.handlePlanCredentialFailure(code);
               if (isCredentialChangePlanErrorCode(code)) {
                 handleCodexSaveDismiss();

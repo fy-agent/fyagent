@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -142,6 +142,140 @@ function renderPanel(read: OmpConfigRead = emptyOmpRead()) {
 describe("OmpModelsPanel", () => {
   beforeEach(() => {
     resetUndoToastStore();
+  });
+
+  it("#495 admits one recheck when 重新读取 is activated twice in the same tick", async () => {
+    const { ports } = renderPanel();
+    const recheck = await screen.findByRole("button", { name: "重新读取" });
+    await waitFor(() => expect(recheck).toBeEnabled());
+    const readsBefore = vi.mocked(ports.ompModels.readConfig).mock.calls.length;
+    act(() => {
+      recheck.click();
+      recheck.click();
+    });
+    expect(vi.mocked(ports.ompModels.readConfig).mock.calls.length).toBe(
+      readsBefore + 1,
+    );
+    await waitFor(() => expect(recheck).toBeEnabled());
+    expect(vi.mocked(ports.ompModels.readConfig).mock.calls.length).toBe(
+      readsBefore + 1,
+    );
+  });
+
+  it("#495 admits one save when 保存并应用 is activated twice in the same tick", async () => {
+    const user = userEvent.setup();
+    const { ports } = renderPanel();
+    const idInput = await screen.findByPlaceholderText("例如 fyagent-deepseek");
+    await user.clear(idInput);
+    await user.type(idInput, "fyagent-deepseek");
+    await user.type(
+      screen.getByPlaceholderText("https://api.deepseek.com/v1"),
+      "https://api.deepseek.com/v1",
+    );
+    await user.type(
+      screen.getByPlaceholderText("例如 DEEPSEEK_API_KEY"),
+      "DEEPSEEK_API_KEY",
+    );
+    await user.type(
+      screen.getByPlaceholderText(/输入模型 ID/),
+      "deepseek-chat{enter}",
+    );
+    const save = screen.getByRole("button", { name: "保存并应用" });
+    act(() => {
+      save.click();
+      save.click();
+    });
+    expect(await screen.findByText("已写入 omp 配置文件")).toBeVisible();
+    expect(ports.ompModels.previewSave).toHaveBeenCalledTimes(1);
+    expect(ports.ompModels.applySave).toHaveBeenCalledTimes(1);
+  });
+
+  it("#495 admits one confirm apply on same-tick double-click and releases write lock after preview errors", async () => {
+    const user = userEvent.setup();
+    const { ports } = renderPanel();
+    const idInput = await screen.findByPlaceholderText("例如 fyagent-deepseek");
+    await user.clear(idInput);
+    await user.type(idInput, "fyagent-deepseek");
+    await user.type(
+      screen.getByPlaceholderText("https://api.deepseek.com/v1"),
+      "https://api.deepseek.com/v1",
+    );
+    await user.type(
+      screen.getByPlaceholderText("例如 DEEPSEEK_API_KEY"),
+      "DEEPSEEK_API_KEY",
+    );
+    await user.type(
+      screen.getByPlaceholderText(/输入模型 ID/),
+      "deepseek-chat{enter}",
+    );
+
+    // 1. Preview throws -> write lock must be released cleanly so retry works.
+    vi.mocked(ports.ompModels.previewSave).mockRejectedValueOnce(
+      new Error("preview unavailable"),
+    );
+    await user.click(screen.getByRole("button", { name: "保存并应用" }));
+    expect(await screen.findByText("保存 omp 配置前校验失败")).toBeVisible();
+
+    // 2. Preview returns a warning -> opens confirmation dialog -> double-click 确认写入.
+    let resolveApply!: (
+      value: Awaited<ReturnType<typeof ports.ompModels.applySave>>,
+    ) => void;
+    vi.mocked(ports.ompModels.previewSave).mockResolvedValueOnce({
+      planId: "plan-warn",
+      planDigest: "digest-warn",
+      profile: "default",
+      modelsPath: "~/.omp/agent/models.yml",
+      configPath: "~/.omp/agent/config.yml",
+      changedFiles: ["models", "config"],
+      provider: {
+        id: "fyagent-deepseek",
+        baseUrl: "https://api.deepseek.com/v1",
+        api: "openai-completions",
+        auth: "apiKey",
+        hasApiKey: true,
+        hasCommandKey: false,
+        models: [{ id: "deepseek-chat", name: null }],
+      },
+      defaultModel: "fyagent-deepseek/deepseek-chat",
+      warnings: ["将新建 models.yml 与 config.yml"],
+    });
+    vi.mocked(ports.ompModels.applySave).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveApply = resolve;
+        }),
+    );
+
+    await user.click(screen.getByRole("button", { name: "保存并应用" }));
+    const confirm = await screen.findByRole("button", { name: "确认写入" });
+    act(() => {
+      confirm.click();
+      confirm.click();
+    });
+    expect(ports.ompModels.applySave).toHaveBeenCalledTimes(1);
+
+    await act(async () =>
+      resolveApply({
+        modelsPath: "~/.omp/agent/models.yml",
+        configPath: "~/.omp/agent/config.yml",
+        modelsWritten: true,
+        configWritten: true,
+        modelsRevision: "m-2",
+        configRevision: "c-2",
+        provider: {
+          id: "fyagent-deepseek",
+          baseUrl: "https://api.deepseek.com/v1",
+          api: "openai-completions",
+          auth: "apiKey",
+          hasApiKey: true,
+          hasCommandKey: false,
+          models: [{ id: "deepseek-chat", name: null }],
+        },
+        defaultModel: "fyagent-deepseek/deepseek-chat",
+        snapshotId: "11111111-1111-4111-8111-111111111199",
+      }),
+    );
+    expect(ports.ompModels.applySave).toHaveBeenCalledTimes(1);
   });
 
   it("blocks saving when legacy models.json is detected", async () => {
