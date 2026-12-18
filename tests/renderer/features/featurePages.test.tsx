@@ -870,19 +870,28 @@ describe("MCP management", () => {
 
     await user.click(screen.getByRole("button", { name: "编辑" }));
     const dialog = screen.getByRole("dialog", { name: "编辑 Docs server" });
-    expect(within(dialog).getByDisplayValue(/SECRET_TOKEN/)).toHaveValue(
-      `SECRET_TOKEN=${secret}`,
-    );
-
-    await user.click(within(dialog).getByRole("tab", { name: "JSON 编辑" }));
+    // Extension fields cannot be shown by the quick form, so editing opens
+    // the JSON view instead of hiding them (#488).
+    expect(
+      within(dialog).getByRole("tab", { name: "JSON 编辑" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(dialog).toHaveTextContent(/快速配置不支持的字段：extension/);
     const advanced = within(dialog).getByLabelText("单个服务配置（JSON）");
     const advancedValue = JSON.parse((advanced as HTMLTextAreaElement).value);
+    expect(advancedValue.env).toEqual({ SECRET_TOKEN: secret });
     advancedValue.secondExtension = "preserved";
     fireEvent.change(advanced, {
       target: { value: JSON.stringify(advancedValue) },
     });
     await user.click(within(dialog).getByRole("tab", { name: "快速配置" }));
-    await user.click(within(dialog).getByRole("tab", { name: "JSON 编辑" }));
+    expect(
+      within(dialog).getByRole("tab", { name: "JSON 编辑" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      within(dialog).getByRole("button", {
+        name: "移除额外字段并切到快速配置",
+      }),
+    ).toBeVisible();
     expect((advanced as HTMLTextAreaElement).value).toContain(
       "secondExtension",
     );

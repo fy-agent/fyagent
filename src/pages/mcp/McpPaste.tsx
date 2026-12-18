@@ -84,6 +84,8 @@ export function McpPaste({
               />
               <span>
                 服务 {index + 1} · {mcpImpact(entry.spec)}
+                {entry.extraKeys.length > 0 &&
+                  ` · 另含快速配置不支持的字段：${entry.extraKeys.join("、")}，将原样保存`}
               </span>
             </label>
           ))}
