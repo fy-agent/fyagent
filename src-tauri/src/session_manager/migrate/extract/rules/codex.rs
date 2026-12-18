@@ -7,6 +7,7 @@
 
 mod turn_events;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -282,12 +283,83 @@ fn build_source(
     }
 }
 
+#[cfg(test)]
+#[test]
+fn mirror_text_borrows_single_fragments_and_joins_utf8_blocks() {
+    let only = String::from("问题");
+    assert!(
+        matches!(join_text([only.as_str()].into_iter()), Cow::Borrowed(s) if s.as_ptr() == only.as_ptr())
+    );
+    let blocks = serde_json::json!([{"type":"input_image"}, {"type":"input_text", "text":only}]);
+    let content = extract_user_content(blocks.as_array().unwrap()).unwrap();
+    assert!(
+        matches!(content.text, Cow::Borrowed(s) if s.as_ptr() == blocks[1]["text"].as_str().unwrap().as_ptr())
+    );
+    let wrapped = serde_json::json!([
+        {"type":"input_text","text":"<image name=[Image #1] path=\"/tmp/a.png\">"},
+        {"type":"input_image"},
+        {"type":"input_text","text":"</image>"},
+        {"type":"input_text","text":only}
+    ]);
+    let content = extract_user_content(wrapped.as_array().unwrap()).unwrap();
+    assert!(
+        matches!(content.text, Cow::Borrowed(s) if s.as_ptr() == wrapped[3]["text"].as_str().unwrap().as_ptr())
+    );
+    let multi = serde_json::json!([
+        {"type":"input_text","text":"问"},
+        {"type":"input_text","text":"题"}
+    ]);
+    let content = extract_user_content(multi.as_array().unwrap()).unwrap();
+    assert!(matches!(content.text, Cow::Owned(ref s) if s == &only && s.capacity() == only.len()));
+    let payload = serde_json::json!({"content":[{"type":"output_text","text":only}]});
+    assert!(
+        matches!(output_text(&payload), Some(Cow::Borrowed(s)) if s.as_ptr() == payload["content"][0]["text"].as_str().unwrap().as_ptr())
+    );
+    assert!(
+        matches!(join_text(["问", "题"].into_iter()), Cow::Owned(s) if s == only && s.capacity() == only.len())
+    );
+}
+
+fn join_text<'a>(mut parts: impl Iterator<Item = &'a str> + Clone) -> Cow<'a, str> {
+    let Some(first) = parts.next() else {
+        return Cow::Borrowed("");
+    };
+    let Some(second) = parts.next() else {
+        return Cow::Borrowed(first);
+    };
+    let mut text = String::with_capacity(
+        first.len() + second.len() + parts.clone().map(str::len).sum::<usize>(),
+    );
+    text.push_str(first);
+    text.push_str(second);
+    for part in parts {
+        text.push_str(part);
+    }
+    Cow::Owned(text)
+}
+
+fn output_text(payload: &Value) -> Option<Cow<'_, str>> {
+    let blocks = payload["content"].as_array()?;
+    all_blocks_are_output_text(payload.get("content"))
+        .then(|| join_text(blocks.iter().filter_map(|b| b["text"].as_str())))
+}
+
+fn citation_suffix(response: &str, displayed: &str) -> bool {
+    const OPEN: &str = "<oai-mem-citation>";
+    const CLOSE: &str = "</oai-mem-citation>";
+    response
+        .strip_prefix(displayed)
+        .and_then(|s| s.trim().strip_prefix(OPEN))
+        .and_then(|s| s.strip_suffix(CLOSE))
+        .is_some_and(|body| !body.contains(OPEN) && !body.contains(CLOSE))
+}
+
 /// A known final event can precede its lossless response item when a crash
 /// interrupts persistence. Do not treat that recorded answer as "no answer".
 /// The event never supplies exported text, and unphased legacy events make no
 /// new finality claim. Counts preserve repeated identical final messages.
 fn validate_final_events(records: &[RawRecord]) -> MigrationResult<()> {
-    let mut responses: HashMap<String, usize> = HashMap::new();
+    let mut responses: HashMap<Cow<'_, str>, usize> = HashMap::new();
     for record in records {
         let value = &record.value;
         if value.get("type").and_then(Value::as_str) != Some("response_item") {
@@ -299,10 +371,10 @@ fn validate_final_events(records: &[RawRecord]) -> MigrationResult<()> {
         if payload.get("type").and_then(Value::as_str) == Some("message")
             && payload.get("role").and_then(Value::as_str) == Some("assistant")
             && payload.get("phase").and_then(Value::as_str) == Some("final_answer")
-            && all_blocks_are_output_text(payload.get("content"))
         {
-            let text = extract_text_strict(&payload["content"]).text;
-            *responses.entry(text).or_default() += 1;
+            if let Some(text) = output_text(payload) {
+                *responses.entry(text).or_default() += 1;
+            }
         }
     }
     for (index, record) in records.iter().enumerate() {
@@ -319,15 +391,28 @@ fn validate_final_events(records: &[RawRecord]) -> MigrationResult<()> {
             continue;
         }
         let text = payload.get("message").and_then(Value::as_str);
-        let count = text.and_then(|text| responses.get_mut(text));
-        match count {
-            Some(count) if *count > 0 => *count -= 1,
-            _ => return Err(
+        let matched = text.is_some_and(|text| {
+            if payload["memory_citation"].is_object() {
+                if let Some(count) = responses.iter_mut().find_map(|(full, count)| {
+                    (*count > 0 && citation_suffix(full, text)).then_some(count)
+                }) {
+                    *count -= 1;
+                    return true;
+                }
+            }
+            if let Some(count) = responses.get_mut(text).filter(|count| **count > 0) {
+                *count -= 1;
+                return true;
+            }
+            false
+        });
+        if !matched {
+            return Err(
                 crate::session_manager::migrate::model::MigrationError::FinalAnswerIndeterminate {
                     seq: index as u32,
                     reason: "记录了最终回复事件，但找不到与之匹配的完整回复正文".into(),
                 },
-            ),
+            );
         }
     }
     Ok(())
@@ -471,8 +556,8 @@ fn user_origin(payload: &Value) -> Result<UserOrigin, Classification> {
     }
 }
 
-struct ExtractedUserContent {
-    text: String,
+struct ExtractedUserContent<'a> {
+    text: Cow<'a, str>,
     has_real_text_block: bool,
     omitted: OmittedCounts,
 }
@@ -491,21 +576,58 @@ fn is_image_open_tag(block: &Value) -> bool {
     let valid_path = suffix
         .strip_prefix(" path=\"")
         .and_then(|s| s.strip_suffix("\">"))
-        .is_some_and(|path| !path.is_empty() && !path.contains('"'));
-    !number.is_empty()
-        && number.bytes().all(|b| b.is_ascii_digit())
-        && (suffix == ">" || valid_path)
+        .is_some_and(|path| {
+            !path.is_empty()
+                && !path
+                    .bytes()
+                    .any(|b| matches!(b, b'\n' | b'\r' | 0 | b'<' | b'>'))
+        });
+    let positive_number = matches!(
+        number.as_bytes(),
+        [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit)
+    );
+    positive_number && (suffix == ">" || valid_path)
+}
+
+fn contains_image_tag_marker(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'/' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+        if bytes
+            .get(i..i + 5)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(b"image"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Codex 0.166+ surrounds an `input_image` with synthetic `input_text` blocks
 /// (`<image name=[Image #N] path="...">` and `</image>`). Strip only complete
 /// 3-block wrappers around a real `input_image` so host paths never leak into
 /// exported `UserText`, while keeping literal user text intact.
-fn extract_user_content(blocks: &[Value]) -> Option<ExtractedUserContent> {
-    let mut text = String::new();
-    let mut has_real_text_block = false;
+fn visit_user_content<'a>(
+    blocks: &'a [Value],
+    mut visit: impl FnMut(&'a str),
+) -> Option<OmittedCounts> {
     let mut omitted = OmittedCounts::default();
     let mut remaining = blocks;
+    let mut previous_image = false;
     while let [first, rest @ ..] = remaining {
         if let [image, close, tail @ ..] = rest {
             if is_image_open_tag(first)
@@ -516,22 +638,47 @@ fn extract_user_content(blocks: &[Value]) -> Option<ExtractedUserContent> {
                 omitted.attachments += 1;
                 omitted.runtime_injections += 2;
                 remaining = tail;
+                previous_image = false;
                 continue;
             }
         }
         match first.get("type").and_then(Value::as_str) {
             Some("input_text") => {
                 let fragment = first.get("text").and_then(Value::as_str)?;
-                has_real_text_block = true;
-                text.push_str(fragment);
+                let adjacent_to_image =
+                    previous_image || rest.first().is_some_and(|b| b["type"] == "input_image");
+                if adjacent_to_image && contains_image_tag_marker(fragment) {
+                    return None;
+                }
+                visit(fragment);
             }
             Some("input_image" | "input_file") => {
                 omitted.attachments += 1;
             }
             _ => return None,
         }
+        previous_image = first["type"] == "input_image";
         remaining = rest;
     }
+    Some(omitted)
+}
+
+fn extract_user_content(blocks: &[Value]) -> Option<ExtractedUserContent<'_>> {
+    let mut first = None;
+    let mut multiple = false;
+    let mut bytes = 0;
+    let omitted = visit_user_content(blocks, |part| {
+        multiple |= first.replace(part).is_some();
+        bytes += part.len();
+    })?;
+    let has_real_text_block = first.is_some();
+    let text = if multiple {
+        let mut joined = String::with_capacity(bytes);
+        visit_user_content(blocks, |part| joined.push_str(part))?;
+        Cow::Owned(joined)
+    } else {
+        Cow::Borrowed(first.unwrap_or(""))
+    };
     Some(ExtractedUserContent {
         text,
         has_real_text_block,
@@ -539,7 +686,7 @@ fn extract_user_content(blocks: &[Value]) -> Option<ExtractedUserContent> {
     })
 }
 
-fn user_mirror_key(payload: &Value) -> Option<(String, u32)> {
+fn user_mirror_key(payload: &Value) -> Option<(Cow<'_, str>, u32)> {
     if !matches!(user_origin(payload), Ok(UserOrigin::User)) {
         return None;
     }
@@ -578,7 +725,7 @@ fn classify_user(payload: &Value) -> Classification {
         };
     }
     Classification::RealUser {
-        text: extracted.text,
+        text: extracted.text.into_owned(),
         omitted: extracted.omitted,
     }
 }
@@ -940,6 +1087,43 @@ mod tests {
         assert!(validate_final_events(&[event(), response()]).is_ok());
         assert!(validate_final_events(&[event(), response(), event()]).is_err());
         assert!(validate_final_events(&[event(), response(), event(), response()]).is_ok());
+        let mut cited = event();
+        cited.value["payload"]["memory_citation"] = json!({"entries":[]});
+        for (suffix, valid) in [
+            ("<oai-mem-citation>a</oai-mem-citation>", true),
+            ("<oai-mem-citation></oai-mem-citation>", true),
+            (
+                "<oai-mem-citation>foo</oai-mem-citation>bar<oai-mem-citation>baz</oai-mem-citation>",
+                false,
+            ),
+            (
+                "<oai-mem-citation>a<oai-mem-citation>b</oai-mem-citation>",
+                false,
+            ),
+            (
+                "<oai-mem-citation>a</oai-mem-citation>hidden</oai-mem-citation>",
+                false,
+            ),
+            ("hidden <oai-mem-citation>a</oai-mem-citation>", false),
+            ("<oai-mem-citation>a</oai-mem-citation>hidden", false),
+            (
+                "<oai-mem-citation>a</oai-mem-citation><oai-mem-citation>b</oai-mem-citation>",
+                false,
+            ),
+        ] {
+            let response = line(final_answer(&format!("same final\n{suffix}")));
+            assert_eq!(
+                validate_final_events(&[cited.clone(), response]).is_ok(),
+                valid,
+                "unexpected citation validation for {suffix:?}"
+            );
+        }
+        // Cited turn followed by uncited turn with identical displayed base text
+        // must match the cited response first so the uncited turn is not starved.
+        let cited_response = line(final_answer(
+            "same final\n<oai-mem-citation>a</oai-mem-citation>",
+        ));
+        assert!(validate_final_events(&[cited, cited_response, event(), response()]).is_ok());
         let mut legacy = event();
         legacy.value["payload"]
             .as_object_mut()
@@ -1109,6 +1293,75 @@ mod tests {
         assert_eq!(first.content_digest, second.content_digest);
         assert_ne!(first.origin.origin_id, second.origin.origin_id);
         assert_ne!(first.snapshot_id, second.snapshot_id);
+    }
+
+    #[test]
+    fn only_complete_single_line_image_wrappers_are_stripped() {
+        let image = json!({"type":"input_image"});
+        let text = |s: &str| json!({"type":"input_text","text":s});
+        for path in ["a\nb", "a\rb", "a\0b", "a<b", "a>b", "a\"b"] {
+            let open = text(&format!("<image name=[Image #1] path=\"/tmp/{path}\">"));
+            let blocks = [open, image.clone(), text("</image>"), text("question")];
+            if path.contains('"') {
+                assert_eq!(extract_user_content(&blocks).unwrap().text, "question");
+            } else {
+                assert!(extract_user_content(&blocks).is_none());
+            }
+        }
+        for tag in [
+            "</image>",
+            "</IMAGE>",
+            "</image >",
+            "</ image>",
+            "prefix <image path=/tmp/private>",
+            "<image name=[Image #abc] path=\"/Users/secret/a.png\">",
+            "<image name=[Image #] path=\"/Users/secret/a.png\">",
+            "<image name=[Image #0] path=\"/Users/secret/a.png\">",
+            "<image name=[Image #01] path=\"/Users/secret/a.png\">",
+            "<image name=[Image #1] path=\"/Users/secret/a.png\"> trailing",
+            "<IMAGE name=[Image #1] path=\"C:\\Users\\secret\\a.png\">",
+            "< image name=[Image #1] path=\"C:\\Users\\secret\\a.png\">",
+            "<\tImage path=\"C:\\Users\\secret\\a.png\">",
+        ] {
+            assert!(
+                extract_user_content(&[image.clone(), text(tag)]).is_none(),
+                "expected adjacent post-image tag to fail closed: {tag:?}"
+            );
+            assert!(
+                extract_user_content(&[text(tag), image.clone()]).is_none(),
+                "expected adjacent pre-image tag to fail closed: {tag:?}"
+            );
+            assert!(
+                extract_user_content(&[text(tag), image.clone(), text("</image>")]).is_none(),
+                "expected malformed 3-block wrapper to fail closed: {tag:?}"
+            );
+            // When NOT adjacent to input_image, legitimate user discussion of <image>
+            // tags must be preserved verbatim.
+            assert_eq!(
+                extract_user_content(&[text(tag)]).unwrap().text,
+                tag,
+                "expected standalone user discussion to be preserved: {tag:?}"
+            );
+        }
+        // Valid Windows path, bracketed path, path-less tag, and multi-digit #10 strip cleanly,
+        // while subsequent non-adjacent user discussion of <image> stays intact.
+        for open_tag in [
+            "<image name=[Image #1] path=\"C:\\Users\\secret\\a.png\">",
+            "<image name=[Image #10] path=\"/tmp/shot[2].png\">",
+            "<image name=[Image #2]>",
+        ] {
+            let discussion = "Explain <IMAGE name=[Image #abc] path=\"/Users/secret/a.png\">";
+            let blocks = [
+                text(open_tag),
+                image.clone(),
+                text("</image>"),
+                text(discussion),
+            ];
+            let extracted = extract_user_content(&blocks).unwrap();
+            assert_eq!(extracted.text, discussion);
+            assert_eq!(extracted.omitted.attachments, 1);
+            assert_eq!(extracted.omitted.runtime_injections, 2);
+        }
     }
 
     #[test]

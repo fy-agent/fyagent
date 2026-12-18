@@ -1,0 +1,3 @@
+{"file": ".trellis/spec/backend/session-migration.md", "reason": "会话提取严格终态契约、隐私路径剥离与版本兼容性门禁"}
+{"file": ".trellis/spec/backend/reuse.md", "reason": "强制复用已采纳的 semver crate 与标准库 Cow 零拷贝原语，严禁私造版本/解析轮子"}
+{"file": ".trellis/spec/frontend/user-facing-copy.md", "reason": "MigrationError 中文原因简洁明确"}

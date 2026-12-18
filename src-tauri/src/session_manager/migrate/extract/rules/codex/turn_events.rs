@@ -1,10 +1,11 @@
 //! Join the 0.166 native event mirrors to their response items. Only the
 //! response item supplies exported text; the events can establish its phase.
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::{all_blocks_are_output_text, extract_text_strict, user_mirror_key, RawRecord};
+use super::{citation_suffix, join_text, output_text, user_mirror_key, RawRecord};
 use crate::session_manager::migrate::model::{MigrationError, MigrationResult};
 
 fn invalid(index: usize, reason: &str) -> MigrationError {
@@ -15,7 +16,11 @@ fn invalid(index: usize, reason: &str) -> MigrationError {
 }
 
 fn nonempty(value: &Value) -> Option<&str> {
-    value.as_str().filter(|value| !value.is_empty())
+    value.as_str().filter(|value| !value.trim().is_empty())
+}
+
+fn can_be_final(phase: &Value) -> bool {
+    phase.is_null() || phase == "final_answer"
 }
 
 fn response_turn_id(record_value: &Value) -> Option<&str> {
@@ -40,30 +45,27 @@ fn is_turn_boundary(record: &RawRecord) -> bool {
 
 /// Some native events move the citation appendix into a structured field.
 /// The response item retains the complete original text in that case.
-fn confirmed_display_text(item: &Value, response: &str) -> Option<String> {
+fn confirmed_display_text<'a>(item: &'a Value, response: &str) -> Option<Cow<'a, str>> {
     let blocks = item["content"].as_array()?;
-    let mut displayed = String::new();
-    for block in blocks {
-        if block["type"] != "Text" {
-            return None;
-        }
-        displayed.push_str(block["text"].as_str()?);
+    if !blocks
+        .iter()
+        .all(|b| b["type"] == "Text" && b["text"].is_string())
+    {
+        return None;
     }
+    let displayed = join_text(blocks.iter().filter_map(|b| b["text"].as_str()));
     if displayed == response {
         return Some(displayed);
     }
-    let has_separate_citation = item["memory_citation"].is_object()
-        && response.strip_prefix(&displayed).is_some_and(|suffix| {
-            let suffix = suffix.trim();
-            suffix.starts_with("<oai-mem-citation>") && suffix.ends_with("</oai-mem-citation>")
-        });
+    let has_separate_citation =
+        item["memory_citation"].is_object() && citation_suffix(response, &displayed);
     has_separate_citation.then_some(displayed)
 }
 
 #[derive(Default)]
 struct Turn<'a> {
     start: Option<usize>,
-    complete: Option<(usize, &'a str)>,
+    complete: Option<(usize, Option<&'a str>)>,
     terminal_matches: usize,
 }
 
@@ -97,19 +99,21 @@ fn validate_user_events(records: &[RawRecord]) -> MigrationResult<()> {
         let blocks = event["item"]["content"]
             .as_array()
             .ok_or_else(|| invalid(index, "用户消息事件缺少内容列表"))?;
-        let mut text = String::new();
         let mut attachments = 0;
         for block in blocks {
             match block["type"].as_str() {
-                Some("text") => text.push_str(
-                    block["text"]
-                        .as_str()
-                        .ok_or_else(|| invalid(index, "用户消息事件缺少文本内容"))?,
-                ),
+                Some("text") if block["text"].is_string() => {}
+                Some("text") => return Err(invalid(index, "用户消息事件缺少文本内容")),
                 Some("image" | "local_image" | "input_file") => attachments += 1,
                 _ => return Err(invalid(index, "用户消息事件包含未知内容类型")),
             }
         }
+        let text = join_text(
+            blocks
+                .iter()
+                .filter(|b| b["type"] == "text")
+                .filter_map(|b| b["text"].as_str()),
+        );
         let count = responses.get_mut(&(turn, text, attachments));
         match count {
             Some(count) if *count > 0 => *count -= 1,
@@ -157,10 +161,12 @@ fn collect_evidence(records: &[RawRecord]) -> MigrationResult<Evidence<'_>> {
                 }
             }
             Some("task_complete") => {
-                if let Some(text) = event["last_agent_message"].as_str() {
-                    if turn.complete.replace((index, text)).is_some() {
-                        return Err(invalid(index, "同一轮出现重复的结束事件"));
-                    }
+                let last = &event["last_agent_message"];
+                if !last.is_null() && !last.is_string() {
+                    return Err(invalid(index, "结束事件中的助手回复不是文本"));
+                }
+                if turn.complete.replace((index, last.as_str())).is_some() {
+                    return Err(invalid(index, "同一轮出现重复的结束事件"));
                 }
             }
             Some("item_completed") if event["item"]["type"] == "AgentMessage" => {
@@ -203,18 +209,17 @@ fn resolve_phases(
         let Some(turn) = turns.get_mut(turn_id) else {
             continue;
         };
-        let text = all_blocks_are_output_text(response.get("content"))
-            .then(|| extract_text_strict(&response["content"]).text);
+        let text = output_text(response);
         let last_message = turn.complete.and_then(|(end, last)| {
-            (index < end && turn.start.is_none_or(|start| start < index)).then_some(last)
+            last.filter(|_| index < end && turn.start.is_none_or(|start| start < index))
         });
         let matches_response = last_message.is_some() && last_message == text.as_deref();
-        if matches_response {
-            turn.terminal_matches += 1;
-        }
         let Some((mirror_index, matched)) =
             nonempty(&response["id"]).and_then(|id| mirrors.get_mut(&(turn_id, id)))
         else {
+            if matches_response && can_be_final(&response["phase"]) {
+                turn.terminal_matches += 1;
+            }
             continue;
         };
         if *matched {
@@ -234,8 +239,11 @@ fn resolve_phases(
             .as_deref()
             .and_then(|text| confirmed_display_text(mirror, text))
             .ok_or_else(|| invalid(index, "助手回复正文与同一消息事件的内容不一致"))?;
-        let matches_display = last_message == Some(displayed.as_str());
-        if matches_display && !matches_response {
+        let matches_display = last_message == Some(displayed.as_ref());
+        if (matches_response || matches_display)
+            && can_be_final(&response["phase"])
+            && can_be_final(&mirror["phase"])
+        {
             turn.terminal_matches += 1;
         }
         if !response["phase"].is_null() {
@@ -274,7 +282,7 @@ fn resolve_phases(
         .values()
         .filter(|(index, matched)| {
             let phase = &records[*index].value["payload"]["item"]["phase"];
-            !matched && (phase.is_null() || phase == "final_answer")
+            !matched && phase != "commentary"
         })
         .map(|(index, _)| *index)
         .min()
@@ -288,7 +296,7 @@ fn resolve_phases(
         .values()
         .filter_map(|turn| {
             let (index, answer) = turn.complete?;
-            (!answer.is_empty() && turn.terminal_matches == 0).then_some(index)
+            (answer.is_some_and(|s| !s.is_empty()) && turn.terminal_matches == 0).then_some(index)
         })
         .min()
     {
@@ -346,6 +354,82 @@ mod tests {
             .iter()
             .rposition(|r| r.value["payload"]["role"] == "assistant")
             .unwrap()
+    }
+
+    #[test]
+    fn commentary_is_not_terminal_evidence() {
+        for mirror_declares in [true, false] {
+            let mut records = fixture(MULTI);
+            let last = last_response(&records);
+            let mut mirror = records[last - 1].clone();
+            let mut response = records[last].clone();
+            response.value["payload"]["id"] = json!("status");
+            mirror.value["payload"]["item"]["id"] = json!("status");
+            if mirror_declares {
+                mirror.value["payload"]["item"]["phase"] = json!("commentary");
+            } else {
+                response.value["payload"]["phase"] = json!("commentary");
+            }
+            records.splice(last - 1..last - 1, [mirror, response]);
+            let mut missing = records.clone();
+            missing.drain(last + 1..=last + 2);
+            assert!(matches!(
+                resolve_completed_turns(&mut missing),
+                Err(MigrationError::FinalAnswerIndeterminate { .. })
+            ));
+            resolve_completed_turns(&mut records).unwrap();
+            assert_eq!(records[last + 2].value["payload"]["phase"], "final_answer");
+        }
+        // Commentary response without a mirror also cannot satisfy task_complete.
+        let mut records = fixture(MULTI);
+        let last = last_response(&records);
+        let mut commentary_only = records[last].clone();
+        commentary_only.value["payload"]["id"] = json!("status-no-mirror");
+        commentary_only.value["payload"]["phase"] = json!("commentary");
+        records.splice(last - 1..=last, [commentary_only]);
+        assert!(matches!(
+            resolve_completed_turns(&mut records),
+            Err(MigrationError::FinalAnswerIndeterminate { .. })
+        ));
+    }
+
+    #[test]
+    fn malformed_completion_and_unmatched_unknown_phase_block() {
+        let mut records = fixture(PHASED);
+        let last = last_response(&records);
+        records.remove(last);
+        records[last - 1].value["payload"]["item"]["phase"] = json!("unknown");
+        records.last_mut().unwrap().value["payload"]["last_agent_message"] = Value::Null;
+        assert!(resolve_completed_turns(&mut records).is_err());
+
+        for malformed in [json!(42), json!(true), json!([]), json!({})] {
+            let mut records = fixture(PHASED);
+            records.last_mut().unwrap().value["payload"]["last_agent_message"] = malformed;
+            assert!(resolve_completed_turns(&mut records).is_err());
+        }
+
+        // Duplicate task_complete in every Null / String combination must fail closed.
+        for (first, second) in [
+            (Value::Null, Value::Null),
+            (json!("Fixture answer 1"), Value::Null),
+            (Value::Null, json!("Fixture answer 1")),
+        ] {
+            let mut records = fixture(PHASED);
+            records.last_mut().unwrap().value["payload"]["last_agent_message"] = first;
+            let mut dup = records.last().unwrap().clone();
+            dup.value["payload"]["last_agent_message"] = second;
+            records.push(dup);
+            assert!(resolve_completed_turns(&mut records).is_err());
+        }
+
+        // Unrecognized non-commentary response phase never counts as terminal match.
+        let mut records = fixture(MULTI);
+        let last = last_response(&records);
+        records[last].value["payload"]["phase"] = json!("draft");
+        assert!(matches!(
+            resolve_completed_turns(&mut records),
+            Err(MigrationError::FinalAnswerIndeterminate { .. })
+        ));
     }
 
     #[test]
@@ -452,7 +536,7 @@ mod tests {
                     {"type":"text","text":literal},image,{"type":"text","text":"</image>"}
                 ]),
             );
-            resolve_completed_turns(&mut valid).unwrap();
+            assert!(resolve_completed_turns(&mut valid).is_err());
             let mut lost = image_question(body, json!([image]));
             assert!(matches!(resolve_completed_turns(&mut lost),
                 Err(MigrationError::FinalAnswerIndeterminate { reason, .. }) if reason.contains("真实用户正文")));
@@ -479,9 +563,29 @@ mod tests {
         changed[last].value["payload"]["content"][0]["text"] = json!("different");
         assert!(resolve_completed_turns(&mut changed).is_err());
 
-        let mut conflict = original;
+        // response=commentary vs mirror=final_answer
+        let mut conflict = original.clone();
         conflict[last].value["payload"]["phase"] = json!("commentary");
-        assert!(resolve_completed_turns(&mut conflict).is_err());
+        assert!(matches!(
+            resolve_completed_turns(&mut conflict),
+            Err(MigrationError::FinalAnswerIndeterminate { ref reason, .. })
+                if reason.contains("阶段不一致")
+        ));
+
+        // response=final_answer vs mirror=commentary (with and without task_complete)
+        let mut reverse = original;
+        reverse[last - 1].value["payload"]["item"]["phase"] = json!("commentary");
+        assert!(matches!(
+            resolve_completed_turns(&mut reverse),
+            Err(MigrationError::FinalAnswerIndeterminate { ref reason, .. })
+                if reason.contains("阶段不一致")
+        ));
+        reverse.pop(); // remove task_complete
+        assert!(matches!(
+            resolve_completed_turns(&mut reverse),
+            Err(MigrationError::FinalAnswerIndeterminate { ref reason, .. })
+                if reason.contains("阶段不一致")
+        ));
     }
 
     #[test]
@@ -505,6 +609,28 @@ mod tests {
             records[index].value["payload"]["content"][0]["text"],
             original
         );
+        // Single-block mirror display borrows verbatim without cloning.
+        let mirror_item = &records[index - 1].value["payload"]["item"];
+        let borrowed = confirmed_display_text(mirror_item, original).unwrap();
+        assert!(
+            matches!(borrowed, Cow::Borrowed(s) if s.as_ptr() == mirror_item["content"][0]["text"].as_str().unwrap().as_ptr())
+        );
+        for smuggled in [
+            format!("{original}hidden<oai-mem-citation>b</oai-mem-citation>"),
+            "Fixture answer 2\n<oai-mem-citation>a<oai-mem-citation>b</oai-mem-citation>"
+                .to_string(),
+            "Fixture answer 2\n<oai-mem-citation>a</oai-mem-citation>hidden</oai-mem-citation>"
+                .to_string(),
+            "Fixture answer 2 hidden <oai-mem-citation>a</oai-mem-citation>".to_string(),
+            "Fixture answer 2\n<oai-mem-citation>a</oai-mem-citation>trailing".to_string(),
+        ] {
+            let mut tampered = records.clone();
+            tampered[index].value["payload"]["content"][0]["text"] = json!(smuggled);
+            assert!(
+                resolve_completed_turns(&mut tampered).is_err(),
+                "expected smuggled citation to fail closed: {smuggled:?}"
+            );
+        }
     }
 
     #[test]
