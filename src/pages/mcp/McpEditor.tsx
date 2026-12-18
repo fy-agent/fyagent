@@ -1,8 +1,7 @@
-import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 
 import {
   errorMessage,
-  overlayKnownMcpFields,
   parseKeyValueLines,
   UserFacingError,
 } from "../../shared/features/helpers";
@@ -25,7 +24,10 @@ import { McpPaste, type McpImportItem } from "./McpPaste";
 import { DEFAULT_NEW_APPS } from "./constants";
 import {
   assertHttpOrHttpsUrl,
+  findMcpExtraKeys,
+  inferMcpQuickTransport,
   parseMcpJsonSnippet,
+  pickMcpQuickFields,
 } from "./parseMcpJsonSnippet";
 
 type Mode = "quick" | "advanced";
@@ -54,12 +56,18 @@ function isFocusableField(field: HTMLElement | null): field is HTMLElement {
   return true;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 function hasUnsafeKeyOrValue(
   key: string,
-  value: string,
+  value: unknown,
   forbiddenKeyChars: RegExp,
 ): boolean {
+  if (typeof value !== "string") return true;
   return (
+    key === "__proto__" ||
     key.trim() === "" ||
     key !== key.trim() ||
     value === "" ||
@@ -69,17 +77,53 @@ function hasUnsafeKeyOrValue(
   );
 }
 
-function requiresAdvancedJsonMode(spec: McpServerSpec): boolean {
-  const hasSpecialArg = (spec.args ?? []).some(
-    (arg) => arg.trim() === "" || /[\r\n]/.test(arg),
-  );
-  const hasSpecialEnv = Object.entries(spec.env ?? {}).some(([key, value]) =>
-    hasUnsafeKeyOrValue(key, value, /[\r\n=]/),
-  );
-  const hasSpecialHeader = Object.entries(spec.headers ?? {}).some(
-    ([key, value]) => hasUnsafeKeyOrValue(key, value, /[\r\n:=]/),
-  );
+const QUICK_MODE_LOSSY =
+  "配置中有换行、空值、首尾空格或特殊键名，快速配置会改动这些内容。请继续在 JSON 编辑中修改并保存。";
+
+/** Values the quick form would split, trim or drop. */
+function hasLossyQuickValues(spec: McpServerSpec): boolean {
+  if (
+    spec.type !== undefined &&
+    spec.type !== "stdio" &&
+    spec.type !== "http" &&
+    spec.type !== "sse"
+  ) {
+    return true;
+  }
+  if (
+    (spec.command !== undefined &&
+      (typeof spec.command !== "string" || /[\r\n]/.test(spec.command))) ||
+    (spec.cwd !== undefined &&
+      (typeof spec.cwd !== "string" || /[\r\n]/.test(spec.cwd))) ||
+    (spec.url !== undefined &&
+      (typeof spec.url !== "string" || /[\r\n]/.test(spec.url)))
+  ) {
+    return true;
+  }
+  const hasSpecialArg =
+    spec.args !== undefined &&
+    (!Array.isArray(spec.args) ||
+      spec.args.some(
+        (arg) =>
+          typeof arg !== "string" || arg.trim() === "" || /[\r\n]/.test(arg),
+      ));
+  const hasSpecialEnv =
+    spec.env !== undefined &&
+    (!isPlainRecord(spec.env) ||
+      Object.entries(spec.env).some(([key, value]) =>
+        hasUnsafeKeyOrValue(key, value, /[\r\n=]/),
+      ));
+  const hasSpecialHeader =
+    spec.headers !== undefined &&
+    (!isPlainRecord(spec.headers) ||
+      Object.entries(spec.headers).some(([key, value]) =>
+        hasUnsafeKeyOrValue(key, value, /[\r\n:=]/),
+      ));
   return hasSpecialArg || hasSpecialEnv || hasSpecialHeader;
+}
+
+function requiresAdvancedJsonMode(spec: McpServerSpec): boolean {
+  return findMcpExtraKeys(spec).length > 0 || hasLossyQuickValues(spec);
 }
 
 export function McpEditor({
@@ -119,22 +163,30 @@ export function McpEditor({
   const [tags, setTags] = useState((initial?.tags ?? []).join(", "));
   const [homepage, setHomepage] = useState(initial?.homepage ?? "");
   const [docs, setDocs] = useState(initial?.docs ?? "");
-  const [transport, setTransport] = useState<"stdio" | "http" | "sse">(
-    spec.type === "http" || spec.type === "sse" ? spec.type : "stdio",
+  const [transport, setTransport] = useState<"stdio" | "http" | "sse">(() =>
+    inferMcpQuickTransport(spec),
   );
-  const [command, setCommand] = useState(spec.command ?? "");
-  const [args, setArgs] = useState((spec.args ?? []).join("\n"));
-  const [cwd, setCwd] = useState(spec.cwd ?? "");
-  const [url, setUrl] = useState(spec.url ?? "");
+  const [command, setCommand] = useState(
+    typeof spec.command === "string" ? spec.command : "",
+  );
+  const [args, setArgs] = useState(
+    Array.isArray(spec.args) ? spec.args.join("\n") : "",
+  );
+  const [cwd, setCwd] = useState(typeof spec.cwd === "string" ? spec.cwd : "");
+  const [url, setUrl] = useState(typeof spec.url === "string" ? spec.url : "");
   const [env, setEnv] = useState(
-    Object.entries(spec.env ?? {})
-      .map(([key, value]) => `${key}=${value}`)
-      .join("\n"),
+    isPlainRecord(spec.env)
+      ? Object.entries(spec.env)
+          .map(([key, value]) => `${key}=${value}`)
+          .join("\n")
+      : "",
   );
   const [headers, setHeaders] = useState(
-    Object.entries(spec.headers ?? {})
-      .map(([key, value]) => `${key}: ${value}`)
-      .join("\n"),
+    isPlainRecord(spec.headers)
+      ? Object.entries(spec.headers)
+          .map(([key, value]) => `${key}: ${value}`)
+          .join("\n")
+      : "",
   );
   const [apps, setApps] = useState(() =>
     initial
@@ -166,6 +218,31 @@ export function McpEditor({
     initial && requiresAdvancedJsonMode(spec) ? "advanced" : "quick",
   );
   const [advanced, setAdvanced] = useState(JSON.stringify(spec, null, 2));
+  // Extra fields that blocked the last switch to quick mode.
+  const [quickBlock, setQuickBlock] = useState<readonly string[] | null>(null);
+  const stripRef = useRef<HTMLButtonElement>(null);
+  const focusQuickAfterStripRef = useRef(false);
+  useEffect(() => {
+    if (quickBlock) stripRef.current?.focus();
+  }, [quickBlock]);
+  useEffect(() => {
+    if (mode !== "quick" || !focusQuickAfterStripRef.current) return;
+    focusQuickAfterStripRef.current = false;
+    const target =
+      formRef.current?.querySelector<HTMLElement>(
+        '[data-mcp-field="command"], [data-mcp-field="url"]',
+      ) ?? null;
+    if (isFocusableField(target)) target.focus();
+  }, [mode]);
+  const advancedExtraKeys = useMemo(() => {
+    if (mode !== "advanced") return [];
+    try {
+      const parsed = parseMcpJsonSnippet(advanced);
+      return parsed.id ? [] : parsed.extraKeys;
+    } catch {
+      return [];
+    }
+  }, [mode, advanced]);
   const [imports, setImports] = useState<McpImportItem[]>([]);
   const [pendingPaste, setPendingPaste] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -222,7 +299,6 @@ export function McpEditor({
   const original = useRef<McpServer | null>(
     initial ? structuredClone(initial) : null,
   );
-  const draft = useRef<McpServerSpec>(structuredClone(spec));
   const applyPreset = (presetId: string) => {
     setPreset(presetId);
     if (presetId === "custom") return;
@@ -236,43 +312,46 @@ export function McpEditor({
     setTags((value.tags ?? []).join(", "));
     setHomepage(value.homepage ?? "");
     setDocs(value.docs ?? "");
-    setTransport(
-      value.server.type === "http" || value.server.type === "sse"
-        ? value.server.type
-        : "stdio",
+    setTransport(inferMcpQuickTransport(value.server));
+    setCommand(
+      typeof value.server.command === "string" ? value.server.command : "",
     );
-    setCommand(value.server.command ?? "");
-    setArgs((value.server.args ?? []).join("\n"));
-    setCwd(value.server.cwd ?? "");
-    setUrl(value.server.url ?? "");
+    setArgs(
+      Array.isArray(value.server.args) ? value.server.args.join("\n") : "",
+    );
+    setCwd(typeof value.server.cwd === "string" ? value.server.cwd : "");
+    setUrl(typeof value.server.url === "string" ? value.server.url : "");
     setEnv("");
     setHeaders("");
-    draft.current = structuredClone(value.server);
     setAdvanced(JSON.stringify(value.server, null, 2));
+    setQuickBlock(null);
+    setErrors([]);
   };
   const applySpecToQuickForm = (value: McpServerSpec) => {
-    setTransport(
-      value.type === "http" || value.type === "sse" ? value.type : "stdio",
-    );
-    setCommand(value.command ?? "");
-    setArgs((value.args ?? []).join("\n"));
-    setCwd(value.cwd ?? "");
-    setUrl(value.url ?? "");
+    setTransport(inferMcpQuickTransport(value));
+    setCommand(typeof value.command === "string" ? value.command : "");
+    setArgs(Array.isArray(value.args) ? value.args.join("\n") : "");
+    setCwd(typeof value.cwd === "string" ? value.cwd : "");
+    setUrl(typeof value.url === "string" ? value.url : "");
     setEnv(
-      Object.entries(value.env ?? {})
-        .map(([key, item]) => `${key}=${item}`)
-        .join("\n"),
+      isPlainRecord(value.env)
+        ? Object.entries(value.env)
+            .map(([key, item]) => `${key}=${item}`)
+            .join("\n")
+        : "",
     );
     setHeaders(
-      Object.entries(value.headers ?? {})
-        .map(([key, item]) => `${key}: ${item}`)
-        .join("\n"),
+      isPlainRecord(value.headers)
+        ? Object.entries(value.headers)
+            .map(([key, item]) => `${key}: ${item}`)
+            .join("\n")
+        : "",
     );
   };
   const clearDraft = () => {
-    draft.current = {};
     applySpecToQuickForm({});
     setAdvanced("");
+    setQuickBlock(null);
     setMode("quick");
     setPreset("custom");
     setDescription("");
@@ -335,18 +414,50 @@ export function McpEditor({
         : {}),
     };
   };
+  // Quick mode shows exactly what it saves: parse the JSON, refuse values the
+  // form would alter, and never carry hidden fields into the quick form.
+  const readAdvancedForQuick = () => {
+    const value = readAdvanced();
+    if (hasLossyQuickValues(value)) throw new UserFacingError(QUICK_MODE_LOSSY);
+    return value;
+  };
+  const enterQuick = (value: McpServerSpec) => {
+    applySpecToQuickForm(value);
+    setQuickBlock(null);
+    setMode("quick");
+    setErrors([]);
+  };
+  const stripExtrasAndSwitch = () => {
+    try {
+      const clean = pickMcpQuickFields(readAdvancedForQuick());
+      setAdvanced(JSON.stringify(clean, null, 2));
+      focusQuickAfterStripRef.current = true;
+      enterQuick(clean);
+    } catch (error) {
+      setQuickBlock(null);
+      showError(errorMessage(error), "advanced");
+    }
+  };
   const switchMode = (next: Mode) => {
+    if (next === mode) return;
     try {
       if (next === "advanced") {
-        draft.current = overlayKnownMcpFields(draft.current, quickSpec());
-        setAdvanced(JSON.stringify(draft.current, null, 2));
-      } else {
-        draft.current = readAdvanced();
-        applySpecToQuickForm(draft.current);
+        setAdvanced(JSON.stringify(quickSpec(), null, 2));
+        setQuickBlock(null);
+        setMode(next);
+        setErrors([]);
+        return;
       }
-      setMode(next);
-      setErrors([]);
+      const value = readAdvancedForQuick();
+      const extra = findMcpExtraKeys(value);
+      if (extra.length) {
+        setErrors([]);
+        setQuickBlock(extra);
+        return;
+      }
+      enterQuick(value);
     } catch (error) {
+      setQuickBlock(null);
       showError(
         errorMessage(error),
         mode === "advanced"
@@ -518,10 +629,8 @@ export function McpEditor({
       return;
     }
     try {
-      const server =
-        mode === "advanced"
-          ? readAdvanced()
-          : overlayKnownMcpFields(draft.current, quickSpec());
+      // Quick mode saves only its visible fields.
+      const server = mode === "advanced" ? readAdvanced() : quickSpec();
       void save(
         [
           {
@@ -736,10 +845,41 @@ export function McpEditor({
                   rows={14}
                   data-mcp-field="advanced"
                   value={advanced}
-                  onChange={(event) => setAdvanced(event.target.value)}
+                  onChange={(event) => {
+                    setAdvanced(event.target.value);
+                    setQuickBlock(null);
+                  }}
                   spellCheck={false}
                 />
               </label>
+              {quickBlock ? (
+                <div className="fy-feature-form-span">
+                  <InlineNotice tone="warning">
+                    <p>
+                      快速配置不支持这些字段：{quickBlock.join("、")}
+                      。要保留它们，请继续在 JSON
+                      编辑中保存；不需要的话，可移除后切到快速配置。
+                    </p>
+                    <Button
+                      ref={stripRef}
+                      disabled={busy}
+                      onClick={stripExtrasAndSwitch}
+                    >
+                      移除额外字段并切到快速配置
+                    </Button>
+                  </InlineNotice>
+                </div>
+              ) : (
+                advancedExtraKeys.length > 0 && (
+                  <div className="fy-feature-form-span">
+                    <InlineNotice>
+                      此服务含有快速配置不支持的字段：
+                      {advancedExtraKeys.join("、")}
+                      。请在这里核对后直接保存。
+                    </InlineNotice>
+                  </div>
+                )
+              )}
             </FeatureTabPanel>
             <details className="fy-feature-form-span">
               <summary>更多信息</summary>

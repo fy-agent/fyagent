@@ -182,13 +182,25 @@ source identity/order or failure shape cannot be presented as successful import.
   validate the types/requirements of every known transport field. The unified
   native upsert validates base transport requirements even for library-only
   entries before mutation. Target-specific compatibility remains with adapters.
-- Moving quick -> advanced overlays the seven known transport fields onto the
-  previous draft while preserving unknown fields. Moving advanced -> quick
-  parses the JSON object and projects known fields into the form.
+- Quick mode is WYSIWYG (#488). It owns exactly `type/command/args/cwd/env`
+  for stdio and `type/url/headers` for http/sse. Any other own field is an
+  extra field (`findMcpExtraKeys`, also returned by `parseMcpJsonSnippet` as
+  `extraKeys`). A quick-mode save and quick -> advanced both use `quickSpec()`
+  alone; hidden draft/initial fields never reach `onSave` from quick mode.
+- Opening a server with extra fields, multiline/blank `args`, or env/header
+  values the form would alter starts in advanced mode. Advanced mode lists the
+  extra field names so the user can review and save without retyping.
+- Moving advanced -> quick parses the JSON first. Lossy args/env/headers block
+  the switch with an error. Extra fields alone also block it, and the inline
+  notice offers `移除额外字段并切到快速配置`, which strips only `extraKeys`,
+  rewrites the JSON draft, and enters quick mode. Without that click the editor
+  stays in advanced mode and keeps every field.
+- The paste preview (`McpPaste`) never enters quick mode or echoes pasted
+  values (#499). It lists each service's extra field names and saves the
+  parsed spec unchanged.
 - Switching the selected quick transport does not erase the opposite family
-  from React state immediately. `quickSpec()` emits only the active family, and
-  `overlayKnownMcpFields` removes all old known transport fields before
-  applying it, so hidden quick-form values are not persisted in that save.
+  from React state immediately. `quickSpec()` emits only the active family, so
+  hidden quick-form values are not persisted in that save.
 - Presets are local structured `mcpPresets`; applying one clears env/header
   form text and still passes through the same editor/native save path.
 
@@ -248,6 +260,8 @@ source identity/order or failure shape cannot be presented as successful import.
 | Env/header row lacks a usable separator/key                                  | Block submit and list the affected row.                                                                                                                                    |
 | Advanced JSON is invalid, not an object, or contains top-level `mcpServers`  | Block mode switch/save.                                                                                                                                                    |
 | Advanced object contains unknown fields                                      | Preserve them for native validation; do not silently discard.                                                                                                              |
+| Advanced -> quick with extra fields only                                     | Stay in advanced mode; list the fields and offer the one-click strip-and-switch action.                                                                                    |
+| Advanced -> quick with multiline/blank args or unsafe env/header values      | Stay in advanced mode with an error; never split or trim the values.                                                                                                       |
 | Native upsert/delete/toggle/import fails                                     | Show sanitized error, keep/refresh current query authority, and do not claim rollback.                                                                                     |
 | Advanced upsert is saved, then an enabled target rejects its transport shape | Keep the failure notice/editor for correction, refetch the durable map, and allow the saved row to remain visible; do not claim pre-save validation or automatic deletion. |
 | Advanced/direct row has every target disabled                                | Native can currently persist it without target-adapter validation; do not describe successful save as proof that the server is executable.                                 |
@@ -291,6 +305,9 @@ assertion owners include:
   changes and disabled skips, independent persisted origins and untested status;
 - `tests/renderer/features/helpers.test.ts`: quick key/value parsing, advanced-object
   rules, known-field overlay, selection/search, and error sanitization;
+- `tests/renderer/pages/mcp/McpEditorHiddenFields.test.tsx`: quick-mode field
+  allowlists, extra-field disclosure, lossy-switch blocking, and one-click
+  strip-and-switch behavior;
 - `tests/renderer/features/mcpSecurity.test.ts` and
   `tests/renderer/features/mcpCatalog.test.ts`: URL/argument redaction, search tokens,
   recipe identity, and reviewed catalog projection;

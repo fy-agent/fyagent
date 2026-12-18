@@ -5,7 +5,67 @@ export interface ParsedMcpJsonSnippet {
   id?: string;
   name?: string;
   spec: McpServerSpec;
+  /** Own fields that the quick form cannot show for this transport. */
+  extraKeys: string[];
   totalServers: number;
+}
+
+// The quick form renders and owns exactly these fields per transport.
+const QUICK_STDIO_FIELDS: readonly string[] = [
+  "type",
+  "command",
+  "args",
+  "cwd",
+  "env",
+];
+const QUICK_REMOTE_FIELDS: readonly string[] = ["type", "url", "headers"];
+
+export function inferMcpQuickTransport(
+  spec: McpServerSpec,
+): "stdio" | "http" | "sse" {
+  const explicit = parseExplicitTransport(spec.type);
+  if (explicit) return explicit;
+  if (
+    typeof spec.type === "string" &&
+    spec.type.trim().toLowerCase() === "remote"
+  ) {
+    return "http";
+  }
+  if (spec.type === undefined) {
+    const hasUrl = typeof spec.url === "string" && spec.url.trim().length > 0;
+    const hasCommand =
+      typeof spec.command === "string"
+        ? spec.command.trim().length > 0
+        : spec.command !== undefined;
+    if (hasUrl && !hasCommand) return "http";
+  }
+  return "stdio";
+}
+
+function quickFields(spec: McpServerSpec): readonly string[] {
+  return inferMcpQuickTransport(spec) === "stdio"
+    ? QUICK_STDIO_FIELDS
+    : QUICK_REMOTE_FIELDS;
+}
+
+/** Own fields, in source order, that quick mode would hide or drop. */
+export function findMcpExtraKeys(spec: McpServerSpec): string[] {
+  const allowed = quickFields(spec);
+  return Object.keys(spec).filter(
+    (key) => spec[key] !== undefined && !allowed.includes(key),
+  );
+}
+
+/** Keep only the fields the quick form shows for the spec's transport. */
+export function pickMcpQuickFields(spec: McpServerSpec): McpServerSpec {
+  const allowed = quickFields(spec);
+  const result: McpServerSpec = {};
+  for (const key of Object.keys(spec)) {
+    if (spec[key] !== undefined && allowed.includes(key)) {
+      result[key] = spec[key];
+    }
+  }
+  return result;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -366,10 +426,12 @@ function namedServers(entries: [string, unknown][]): ParsedMcpJsonSnippet[] {
       throw new UserFacingError("服务名称重复或不可用，请更名后重试。");
     }
     ids.add(id);
+    const spec = normalizeServerSpec(value);
     return {
       id,
       name: key.trim(),
-      spec: normalizeServerSpec(value),
+      spec,
+      extraKeys: findMcpExtraKeys(spec),
       totalServers: entries.length,
     };
   });
@@ -381,12 +443,13 @@ export function parseMcpJsonSnippets(input: string): ParsedMcpJsonSnippet[] {
     throw new UserFacingError("请粘贴 JSON 对象格式的服务配置。");
   }
   if (looksLikeServerSpec(parsed)) {
-    if ("mcpServers" in parsed)
+    if (Object.prototype.hasOwnProperty.call(parsed, "mcpServers"))
       throw new UserFacingError("请分开粘贴单个服务和服务列表。");
-    return [{ spec: normalizeServerSpec(parsed), totalServers: 1 }];
+    const spec = normalizeServerSpec(parsed);
+    return [{ spec, extraKeys: findMcpExtraKeys(spec), totalServers: 1 }];
   }
-  const wrappers = ["mcpServers", "servers", "mcp"].filter(
-    (key) => key in parsed,
+  const wrappers = ["mcpServers", "servers", "mcp"].filter((key) =>
+    Object.prototype.hasOwnProperty.call(parsed, key),
   );
   if (wrappers.length > 1)
     throw new UserFacingError("请一次粘贴一个服务列表。");

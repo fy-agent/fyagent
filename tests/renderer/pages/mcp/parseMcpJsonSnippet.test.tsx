@@ -27,6 +27,7 @@ describe("parseMcpJsonSnippet", () => {
       id: "github-tools",
       name: "GitHub Tools",
       totalServers: 1,
+      extraKeys: [],
       spec: {
         type: "stdio",
         command: "npx",
@@ -52,6 +53,7 @@ describe("parseMcpJsonSnippet", () => {
       id: "docs-mcp",
       name: "docs-mcp",
       totalServers: 1,
+      extraKeys: [],
       spec: {
         type: "http",
         url: "https://mcp.example.com/v1",
@@ -322,6 +324,7 @@ describe("parseMcpJsonSnippet", () => {
     `);
     expect(fenced).toEqual({
       totalServers: 1,
+      extraKeys: [],
       spec: {
         type: "stdio",
         command: "npx",
@@ -365,6 +368,7 @@ describe("parseMcpJsonSnippet", () => {
       id: "github",
       name: "github",
       totalServers: 1,
+      extraKeys: [],
       spec: {
         type: "stdio",
         command: "npx",
@@ -387,6 +391,7 @@ describe("parseMcpJsonSnippet", () => {
       id: "context7",
       name: "context7",
       totalServers: 1,
+      extraKeys: [],
       spec: {
         type: "http",
         url: "https://mcp.context7.com/mcp",
@@ -536,6 +541,7 @@ describe("parseMcpJsonSnippet", () => {
       id: "local-docs",
       name: "local-docs",
       totalServers: 1,
+      extraKeys: [],
       spec: {
         type: "stdio",
         command: "npx",
