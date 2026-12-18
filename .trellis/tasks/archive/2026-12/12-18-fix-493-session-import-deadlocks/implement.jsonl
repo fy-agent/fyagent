@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/session-migration.md", "reason": "会话恢复阶段状态机、写前预检错误码与 defaultImport 槽位契约"}
+{"file": ".trellis/spec/frontend/dialog-lifecycle.md", "reason": "弹窗关闭重置与焦点恢复生命周期契约"}
+{"file": ".trellis/spec/frontend/reuse.md", "reason": "复用 useVisibleFocus 等既有交互原语"}
+{"file": ".trellis/spec/frontend/user-facing-copy.md", "reason": "傻瓜易懂提示文案规范"}

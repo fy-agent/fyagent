@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/backend/session-migration.md", "reason": "盲测核查不能误把写库后未知错误放入预检白名单"}
+{"file": ".trellis/spec/frontend/user-facing-copy.md", "reason": "核查无工程黑话与防御免责提示"}
