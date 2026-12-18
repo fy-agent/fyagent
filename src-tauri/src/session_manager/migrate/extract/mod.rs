@@ -141,7 +141,7 @@ pub fn extract_session_with_source(
     Ok((session, source))
 }
 
-fn parse_codex_source_version(raw: &str) -> Option<semver::Version> {
+pub(super) fn parse_codex_source_version(raw: &str) -> Option<semver::Version> {
     let trimmed = raw.trim();
     let normalized = trimmed
         .strip_prefix('v')
@@ -395,9 +395,16 @@ pub fn version_satisfies(detected: Option<&str>, verified: &[&str]) -> bool {
     let Some(detected) = detected.and_then(normalize_version) else {
         return false;
     };
-    verified.iter().any(|requirement| {
+    matches_verified(&detected, verified.iter().copied())
+}
+
+pub(super) fn matches_verified<'a>(
+    detected: &semver::Version,
+    mut verified: impl Iterator<Item = &'a str>,
+) -> bool {
+    verified.any(|requirement| {
         semver::VersionReq::parse(requirement)
-            .map(|req| req.matches(&detected))
+            .map(|req| req.matches(detected))
             .unwrap_or(false)
     })
 }

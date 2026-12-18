@@ -170,15 +170,13 @@ impl ExtractionReport {
         if provider_id != "codex" {
             return ExtractionCompatibilityMode::Verified;
         }
-        let Some(raw) = cli_version else {
+        let Some(version) = cli_version.and_then(super::extract::parse_codex_source_version) else {
             return ExtractionCompatibilityMode::Tolerant;
         };
-        let verified: Vec<&str> = self
-            .rule_verified_versions
-            .iter()
-            .map(String::as_str)
-            .collect();
-        if super::extract::version_satisfies(Some(raw), &verified) {
+        if super::extract::matches_verified(
+            &version,
+            self.rule_verified_versions.iter().map(String::as_str),
+        ) {
             ExtractionCompatibilityMode::Verified
         } else {
             ExtractionCompatibilityMode::Tolerant
@@ -898,6 +896,7 @@ mod tests {
         }
         for version in [
             Some("0.180.0"),
+            Some("custom (0.166.0) fork"),
             Some("v0.180.0"),
             Some("0.171.0-alpha.1"),
             Some("1.0.0"),
