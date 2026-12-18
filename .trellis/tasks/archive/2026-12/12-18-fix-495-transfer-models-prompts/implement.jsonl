@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/frontend/config-pack.md", "reason": "环境配置包导入预览、口令状态与显式保存契约"}
+{"file": ".trellis/spec/frontend/change-plan-workspaces.md", "reason": "Change Plan 预览/应用、预检拒绝与未知提交阻断契约"}
+{"file": ".trellis/spec/frontend/prompts-memory.md", "reason": "提示词多目标保存与启用状态管理契约"}
+{"file": ".trellis/spec/frontend/reuse.md", "reason": "复用既有共享原语与焦点钩子"}
+{"file": ".trellis/spec/frontend/user-facing-copy.md", "reason": "傻瓜易懂提示文案规范"}
