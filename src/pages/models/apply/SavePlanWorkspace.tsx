@@ -23,6 +23,7 @@ import { ApplyWorkspace } from "../../../shared/features/change-plans-ui/ApplyWo
 import {
   changePlanErrorCode,
   isActiveJobStatus,
+  isPreflightRejectionCode,
 } from "../../../shared/features/change-plans-ui/changePlanErrors";
 import { useChangeJob } from "../../../shared/features/change-plans-ui/useChangeJob";
 
@@ -233,6 +234,10 @@ export function SavePlanWorkspace<Request>({
         if (requestRevision.current === revision) {
           onApplyError?.(outcome.errorCode);
           setError({ code: outcome.errorCode });
+        } else if (isPreflightRejectionCode(outcome.errorCode)) {
+          onApplyError?.(outcome.errorCode);
+        } else {
+          onUnobservedApply?.(null);
         }
         return;
       }

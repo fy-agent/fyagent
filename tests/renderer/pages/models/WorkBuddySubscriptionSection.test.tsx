@@ -520,7 +520,8 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
     "failed-job",
     "different-job",
     "different-operation",
-    "stale",
+    "consumed",
+    "internal",
   ])("blocks rewrites and never claims saved on %s", async (failure) => {
     const { ports, props, job } = setup(elevatedPlan);
     await chooseOpenAI();
@@ -572,10 +573,10 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
           : { resources: changeJobWorkBuddyWire.resources }),
       });
     }
-    if (failure === "stale")
+    if (failure === "consumed" || failure === "internal")
       vi.mocked(ports.changePlans.applyChangePlan).mockResolvedValue({
         kind: "rejected",
-        errorCode: "stale",
+        errorCode: failure,
       });
     fireEvent.click(screen.getByRole("button", { name: "应用更改" }));
     await screen.findAllByText("当前配置待确认");
@@ -600,6 +601,107 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
     ).toBeDisabled();
     expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
   });
+
+  it.each([
+    "stale",
+    "expired",
+    "plan_not_found",
+    "credential_read_failed",
+  ] as const)(
+    "#495 releases the page and keeps the draft when apply is rejected before any write (%s)",
+    async (errorCode) => {
+      const { ports, props } = setup(elevatedPlan);
+      vi.mocked(ports.changePlans.applyChangePlan).mockResolvedValueOnce({
+        kind: "rejected",
+        errorCode,
+      });
+      await chooseOpenAI();
+      await previewSubscription();
+      fireEvent.click(screen.getByRole("button", { name: "应用更改" }));
+
+      expect(await screen.findByText("订阅设置未保存")).toBeVisible();
+      expect(screen.queryByText("当前配置待确认")).toBeNull();
+      expect(props.onUnconfirmed).not.toHaveBeenCalled();
+      expect(props.onEndWrite).toHaveBeenCalledOnce();
+      expect(props.onSaved).not.toHaveBeenCalled();
+      expect(getUndoToastsSnapshot()).toHaveLength(0);
+      expect(
+        screen.queryByRole("region", { name: "保存 WorkBuddy 订阅设置" }),
+      ).toBeNull();
+      expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("gpt-test");
+      expect(screen.getByLabelText("订阅模型 ID")).toBeEnabled();
+      const save = screen.getByRole("button", {
+        name: "保存 WorkBuddy 订阅设置",
+      });
+      expect(save).toBeEnabled();
+
+      // One click starts a fresh preview from the preserved draft.
+      vi.mocked(ports.workbuddy.getSubscriptionSource)
+        .mockResolvedValueOnce({
+          revision: "before",
+          bindingVersion: null,
+          source: null,
+        })
+        .mockResolvedValueOnce({
+          revision: "after",
+          bindingVersion: 1,
+          source: {
+            accountId: OPENAI_ACCOUNT_ID,
+            modelId: "gpt-test",
+            provider: "openai",
+            bindingVersion: 1,
+            localBaseUrl: plan.targetProviderName,
+          },
+        });
+      fireEvent.click(save);
+      await screen.findByRole("region", { name: "保存 WorkBuddy 订阅设置" });
+      expect(
+        ports.changePlans.createWorkBuddySubscriptionPlan,
+      ).toHaveBeenCalledTimes(2);
+      expect(
+        ports.changePlans.createWorkBuddySubscriptionPlan,
+      ).toHaveBeenLastCalledWith(
+        expect.objectContaining({ modelId: "gpt-test", consentId: CONSENT_ID }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "应用更改" }));
+      await screen.findByText("WorkBuddy 订阅配置已保存");
+      expect(props.onUnconfirmed).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["stale", "consumed"] as const)(
+    "#495 handles mid-apply policy hide rejection cleanly (%s)",
+    async (errorCode) => {
+      let resolveApply!: (value: {
+        kind: "rejected";
+        errorCode: typeof errorCode;
+      }) => void;
+      const { ports, props } = setup(elevatedPlan);
+      vi.mocked(ports.changePlans.applyChangePlan).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveApply = resolve;
+          }),
+      );
+      await chooseOpenAI();
+      await previewSubscription();
+      fireEvent.click(screen.getByRole("button", { name: "应用更改" }));
+      await waitFor(() =>
+        expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce(),
+      );
+      // Unmount SavePlanWorkspace mid-apply by flipping experimental visibility off.
+      fireEvent.click(screen.getByTestId("close-subscriptions"));
+      await act(async () => {
+        resolveApply({ kind: "rejected", errorCode });
+      });
+      if (errorCode === "stale") {
+        expect(props.onEndWrite).toHaveBeenCalledOnce();
+        expect(props.onUnconfirmed).not.toHaveBeenCalled();
+      } else {
+        expect(props.onUnconfirmed).toHaveBeenCalledOnce();
+      }
+    },
+  );
 
   it("rejects the current native label-only plan instead of inventing its service address", async () => {
     const { ports, props } = setup();

@@ -3,7 +3,9 @@ import { useEffect, useId, useRef, useState } from "react";
 import type {
   ChangeJobSnapshot,
   ChangePlan,
+  ChangePlanErrorCode,
 } from "../../shared/features/change-plans";
+import { isPreflightRejectionCode } from "../../shared/features/change-plans-ui/changePlanErrors";
 import {
   hasUnconfirmedAuthority,
   type SaveReconciliation,
@@ -701,6 +703,34 @@ export function WorkBuddySubscriptionSection(props: Props) {
     else props.onEndWrite();
   };
 
+  // Native admission rejected the plan before creating a job, so nothing was
+  // written. Release the writer, keep the draft and ask for a fresh preview.
+  const handleApplyError = (code?: ChangePlanErrorCode) => {
+    if (uncertain.current || !isPreflightRejectionCode(code)) {
+      markUnconfirmed();
+      return;
+    }
+    generation.current++;
+    readbackGeneration.current++;
+    attempted.current = false;
+    const wasLocked = localLock.current;
+    localLock.current = false;
+    if (wasLocked) props.onEndWrite();
+    if (!mounted.current) return;
+    setHasAttemptedApply(false);
+    setPendingState(null);
+    setReconciliation({ status: "pending" });
+    setNoticeState({
+      scopeKey: panelScopeKey,
+      notice: {
+        tone: "warning",
+        title: "订阅设置未保存",
+        description:
+          "当前配置已变化或确认已过期，本次没有修改任何配置。请重新点击「保存 WorkBuddy 订阅设置」，核对最新变更后再应用。",
+      },
+    });
+  };
+
   return (
     <ModelsSection title="使用账号订阅（实验性）" ariaLabel="账号订阅设置">
       <p className="fy-models-muted">
@@ -841,7 +871,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
                 props.onPlanWriting?.(writing);
             }}
             onUnobservedApply={markUnconfirmed}
-            onApplyError={markUnconfirmed}
+            onApplyError={handleApplyError}
             onPlanChange={(plan) => {
               if (plan)
                 setPendingState((current) =>

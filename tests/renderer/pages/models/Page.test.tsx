@@ -6,20 +6,24 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { act, StrictMode } from "react";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { act, StrictMode, useState } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ModelsPage } from "@/pages/models/Page";
+import { WorkBuddyPanel } from "@/pages/models/WorkBuddyPanel";
 import { QUICK_SETUP_PROVIDER_IDS } from "@/pages/models/quickSetup";
 import { getAgentIcon } from "@/shared/assets/agents";
 import {
+  dismissUndoToast,
   getUndoToastsSnapshot,
   resetUndoToastStore,
 } from "@/shared/features/change-snapshots-ui/undoToastStore";
 import type { FeaturePorts } from "@/shared/features/ports";
 import type { ProviderAppId } from "@/shared/features/models";
 import { FeatureProvider } from "@/shared/features/provider";
+import { featureKeys } from "@/shared/features/queries";
 import type { AgentCatalogResult } from "@/shared/features/types";
 import type { ChangeJobSnapshot } from "@/shared/features/change-plans";
 import {
@@ -4101,5 +4105,365 @@ describe("production API presets", () => {
         within(reopened).getByRole("checkbox", { name: "Codex" }),
       ).toBeEnabled(),
     );
+  });
+});
+
+describe("Models write guards (#495)", () => {
+  beforeEach(() => {
+    resetUndoToastStore();
+  });
+
+  function hangingAfter<T>(read: () => Promise<T>) {
+    const state = { hang: false, startedAfterApply: false };
+    const fn = vi.fn(() => {
+      if (!state.hang) return read();
+      state.startedAfterApply = true;
+      return new Promise<T>(() => {});
+    });
+    return { state, fn };
+  }
+
+  async function fillWorkBuddyDraft(user: ReturnType<typeof userEvent.setup>) {
+    await screen.findByText("已有第三方模型数量");
+    await user.type(
+      screen.getByLabelText("服务地址"),
+      "https://workbuddy.example/v1",
+    );
+    await user.type(screen.getByLabelText("API Key"), "wb-495-secret");
+    await user.type(screen.getByLabelText("自定义模型 ID"), "wb-495-model");
+  }
+
+  it.each(["page-owned", "panel-owned"] as const)(
+    "keeps WorkBuddy saving blocked after an unconfirmed terminal job is dismissed (%s guard)",
+    async (owner) => {
+      const user = userEvent.setup();
+      const ports = workBuddyPorts();
+      stubWorkBuddySavePlan(
+        ports,
+        {
+          ...succeededWorkBuddyJob(),
+          status: "failed",
+          resultCode: "recovery_required",
+          recoveryState: "recovery_required",
+        },
+        { ...changePlanWorkBuddyWire, risks: [] },
+      );
+      const onBlockWrites = vi.fn();
+      render(
+        <MemoryRouter initialEntries={["/models?target=workbuddy"]}>
+          <TooltipProvider delayDuration={0} skipDelayDuration={0}>
+            <FeatureProvider ports={ports}>
+              <WorkBuddyPanel
+                active
+                {...(owner === "page-owned" ? { onBlockWrites } : {})}
+              />
+            </FeatureProvider>
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+      await fillWorkBuddyDraft(user);
+      const save = screen.getByRole("button", { name: "保存并应用" });
+      await user.click(save);
+      await user.click(await screen.findByRole("button", { name: "应用更改" }));
+      await screen.findByText("无法确认当前配置");
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "关闭" })).toBeEnabled(),
+      );
+      await user.click(screen.getByRole("button", { name: "关闭" }));
+      expect(
+        screen.queryByRole("button", { name: "应用更改" }),
+      ).not.toBeInTheDocument();
+      expect(save).toBeDisabled();
+      await user.type(screen.getByLabelText("自定义模型 ID"), "-edited");
+      expect(save).toBeDisabled();
+      await user.click(save);
+      expect(ports.changePlans.createWorkBuddySavePlan).toHaveBeenCalledOnce();
+      expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+      if (owner === "page-owned") expect(onBlockWrites).toHaveBeenCalled();
+    },
+  );
+
+  it("re-enables WorkBuddy saving once the owning page clears writesBlocked after recovery", async () => {
+    const user = userEvent.setup();
+    const ports = workBuddyPorts();
+    stubWorkBuddySavePlan(
+      ports,
+      {
+        ...succeededWorkBuddyJob(),
+        status: "failed",
+        resultCode: "recovery_required",
+        recoveryState: "recovery_required",
+      },
+      { ...changePlanWorkBuddyWire, risks: [] },
+    );
+    function ControlledHost() {
+      const [blocked, setBlocked] = useState(false);
+      return (
+        <>
+          <button type="button" onClick={() => setBlocked(false)}>
+            模拟页面核查恢复
+          </button>
+          <WorkBuddyPanel
+            active
+            writesBlocked={blocked}
+            onBlockWrites={() => setBlocked(true)}
+          />
+        </>
+      );
+    }
+    render(
+      <MemoryRouter initialEntries={["/models?target=workbuddy"]}>
+        <TooltipProvider delayDuration={0} skipDelayDuration={0}>
+          <FeatureProvider ports={ports}>
+            <ControlledHost />
+          </FeatureProvider>
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+    await fillWorkBuddyDraft(user);
+    const save = screen.getByRole("button", { name: "保存并应用" });
+    await user.click(save);
+    await user.click(await screen.findByRole("button", { name: "应用更改" }));
+    await screen.findByText("无法确认当前配置");
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "关闭" })).toBeEnabled(),
+    );
+    await user.click(screen.getByRole("button", { name: "关闭" }));
+    expect(save).toBeDisabled();
+
+    // Once the page clears writesBlocked after recheck, the local shadow guard must lift too.
+    await user.click(screen.getByRole("button", { name: "模拟页面核查恢复" }));
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(save);
+    await waitFor(() =>
+      expect(ports.changePlans.createWorkBuddySavePlan).toHaveBeenCalledTimes(
+        2,
+      ),
+    );
+  });
+
+  it("never notifies the same WorkBuddy undo snapshot twice when a higher terminal revision arrives", async () => {
+    const user = userEvent.setup();
+    const ports = workBuddyPorts();
+    const snapshotId = "49549549-5495-4495-8495-495495495409";
+    const jobV1 = { ...succeededWorkBuddyJob(), snapshotId, revision: 5 };
+    const jobV2 = { ...jobV1, revision: 6 };
+    stubWorkBuddySavePlan(ports, jobV1, {
+      ...changePlanWorkBuddyWire,
+      risks: [],
+    });
+    let capturedClient: QueryClient | null = null;
+    function CaptureClient() {
+      capturedClient = useQueryClient();
+      return null;
+    }
+    render(
+      <MemoryRouter initialEntries={["/models?target=workbuddy"]}>
+        <TooltipProvider delayDuration={0} skipDelayDuration={0}>
+          <FeatureProvider ports={ports}>
+            <CaptureClient />
+            <ModelsPage />
+          </FeatureProvider>
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+    await fillWorkBuddyDraft(user);
+    await user.click(screen.getByRole("button", { name: "保存并应用" }));
+    await user.click(await screen.findByRole("button", { name: "应用更改" }));
+    await waitFor(() => expect(getUndoToastsSnapshot()).toHaveLength(1));
+    const toastId = getUndoToastsSnapshot()[0]!.id;
+    dismissUndoToast(toastId);
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+
+    // Deliver a bumped terminal revision for the same job via the changeJob query.
+    await act(async () => {
+      capturedClient?.setQueryData(featureKeys.changeJob(jobV1.jobId), jobV2);
+    });
+    await waitFor(() =>
+      expect(
+        capturedClient?.getQueryData<ChangeJobSnapshot>(
+          featureKeys.changeJob(jobV1.jobId),
+        )?.revision,
+      ).toBe(6),
+    );
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+  });
+
+  it("keeps the WorkBuddy undo toast when the user leaves while the post-apply reread is pending", async () => {
+    const user = userEvent.setup();
+    const ports = workBuddyPorts();
+    const snapshotId = "49549549-5495-4495-8495-495495495401";
+    const status = hangingAfter(ports.workbuddy.getStatus);
+    const modelIds = hangingAfter(ports.workbuddy.getModelIds);
+    ports.workbuddy.getStatus = status.fn;
+    ports.workbuddy.getModelIds = modelIds.fn;
+    const job = { ...succeededWorkBuddyJob(), snapshotId };
+    stubWorkBuddySavePlan(ports, job, {
+      ...changePlanWorkBuddyWire,
+      risks: [],
+    });
+    vi.mocked(ports.changePlans.applyChangePlan).mockImplementation(
+      async () => {
+        status.state.hang = true;
+        modelIds.state.hang = true;
+        return { kind: "admitted" as const, job };
+      },
+    );
+    const view = renderPage(ports, "workbuddy");
+    await fillWorkBuddyDraft(user);
+    await user.click(screen.getByRole("button", { name: "保存并应用" }));
+    await user.click(await screen.findByRole("button", { name: "应用更改" }));
+    await waitFor(() => expect(status.state.startedAfterApply).toBe(true));
+    view.unmount();
+    expect(getUndoToastsSnapshot()).toEqual([
+      expect.objectContaining({ snapshotId, apps: ["workbuddy"] }),
+    ]);
+  });
+
+  it("keeps the Codex undo toast when the user leaves while the post-apply reread is pending", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const snapshotId = "49549549-5495-4495-8495-495495495402";
+    const savedId = QUICK_SETUP_PROVIDER_IDS.codex;
+    const emptySummary = {
+      providers: {},
+      currentId: "",
+      writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
+    };
+    const savedSummary = {
+      providers: {
+        [savedId]: {
+          id: savedId,
+          name: "FyAgent Codex",
+          connection: {
+            baseUrl: "https://api.deepseek.com/v1",
+            modelId: "gpt-5.4",
+            protocol: "responses" as const,
+          },
+        },
+      },
+      currentId: savedId,
+      writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
+    };
+    let applied = false;
+    let rereadStarted = false;
+    let finishReread!: (value: typeof savedSummary) => void;
+    ports.providers.getSummary = vi.fn(() => {
+      if (!applied) return Promise.resolve(emptySummary);
+      rereadStarted = true;
+      return new Promise<typeof savedSummary>((resolve) => {
+        finishReread = resolve;
+      });
+    });
+    const job = { ...succeededCodexJob(), snapshotId };
+    stubCodexSavePlan(ports, job);
+    vi.mocked(ports.changePlans.applyChangePlan).mockImplementation(
+      async () => {
+        applied = true;
+        return { kind: "admitted" as const, job };
+      },
+    );
+    const view = renderPage(ports, "codex");
+    await screen.findByTestId("provider-status");
+    await user.type(
+      screen.getByLabelText("服务地址"),
+      "https://api.deepseek.com/v1",
+    );
+    await user.type(screen.getByLabelText("API Key"), "sk-495");
+    await user.type(screen.getByLabelText("模型 ID"), "gpt-5.4");
+    await user.click(
+      screen.getByRole("button", { name: "保存并设为当前配置" }),
+    );
+    await user.click(await screen.findByRole("button", { name: "应用更改" }));
+    await waitFor(() => expect(rereadStarted).toBe(true));
+    view.unmount();
+    await act(async () => finishReread(savedSummary));
+    await waitFor(() =>
+      expect(getUndoToastsSnapshot()).toEqual([
+        expect.objectContaining({ snapshotId, apps: ["codex"] }),
+      ]),
+    );
+  });
+
+  it("never notifies the same Codex undo snapshot twice when a higher terminal revision arrives", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const snapshotId = "49549549-5495-4495-8495-495495495410";
+    const savedId = QUICK_SETUP_PROVIDER_IDS.codex;
+    let applied = false;
+    ports.providers.getSummary = vi.fn(async () =>
+      applied
+        ? {
+            providers: {
+              [savedId]: {
+                id: savedId,
+                name: "FyAgent Codex",
+                connection: {
+                  baseUrl: "https://api.deepseek.com/v1",
+                  modelId: "gpt-5.4",
+                  protocol: "responses" as const,
+                },
+              },
+            },
+            currentId: savedId,
+            writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
+          }
+        : {
+            providers: {},
+            currentId: "",
+            writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
+          },
+    );
+    const jobV1 = { ...succeededCodexJob(), snapshotId, revision: 5 };
+    const jobV2 = { ...jobV1, revision: 6 };
+    stubCodexSavePlan(ports, jobV1);
+    vi.mocked(ports.changePlans.applyChangePlan).mockImplementation(
+      async () => {
+        applied = true;
+        return { kind: "admitted" as const, job: jobV1 };
+      },
+    );
+    let capturedClient: QueryClient | null = null;
+    function CaptureClient() {
+      capturedClient = useQueryClient();
+      return null;
+    }
+
+    render(
+      <MemoryRouter initialEntries={["/models?target=codex"]}>
+        <TooltipProvider delayDuration={0} skipDelayDuration={0}>
+          <FeatureProvider ports={ports}>
+            <CaptureClient />
+            <ModelsPage />
+          </FeatureProvider>
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+    await screen.findByTestId("provider-status");
+    await user.type(
+      screen.getByLabelText("服务地址"),
+      "https://api.deepseek.com/v1",
+    );
+    await user.type(screen.getByLabelText("API Key"), "sk-495");
+    await user.type(screen.getByLabelText("模型 ID"), "gpt-5.4");
+    await user.click(
+      screen.getByRole("button", { name: "保存并设为当前配置" }),
+    );
+    await user.click(await screen.findByRole("button", { name: "应用更改" }));
+    await waitFor(() => expect(getUndoToastsSnapshot()).toHaveLength(1));
+    dismissUndoToast(getUndoToastsSnapshot()[0]!.id);
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+
+    await act(async () => {
+      capturedClient?.setQueryData(featureKeys.changeJob(jobV1.jobId), jobV2);
+    });
+    await waitFor(() =>
+      expect(
+        capturedClient?.getQueryData<ChangeJobSnapshot>(
+          featureKeys.changeJob(jobV1.jobId),
+        )?.revision,
+      ).toBe(6),
+    );
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
   });
 });

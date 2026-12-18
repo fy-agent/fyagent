@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/frontend/change-plan-workspaces.md", "reason": "盲测核查同步 useRef 写锁在所有异常路径正常释放、无新死锁"}
+{"file": ".trellis/spec/frontend/user-facing-copy.md", "reason": "核查文案合规"}

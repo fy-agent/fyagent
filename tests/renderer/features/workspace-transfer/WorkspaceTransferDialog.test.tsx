@@ -1,15 +1,18 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import { FeatureProvider } from "@/shared/features/provider";
 import {
   WorkspacePackExportError,
+  type RemotePushApplyResult,
   type RemotePushPreviewResult,
   type WorkspacePackExportOutcome,
   type WorkspacePackExportPreview,
+  type WorkspacePackImportOutcome,
   type WorkspacePackImportPreview,
 } from "@/shared/features/workspace-transfer";
 import { WorkspaceTransferDialog } from "@/shared/features/workspace-transfer-ui/WorkspaceTransferDialog";
@@ -1349,4 +1352,481 @@ describe("WorkspaceTransferDialog", () => {
     );
     expect(await screen.findByText(/WSL 同步已完成/)).toBeVisible();
   });
+});
+
+type Ports = ReturnType<typeof createBrowserFeaturePorts>;
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function renderControlledDialog(ports: Ports) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  function Harness() {
+    const [open, setOpen] = useState(true);
+    return (
+      <>
+        <button type="button" onClick={() => setOpen(true)}>
+          重新打开环境迁移
+        </button>
+        <WorkspaceTransferDialog open={open} onOpenChange={setOpen} />
+      </>
+    );
+  }
+  return render(
+    <MemoryRouter>
+      <QueryClientProvider client={queryClient}>
+        <FeatureProvider ports={ports}>
+          <Harness />
+        </FeatureProvider>
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+}
+
+const UNLOCK_PASS = "unlock-pass";
+
+function encryptedPreview(
+  path: string,
+  unlocked: boolean,
+): WorkspacePackImportPreview {
+  return {
+    path,
+    manifest: {
+      schema: "fyagent-workspace-pack/v1",
+      packId: "fypk-encrypted",
+      exportedAt: 1763550000,
+      appVersion: "0.4.19",
+      platform: "windows",
+      hasEncryptedSecrets: true,
+      sessionProjectionMode: "full_dialogue",
+      payloadSha256: "c".repeat(64),
+      uncompressedBytes: 500_000,
+      compressedBytes: 90_000,
+      budgetLimitBytes: 100 * 1024 * 1024,
+      counts: {
+        models: 2,
+        customTemplates: 1,
+        mcpServers: 2,
+        prompts: 1,
+        skills: 2,
+        sessionsIncluded: 12,
+        sessionsExcluded: 0,
+      },
+      warnings: [],
+    },
+    secretsLocked: !unlocked,
+    decryptedApiKeyTargets: unlocked ? ["codex", "claude"] : [],
+    modelTargets: ["codex", "claude"],
+    strictSessionCount: 7,
+    portableSessionCount: 5,
+    warnings: [],
+  };
+}
+
+const importOutcome: WorkspacePackImportOutcome = {
+  modelsApplied: 2,
+  modelsSkipped: 0,
+  templatesImported: 1,
+  mcpImported: 2,
+  promptsImported: 1,
+  skillsImported: 2,
+  sessionsArchived: 12,
+  sessionArchiveDir: "~/.fyagent/imported-sessions/fypk-encrypted",
+  warnings: [],
+};
+
+function encryptedImportPorts() {
+  const ports = createBrowserFeaturePorts();
+  ports.workspaceTransfer.pickImportFile = vi.fn(
+    async () => "C:/packs/from-old-pc.fyagent-pack",
+  );
+  ports.workspaceTransfer.inspectPack = vi.fn(async (req) =>
+    encryptedPreview(req.path, req.passphrase === UNLOCK_PASS),
+  );
+  ports.workspaceTransfer.applyImport = vi.fn(async () => importOutcome);
+  return ports;
+}
+
+async function loadAndUnlockEncryptedPack(
+  user: ReturnType<typeof userEvent.setup>,
+) {
+  await user.click(screen.getByRole("tab", { name: "导入迁移包" }));
+  await user.click(
+    screen.getByRole("button", { name: "选择 .fyagent-pack 迁移包" }),
+  );
+  await user.type(
+    await screen.findByPlaceholderText("输入导出时设置的迁移口令"),
+    UNLOCK_PASS,
+  );
+  await user.click(screen.getByRole("button", { name: "解锁加密密钥" }));
+  expect(await screen.findByText(/已解锁 2 端加密 API Key/)).toBeVisible();
+}
+
+describe("WorkspaceTransferDialog #495 passphrase lock sync", () => {
+  it.each(["close-button", "escape"] as const)(
+    "relocks the unlocked pack after %s and keeps the pack and selections for the next attempt",
+    async (closeWith) => {
+      const user = userEvent.setup();
+      const ports = encryptedImportPorts();
+      renderControlledDialog(ports);
+
+      await loadAndUnlockEncryptedPack(user);
+      const mcp = screen.getByRole("checkbox", { name: /导入 MCP 清单/ });
+      expect(mcp).toBeChecked();
+      await user.click(mcp);
+      expect(mcp).not.toBeChecked();
+
+      if (closeWith === "close-button") {
+        await user.click(screen.getByRole("button", { name: "关闭" }));
+      } else {
+        await user.keyboard("{Escape}");
+      }
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+      await user.click(
+        screen.getByRole("button", { name: "重新打开环境迁移" }),
+      );
+      const dialog = await screen.findByRole("dialog");
+
+      // Same pack, same selections; only the passphrase must be entered again.
+      expect(
+        within(dialog).getByTestId("import-pack-summary"),
+      ).toBeInTheDocument();
+      expect(within(dialog).queryByText(/已解锁/)).toBeNull();
+      const passphrase =
+        within(dialog).getByPlaceholderText("输入导出时设置的迁移口令");
+      expect(passphrase).toHaveValue("");
+      await waitFor(() => expect(passphrase).toHaveFocus());
+      expect(
+        within(dialog).getByRole("checkbox", { name: /导入 MCP 清单/ }),
+      ).not.toBeChecked();
+      expect(
+        within(dialog).getByRole("checkbox", { name: /导入模型配置/ }),
+      ).toBeChecked();
+
+      // Applying without re-entering the passphrase is honest about the lock.
+      await user.type(passphrase, UNLOCK_PASS);
+      await user.click(
+        within(dialog).getByRole("button", { name: "解锁加密密钥" }),
+      );
+      expect(
+        await within(dialog).findByText(/已解锁 2 端加密 API Key/),
+      ).toBeVisible();
+      await user.click(
+        within(dialog).getByRole("button", { name: "确认导入所选内容" }),
+      );
+      await waitFor(() =>
+        expect(ports.workspaceTransfer.applyImport).toHaveBeenCalledWith(
+          expect.objectContaining({
+            path: "C:/packs/from-old-pc.fyagent-pack",
+            passphrase: UNLOCK_PASS,
+            importMcp: false,
+            importModels: true,
+          }),
+        ),
+      );
+    },
+  );
+
+  it("relocks after a successful import so a repeat import never claims unlocked keys while sending no passphrase", async () => {
+    const user = userEvent.setup();
+    const ports = encryptedImportPorts();
+    renderControlledDialog(ports);
+
+    await loadAndUnlockEncryptedPack(user);
+    await user.click(screen.getByRole("button", { name: "确认导入所选内容" }));
+    expect(await screen.findByText(/导入完成：模型写入 2 端/)).toBeVisible();
+    expect(ports.workspaceTransfer.applyImport).toHaveBeenLastCalledWith(
+      expect.objectContaining({ passphrase: UNLOCK_PASS }),
+    );
+
+    expect(screen.queryByText(/已解锁 \d+ 端加密 API Key/)).toBeNull();
+    expect(screen.getByPlaceholderText("输入导出时设置的迁移口令")).toHaveValue(
+      "",
+    );
+    expect(
+      screen.getByRole("checkbox", { name: /导入模型配置/ }),
+    ).toBeChecked();
+  });
+
+  it("relocks and wipes the passphrase after a failed/partial import while keeping the pack and selections", async () => {
+    const user = userEvent.setup();
+    const ports = encryptedImportPorts();
+    ports.workspaceTransfer.applyImport = vi.fn(async () => {
+      throw new Error("partial write failure");
+    });
+    renderControlledDialog(ports);
+
+    await loadAndUnlockEncryptedPack(user);
+    const mcp = screen.getByRole("checkbox", { name: /导入 MCP 清单/ });
+    await user.click(mcp);
+    expect(mcp).not.toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: "确认导入所选内容" }));
+    expect(await screen.findByText(/导入未全部完成/)).toBeVisible();
+    expect(screen.queryByText(/已解锁 \d+ 端加密 API Key/)).toBeNull();
+    expect(screen.getByPlaceholderText("输入导出时设置的迁移口令")).toHaveValue(
+      "",
+    );
+    expect(screen.getByTestId("import-pack-summary")).toBeInTheDocument();
+    expect(
+      screen.getByRole("checkbox", { name: /导入 MCP 清单/ }),
+    ).not.toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: /导入模型配置/ }),
+    ).toBeChecked();
+  });
+
+  it("cancels a same-tick unlock when closed immediately so reopening and typing 1 character never falsely shows unlocked", async () => {
+    const user = userEvent.setup();
+    const ports = encryptedImportPorts();
+    const unlockDeferred = deferred<WorkspacePackImportPreview>();
+    ports.workspaceTransfer.inspectPack = vi
+      .fn()
+      .mockImplementationOnce(async (req) => encryptedPreview(req.path, false))
+      .mockImplementationOnce(() => unlockDeferred.promise);
+    renderControlledDialog(ports);
+
+    await user.click(screen.getByRole("tab", { name: "导入迁移包" }));
+    await user.click(
+      screen.getByRole("button", { name: "选择 .fyagent-pack 迁移包" }),
+    );
+    const passphraseInput =
+      await screen.findByPlaceholderText("输入导出时设置的迁移口令");
+    await user.type(passphraseInput, UNLOCK_PASS);
+
+    const unlockButton = screen.getByRole("button", { name: "解锁加密密钥" });
+    const closeButton = screen.getByRole("button", { name: "关闭" });
+    // Activate unlock and close in the exact same tick before importBusy commits.
+    act(() => {
+      unlockButton.click();
+      closeButton.click();
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // The stale in-flight unlock now resolves with unlocked=true.
+    await act(async () =>
+      unlockDeferred.resolve(
+        encryptedPreview("C:/packs/from-old-pc.fyagent-pack", true),
+      ),
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "重新打开环境迁移" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    const reopenedPassphrase =
+      within(dialog).getByPlaceholderText("输入导出时设置的迁移口令");
+    expect(reopenedPassphrase).toHaveValue("");
+    await user.type(reopenedPassphrase, "x");
+    // Must stay locked and never flip to "已解锁" on an unverified keystroke.
+    expect(within(dialog).queryByText(/已解锁/)).toBeNull();
+    expect(reopenedPassphrase).toBeVisible();
+    expect(reopenedPassphrase).toHaveValue("x");
+  });
+});
+
+describe("WorkspaceTransferDialog #495 same-tick re-entrancy", () => {
+  it("admits only one pickImportFile and one unlock inspectPack on same-tick double-clicks and locks passphrase input during unlock", async () => {
+    const user = userEvent.setup();
+    const ports = encryptedImportPorts();
+    const pickDeferred = deferred<string | null>();
+    const unlockDeferred = deferred<WorkspacePackImportPreview>();
+    ports.workspaceTransfer.pickImportFile = vi.fn(() => pickDeferred.promise);
+    ports.workspaceTransfer.inspectPack = vi
+      .fn()
+      .mockImplementationOnce(async (req) => encryptedPreview(req.path, false))
+      .mockImplementationOnce(() => unlockDeferred.promise);
+    renderControlledDialog(ports);
+
+    await user.click(screen.getByRole("tab", { name: "导入迁移包" }));
+    const pickButton = screen.getByRole("button", {
+      name: "选择 .fyagent-pack 迁移包",
+    });
+    act(() => {
+      pickButton.click();
+      pickButton.click();
+    });
+    expect(ports.workspaceTransfer.pickImportFile).toHaveBeenCalledTimes(1);
+
+    await act(async () =>
+      pickDeferred.resolve("C:/packs/from-old-pc.fyagent-pack"),
+    );
+    const passphraseInput =
+      await screen.findByPlaceholderText("输入导出时设置的迁移口令");
+    await user.type(passphraseInput, UNLOCK_PASS);
+    const unlockButton = screen.getByRole("button", { name: "解锁加密密钥" });
+    act(() => {
+      unlockButton.click();
+      unlockButton.click();
+    });
+    expect(ports.workspaceTransfer.inspectPack).toHaveBeenCalledTimes(2);
+    expect(passphraseInput).toBeDisabled();
+
+    await act(async () =>
+      unlockDeferred.resolve(
+        encryptedPreview("C:/packs/from-old-pc.fyagent-pack", true),
+      ),
+    );
+    expect(await screen.findByText(/已解锁 2 端加密 API Key/)).toBeVisible();
+  });
+
+  it("admits only one SSH profile save when activated twice in one tick", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.workspaceTransfer.listSshHosts = vi.fn(async () => []);
+    ports.workspaceTransfer.listSshPushProfiles = vi.fn(async () => []);
+    const saveDeferred = deferred<{
+      id: string;
+      name: string;
+      host: string;
+      pathMapping: Record<string, never>;
+      createdAt: number;
+      updatedAt: number;
+    }>();
+    ports.workspaceTransfer.saveSshPushProfile = vi.fn(
+      () => saveDeferred.promise,
+    );
+    renderControlledDialog(ports);
+
+    await user.click(screen.getByRole("tab", { name: "推送到 SSH 远端" }));
+    const panel = within(screen.getByRole("tabpanel"));
+    await user.type(
+      panel.getByPlaceholderText("例如 dev-box 或 10.0.0.12"),
+      "dev-box",
+    );
+    await user.click(panel.getByRole("button", { name: "存为常用主机" }));
+    const saveProfile = panel.getByRole("button", { name: "保存主机档案" });
+    act(() => {
+      saveProfile.click();
+      saveProfile.click();
+    });
+    expect(ports.workspaceTransfer.saveSshPushProfile).toHaveBeenCalledTimes(1);
+    await act(async () =>
+      saveDeferred.resolve({
+        id: "ssh-profile-1",
+        name: "dev-box",
+        host: "dev-box",
+        pathMapping: {},
+        createdAt: 1,
+        updatedAt: 1,
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        panel.queryByRole("button", { name: "保存主机档案" }),
+      ).not.toBeInTheDocument(),
+    );
+  });
+  it("admits only one import when the confirm button is activated twice in one tick", async () => {
+    const user = userEvent.setup();
+    const ports = encryptedImportPorts();
+    const pending = deferred<WorkspacePackImportOutcome>();
+    ports.workspaceTransfer.applyImport = vi.fn(() => pending.promise);
+    renderControlledDialog(ports);
+
+    await loadAndUnlockEncryptedPack(user);
+    const confirm = screen.getByRole("button", { name: "确认导入所选内容" });
+    act(() => {
+      confirm.click();
+      confirm.click();
+    });
+    expect(ports.workspaceTransfer.applyImport).toHaveBeenCalledTimes(1);
+    await act(async () => pending.resolve(importOutcome));
+    expect(await screen.findByText(/导入完成：模型写入 2 端/)).toBeVisible();
+    expect(screen.queryByText(/导入未全部完成/)).toBeNull();
+    expect(ports.workspaceTransfer.applyImport).toHaveBeenCalledTimes(1);
+  });
+
+  const previewResult: RemotePushPreviewResult = {
+    destination: "dev-box",
+    remoteHome: "~",
+    reachable: true,
+    files: [
+      {
+        remotePath: "~/.codex/config.toml",
+        category: "model_config",
+        bytes: 10,
+        mode: "644",
+        containsSecret: false,
+        action: "update",
+      },
+    ],
+    totalBytes: 10,
+    warnings: [],
+  };
+  const applyResult: RemotePushApplyResult = {
+    ok: true,
+    backupDir: "~/.fyagent-remote-backups/20261218T000000Z",
+    outcomes: [
+      {
+        remotePath: "~/.codex/config.toml",
+        ok: true,
+        action: "updated",
+        message: "已备份原文件并更新生效",
+      },
+    ],
+    warnings: [],
+  };
+
+  it.each(["ssh", "wsl"] as const)(
+    "admits only one %s apply when the confirm button is activated twice in one tick",
+    async (transport) => {
+      const user = userEvent.setup();
+      const ports = createBrowserFeaturePorts();
+      const ssh = transport === "ssh";
+      ports.workspaceTransfer.listSshHosts = vi.fn(async () => []);
+      ports.workspaceTransfer.listSshPushProfiles = vi.fn(async () => []);
+      ports.workspaceTransfer.listWslDistros = vi.fn(async () => ({
+        supported: true,
+        available: true,
+        distros: [],
+      }));
+      ports.workspaceTransfer.previewSshPush = vi.fn(async () => previewResult);
+      ports.workspaceTransfer.previewWslSync = vi.fn(async () => previewResult);
+      const pending = deferred<RemotePushApplyResult>();
+      const apply = vi.fn(() => pending.promise);
+      if (ssh) ports.workspaceTransfer.applySshPush = apply;
+      else ports.workspaceTransfer.applyWslSync = apply;
+      renderControlledDialog(ports);
+
+      await user.click(
+        screen.getByRole("tab", {
+          name: ssh ? "推送到 SSH 远端" : "同步到 WSL",
+        }),
+      );
+      const panel = within(screen.getByRole("tabpanel"));
+      await user.type(
+        ssh
+          ? panel.getByPlaceholderText("例如 dev-box 或 10.0.0.12")
+          : panel.getByRole("textbox", { name: "发行版名称" }),
+        "dev-box",
+      );
+      await user.click(
+        screen.getByRole("button", {
+          name: ssh ? "预览远端推送清单" : "预览 WSL 同步清单",
+        }),
+      );
+      const confirm = await screen.findByRole("button", {
+        name: ssh ? "确认推送配置文件" : "确认同步到 WSL",
+      });
+      act(() => {
+        confirm.click();
+        confirm.click();
+      });
+      expect(apply).toHaveBeenCalledTimes(1);
+      await act(async () => pending.resolve(applyResult));
+      expect(
+        await screen.findByText(ssh ? /推送已完成/ : /WSL 同步已完成/),
+      ).toBeVisible();
+      expect(apply).toHaveBeenCalledTimes(1);
+    },
+  );
 });
