@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/frontend/mcp.md", "reason": "MCP 发现目录构建器、必填密码字段与目标分配契约"}
+{"file": ".trellis/spec/frontend/mcp-fde-catalog.md", "reason": "保持 20 项 FDE 专属集合不被通用目录项改动"}
+{"file": ".trellis/spec/frontend/reuse.md", "reason": "100% 复用 catalogItem 构建器，不造新配置通路"}
+{"file": ".trellis/spec/frontend/user-facing-copy.md", "reason": "傻瓜易懂卡片描述与字段帮助文案规范"}
