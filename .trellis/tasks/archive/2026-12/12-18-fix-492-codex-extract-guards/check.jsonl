@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/backend/session-migration.md", "reason": "盲测核查 fail-closed 边界与零宿主路径泄露"}
+{"file": ".trellis/spec/frontend/user-facing-copy.md", "reason": "核查新增 MigrationError 中文提示合规"}
