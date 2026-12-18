@@ -164,6 +164,22 @@ export const GITEE_READONLY_TOOLS = [
   "list_user_notifications",
 ].join(",");
 
+function requiredFieldError(label: string): UserFacingError {
+  const space = /^[A-Za-z0-9]/u.test(label) ? " " : "";
+  return new UserFacingError(`请填写${space}${label}`);
+}
+
+function invalidBearerTokenError(label: string): UserFacingError {
+  const space = /[A-Za-z0-9]$/u.test(label) ? " " : "";
+  return new UserFacingError(
+    `${label}${space}包含无效字符，请直接粘贴密钥本身，不要包含空格、换行或引号。`,
+  );
+}
+
+function trimHorizontalSpace(value: string): string {
+  return value.replace(/^[ \t]+|[ \t]+$/gu, "");
+}
+
 function requiredText(
   values: McpInstallValues,
   key: string,
@@ -171,13 +187,43 @@ function requiredText(
 ): string {
   const value = values[key];
   const text = typeof value === "string" ? value.trim() : "";
-  if (!text) throw new UserFacingError(`请填写${label}`);
+  if (!text) throw requiredFieldError(label);
   return text;
 }
 
 function optionalText(values: McpInstallValues, key: string): string {
   const value = values[key];
   return typeof value === "string" ? value.trim() : "";
+}
+
+function bearerToken(
+  values: McpInstallValues,
+  key: string,
+  label: string,
+): string {
+  const value = values[key];
+  let token = typeof value === "string" ? value.trim() : "";
+  if (/[\r\n\u2028\u2029]/u.test(token)) {
+    throw invalidBearerTokenError(label);
+  }
+  let previous: string;
+  do {
+    previous = token;
+    token = trimHorizontalSpace(token.replace(/^bearer(?:[ \t]+|$)/i, ""));
+    const quote = token[0];
+    if (
+      token.length >= 2 &&
+      (quote === '"' || quote === "'" || quote === "`") &&
+      token.endsWith(quote)
+    ) {
+      token = trimHorizontalSpace(token.slice(1, -1));
+    }
+  } while (token !== previous);
+  if (!token) throw requiredFieldError(label);
+  if (/[^\x21-\x7E]/u.test(token) || /["'`]/u.test(token)) {
+    throw invalidBearerTokenError(label);
+  }
+  return token;
 }
 
 function selectedList(values: McpInstallValues, key: string): string[] {
@@ -199,7 +245,7 @@ function assertRequiredFields(
     if (!field.required) continue;
     if (field.type === "multi-select" || field.type === "path") {
       if (selectedList(values, field.key).length === 0) {
-        throw new UserFacingError(`请填写${field.label}`);
+        throw requiredFieldError(field.label);
       }
       continue;
     }
@@ -1089,6 +1135,40 @@ export const MCP_CATALOG: readonly McpCatalogItem[] = [
         },
       };
     },
+  }),
+  catalogItem({
+    id: "aimlapi",
+    name: "AI/ML API",
+    description: "调用 AI/ML API 提供的模型与多模态能力。",
+    categories: ["multimodal", "basics"],
+    tags: ["AI 模型", "多模态", "HTTP"],
+    publisher: "AI/ML API",
+    providerGroup: "general",
+    provenance: "official",
+    maturity: "verify",
+    homepage: "https://aimlapi.com",
+    docs: "https://aimlapi.com/app/keys",
+    requirements: ["none"],
+    authLabel: "API Key",
+    privilege: "read",
+    risk: "请求内容会发送到 AI/ML API 远程服务，调用按账户计费。",
+    fields: [
+      {
+        key: "apiKey",
+        label: "API Key",
+        type: "password",
+        required: true,
+        placeholder: "sk-...",
+        help: "在 aimlapi.com 的 Keys 页面创建。直接粘贴即可，无需加 Bearer。",
+      },
+    ],
+    buildSpec: (values) => ({
+      type: "http",
+      url: "https://mcp.aimlapi.com/mcp",
+      headers: {
+        Authorization: `Bearer ${bearerToken(values, "apiKey", "AI/ML API 的 API Key")}`,
+      },
+    }),
   }),
   catalogItem({
     id: "cloudbase",

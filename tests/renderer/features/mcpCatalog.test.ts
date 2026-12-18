@@ -53,6 +53,7 @@ describe("MCP curated catalog", () => {
       "train-12306",
       "duckduckgo",
       "keenable",
+      "aimlapi",
       "cloudbase",
       "aliyun-dms",
       "aliyun-dataworks",
@@ -62,7 +63,7 @@ describe("MCP curated catalog", () => {
       "dbhub",
       "starrocks",
     ]);
-    expect(MCP_CATALOG).toHaveLength(36);
+    expect(MCP_CATALOG).toHaveLength(37);
     expect(MCP_CATALOG.every((entry) => entry.installable)).toBe(true);
     expect(catalogRequiresConfig(item("playwright"))).toBe(false);
     expect(catalogRequiresConfig(item("antv-chart"))).toBe(false);
@@ -557,5 +558,133 @@ describe("MCP curated catalog", () => {
       },
     });
     expect(catalogSearchText(item("keenable"))).not.toContain("kn-secret-123");
+  });
+
+  it("builds AI/ML API with a cleaned Bearer key and no leaked secret", () => {
+    const aiml = item("aimlapi");
+    expect(aiml.categories).toEqual(["multimodal", "basics"]);
+    expect(aiml.categories).not.toContain("fde");
+    expect(aiml.docs).toBe("https://aimlapi.com/app/keys");
+    expect(aiml.providerGroup).toBe("general");
+    expect(aiml.privilege).toBe("read");
+    expect(aiml.fields).toEqual([
+      expect.objectContaining({
+        key: "apiKey",
+        type: "password",
+        required: true,
+      }),
+    ]);
+
+    for (const values of [
+      {},
+      { apiKey: "" },
+      { apiKey: "   \n" },
+      { apiKey: ["sk-live-123"] },
+    ] as McpInstallValues[]) {
+      expect(() => aiml.build(values, ["claude"], "windows")).toThrow(
+        new UserFacingError("请填写 API Key"),
+      );
+    }
+    for (const values of [
+      { apiKey: "Bearer   " },
+      { apiKey: "Bearer" },
+      { apiKey: "Bearer\t  \n" },
+      { apiKey: '"Bearer "' },
+      { apiKey: "`Bearer `" },
+      { apiKey: "''" },
+      { apiKey: "``" },
+    ] as McpInstallValues[]) {
+      expect(() => aiml.build(values, ["claude"], "windows")).toThrow(
+        new UserFacingError("请填写 AI/ML API 的 API Key"),
+      );
+    }
+    expect(() => aiml.build({ apiKey: "sk-live-123" }, [], "windows")).toThrow(
+      UserFacingError,
+    );
+
+    const invalidMessage =
+      "AI/ML API 的 API Key 包含无效字符，请直接粘贴密钥本身，不要包含空格、换行或引号。";
+    for (const malformed of [
+      "sk-abc\r\nX-Injected: 1",
+      "sk-abc\nX-Injected: 1",
+      "sk-abc\rX-Injected: 1",
+      "Bearer\r\nX-Injected:1",
+      "Bearer \r\nX-Injected:1",
+      '"Bearer sk-abc\r\nX-Injected: 1"',
+      "sk-abc def",
+      "sk-abc\tdef",
+      "sk-abc\u00A0def",
+      "sk-abc\u200Bdef",
+      "sk-abc\u2028def",
+      "sk-abc\0def",
+      "sk-abc\x1fdef",
+      "sk-abc\x7fdef",
+      "sk-密钥",
+      '"sk-abc',
+      'sk-abc"',
+      "'sk-abc\"",
+      "`sk-abc",
+      "sk-abc`",
+      'Bearer "sk-abc',
+      '"sk-abc" "sk-def"',
+      '"sk-abc"sk-def"',
+      '"',
+      '"""',
+      "“sk-abc”",
+      "Authorization: Bearer sk-abc",
+    ]) {
+      let thrown: unknown;
+      try {
+        aiml.build({ apiKey: malformed }, ["claude"], "windows");
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown, JSON.stringify(malformed)).toBeInstanceOf(UserFacingError);
+      expect((thrown as Error).message, JSON.stringify(malformed)).toBe(
+        invalidMessage,
+      );
+      expect((thrown as Error).message).not.toContain("sk-abc");
+    }
+
+    const expected = {
+      type: "http",
+      url: "https://mcp.aimlapi.com/mcp",
+      headers: { Authorization: "Bearer sk-live-123" },
+    };
+    for (const pasted of [
+      "sk-live-123",
+      "Bearer sk-live-123",
+      "Bearer\tsk-live-123",
+      "bearer   sk-live-123\n",
+      "\r\n  Bearer\tsk-live-123  \r\n",
+      '"Bearer sk-live-123"',
+      "'sk-live-123'",
+      '"sk-live-123"',
+      "`sk-live-123`",
+      "`Bearer sk-live-123`",
+      "Bearer `sk-live-123`",
+      "  BEARER Bearer   sk-live-123  ",
+      'Bearer "sk-live-123"',
+      "'`Bearer sk-live-123`'",
+    ]) {
+      for (const platform of ["macos", "windows"] as const) {
+        expect(
+          aiml.build({ apiKey: pasted }, ["claude", "codex"], platform).server,
+        ).toEqual(expected);
+      }
+    }
+
+    expect(
+      aiml.build({ apiKey: "bearer-token-123" }, ["claude"], "windows").server,
+    ).toEqual({
+      type: "http",
+      url: "https://mcp.aimlapi.com/mcp",
+      headers: { Authorization: "Bearer bearer-token-123" },
+    });
+
+    expect(catalogSearchText(aiml)).not.toContain("sk-live-123");
+    expect(JSON.stringify({ ...aiml, build: undefined })).not.toContain(
+      "sk-live-123",
+    );
   });
 });
