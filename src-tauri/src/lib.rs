@@ -36,6 +36,7 @@ mod prompt;
 mod prompt_files;
 mod provider;
 mod proxy;
+pub mod scoped_assignment;
 mod services;
 mod session_manager;
 mod settings;
@@ -83,6 +84,18 @@ pub use services::change_snapshot::register_snapshot_test_home;
 /// Public adapter contract. Service internals remain crate-scoped.
 pub mod delivery_contract {
     pub use crate::services::delivery_contract::*;
+}
+/// Native Codex event adapter. No command or renderer permission is registered.
+pub mod codex_experience {
+    pub use crate::services::workbench::experience::{activation, card};
+    pub use crate::services::workbench::experience::{
+        health, lookup_for_workspace, submit_for_workspace, Decision,
+    };
+    pub use crate::services::workbench::memory::notice;
+    pub use crate::session_manager::providers::codex::experience::{
+        submit, Cursor, CursorStatus, Incoming, MessageKey, Scope, Selection, Snapshot, Source,
+        Submission,
+    };
 }
 pub use services::provider::{EditorSave, EditorView};
 pub use services::{

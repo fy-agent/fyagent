@@ -136,6 +136,92 @@ describe("createWorkbenchMemoryPort Tauri contract", () => {
     logSpy.mockRestore();
   });
 
+  it("rejects missing, malformed or untrusted proposal fields before adoption", async () => {
+    const change = {
+      kind: "adoptProposal",
+      id: CAPTURE_ID,
+      version: 1,
+      proposal: "lead",
+      proposalSource: "source-A",
+    } as const;
+    for (const source of [
+      "",
+      "a b",
+      "a\n",
+      "a\u007f",
+      "x".repeat(257),
+      undefined,
+    ]) {
+      const request = {
+        expectedRevision: REV_1,
+        change: { ...change, proposalSource: source },
+      };
+      await expect(
+        port.update(SCOPE_A, request as WorkbenchMemoryUpdateRequest),
+      ).rejects.toBe("unsafe_input");
+    }
+    expect(invoke).not.toHaveBeenCalled();
+    for (const extra of [
+      { proposal: "lead" },
+      { proposalSource: "source-A" },
+      { proposal: "other", proposalSource: "source-A" },
+      { proposal: "lead", proposalSource: "source-A", origin: "repository" },
+      { origin: "conversation", locator: "Codex 本人发言" },
+      { origin: "conversation", locator: "Codex 本人发言", proposal: "lead" },
+      {
+        origin: "conversation",
+        locator: "其他发言",
+        proposal: "lead",
+        proposalSource: "source-A",
+      },
+    ]) {
+      invoke.mockResolvedValueOnce({
+        ...populatedSnapshot,
+        captures: [{ ...validCapture, ...extra }],
+      });
+      await expect(port.read(SCOPE_A)).rejects.toBe("invalid_result");
+    }
+    const item = {
+      ...validItem,
+      id: CAPTURE_ID,
+      proposal: "lead",
+      text: "开头先给出是否建议合作的判断。",
+      expiresAtMs: null,
+      ruleKey: null,
+      allowedAgents: ["codex"],
+    };
+    const after = { ...emptySnapshot, revision: REV_2, items: [item] };
+    invoke.mockResolvedValueOnce({
+      ...after,
+      items: [
+        { ...validItem, origin: "conversation", locator: "Codex 本人发言" },
+      ],
+    });
+    await expect(port.read(SCOPE_A)).rejects.toBe("invalid_result");
+    const request = { expectedRevision: REV_1, change };
+    for (const extra of [
+      { id: ITEM_ID },
+      { version: 1 },
+      { paused: true },
+      { text: "改写" },
+      { scope: "personal" },
+      { allowedAgents: ["codex", "claude-code"] },
+      { proposalSource: "source-A" },
+      { origin: "conversation", locator: "其他发言" },
+      { origin: "conversation", locator: "Codex 本人发言", scope: "personal" },
+    ]) {
+      invoke.mockResolvedValueOnce({
+        ...after,
+        items: [{ ...item, ...extra }],
+      });
+      await expect(port.update(SCOPE_A, request)).rejects.toBe(
+        "invalid_result",
+      );
+    }
+    invoke.mockResolvedValueOnce(after);
+    await expect(port.update(SCOPE_A, request)).resolves.toEqual(after);
+  });
+
   describe("read(scope)", () => {
     it("reads an empty store with revision null via static read_workbench_memory invoke", async () => {
       invoke.mockResolvedValueOnce(emptySnapshot);

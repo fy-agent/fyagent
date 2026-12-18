@@ -455,6 +455,58 @@ fn resolver_uses_config_root_name_and_named_profile_ignores_agent_override() {
 }
 
 #[test]
+fn named_profiles_match_omp_config_path_before_accessing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let resolve = |name: &str| {
+        resolve_omp_paths_from_input(OmpResolverInput {
+            home: dir.path().to_path_buf(),
+            cwd: dir.path().join("project"),
+            cli_profile: None,
+            omp_profile: Some(name.into()),
+            pi_profile: Some("other".into()),
+            pi_config_dir: None,
+            pi_coding_agent_dir: None,
+        })
+    };
+    for name in [
+        "Work",
+        "aB",
+        ".hidden",
+        "-x",
+        "_x",
+        "foo.",
+        "con.txt",
+        "aux",
+        "com0",
+        "lpt9.ini",
+        "prn",
+        "nul",
+        "work name",
+        "../outside",
+        &"a".repeat(65),
+    ] {
+        assert!(
+            matches!(resolve(name), Err(AppError::InvalidInput(_))),
+            "{name}"
+        );
+    }
+    for name in [
+        "dev_01",
+        "0",
+        "team.a-2",
+        "con-team",
+        "lpt10",
+        &"x".repeat(64),
+    ] {
+        assert_eq!(
+            resolve(name).unwrap().agent_dir,
+            dir.path().join(".omp/profiles").join(name).join("agent")
+        );
+    }
+    assert!(!dir.path().join(".omp").exists());
+}
+
+#[test]
 fn explicit_blank_omp_profile_selects_default_before_legacy_profile() {
     let dir = tempfile::tempdir().unwrap();
     for profile in ["", " ", "default"] {

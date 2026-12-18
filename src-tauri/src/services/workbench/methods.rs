@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 mod draft;
+mod experience;
 pub(crate) mod host;
 mod share;
 mod template;
@@ -112,7 +113,7 @@ struct LocalBinding {
     items: Vec<ContextRef>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Revision {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,7 +135,7 @@ impl Revision {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Event {
     id: Uuid,
@@ -142,7 +143,7 @@ struct Event {
     at_ms: u64,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Book {
     items: BTreeMap<Uuid, Vec<Revision>>,
@@ -165,6 +166,26 @@ pub(crate) struct Preview {
 }
 
 impl Book {
+    // A suggestion creates an independent project-only check. Personal books
+    // may contain tools, private context or unrelated methods with the same
+    // title. None of those bindings is inherited by an automatic request.
+    pub(super) fn reviewed_check(&self, id: &str) -> bool {
+        let Ok(id) = Uuid::parse_str(id) else {
+            return false;
+        };
+        let Some(row) = self.items.get(&id).and_then(|history| history.last()) else {
+            return false;
+        };
+        let Content::Method { checklist, .. } = &row.content else {
+            return false;
+        };
+        self.items.len() == 1
+            && row.binding.is_none()
+            && !row.portable_needs().any()
+            && checklist.len() == 1
+            && checklist[0] == super::experience::Proposal::Check.text()
+    }
+
     fn get(&self, id: Uuid, revision: u32) -> Result<&Revision> {
         let index = revision.checked_sub(1).ok_or(Stale)? as usize;
         self.items

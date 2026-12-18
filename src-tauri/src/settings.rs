@@ -206,6 +206,9 @@ pub struct AppSettings {
     /// 代理接管记账与启动费用回填（不读会话文件）不受此开关影响。
     #[serde(default = "default_session_auto_sync_enabled")]
     pub session_auto_sync_enabled: bool,
+    /// 本机是否允许记录、查询和自动带入 Codex 经验。
+    #[serde(default = "default_true")]
+    pub codex_experience_enabled: bool,
     /// Whether to show the failover toggle independently on the main page
     #[serde(default)]
     pub enable_failover_toggle: bool,
@@ -293,7 +296,7 @@ pub struct AppSettings {
     pub current_provider_hermes: Option<String>,
 
     // ===== Skill 同步设置 =====
-    /// Skill 同步方式：auto（默认，优先 symlink）、symlink、copy
+    /// Skill 同步方式：auto（默认，复制为可管理的普通目录）、symlink、copy
     #[serde(default)]
     pub skill_sync_method: SyncMethod,
     /// Skill 存储位置：fyagent（默认）或 unified（~/.agents/skills/）
@@ -379,6 +382,7 @@ impl Default for AppSettings {
             usage_confirmed: None,
             usage_dashboard_refresh_interval_ms: None,
             session_auto_sync_enabled: true,
+            codex_experience_enabled: true,
             enable_failover_toggle: false,
             show_profile_switcher: true,
             preserve_codex_official_auth_on_switch: true,
@@ -670,6 +674,12 @@ pub fn get_settings_for_frontend() -> AppSettings {
     settings.s3_sync = None;
     settings.webdav_backup = None;
     settings
+}
+
+pub(crate) fn codex_experience_enabled() -> bool {
+    settings_store()
+        .read()
+        .is_ok_and(|settings| settings.codex_experience_enabled)
 }
 
 pub(crate) fn parse_appearance_theme(value: &str) -> Option<&'static str> {

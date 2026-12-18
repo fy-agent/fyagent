@@ -5,6 +5,7 @@
 pub(crate) mod change_plan;
 mod config_pack;
 pub(crate) mod delivery;
+mod experience_notice;
 pub mod failover;
 pub(crate) mod managed_auth;
 pub mod mcp;
@@ -15,6 +16,7 @@ pub(crate) mod provider_snapshot;
 pub mod providers;
 pub mod providers_seed;
 pub mod proxy;
+pub(crate) mod scoped_assignment;
 pub(crate) mod session_restore;
 pub mod settings;
 pub mod skills;
