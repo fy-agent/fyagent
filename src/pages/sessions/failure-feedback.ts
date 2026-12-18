@@ -49,6 +49,87 @@ export function readFailureFeedback(
   };
 }
 
+// Rejections `restore_package` returns before any receipt is committed: the
+// capability/writer gate, workspace and store resolution, package reading,
+// selection and identity checks run before `claim_batch`, and claim-time
+// conflicts roll back its single transaction. Errors that can follow a claim
+// (`receiptStoreFailed`, `attemptNotFound`) or describe a write stay out.
+const PRE_CLAIM_RESTORE_REJECTION_CODES: ReadonlySet<string> = new Set([
+  "targetDirectoryNotFound",
+  "providerMismatch",
+  "providerNotInstalled",
+  "providerVersionUnsupported",
+  "capabilityProbeFailed",
+  "targetStoreUnidentified",
+  "sourceSnapshotConflict",
+  "packageMalformed",
+  "packageSchemaUnsupported",
+  "packageUnknownField",
+  "packageTooLarge",
+  "jsonTooDeep",
+  "messageTooLarge",
+  "tooManyMessages",
+  "sessionTooLarge",
+  "tooManySessions",
+  "extractionRuleUnavailable",
+  "identityFieldInvalid",
+]);
+
+const PRE_CLAIM_NEXT_STEPS: Readonly<Record<string, string>> = {
+  targetDirectoryNotFound:
+    "点击「选择目录」选择当前电脑上的工作区，再确认恢复。",
+  sourceSnapshotConflict: "可改选「另存为新副本」后再确认恢复。",
+  providerMismatch: "请选择与会话来源相同的目标软件后再确认恢复。",
+  providerNotInstalled: "请先安装目标软件后再确认恢复。",
+  providerVersionUnsupported: "请将目标软件更新到已支持的版本后再确认恢复。",
+  capabilityProbeFailed: "请检查目标软件的安装与运行状态后再确认恢复。",
+  targetStoreUnidentified: "请检查目标软件的安装状态后再确认恢复。",
+};
+
+const PRE_CLAIM_RETRY_NEXT_STEPS: Readonly<Record<string, string>> = {
+  targetDirectoryNotFound:
+    "该次恢复绑定的工作区目录已不存在。恢复该目录后可点击「重试同一恢复」，或点击「完成」关闭并重新导入以选择新目录。",
+  sourceSnapshotConflict:
+    "请点击「完成」关闭并重新导入，改选「另存为新副本」后再恢复。",
+  providerMismatch:
+    "请点击「完成」关闭并重新导入，再选择与会话来源相同的目标软件。",
+  providerNotInstalled: "请先安装目标软件后再点击「重试同一恢复」。",
+  providerVersionUnsupported:
+    "请将目标软件更新到已支持的版本后再点击「重试同一恢复」。",
+  capabilityProbeFailed:
+    "请检查目标软件的安装与运行状态后再点击「重试同一恢复」。",
+  targetStoreUnidentified:
+    "请检查目标软件的安装状态后再点击「重试同一恢复」，或点击「完成」关闭后重新导入。",
+};
+
+export function isPreClaimRestoreCode(code: string | undefined): boolean {
+  return code !== undefined && PRE_CLAIM_RESTORE_REJECTION_CODES.has(code);
+}
+
+export function isPreClaimRestoreRejection(error: unknown): boolean {
+  return isPreClaimRestoreCode(parseMigrationError(error).code);
+}
+
+export function preClaimRestoreFeedback(
+  error: unknown,
+  options?: { isRetry?: boolean },
+): SessionFailureFeedback {
+  const parsed = parseMigrationError(error);
+  const isRetry = Boolean(options?.isRetry);
+  const nextSteps = isRetry ? PRE_CLAIM_RETRY_NEXT_STEPS : PRE_CLAIM_NEXT_STEPS;
+  return {
+    code: parsed.code,
+    phase: "恢复前检查未通过",
+    message: parsed.message,
+    writeSummary: "本次未写入任何会话。",
+    nextStep:
+      nextSteps[parsed.code] ??
+      (isRetry
+        ? "请点击「完成」关闭后重新选择会话包并导入。"
+        : "请点击「上一步」重新选择会话包，或修正后再确认恢复。"),
+  };
+}
+
 export function unresolvedRestoreFeedback(
   error: unknown,
 ): SessionFailureFeedback {
@@ -135,6 +216,79 @@ export function hasUnconfirmedRestore(attempts: RestoreAttempt[]): boolean {
       ].includes(attempt.stage),
     )
   );
+}
+
+// A defaultImport that finds its slot occupied returns that slot's existing
+// row (another request ID) instead of claiming a new one. Such a row answers
+// this request; it never authorizes a retry (see `canRetryRestoreRequest`).
+export function isCoveredByRestoreRequest(
+  attempt: RestoreAttempt,
+  request: RestoreRequest,
+): boolean {
+  if (attempt.requestId === request.requestId) return true;
+  return (
+    request.requestKind === "defaultImport" &&
+    attempt.requestKind === "defaultImport" &&
+    Boolean(attempt.idempotencySlot) &&
+    attempt.targetProviderId === request.targetProviderId &&
+    request.snapshotIds.includes(attempt.snapshotId)
+  );
+}
+
+// Rows answering one request: its own rows first, and the covering default-slot
+// row only for a snapshot that has no row of its own and uniquely identifies
+// one target store. Multiple default-slot rows across different target stores
+// fail closed rather than guessing which store the lost request targeted.
+export function receiptsForRestoreRequest(
+  receipts: RestoreAttempt[],
+  request: RestoreRequest,
+): RestoreAttempt[] {
+  const ownRows = receipts.filter(
+    (attempt) => attempt.requestId === request.requestId,
+  );
+  if (request.requestKind !== "defaultImport") {
+    return ownRows;
+  }
+
+  const ownSnapshots = new Set(ownRows.map((attempt) => attempt.snapshotId));
+  const ownStoreIds = new Set(ownRows.map((attempt) => attempt.targetStoreId));
+  if (ownStoreIds.size > 1) {
+    return ownRows;
+  }
+  const knownStoreId =
+    ownStoreIds.size === 1 ? ownRows[0].targetStoreId : undefined;
+
+  const missingSnapshots = Array.from(new Set(request.snapshotIds)).filter(
+    (snapshotId) => !ownSnapshots.has(snapshotId),
+  );
+  if (missingSnapshots.length === 0) {
+    return ownRows;
+  }
+
+  const foreignMatches: RestoreAttempt[] = [];
+  const foreignStoreIds = new Set<string>();
+  for (const snapshotId of missingSnapshots) {
+    const candidates = receipts.filter(
+      (attempt) =>
+        attempt.requestId !== request.requestId &&
+        attempt.requestKind === "defaultImport" &&
+        Boolean(attempt.idempotencySlot) &&
+        attempt.targetProviderId === request.targetProviderId &&
+        attempt.snapshotId === snapshotId &&
+        (knownStoreId === undefined || attempt.targetStoreId === knownStoreId),
+    );
+    if (candidates.length !== 1) {
+      continue;
+    }
+    foreignMatches.push(candidates[0]);
+    foreignStoreIds.add(candidates[0].targetStoreId);
+  }
+
+  if (foreignStoreIds.size > 1) {
+    return ownRows;
+  }
+
+  return [...ownRows, ...foreignMatches];
 }
 
 export function canRetryRestoreRequest(

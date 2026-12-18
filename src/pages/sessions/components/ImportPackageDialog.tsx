@@ -18,6 +18,7 @@ import { Button } from "../../../shared/ui/Button";
 import { usePersistentVisibility } from "../../../shared/ui/PersistentSurface";
 import { Checkbox, Spinner } from "../../../shared/ui/primitives";
 import type { DialogOriginRef } from "../../../shared/ui/dialogOrigin";
+import { useVisibleFocus } from "../../../shared/ui/useVisibleFocus";
 import { subscribeNativeFileDrop } from "../../../shared/platform/fileDrop";
 import { FailureFeedback } from "./FailureFeedback";
 import { SessionEvidenceDetails } from "./SessionEvidenceDetails";
@@ -25,7 +26,11 @@ import { getProviderOpenGuide } from "../provider-guides";
 import {
   canRetryRestoreRequest,
   hasUnconfirmedRestore,
+  isPreClaimRestoreCode,
+  isPreClaimRestoreRejection,
+  preClaimRestoreFeedback,
   readFailureFeedback,
+  receiptsForRestoreRequest,
   restoreAttemptFeedback,
   unresolvedRestoreFeedback,
   type SessionFailureFeedback,
@@ -48,6 +53,45 @@ import {
 
 const SUPPORTED_PACKAGE_EXTENSION = /\.(?:json|fyagent-session)$/i;
 const DROP_DEDUP_WINDOW_MS = 400;
+const READBACK_NEXT_STEP =
+  "草稿和已写入记录已保留。可点击「重新校验」或重新核对导入结果，不再次写入。";
+
+function readbackMismatchFeedback(
+  attempt: RestoreAttempt,
+): SessionFailureFeedback {
+  return {
+    ...restoreAttemptFeedback(attempt),
+    phase: "目标读回校验失败",
+    message: parseMigrationError(attempt.lastError).message,
+    nextStep: READBACK_NEXT_STEP,
+  };
+}
+
+function readbackCallFeedback(
+  attempt: RestoreAttempt,
+  error: unknown,
+): SessionFailureFeedback {
+  return {
+    ...restoreAttemptFeedback(attempt),
+    phase: "目标读回调用失败",
+    message: parseMigrationError(error).message,
+    nextStep: READBACK_NEXT_STEP,
+  };
+}
+
+// The banner follows the first written card that still has a readback error.
+function firstReadbackFailure(
+  attempts: RestoreAttempt[],
+  errors: ReadonlyMap<string, SessionFailureFeedback>,
+): SessionFailureFeedback | null {
+  for (const attempt of attempts) {
+    if (attempt.stage !== "nativeWritten") continue;
+    const recorded = errors.get(attempt.attemptId);
+    if (recorded) return recorded;
+    if (attempt.lastError) return readbackMismatchFeedback(attempt);
+  }
+  return null;
+}
 
 function isSupportedPackagePath(candidate: string): boolean {
   return SUPPORTED_PACKAGE_EXTENSION.test(candidate.trim());
@@ -241,11 +285,74 @@ export function ImportPackageDialog({
   const recentDropRef = useRef<{ path: string; at: number } | null>(null);
   const packageInputRef = useRef<HTMLInputElement>(null);
   const workspaceInputRef = useRef<HTMLInputElement>(null);
-  const [unconfirmedRequest, setUnconfirmedRequest] = useState(false);
+  const [hasActiveUnconfirmedWrite, setHasActiveUnconfirmedWrite] =
+    useState(false);
   const [reviewing, setReviewing] = useState(false);
+  const [verifyingAttemptIds, setVerifyingAttemptIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+  const [readbackErrors, setReadbackErrors] = useState<
+    ReadonlyMap<string, SessionFailureFeedback>
+  >(() => new Map());
+  const [workspaceFocusRequest, setWorkspaceFocusRequest] = useState(0);
+  const restoreResultRef = useRef<RestoreAttempt[] | null>(null);
+  const readbackErrorsRef = useRef<ReadonlyMap<string, SessionFailureFeedback>>(
+    new Map(),
+  );
+  const hasActiveUnconfirmedWriteRef = useRef(false);
+  const isRestoringRef = useRef(false);
+  const isAutoVerifyingRef = useRef(false);
+  const reviewingRef = useRef(false);
+  const verifyingAttemptIdsRef = useRef<Set<string>>(new Set());
+
+  const updateRestoreResult = useCallback((next: RestoreAttempt[] | null) => {
+    restoreResultRef.current = next;
+    setRestoreResult(next);
+  }, []);
+
+  const updateReadbackErrors = useCallback(
+    (next: ReadonlyMap<string, SessionFailureFeedback>) => {
+      readbackErrorsRef.current = next;
+      setReadbackErrors(next);
+    },
+    [],
+  );
+
+  const updateHasActiveUnconfirmedWrite = useCallback((next: boolean) => {
+    hasActiveUnconfirmedWriteRef.current = next;
+    setHasActiveUnconfirmedWrite(next);
+  }, []);
+
+  const updateIsRestoring = useCallback((next: boolean) => {
+    isRestoringRef.current = next;
+    setIsRestoring(next);
+  }, []);
+
+  const updateIsAutoVerifying = useCallback((next: boolean) => {
+    isAutoVerifyingRef.current = next;
+    setIsAutoVerifying(next);
+  }, []);
+
+  const updateReviewing = useCallback((next: boolean) => {
+    reviewingRef.current = next;
+    setReviewing(next);
+  }, []);
+
+  const isBusyNow = useCallback(
+    () =>
+      isRestoringRef.current ||
+      isAutoVerifyingRef.current ||
+      reviewingRef.current ||
+      verifyingAttemptIdsRef.current.size > 0,
+    [],
+  );
+
+  const visibleFocus = useVisibleFocus();
   const surfaceVisible = usePersistentVisibility();
-  const bindingLocked =
-    isRestoring || isAutoVerifying || unconfirmedRequest || reviewing;
+  const isVerifyingReadback = verifyingAttemptIds.size > 0;
+  const isBusy =
+    isRestoring || isAutoVerifying || reviewing || isVerifyingReadback;
+  const bindingLocked = isBusy || hasActiveUnconfirmedWrite;
   const wasOpenRef = useRef(false);
 
   // Permanent mounting keeps unresolved operations, but a fresh opening must
@@ -253,10 +360,20 @@ export function ImportPackageDialog({
   useEffect(() => {
     const opening = open && !wasOpenRef.current;
     wasOpenRef.current = open;
-    if (opening && !unconfirmedRequest && !frozenRequestRef.current) {
+    if (opening && !hasActiveUnconfirmedWrite && !frozenRequestRef.current) {
       setTargetWorkspace(initialTargetWorkspace || "");
     }
-  }, [open, initialTargetWorkspace, unconfirmedRequest]);
+  }, [open, initialTargetWorkspace, hasActiveUnconfirmedWrite]);
+
+  // A wrong workspace is fixed in place: land on its field after the failure
+  // banner has mounted so the next action is one directory pick.
+  useEffect(() => {
+    if (workspaceFocusRequest === 0) return;
+    const input = workspaceInputRef.current;
+    if (!input || input.disabled) return;
+    input.focus();
+    input.select();
+  }, [workspaceFocusRequest]);
 
   // When target provider selection changes, update snapshot selection
   const handleTargetProviderChange = (newProvider: string) => {
@@ -302,11 +419,18 @@ export function ImportPackageDialog({
     requestIdRef.current = "";
     frozenRequestRef.current = null;
     notifiedSuccessKeyRef.current = null;
+    verifyingAttemptIdsRef.current.clear();
+    setVerifyingAttemptIds(new Set());
     setFrozenRequest(null);
-    setRestoreResult(null);
+    updateRestoreResult(null);
     setRestoreError(null);
-    setUnconfirmedRequest(false);
-  }, []);
+    updateReadbackErrors(new Map());
+    updateHasActiveUnconfirmedWrite(false);
+  }, [
+    updateHasActiveUnconfirmedWrite,
+    updateReadbackErrors,
+    updateRestoreResult,
+  ]);
 
   const computeSuccessKey = (
     pkgKey: string | undefined,
@@ -319,7 +443,13 @@ export function ImportPackageDialog({
 
   const handleReadPackage = useCallback(
     async (overridePath?: string) => {
-      if (bindingLocked || readingRef.current) return;
+      if (
+        bindingLocked ||
+        isBusyNow() ||
+        hasActiveUnconfirmedWriteRef.current ||
+        readingRef.current
+      )
+        return;
       const resolvedPath = (overridePath ?? packagePath).trim();
       if (!resolvedPath) {
         setReadError({
@@ -356,8 +486,8 @@ export function ImportPackageDialog({
             matchingSnapshots.includes(attempt.snapshotId),
         );
         if (existing.length > 0 && hasUnconfirmedRestore(existing)) {
-          setRestoreResult(existing);
-          setUnconfirmedRequest(true);
+          updateRestoreResult(existing);
+          updateHasActiveUnconfirmedWrite(true);
         }
       } catch (err) {
         if (token !== activeExecutionTokenRef.current) return;
@@ -372,7 +502,15 @@ export function ImportPackageDialog({
         }
       }
     },
-    [bindingLocked, clearAttemptContext, onReadPackage, packagePath],
+    [
+      bindingLocked,
+      clearAttemptContext,
+      isBusyNow,
+      onReadPackage,
+      packagePath,
+      updateHasActiveUnconfirmedWrite,
+      updateRestoreResult,
+    ],
   );
 
   const handleDroppedFilePath = useCallback(
@@ -527,8 +665,10 @@ export function ImportPackageDialog({
   ): Promise<{
     finalAttempts: RestoreAttempt[];
     readbackFailure: SessionFailureFeedback | null;
+    readbackFailures: Map<string, SessionFailureFeedback>;
     ranAutoVerify: boolean;
   }> => {
+    const readbackFailures = new Map<string, SessionFailureFeedback>();
     if (
       !onVerifyReadback ||
       !initialAttempts.some((item) => item.stage === "nativeWritten")
@@ -536,22 +676,24 @@ export function ImportPackageDialog({
       return {
         finalAttempts: initialAttempts,
         readbackFailure: null,
+        readbackFailures,
         ranAutoVerify: false,
       };
     }
 
-    setIsAutoVerifying(true);
+    updateIsAutoVerifying(true);
     const updatedAttempts: RestoreAttempt[] = [];
-    let readbackFailure: SessionFailureFeedback | null = null;
+    const settle = () => ({
+      finalAttempts: updatedAttempts,
+      readbackFailure: firstReadbackFailure(updatedAttempts, readbackFailures),
+      readbackFailures,
+      ranAutoVerify: true,
+    });
 
     try {
       for (const item of initialAttempts) {
         if (executionToken !== activeExecutionTokenRef.current) {
-          return {
-            finalAttempts: updatedAttempts,
-            readbackFailure,
-            ranAutoVerify: true,
-          };
+          return settle();
         }
         if (item.stage !== "nativeWritten") {
           updatedAttempts.push(item);
@@ -560,40 +702,24 @@ export function ImportPackageDialog({
         try {
           const verified = await onVerifyReadback(item.attemptId);
           updatedAttempts.push(verified);
-          if (
-            verified.stage === "nativeWritten" &&
-            verified.lastError &&
-            !readbackFailure
-          ) {
-            readbackFailure = {
-              ...restoreAttemptFeedback(verified),
-              phase: "目标读回校验失败",
-              message: parseMigrationError(verified.lastError).message,
-              nextStep:
-                "草稿和已写入记录已保留。可点击「重新校验」或重新核对导入结果，不再次写入。",
-            };
+          if (verified.stage === "nativeWritten" && verified.lastError) {
+            readbackFailures.set(
+              verified.attemptId,
+              readbackMismatchFeedback(verified),
+            );
           }
         } catch (error) {
           updatedAttempts.push(item);
-          if (!readbackFailure) {
-            readbackFailure = {
-              ...restoreAttemptFeedback(item),
-              phase: "目标读回调用失败",
-              message: parseMigrationError(error).message,
-              nextStep:
-                "草稿和已写入记录已保留。可点击「重新校验」或重新核对导入结果，不再次写入。",
-            };
-          }
+          readbackFailures.set(
+            item.attemptId,
+            readbackCallFeedback(item, error),
+          );
         }
       }
-      return {
-        finalAttempts: updatedAttempts,
-        readbackFailure,
-        ranAutoVerify: true,
-      };
+      return settle();
     } finally {
       if (executionToken === activeExecutionTokenRef.current) {
-        setIsAutoVerifying(false);
+        updateIsAutoVerifying(false);
       }
     }
   };
@@ -618,10 +744,17 @@ export function ImportPackageDialog({
     : [];
 
   const handleExecuteRestore = async (retryRequest?: RestoreRequest) => {
-    if (!readResult || bindingLocked) return;
+    if (
+      !readResult ||
+      bindingLocked ||
+      isBusyNow() ||
+      hasActiveUnconfirmedWriteRef.current
+    )
+      return;
+    const previousResult = restoreResultRef.current;
     if (
       retryRequest &&
-      !canRetryRestoreRequest(restoreResult || [], retryRequest)
+      !canRetryRestoreRequest(previousResult || [], retryRequest)
     )
       return;
     if (!probeSupport.supported) {
@@ -653,9 +786,10 @@ export function ImportPackageDialog({
     }
 
     notifiedSuccessKeyRef.current = null;
-    setRestoreResult(null);
+    updateRestoreResult(null);
+    updateReadbackErrors(new Map());
     setRestoreError(null);
-    setIsRestoring(true);
+    updateIsRestoring(true);
 
     const executionToken = ++activeExecutionTokenRef.current;
 
@@ -679,6 +813,7 @@ export function ImportPackageDialog({
       bindingKeyRef.current = currentBindingKey;
     }
     requestIdRef.current = requestId;
+    let restoreReplied = false;
 
     try {
       const request: RestoreRequest = retryRequest || {
@@ -696,16 +831,22 @@ export function ImportPackageDialog({
       setFrozenRequest(frozenRequestRef.current);
 
       const attempts = await onRestore(request);
+      restoreReplied = true;
 
       // Protect against stale async updates if dialog was reset or re-executed
       if (executionToken !== activeExecutionTokenRef.current) return;
 
-      const { finalAttempts, readbackFailure, ranAutoVerify } =
-        await runAutoReadback(attempts, executionToken);
+      const {
+        finalAttempts,
+        readbackFailure,
+        readbackFailures,
+        ranAutoVerify,
+      } = await runAutoReadback(attempts, executionToken);
 
       if (executionToken !== activeExecutionTokenRef.current) return;
 
-      setRestoreResult(finalAttempts);
+      updateRestoreResult(finalAttempts);
+      updateReadbackErrors(readbackFailures);
       if (readbackFailure) {
         setRestoreError(readbackFailure);
       }
@@ -718,11 +859,11 @@ export function ImportPackageDialog({
               attempt.targetProviderId === request.targetProviderId,
           ),
         );
-      setUnconfirmedRequest(
-        hasUnconfirmedRestore(finalAttempts) ||
-          (finalAttempts.some((attempt) => attempt.stage === "failed") &&
-            !canRetryRestoreRequest(finalAttempts, frozenRequestRef.current)) ||
-          !completeSelection,
+      // Only an unsettled row or a missing selection keeps the request alive
+      // across closing. Settled failures disable reconfiguration in place but
+      // let closing start a fresh import.
+      updateHasActiveUnconfirmedWrite(
+        hasUnconfirmedRestore(finalAttempts) || !completeSelection,
       );
       const pkgKey = `${request.packagePath}::${readResult.package.sessions
         .map((s) => s.snapshotId)
@@ -745,36 +886,68 @@ export function ImportPackageDialog({
       });
     } catch (err) {
       if (executionToken !== activeExecutionTokenRef.current) return;
-      setRestoreResult(null);
-      setUnconfirmedRequest(true);
+      if (!restoreReplied && isPreClaimRestoreRejection(err)) {
+        // Rejected before any receipt was claimed: nothing was written and
+        // nothing needs reconciling. Keep the package, selection and fields
+        // editable so the user fixes the cause in place.
+        const isRetry = Boolean(retryRequest && previousResult);
+        updateHasActiveUnconfirmedWrite(false);
+        setRestoreError(preClaimRestoreFeedback(err, { isRetry }));
+        if (isRetry && previousResult) {
+          // The failed rows of the frozen request are still the authority;
+          // keep them so the same request stays retryable.
+          updateRestoreResult(previousResult);
+        } else {
+          updateRestoreResult(null);
+          frozenRequestRef.current = null;
+          setFrozenRequest(null);
+          // The rejected action is finished; the next confirmation is a new one.
+          bindingKeyRef.current = "";
+          requestIdRef.current = "";
+          if (parseMigrationError(err).code === "targetDirectoryNotFound") {
+            setWorkspaceFocusRequest((count) => count + 1);
+          }
+        }
+        return;
+      }
+      updateRestoreResult(null);
+      updateHasActiveUnconfirmedWrite(true);
       setRestoreError(unresolvedRestoreFeedback(err));
     } finally {
       if (executionToken === activeExecutionTokenRef.current) {
-        setIsRestoring(false);
+        updateIsRestoring(false);
       }
     }
   };
 
   const handleReviewRestore = async () => {
-    if (!onReviewRestore || reviewing || isRestoring || isAutoVerifying) return;
-    setReviewing(true);
+    if (!onReviewRestore || isBusyNow()) return;
+    updateReviewing(true);
     const token = activeExecutionTokenRef.current;
     try {
       const receipts = await onReviewRestore();
       if (token !== activeExecutionTokenRef.current) return;
-      // Match the exact invocation, including default-slot rows returned by
-      // the writer. Unrelated/foreign rows never unlock this selection.
+      // Match the exact invocation, including the default-slot row a
+      // defaultImport returns in place of a new claim. Unrelated/foreign rows
+      // never unlock this selection.
+      const frozen = frozenRequestRef.current;
+      const currentRestoreResult = restoreResultRef.current;
+      const answering = frozen
+        ? receiptsForRestoreRequest(receipts, frozen)
+        : [];
       const relevant = receipts.filter(
         (attempt) =>
-          attempt.requestId === requestIdRef.current ||
-          restoreResult?.some(
+          answering.includes(attempt) ||
+          currentRestoreResult?.some(
             (previous) => previous.attemptId === attempt.attemptId,
           ),
       );
-      const expectedSnapshotIds = frozenRequestRef.current
-        ? frozenRequestRef.current.snapshotIds
-        : restoreResult
-          ? restoreResult.map((item) => item.snapshotId)
+      const expectedProviderId =
+        frozen?.targetProviderId ?? selectedTargetProviderId;
+      const expectedSnapshotIds = frozen
+        ? frozen.snapshotIds
+        : currentRestoreResult
+          ? currentRestoreResult.map((item) => item.snapshotId)
           : Array.from(selectedSnapshotIds);
       const complete =
         expectedSnapshotIds.length > 0 &&
@@ -782,36 +955,33 @@ export function ImportPackageDialog({
           relevant.some(
             (attempt) =>
               attempt.snapshotId === id &&
-              attempt.targetProviderId === selectedTargetProviderId,
+              attempt.targetProviderId === expectedProviderId,
           ),
         );
-      if (!complete) {
+      const coversPreviousAttempts =
+        frozen !== null ||
+        !currentRestoreResult ||
+        currentRestoreResult.every((previous) =>
+          relevant.some((attempt) => attempt.attemptId === previous.attemptId),
+        );
+      if (!complete || !coversPreviousAttempts) {
         setRestoreError(
           unresolvedRestoreFeedback({ code: "reconciliationRequired" }),
         );
-        setUnconfirmedRequest(true);
+        updateHasActiveUnconfirmedWrite(true);
         return;
       }
 
-      const { finalAttempts, readbackFailure } = await runAutoReadback(
-        relevant,
-        token,
-      );
+      const { finalAttempts, readbackFailure, readbackFailures } =
+        await runAutoReadback(relevant, token);
       if (token !== activeExecutionTokenRef.current) return;
 
-      setRestoreResult(finalAttempts);
+      updateRestoreResult(finalAttempts);
+      updateReadbackErrors(readbackFailures);
       setRestoreError(readbackFailure);
-      const nextUnconfirmed =
-        hasUnconfirmedRestore(finalAttempts) ||
-        (finalAttempts.some((attempt) => attempt.stage === "failed") &&
-          !canRetryRestoreRequest(finalAttempts, frozenRequestRef.current));
-      setUnconfirmedRequest(nextUnconfirmed);
-      if (
-        !nextUnconfirmed &&
-        !finalAttempts.some(
-          (attempt) => attempt.stage === "needsReconciliation",
-        )
-      ) {
+      const nextUnconfirmed = hasUnconfirmedRestore(finalAttempts);
+      updateHasActiveUnconfirmedWrite(nextUnconfirmed);
+      if (!nextUnconfirmed) {
         onReviewResolved?.(finalAttempts, frozenRequestRef.current?.requestId);
       }
       if (
@@ -839,36 +1009,51 @@ export function ImportPackageDialog({
       if (token === activeExecutionTokenRef.current)
         setRestoreError(unresolvedRestoreFeedback(err));
     } finally {
-      if (token === activeExecutionTokenRef.current) setReviewing(false);
+      if (token === activeExecutionTokenRef.current) updateReviewing(false);
     }
   };
 
   const handleRetryReadback = async (attempt: RestoreAttempt) => {
-    if (!onVerifyReadback || reviewing || isRestoring || isAutoVerifying)
+    if (
+      !onVerifyReadback ||
+      isRestoringRef.current ||
+      isAutoVerifyingRef.current ||
+      reviewingRef.current ||
+      verifyingAttemptIdsRef.current.has(attempt.attemptId)
+    ) {
       return;
-    setReviewing(true);
+    }
+    verifyingAttemptIdsRef.current.add(attempt.attemptId);
+    setVerifyingAttemptIds(new Set(verifyingAttemptIdsRef.current));
     const token = activeExecutionTokenRef.current;
     try {
       const updated = await onVerifyReadback(attempt.attemptId);
       if (token !== activeExecutionTokenRef.current) return;
-      const next = (restoreResult || []).map((previous) =>
+      const next = (restoreResultRef.current || []).map((previous) =>
         previous.attemptId === updated.attemptId ? updated : previous,
       );
-      setRestoreResult(next);
-      const failedReadback = next.find(
-        (item) => item.stage === "nativeWritten" && item.lastError,
-      );
-      if (failedReadback && failedReadback.lastError) {
-        setRestoreError({
-          ...restoreAttemptFeedback(failedReadback),
-          phase: "目标读回校验失败",
-          message: parseMigrationError(failedReadback.lastError).message,
-          nextStep:
-            "草稿和已写入记录已保留。可点击「重新校验」或重新核对导入结果，不再次写入。",
-        });
+      updateRestoreResult(next);
+      // Each written card keeps its own readback error; one card passing
+      // never hides the retry of another.
+      const nextErrors = new Map(readbackErrorsRef.current);
+      if (updated.stage === "nativeWritten" && updated.lastError) {
+        nextErrors.set(updated.attemptId, readbackMismatchFeedback(updated));
       } else {
-        setRestoreError(null);
+        nextErrors.delete(updated.attemptId);
       }
+      for (const id of Array.from(nextErrors.keys())) {
+        if (
+          !next.some(
+            (item) => item.attemptId === id && item.stage === "nativeWritten",
+          )
+        ) {
+          nextErrors.delete(id);
+        }
+      }
+      updateReadbackErrors(nextErrors);
+      setRestoreError(firstReadbackFailure(next, nextErrors));
+      const expectedProviderId =
+        frozenRequestRef.current?.targetProviderId ?? selectedTargetProviderId;
       const expectedSnapshotIds = frozenRequestRef.current
         ? frozenRequestRef.current.snapshotIds
         : next.map((item) => item.snapshotId);
@@ -878,20 +1063,12 @@ export function ImportPackageDialog({
           next.some(
             (item) =>
               item.snapshotId === id &&
-              item.targetProviderId === selectedTargetProviderId,
+              item.targetProviderId === expectedProviderId,
           ),
         );
-      const nextUnconfirmed =
-        hasUnconfirmedRestore(next) ||
-        (next.some((item) => item.stage === "failed") &&
-          !canRetryRestoreRequest(next, frozenRequestRef.current)) ||
-        !completeSelection;
-      setUnconfirmedRequest(nextUnconfirmed);
-      if (
-        completeSelection &&
-        !nextUnconfirmed &&
-        !next.some((item) => item.stage === "needsReconciliation")
-      ) {
+      const nextUnconfirmed = hasUnconfirmedRestore(next) || !completeSelection;
+      updateHasActiveUnconfirmedWrite(nextUnconfirmed);
+      if (!nextUnconfirmed) {
         onReviewResolved?.(next, frozenRequestRef.current?.requestId);
       }
       if (
@@ -918,16 +1095,21 @@ export function ImportPackageDialog({
         }
       }
     } catch (error) {
-      if (token === activeExecutionTokenRef.current)
-        setRestoreError({
-          ...restoreAttemptFeedback(attempt),
-          phase: "目标读回调用失败",
-          message: parseMigrationError(error).message,
-          nextStep:
-            "草稿和已写入记录已保留。可点击「重新校验」或重新核对导入结果，不再次写入。",
-        });
+      if (token === activeExecutionTokenRef.current) {
+        const feedback = readbackCallFeedback(attempt, error);
+        const nextErrors = new Map(readbackErrorsRef.current);
+        nextErrors.set(attempt.attemptId, feedback);
+        updateReadbackErrors(nextErrors);
+        setRestoreError(
+          firstReadbackFailure(restoreResultRef.current || [], nextErrors) ??
+            feedback,
+        );
+      }
     } finally {
-      if (token === activeExecutionTokenRef.current) setReviewing(false);
+      if (token === activeExecutionTokenRef.current) {
+        verifyingAttemptIdsRef.current.delete(attempt.attemptId);
+        setVerifyingAttemptIds(new Set(verifyingAttemptIdsRef.current));
+      }
     }
   };
 
@@ -936,7 +1118,7 @@ export function ImportPackageDialog({
     readingRef.current = false;
     recentDropRef.current = null;
     setReadResult(null);
-    setRestoreResult(null);
+    updateRestoreResult(null);
     setReadError(null);
     setRestoreError(null);
     setPackagePath("");
@@ -948,22 +1130,28 @@ export function ImportPackageDialog({
     requestIdRef.current = "";
     frozenRequestRef.current = null;
     notifiedSuccessKeyRef.current = null;
+    verifyingAttemptIdsRef.current.clear();
+    setVerifyingAttemptIds(new Set());
     setFrozenRequest(null);
-    setIsRestoring(false);
-    setIsAutoVerifying(false);
+    updateIsRestoring(false);
+    updateIsAutoVerifying(false);
     setIsReading(false);
-    setUnconfirmedRequest(false);
-    setReviewing(false);
+    updateHasActiveUnconfirmedWrite(false);
+    updateReviewing(false);
+    updateReadbackErrors(new Map());
+    setWorkspaceFocusRequest(0);
   };
 
   // Safe dialog close: forbidden during active restore or verification request
   const handleSafeOpenChange = (next: boolean) => {
-    if (isRestoring || isAutoVerifying || reviewing) return;
-    if (!next && !unconfirmedRequest) handleReset();
+    if (isBusyNow()) return;
+    if (!next && !hasActiveUnconfirmedWriteRef.current) handleReset();
     onOpenChange(next);
   };
 
   // Determine result banner presentation using shared classifier
+  const expectedProviderId =
+    frozenRequest?.targetProviderId ?? selectedTargetProviderId;
   const expectedSnapshotIds = frozenRequest
     ? frozenRequest.snapshotIds
     : restoreResult
@@ -976,20 +1164,22 @@ export function ImportPackageDialog({
         restoreResult.some(
           (attempt) =>
             attempt.snapshotId === id &&
-            attempt.targetProviderId === selectedTargetProviderId,
+            attempt.targetProviderId === expectedProviderId,
         ),
       ),
   );
   const canRetry = restoreResult
     ? canRetryRestoreRequest(restoreResult, frozenRequest)
     : false;
+  // A settled failure (same-request retry, a foreign default-slot row or part
+  // of a mixed batch) is never resubmitted as a new batch from this view.
+  const hasSettledFailure = Boolean(
+    restoreResult?.some((attempt) => attempt.stage === "failed"),
+  );
+  const showsConfigureStep = Boolean(readResult && !restoreResult);
+  const restoreErrorIsPreClaim = isPreClaimRestoreCode(restoreError?.code);
   const canRetryButtonEnabled =
-    canRetry &&
-    !unconfirmedRequest &&
-    !isRestoring &&
-    !isAutoVerifying &&
-    !reviewing &&
-    probeSupport.supported;
+    canRetry && !bindingLocked && probeSupport.supported;
   const classification = classifyRestoreResults(restoreResult, {
     hasIncompleteSelection,
     canRetryBatch: canRetryButtonEnabled,
@@ -1010,6 +1200,10 @@ export function ImportPackageDialog({
     <Dialog
       open={open}
       originRef={originRef}
+      dismissible={!isBusy}
+      onEscapeKeyDown={(event) => {
+        if (isBusyNow()) event.preventDefault();
+      }}
       onOpenChange={handleSafeOpenChange}
       size="wide"
       title="导入跨设备会话包"
@@ -1018,13 +1212,7 @@ export function ImportPackageDialog({
         restoreResult ? (
           <>
             <Button
-              disabled={
-                unconfirmedRequest ||
-                reviewing ||
-                isRestoring ||
-                isAutoVerifying ||
-                canRetry
-              }
+              disabled={bindingLocked || hasSettledFailure}
               onClick={() => {
                 clearAttemptContext();
               }}
@@ -1048,7 +1236,7 @@ export function ImportPackageDialog({
             )}
             {onReviewRestore && !classification.isAllCleanSuccess && (
               <Button
-                disabled={reviewing || isRestoring || isAutoVerifying}
+                disabled={isBusy}
                 onClick={() => void handleReviewRestore()}
               >
                 {reviewing ? "正在核对…" : "重新核对导入结果"}
@@ -1056,7 +1244,7 @@ export function ImportPackageDialog({
             )}
             {canOpenSingleRestored && restoreResult?.[0] && (
               <Button
-                disabled={isRestoring || isAutoVerifying || reviewing}
+                disabled={isBusy}
                 onClick={() => {
                   const restored = restoreResult[0];
                   handleSafeOpenChange(false);
@@ -1072,7 +1260,7 @@ export function ImportPackageDialog({
             )}
             <Button
               className="fy-control-button-primary"
-              disabled={isRestoring || isAutoVerifying || reviewing}
+              disabled={isBusy}
               onClick={() => {
                 handleSafeOpenChange(false);
               }}
@@ -1127,7 +1315,11 @@ export function ImportPackageDialog({
         )
       }
     >
-      <div className="fy-import-dialog-body" id={`import-dialog-${dialogId}`}>
+      <div
+        className="fy-import-dialog-body"
+        id={`import-dialog-${dialogId}`}
+        {...visibleFocus}
+      >
         {readError && (
           <FailureFeedback
             feedback={readError}
@@ -1138,14 +1330,16 @@ export function ImportPackageDialog({
           <FailureFeedback
             feedback={restoreError}
             onEdit={
-              !unconfirmedRequest
+              !hasActiveUnconfirmedWrite && showsConfigureStep
                 ? () => workspaceInputRef.current?.focus()
                 : undefined
             }
             onReview={
-              onReviewRestore ? () => void handleReviewRestore() : undefined
+              onReviewRestore && !restoreErrorIsPreClaim
+                ? () => void handleReviewRestore()
+                : undefined
             }
-            reviewing={reviewing}
+            reviewing={isBusy}
           />
         )}
         {/* 第一阶段：拖放或选择会话包 */}
@@ -1282,12 +1476,12 @@ export function ImportPackageDialog({
                 </div>
                 <p className="fy-conflict-desc">
                   {probeSupport.reason ||
-                    (unconfirmedRequest || isRestoring || isAutoVerifying
+                    (hasActiveUnconfirmedWrite || isRestoring || isAutoVerifying
                       ? "当前客户端暂不可用，请先检查软件安装与运行状态。"
                       : "当前客户端未安装或版本不受支持，禁止执行写入恢复。")}
                 </p>
                 <p className="fy-conflict-desc">
-                  {unconfirmedRequest || isRestoring || isAutoVerifying
+                  {hasActiveUnconfirmedWrite || isRestoring || isAutoVerifying
                     ? localProbes === null
                       ? "正在检测目标软件状态；本轮导入结果待核对，请勿重复提交。"
                       : "当前无法连接目标软件，请先检查软件状态后再重新核对导入结果。"
@@ -1488,9 +1682,18 @@ export function ImportPackageDialog({
                   attempt.targetProviderId;
                 const stageLabel =
                   RESTORE_STAGE_LABELS[attempt.stage] ?? attempt.stage;
-                const attemptError = attempt.lastError
-                  ? parseMigrationError(attempt.lastError).message
-                  : null;
+                const cardReadbackError =
+                  attempt.stage === "nativeWritten"
+                    ? (readbackErrors.get(attempt.attemptId)?.message ?? null)
+                    : null;
+                const attemptError =
+                  cardReadbackError ??
+                  (attempt.lastError
+                    ? parseMigrationError(attempt.lastError).message
+                    : null);
+                const isCardVerifying = verifyingAttemptIds.has(
+                  attempt.attemptId,
+                );
                 const feedback = restoreAttemptFeedback(attempt);
                 const isVerified =
                   attempt.stage === "nativeReadbackVerified" ||
@@ -1540,15 +1743,17 @@ export function ImportPackageDialog({
                         </div>
                       )}
                       {attempt.stage === "nativeWritten" &&
-                        (restoreError || attempt.lastError) &&
                         onVerifyReadback && (
                           <Button
                             disabled={
-                              reviewing || isRestoring || isAutoVerifying
+                              isCardVerifying ||
+                              reviewing ||
+                              isRestoring ||
+                              isAutoVerifying
                             }
                             onClick={() => void handleRetryReadback(attempt)}
                           >
-                            重新校验
+                            {isCardVerifying ? "正在校验…" : "重新校验"}
                           </Button>
                         )}
                       <SessionEvidenceDetails attempt={attempt} />
