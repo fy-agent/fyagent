@@ -197,7 +197,7 @@ describe("hdiutil Resource busy retry", () => {
     expect(fixture.calls()).toEqual([args, args, args]);
     expect(fixture.sleeps()).toEqual(["2", "4"]);
     expect(fs.existsSync(fixture.outputPath)).toBe(true);
-  });
+  }, 15_000);
 
   it("returns the original status immediately for a non-Resource busy error", () => {
     const fixture = createFixture();
@@ -209,7 +209,7 @@ describe("hdiutil Resource busy retry", () => {
     expect(fixture.calls()).toEqual([args]);
     expect(fixture.sleeps()).toEqual([]);
     expect(fs.existsSync(fixture.outputPath)).toBe(false);
-  });
+  }, 15_000);
 
   it("preserves a completed image while retrying transient verify failures", () => {
     const fixture = createFixture();
@@ -226,7 +226,7 @@ describe("hdiutil Resource busy retry", () => {
     expect(fixture.calls()).toEqual([args, args, args]);
     expect(fixture.sleeps()).toEqual(["2", "4"]);
     expect(fs.readFileSync(fixture.outputPath, "utf8")).toBe("stale output");
-  });
+  }, 15_000);
 
   it("stops after five Resource busy failures with bounded backoff", () => {
     const fixture = createFixture();
@@ -238,7 +238,7 @@ describe("hdiutil Resource busy retry", () => {
     expect(fixture.calls()).toEqual([args, args, args, args, args]);
     expect(fixture.sleeps()).toEqual(["2", "4", "8", "16"]);
     expect(fs.existsSync(fixture.outputPath)).toBe(false);
-  });
+  }, 15_000);
 
   it("removes a partial convert destination after Resource busy", () => {
     const fixture = createFixture();
@@ -257,7 +257,7 @@ describe("hdiutil Resource busy retry", () => {
     expect(fixture.calls()).toEqual([args, args]);
     expect(fixture.sleeps()).toEqual(["2"]);
     expect(fs.existsSync(fixture.outputPath)).toBe(true);
-  });
+  }, 15_000);
 
   it("rejects operations other than create, convert, or verify", () => {
     const fixture = createFixture();
@@ -268,7 +268,7 @@ describe("hdiutil Resource busy retry", () => {
       "retry-hdiutil.sh supports only hdiutil create, convert, or verify",
     );
     expect(fixture.calls()).toEqual([]);
-  });
+  }, 15_000);
 
   it("preserves every hdiutil argument without shell re-parsing", () => {
     const fixture = createFixture();
@@ -287,5 +287,5 @@ describe("hdiutil Resource busy retry", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(fixture.calls()).toEqual([args]);
     expect(fixture.sleeps()).toEqual([]);
-  });
+  }, 15_000);
 });

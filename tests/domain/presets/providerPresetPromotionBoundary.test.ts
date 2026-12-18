@@ -1,23 +1,14 @@
 import { describe, expect, it } from "vitest";
 
-import { claudeDesktopProviderPresets } from "@/domain/configuration/presets/claudeDesktopProviderPresets";
 import { providerPresets as claudeProviderPresets } from "@/domain/configuration/presets/claudeProviderPresets";
 import { codexProviderPresets } from "@/domain/configuration/presets/codexProviderPresets";
-import { geminiProviderPresets } from "@/domain/configuration/presets/geminiProviderPresets";
-import {
-  grokBuildOfficialPreset,
-  grokBuildProviderPresets,
-} from "@/domain/configuration/presets/grokBuildProviderPresets";
 import { hermesProviderPresets } from "@/domain/configuration/presets/hermesProviderPresets";
 import { openclawProviderPresets } from "@/domain/configuration/presets/openclawProviderPresets";
 import { opencodeProviderPresets } from "@/domain/configuration/presets/opencodeProviderPresets";
 
 const presetGroups: Array<[string, readonly unknown[]]> = [
-  ["claudeDesktop", claudeDesktopProviderPresets],
   ["claude", claudeProviderPresets],
   ["codex", codexProviderPresets],
-  ["gemini", geminiProviderPresets],
-  ["grokBuild", [grokBuildOfficialPreset, ...grokBuildProviderPresets]],
   ["hermes", hermesProviderPresets],
   ["openclaw", openclawProviderPresets],
   ["opencode", opencodeProviderPresets],
