@@ -1,0 +1,3 @@
+{"file": ".trellis/spec/frontend/user-facing-copy.md", "reason": "Anti-defensive copy and zero engineering jargon contract across frontend PRs"}
+{"file": ".trellis/spec/frontend/reuse.md", "reason": "100% reuse of shared UI primitives without reinventing wheels"}
+{"file": ".trellis/spec/backend/github-merge-governance.md", "reason": "Merge Queue exact-head auto-merge and two-parent merge topology governance"}
