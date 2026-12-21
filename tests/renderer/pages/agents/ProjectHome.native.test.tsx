@@ -1293,7 +1293,7 @@ describe("ProjectHome #511 regression suite (switch/create ACK loss, export pend
             kind: "result",
             agentId: "codex",
             seatId: SEAT_A_ID,
-            evidenceNote: "已人工核对，未确认完成",
+            evidenceNote: "已人工核对，但不计为已完成",
             openable: false,
             manuallyReviewed: true,
           } as ProjectDetail["items"][number],

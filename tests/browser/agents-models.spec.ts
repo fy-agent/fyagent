@@ -984,7 +984,7 @@ test("Models health overview probes configured clients and saves a reusable cust
   await expect(
     healthDialog
       .getByTestId("health-row-codex")
-      .getByText(/尚未在目标工具内验证/),
+      .getByText(/请在目标软件中检查模型是否可用/),
   ).toHaveCount(0);
 
   await healthDialog

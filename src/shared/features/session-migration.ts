@@ -446,10 +446,10 @@ export const PROVIDER_LABELS: Record<string, string> = {
 export const RESTORE_STAGE_LABELS: Record<RestoreStage, string> = {
   packageVerified: "迁移包已核验",
   nativeWritePending: "等待写入目标软件",
-  nativeWritten: "已写入目标存储 · 待读回验证",
-  nativeReadbackVerified: "目标存储读回核验通过",
+  nativeWritten: "已写入目标会话 · 历史待核对",
+  nativeReadbackVerified: "目标历史核对通过",
   targetOpened: "已在目标软件中拉起",
-  restartReadbackVerified: "目标软件重启读回验证通过",
+  restartReadbackVerified: "重启后的历史核对通过",
   nextTurnRequestVerified: "下轮请求历史核验通过",
   nextTurnReplyVerified: "真实模型续聊回复验证通过",
   needsReconciliation: "写入结果待核对",
@@ -712,7 +712,7 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   targetDirectoryNotFound: "目标工作区目录不存在，请重新选择",
   nativeImportFailed: "目标客户端导入调用失败，请核对恢复记录",
   nativeProtocolFailed: "目标客户端协议调用失败，请核对恢复记录",
-  nativeReadbackMismatch: "目标存储读回内容与会话快照不一致",
+  nativeReadbackMismatch: "目标软件中的历史与会话快照不一致",
   sourceSnapshotConflict: "来源已有不同快照的恢复记录，请先核对已有记录",
   idempotencySlotTaken: "该会话已有恢复记录，请先核对已有记录",
   reconciliationRequired: "恢复结果待核对，请核对恢复记录",
@@ -730,8 +730,8 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   package_corrupted: "迁移包数据损坏",
   nativeWriteFailed: "写入目标软件本地存储失败",
   native_write_failed: "写入目标软件本地存储失败",
-  readbackMismatch: "目标存储读回数据与迁移包不一致",
-  readback_mismatch: "目标存储读回数据与迁移包不一致",
+  readbackMismatch: "目标软件中的历史与迁移包不一致",
+  readback_mismatch: "目标软件中的历史与迁移包不一致",
   idempotencyConflict: "当前恢复请求正在处理或已存在相同绑定",
   idempotency_conflict: "当前恢复请求正在处理或已存在相同绑定",
   needsReconciliation: "写入结果待核对，请核对恢复记录",
@@ -1164,7 +1164,7 @@ export function classifyRestoreResults(
     hasPending: true,
     bannerTone: "warning",
     summaryTitle: attempts.some((a) => a.stage === "nativeWritten")
-      ? "已写入，待读回验证"
+      ? "已写入，历史待核对"
       : "恢复处理中",
     summaryDescription: attempts.some((a) => a.stage === "nativeWritten")
       ? "目标软件完整历史待核验。请在恢复记录中核验后继续对话。"

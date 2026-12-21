@@ -335,7 +335,7 @@ fn enforce_hard_budget_by_pruning_oldest_sessions(
                 counts.sessions_included = payload.sessions.len();
                 counts.sessions_excluded += trimmed;
                 warnings.push(format!(
-                    "为严格满足 100 MiB 硬上限，已自动裁剪最旧的 {trimmed} 条历史会话投影。"
+                    "为使迁移包不超过 100 MiB，已从包中省略最早的 {trimmed} 条会话记录。"
                 ));
             }
             return Ok(compressed.len() as u64);
@@ -668,10 +668,10 @@ fn write_imported_sessions_archive(
     let index_json =
         serde_json::to_vec_pretty(sessions).map_err(|e| format!("序列化会话档案索引失败: {e}"))?;
     atomic_write(&archive_dir.join("sessions-projection.json"), &index_json)
-        .map_err(|e| format!("写入会话投影索引失败: {e}"))?;
+        .map_err(|e| format!("写入会话记录索引失败：{e}"))?;
 
     // Render human-readable Markdown summary for quick browsing on the new machine.
-    let mut md = String::from("# FyAgent 迁移会话投影索引\n\n");
+    let mut md = String::from("# FyAgent 迁移会话索引\n\n");
     let mut strict_sessions: Vec<MigratableSession> = Vec::new();
     for (idx, session) in sessions.iter().enumerate() {
         let title = session.title.as_deref().unwrap_or("未命名会话");
@@ -687,12 +687,12 @@ fn write_imported_sessions_archive(
         if let Some(strict) = session.strict_session.as_ref() {
             strict_sessions.push(strict.clone());
             md.push_str(&format!(
-                "- 类型：原生无损投影（{} 条消息，可直接还原）\n\n",
+                "- 类型：会话还原记录（{} 条消息）\n\n",
                 strict.messages.len()
             ));
         } else {
             md.push_str(&format!(
-                "- 类型：轻量对话投影（{} 轮，已剔除 {} 个工具/推理块）\n\n",
+                "- 类型：精简对话记录（{} 轮，省略了 {} 段工具调用或推理内容）\n\n",
                 session.turns.len(),
                 session.omitted_tool_and_reasoning_blocks
             ));

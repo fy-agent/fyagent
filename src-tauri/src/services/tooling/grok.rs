@@ -1199,7 +1199,7 @@ fn verify_after_action(
                 Some(expected_owner),
                 "post_install_not_observed",
                 &format!(
-                    "安装后未能回读 grok --version；原版本应保持可用（{preserved}）\n{}",
+                    "安装后无法确认 Grok Build 是否可用。请刷新安装状态并检查原版本（{preserved}）。\n{}",
                     log.unwrap_or("")
                 ),
                 None,

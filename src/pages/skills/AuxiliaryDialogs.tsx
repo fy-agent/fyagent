@@ -460,7 +460,8 @@ export function AuxiliaryDialogs({
                     </label>
                     {importBlocked.has(skill.directory) && (
                       <InlineNotice tone="warning">
-                        此项已导入或结果未确认；请查看已安装列表后处理分配，勿重复导入。
+                        请先在已安装列表中核对这项
+                        Skill，再分配到所需软件。不要重复导入。
                       </InlineNotice>
                     )}
                     {skill.readOnly && (

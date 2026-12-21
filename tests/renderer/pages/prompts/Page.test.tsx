@@ -1191,7 +1191,7 @@ describe("PromptsPage native business management", () => {
   it.each([
     "提示词文件不是有效 UTF-8，未导入。请保留原文件，将副本转换为 UTF-8 后重试。",
     "无法读取提示词文件，未导入。请检查文件类型和读取权限后重试。",
-    "提示词导入未确认完成。请先刷新管理列表核对结果，再决定是否重试。",
+    "无法确认提示词是否已导入。请先刷新管理列表核对结果，再决定是否重试。",
   ])(
     "shows the safe public import reason without replacing the selected prompt: %s",
     async (message) => {
@@ -1225,7 +1225,7 @@ describe("PromptsPage native business management", () => {
     await screen.findByText("Claude Code 还没有提示词");
     await user.click(screen.getByRole("button", { name: "从文件导入" }));
     expect(
-      await screen.findByText(/提示词导入遇到问题：提示词导入未确认完成/),
+      await screen.findByText(/提示词导入遇到问题：无法确认提示词是否已导入/),
     ).toHaveTextContent("先刷新管理列表核对结果");
     expect(document.body).not.toHaveTextContent("private-");
   });

@@ -545,7 +545,7 @@ impl Selection {
                 self.set_flag(db, row, &from.flags[i], &to.flags[i])?;
                 rows += 1;
             }
-            ensure!(self.read(db)? == *to, "Skill 撤销后回读不一致");
+            ensure!(self.read(db)? == *to, "撤销后检查 Skill 状态与预期不一致");
             Ok(())
         })();
         if let Err(error) = outcome {
@@ -798,7 +798,7 @@ fn project_locked(
         if let Some(digest) = current.files.get(&path.bound) {
             ensure!(
                 digest.as_deref() == Some(tree.digest()?.as_str()),
-                "Skill 投影已被修改"
+                "Skill 目标目录已被修改"
             );
         }
     }
@@ -935,7 +935,7 @@ fn project_locked(
             let actual = selection.flag(db, row)?;
             ensure!(
                 step.matches_flag(&actual)? && step.owns_flag(row, &flags[step.row], &actual)?,
-                "Skill {} 分配后回读不一致",
+                "Skill {} 分配后状态与预期不一致",
                 row.id
             );
             flags[step.row] = actual;
@@ -1061,7 +1061,7 @@ fn project_locked(
                 selection.set_flag(db, row, &current, &before.flags[index])?;
                 ensure!(
                     selection.flag(db, row)? == before.flags[index],
-                    "Skill 恢复后回读不一致"
+                    "恢复后检查 Skill 状态与预期不一致"
                 );
                 Ok(())
             })();

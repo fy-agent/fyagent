@@ -73,15 +73,15 @@ export function sanitizeMcpConfigurationError(error: unknown): string {
   if (
     /env|header|authorization|token|secret|password|api[-_ ]?key/i.test(message)
   ) {
-    return "MCP 操作未确认完成，请检查敏感字段格式并核对目标配置";
+    return "无法确认 MCP 操作是否完成，请检查敏感字段格式并核对目标配置";
   }
   if (/\burl\b/i.test(message)) {
-    return "MCP 操作未确认完成，请检查连接地址并核对目标配置";
+    return "无法确认 MCP 操作是否完成，请检查连接地址并核对目标配置";
   }
   if (/\b(command|args?|cwd|type|transport)\b/i.test(message)) {
-    return "MCP 操作未确认完成，请检查传输类型与命令并核对目标配置";
+    return "无法确认 MCP 操作是否完成，请检查传输类型与命令并核对目标配置";
   }
-  return "MCP 操作未确认完成，请核对管理列表和目标配置后再继续";
+  return "无法确认 MCP 操作是否完成，请核对管理列表和目标配置后再继续";
 }
 
 export function convergeSelection<T extends { id: string }>(

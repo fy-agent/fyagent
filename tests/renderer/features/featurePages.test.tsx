@@ -1226,7 +1226,7 @@ describe("MCP management", () => {
     await confirmMcpImport(user);
     expect(
       await screen.findByText(
-        "MCP 操作未确认完成，请检查敏感字段格式并核对目标配置",
+        "无法确认 MCP 操作是否完成，请检查敏感字段格式并核对目标配置",
       ),
     ).toBeVisible();
     expect(document.body).not.toHaveTextContent(secret);
@@ -1245,7 +1245,7 @@ describe("MCP management", () => {
       }),
     );
     expect(ports.mcp.toggleApp).not.toHaveBeenCalled();
-    expect(await screen.findByText(/结果待核对/)).toBeVisible();
+    expect(await screen.findByText(/无法确认是否已更新/)).toBeVisible();
     expect(claudeSwitch).toBeDisabled();
     expect(document.body).not.toHaveTextContent(secret);
     expect(document.body).not.toHaveTextContent("OPENAI_API_KEY");
@@ -2933,7 +2933,7 @@ describe("Skills management", () => {
     expect(upsert).not.toHaveBeenCalled();
     expect(await screen.findByText("MCP 已保存到 Claude Code")).toBeVisible();
     expect(
-      await screen.findByText(/Grok Build 未确认本地安装或外部配置/),
+      await screen.findByText(/Grok Build 无法确认本地安装或外部配置/),
     ).toBeVisible();
     expect(
       screen.queryByText(/MCP 已安装到 .*Grok Build/),

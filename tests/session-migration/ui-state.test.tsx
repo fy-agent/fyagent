@@ -94,7 +94,7 @@ describe("session migration verification presentation", () => {
     );
 
     expect(
-      screen.getByText("已写入目标存储 · 待读回验证", { exact: true }),
+      screen.getByText("已写入目标会话 · 历史待核对", { exact: true }),
     ).toBeInTheDocument();
     expect(screen.queryByText(/标记手动确认续聊/u)).not.toBeInTheDocument();
     expect(
@@ -155,17 +155,17 @@ describe("session migration verification presentation", () => {
     ).toBeVisible();
     expect(screen.getByText(/本机版本支持写入恢复/u)).toBeVisible();
     expect(
-      screen.getByText("已写入目标存储 · 待读回验证", { exact: true }),
+      screen.getByText("已写入目标会话 · 历史待核对", { exact: true }),
     ).toBeVisible();
     expect(screen.getByText("迁移包已校验", { exact: true })).toBeVisible();
     expect(
       screen.getByText("系统已确认写入目标存储", { exact: true }),
     ).toBeVisible();
     expect(
-      screen.getByText("目标读回尚未核验通过", { exact: true }),
+      screen.getByText("目标历史尚未核对通过", { exact: true }),
     ).toBeVisible();
     expect(
-      screen.getByText("软件实际打开、重启和真实续聊闭环尚未核验", {
+      screen.getByText("尚未核对软件能否打开、重启后能否查看历史和继续对话", {
         exact: true,
       }),
     ).toBeVisible();
@@ -331,7 +331,7 @@ describe("session migration verification presentation", () => {
       );
       expect(result.isAllCleanSuccess).toBe(false);
       expect(result.bannerTone).toBe("warning");
-      expect(result.summaryTitle).toBe("已写入，待读回验证");
+      expect(result.summaryTitle).toBe("已写入，历史待核对");
     }
     expect(
       classifyRestoreResults([attempt({ stage: "nativeReadbackVerified" })])

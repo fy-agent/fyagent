@@ -743,14 +743,14 @@ describe("ModelHealthDialog clone install readiness & safe MCP receipt (#512)", 
       name: "克隆结果",
     });
     // A non-confirmation reason never establishes a successful readback.
-    for (const label of ["已写回（MCP 未同步）", "结果待确认"]) {
+    for (const label of ["配置已核对（MCP 未同步）", "结果待确认"]) {
       const badges = within(resultRegion).getAllByText(label);
       expect(badges).toHaveLength(2);
       for (const badge of badges) expect(badge).toBeVisible();
     }
     expect(resultRegion).not.toHaveTextContent(nativeMcpWarning);
     expect(resultRegion).toHaveTextContent(/MCP/);
-    expect(resultRegion).toHaveTextContent(/尚不代表目标软件已真实采用/);
+    expect(resultRegion).toHaveTextContent(/检查设置是否生效/);
 
     const fullText = document.body.textContent ?? "";
     for (const forbidden of [
@@ -854,10 +854,10 @@ describe("ModelHealthDialog clone install readiness & safe MCP receipt (#512)", 
   });
 
   it.each([
-    [nativeMcpWarning, "已写回（MCP 未同步）"],
-    ["RAW_NATIVE_1 MCP 未同步 detail", "已写回（MCP 未同步）"],
-    ["RAW_NATIVE_2 mcp_sync_failed", "已写回（MCP 未同步）"],
-    [nativeMcpWarning + " RAW_NATIVE_3", "已写回（读回一致）"],
+    [nativeMcpWarning, "配置已核对（MCP 未同步）"],
+    ["RAW_NATIVE_1 MCP 未同步 detail", "配置已核对（MCP 未同步）"],
+    ["RAW_NATIVE_2 mcp_sync_failed", "配置已核对（MCP 未同步）"],
+    [nativeMcpWarning + " RAW_NATIVE_3", "配置已核对"],
   ])(
     "uses a static MCP warning only with a confirmed readback (%#)",
     (message, label) => {
@@ -879,7 +879,7 @@ describe("ModelHealthDialog clone install readiness & safe MCP receipt (#512)", 
         describeBatchTargetOutcome(outcome),
       );
       expect(display.badgeLabel).toBe(label);
-      expect(display.summary).toContain("尚不代表目标软件已真实采用");
+      expect(display.summary).toContain("检查设置是否生效");
       expect(display.summary).not.toContain(message);
       expect(display.summary).not.toContain("RAW_NATIVE");
 

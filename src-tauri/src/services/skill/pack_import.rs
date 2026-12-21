@@ -50,7 +50,7 @@ impl SkillService {
             }
             Ok(_) if !completeness_verified => {
                 bail!(
-                    "导入冲突：迁移包未确认 Skill 文件完整性，已保留现有安装、应用副本和数据库记录"
+                    "导入冲突：无法确认迁移包中的 Skill 文件是否完整，已保留现有安装、应用副本和数据库记录"
                 );
             }
             Ok(_) => {

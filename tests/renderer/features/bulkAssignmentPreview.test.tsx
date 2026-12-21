@@ -1,4 +1,11 @@
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -425,13 +432,15 @@ describe("BulkAssignment #499 isolated preview baseline contracts (current GREEN
 
     const settledCards = screen.getAllByRole("article");
     expect(
-      within(settledCards[0]).getByText("完成：分配状态已读回"),
+      within(settledCards[0]).getByText("完成：分配已更新"),
     ).toBeInTheDocument();
     expect(
       within(settledCards[1]).getByText("未执行：链接资源或目标只读"),
     ).toBeInTheDocument();
     expect(
-      within(settledCards[2]).getByText("未执行：来源或分配状态已变化，请重新预览"),
+      within(settledCards[2]).getByText(
+        "未执行：来源或分配状态已变化，请重新预览",
+      ),
     ).toBeInTheDocument();
 
     // Conflicts / drift must never collapse into a "完成" primary action.
@@ -489,7 +498,7 @@ describe("BulkAssignment #499 isolated preview baseline contracts (current GREEN
     await user.click(screen.getByRole("button", { name: "确认执行 · 2" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "读取或执行失败；不能确认完成。请刷新后重新预览。",
+      "读取或执行出错，无法确认分配是否完成。请刷新后重新预览。",
     );
     expect(
       screen.queryByRole("button", { name: "确认执行 · 2" }),
@@ -614,7 +623,7 @@ describe("BulkAssignment #499 AC-1 & AC-2 defect regression suite (8 fixed repro
     );
 
     const card = screen.getByRole("article");
-    expect(within(card).getByText("完成：分配状态已读回")).toBeInTheDocument();
+    expect(within(card).getByText("完成：分配已更新")).toBeInTheDocument();
     expect(
       within(card).queryByText("失败：可能存在部分写入，请刷新后重新预览"),
     ).not.toBeInTheDocument();
@@ -659,7 +668,7 @@ describe("BulkAssignment #499 AC-1 & AC-2 defect regression suite (8 fixed repro
     );
 
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "读取或执行失败；不能确认完成。请刷新后重新预览。",
+      "读取或执行出错，无法确认分配是否完成。请刷新后重新预览。",
     );
   });
 
@@ -786,7 +795,7 @@ describe("BulkAssignment #499 AC-1 & AC-2 defect regression suite (8 fixed repro
       ).not.toBeInTheDocument(),
     );
 
-    expect(screen.getByText("完成：分配状态已读回")).toBeInTheDocument();
+    expect(screen.getByText("完成：分配已更新")).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "选择未完成项重新预览" }),
     ).not.toBeInTheDocument();
@@ -835,7 +844,11 @@ describe("BulkAssignment #499 AC-1 & AC-2 five-state, reconciliation, and pre-pr
       operationId: "op-mixed-5state",
     };
 
-    const preview = analyzeBulkAssignmentPlan(plan.items, plan.target, plan.enabled);
+    const preview = analyzeBulkAssignmentPlan(
+      plan.items,
+      plan.target,
+      plan.enabled,
+    );
     expect(preview.netChangeCount).toBe(3);
     expect(preview.unchangedCount).toBe(1);
     expect(preview.readOnlyCount).toBe(1);
@@ -871,9 +884,9 @@ describe("BulkAssignment #499 AC-1 & AC-2 five-state, reconciliation, and pre-pr
     expect(
       outcome.results.find((entry) => entry.id === "ro-item")?.status,
     ).toBe("read_only");
-    expect(
-      outcome.results.find((entry) => entry.id === "net-ok")?.status,
-    ).toBe("confirmed");
+    expect(outcome.results.find((entry) => entry.id === "net-ok")?.status).toBe(
+      "confirmed",
+    );
     expect(
       outcome.results.find((entry) => entry.id === "net-pending"),
     ).toMatchObject({
@@ -1023,9 +1036,7 @@ describe("BulkAssignment #499 AC-1 & AC-2 five-state, reconciliation, and pre-pr
     await user.click(screen.getByRole("button", { name: "确认执行 · 1" }));
 
     const card = screen.getByRole("article");
-    expect(
-      await within(card).findByText(/已提交，待核对/),
-    ).toBeInTheDocument();
+    expect(await within(card).findByText(/已提交，待核对/)).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent(/已提交，待核对/);
     expect(
       screen.queryByRole("button", { name: "完成" }),
@@ -1098,9 +1109,7 @@ describe("BulkAssignment #499 AC-1 & AC-2 five-state, reconciliation, and pre-pr
     await user.click(screen.getByRole("button", { name: "确认执行 · 3" }));
 
     const cards = screen.getAllByRole("article");
-    expect(
-      await within(cards[0]).findByText(/结果待核对/),
-    ).toBeInTheDocument();
+    expect(await within(cards[0]).findByText(/结果待核对/)).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent(/结果待核对/);
     expect(
       screen.queryByRole("button", { name: "完成" }),
@@ -1277,7 +1286,10 @@ describe("BulkAssignment #499 AC-1 & AC-2 five-state, reconciliation, and pre-pr
   it("collapses uninstalled targets by default, requires explicit preconfigure opt-in, and distinguishes pending vs saved preconfiguration badges", async () => {
     const user = userEvent.setup();
     const items = [
-      makePreviewItem({ id: "memory-demo", apps: { codex: false, claude: false } }),
+      makePreviewItem({
+        id: "memory-demo",
+        apps: { codex: false, claude: false },
+      }),
     ];
     const onExecute = vi.fn<
       (
@@ -1374,8 +1386,12 @@ describe("BulkAssignment #499 AC-1 & AC-2 five-state, reconciliation, and pre-pr
     const claudeRow = screen
       .getByText("Claude Code")
       .closest(".fy-feature-bulk-row") as HTMLElement;
-    expect(within(claudeRow).getByRole("button", { name: "全开" })).toBeDisabled();
-    expect(within(claudeRow).getByRole("button", { name: "全关" })).toBeDisabled();
+    expect(
+      within(claudeRow).getByRole("button", { name: "全开" }),
+    ).toBeDisabled();
+    expect(
+      within(claudeRow).getByRole("button", { name: "全关" }),
+    ).toBeDisabled();
 
     await user.click(
       screen.getByRole("button", { name: /展开未安装软件（5 个/ }),
@@ -1397,8 +1413,14 @@ describe("BulkAssignment #499 AC-1 & AC-2 five-state, reconciliation, and pre-pr
     };
 
     const live: BulkAssignmentItem[] = [
-      { ...structuredClone(baseline[0]), apps: { ...baseline[0].apps, codex: true } },
-      { ...structuredClone(baseline[1]), identity: JSON.stringify({ drifted: true }) },
+      {
+        ...structuredClone(baseline[0]),
+        apps: { ...baseline[0].apps, codex: true },
+      },
+      {
+        ...structuredClone(baseline[1]),
+        identity: JSON.stringify({ drifted: true }),
+      },
       structuredClone(baseline[2]),
     ];
 
@@ -1432,9 +1454,18 @@ describe("BulkAssignment #499 independent review rework regression contracts (Is
   it("[Issue 1] treats unreported items as pending verification, excludes them from retry selection, verifies them via onVerifyPending, and keeps pending keys locked across 重新选择 and 仅重试失败项", async () => {
     const user = userEvent.setup();
     const items = [
-      makePreviewItem({ id: "proven-failed", apps: { codex: false, claude: false } }),
-      makePreviewItem({ id: "unreported-item", apps: { codex: false, claude: false } }),
-      makePreviewItem({ id: "done-item", apps: { codex: false, claude: false } }),
+      makePreviewItem({
+        id: "proven-failed",
+        apps: { codex: false, claude: false },
+      }),
+      makePreviewItem({
+        id: "unreported-item",
+        apps: { codex: false, claude: false },
+      }),
+      makePreviewItem({
+        id: "done-item",
+        apps: { codex: false, claude: false },
+      }),
     ];
 
     // Pure contract check: unreported items count as pending verification and are never retry-selected.
@@ -1649,9 +1680,7 @@ describe("BulkAssignment #499 independent review rework regression contracts (Is
 
   it("[Issue 2] stops accepting onResult after settlement and prevents stale run A callbacks from overwriting retry run B conflict", async () => {
     const user = userEvent.setup();
-    const items = [
-      makePreviewItem({ id: "alpha", apps: { codex: false } }),
-    ];
+    const items = [makePreviewItem({ id: "alpha", apps: { codex: false } })];
     let staleOnResultA: ((result: BulkAssignmentResult) => void) | null = null;
     let callCount = 0;
 
@@ -1726,7 +1755,9 @@ describe("BulkAssignment #499 independent review rework regression contracts (Is
     await user.click(screen.getByRole("button", { name: "预览所选 · 1" }));
     await user.click(screen.getByRole("button", { name: "确认执行 · 1" }));
 
-    expect(await screen.findByText(/冲突：配置已漂移或目标受限/)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/冲突：配置有变化或目标受限/),
+    ).toBeInTheDocument();
     act(() => {
       staleOnResultA?.({
         id: "alpha",
@@ -1735,10 +1766,8 @@ describe("BulkAssignment #499 independent review rework regression contracts (Is
         target: "codex",
       });
     });
-    expect(screen.getByText(/冲突：配置已漂移或目标受限/)).toBeInTheDocument();
-    expect(
-      screen.queryByText("完成：分配状态已读回"),
-    ).not.toBeInTheDocument();
+    expect(screen.getByText(/冲突：配置有变化或目标受限/)).toBeInTheDocument();
+    expect(screen.queryByText("完成：分配已更新")).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "完成" }),
     ).not.toBeInTheDocument();
@@ -1858,9 +1887,7 @@ describe("BulkAssignment #499 independent review rework regression contracts (Is
     await waitFor(() => expect(onVerifyPending).toHaveBeenCalledTimes(2));
 
     cards = screen.getAllByRole("article");
-    expect(
-      within(cards[0]).getByText("完成：分配状态已读回"),
-    ).toBeInTheDocument();
+    expect(within(cards[0]).getByText("完成：分配已更新")).toBeInTheDocument();
     expect(within(cards[1]).getByText(/冲突：/)).toBeInTheDocument();
     expect(within(cards[2]).getByText(/失败：/)).toBeInTheDocument();
     expect(
@@ -1956,9 +1983,7 @@ describe("BulkAssignment #499 independent review rework regression contracts (Is
     // 3. Mixed selection on installed codex: 1 same-value + 1 read-only + 2 net changes => confirm button shows netChangeCount (2).
     await user.click(screen.getByRole("button", { name: "选择筛选结果" }));
     await user.click(screen.getByRole("button", { name: "预览所选 · 4" }));
-    expect(
-      screen.getByRole("button", { name: "确认执行 · 2" }),
-    ).toBeEnabled();
+    expect(screen.getByRole("button", { name: "确认执行 · 2" })).toBeEnabled();
     expect(
       screen.queryByRole("button", { name: "确认执行 · 4" }),
     ).not.toBeInTheDocument();
@@ -2004,7 +2029,9 @@ describe("BulkAssignment #499 independent review rework regression contracts (Is
   it("[Issue 4] executeBatchAssignmentWithSnapshot validates operationId, per-item commit evidence, read-only priority over value match, and receipt-backed submittedCount", async () => {
     // 1. Wrong operationId in mutateBatch response cannot confirm external false -> true flip.
     {
-      const baseline = [makePreviewItem({ id: "alpha", apps: { codex: false } })];
+      const baseline = [
+        makePreviewItem({ id: "alpha", apps: { codex: false } }),
+      ];
       let live = structuredClone(baseline);
       const plan: BulkAssignmentPlan = {
         ...makePreviewPlan(baseline, "codex", true),
@@ -2062,16 +2089,18 @@ describe("BulkAssignment #499 independent review rework regression contracts (Is
       expect(
         outcome.results.find((entry) => entry.id === "alpha")?.status,
       ).toBe("confirmed");
-      expect(
-        outcome.results.find((entry) => entry.id === "beta")?.status,
-      ).toBe("pending_verification");
+      expect(outcome.results.find((entry) => entry.id === "beta")?.status).toBe(
+        "pending_verification",
+      );
       expect(outcome.confirmedNetChangedCount).toBe(1);
       expect(outcome.submittedCount).toBe(1);
     }
 
     // 3. Legacy null snapshotId without item receipts cannot confirm external false -> true flip.
     {
-      const baseline = [makePreviewItem({ id: "alpha", apps: { codex: false } })];
+      const baseline = [
+        makePreviewItem({ id: "alpha", apps: { codex: false } }),
+      ];
       let live = structuredClone(baseline);
       const outcome = await executeBatchAssignmentWithSnapshot(
         makePreviewPlan(baseline, "codex", true),
@@ -2088,7 +2117,9 @@ describe("BulkAssignment #499 independent review rework regression contracts (Is
 
     // 4. Read-only target observation takes priority over value match on post-write readback.
     {
-      const baseline = [makePreviewItem({ id: "alpha", apps: { codex: false } })];
+      const baseline = [
+        makePreviewItem({ id: "alpha", apps: { codex: false } }),
+      ];
       let live = structuredClone(baseline);
       const plan: BulkAssignmentPlan = {
         ...makePreviewPlan(baseline, "codex", true),
@@ -2401,12 +2432,14 @@ describe("BulkAssignment #499 independent review rework regression contracts (Is
   });
 });
 
-
 describe("BulkAssignment #499 install-state compat vs reported-unknown boundary", () => {
   it("[Issue 5] treats empty targetInstallStates ({}) as reported unknown (preview-only) while preserving omitted targetInstallStates (undefined) execution compatibility", async () => {
     const user = userEvent.setup();
     const items = [
-      makePreviewItem({ id: "memory-demo", apps: { qoderwork: false, codex: false } }),
+      makePreviewItem({
+        id: "memory-demo",
+        apps: { qoderwork: false, codex: false },
+      }),
     ];
 
     // 1. Empty object `{}` means install-state reporting is enabled with every target currently unknown -> preview only.

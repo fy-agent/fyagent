@@ -19,12 +19,12 @@ Search the curated catalog in 「发现」. Check its documentation, authenticat
 
 ## Assign and maintain
 
-Select a service and enable or disable target software in the assignment area. Refresh that software's MCP list and try a call. After saving configuration, check the runtime, credentials and remote service availability.
+Select a service and enable or disable it for the target app. After saving, refresh the app’s MCP list. Try calling an enabled service, or check that a disabled service is no longer available. If a call fails, check the runtime, credentials and remote service.
 
 「重新配置」 overwrites existing configuration; review manual edits before confirming. 「删除」 removes the service from management and enabled software. Environment variables and headers can contain secrets; redact them before sharing diagnostic material.
 
 ## Bulk preview and partial failures
 
-Use the header 「批量分配」, filter/select services, choose one target and enable/disable intent, then preview and confirm. Completion requires authoritative readback, not acknowledgement alone. Preview again after drift. A failure may have partial writes: refresh current state before selecting unfinished rows for a new preview. Assignment success does not prove a remote service or target-app call succeeded.
+In the header, select 「批量分配」. Filter and select services, choose one target and whether to enable or disable them, then preview and confirm. If the configuration changes after the preview, preview again. If the operation fails, some changes may already have taken effect. Refresh the assignment list before selecting unfinished items for a new preview. Afterward, refresh the target app’s MCP list and check that enabled services can be called and disabled services are no longer available.
 
 [Back to manual](README.md)

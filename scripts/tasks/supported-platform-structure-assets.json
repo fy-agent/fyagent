@@ -383,7 +383,7 @@
     ],
     [
       "src-tauri/src/services/prompt.rs",
-      "9ea2c1f4a753a2b9a4eef97b75a8366f5cdb41a1bf01e96e653b3a42be0b3c75"
+      "054faef66880e7806b2cc389561065fdba7f811a1d1223d594e1d2eaf2444c09"
     ],
     [
       "src-tauri/src/services/provider/claude_write_projection.rs",
@@ -471,7 +471,7 @@
     ],
     [
       "src-tauri/src/services/skill/pack_import.rs",
-      "d64a383c9386842bbe87a184f5d6d093cd6068ef822cdd6268ec41669760c533"
+      "e1acd17a7bdd9bf3cf499c2c43c7decc1b0fec9a1966dd41e2f49873aeafb42b"
     ],
     [
       "src-tauri/src/services/skill/update/tests.rs",
@@ -499,7 +499,7 @@
     ],
     [
       "src-tauri/src/services/tooling/grok.rs",
-      "bb89ab2e6d990e711923400b844bc813db1f723092392aabd616d4dc04ab2ae7"
+      "9e61f47bfc3ad090c0ab483b9212e2812338ec6d8da4de73d44589f40e815560"
     ],
     [
       "src-tauri/src/services/tooling/install_preflight.rs",

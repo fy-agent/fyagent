@@ -161,9 +161,9 @@ export function restoreAttemptFeedback(
       };
     case "nativeWritten":
       return {
-        phase: "目标读回",
+        phase: "目标历史核对",
         message,
-        writeSummary: "已写入目标会话，完整历史尚未通过目标读回。",
+        writeSummary: "已写入目标会话，但无法确认历史是否完整。",
         nextStep: "请重新校验或重新核对导入结果，不要重复写入。",
       };
     case "nativeReadbackVerified":
@@ -174,7 +174,7 @@ export function restoreAttemptFeedback(
       return {
         phase: RESTORE_STAGE_LABELS[attempt.stage],
         message,
-        writeSummary: "已写入，目标完整历史已通过系统读回。",
+        writeSummary: "已写入目标会话，历史完整。",
         nextStep: "可打开目标软件继续对话。",
       };
     case "failed":

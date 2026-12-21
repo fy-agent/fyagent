@@ -689,7 +689,7 @@ export function McpPage({
                 : observedDrifted
                   ? "资源配置已变化，未应用更改，请刷新核对。"
                   : !untouchedValid
-                    ? "分配后未触碰的已有绑定发生变化，未确认完成，请核对最新状态。"
+                    ? "未选择更改的绑定也发生了变化，无法确认分配结果，请核对最新设置。"
                     : "分配结果与当前配置不一致。请核对后重新预览。",
               ...(received ||
               !untouchedValid ||
@@ -1045,7 +1045,7 @@ export function McpPage({
                         confirmedLabels.length > 0
                           ? `MCP 已保存到 ${confirmedLabels.join("、")}`
                           : "MCP 已保存到管理库";
-                      resolvedDescription = `${skippedLabels.join("、")} 未确认本地安装或外部配置，已保留分配记录，请在对应软件中核对。`;
+                      resolvedDescription = `${skippedLabels.join("、")} 无法确认本地安装或外部配置，已保留分配记录，请在对应软件中核对。`;
                     } else if (confirmedLabels.length > 1) {
                       resolvedTitle = `MCP 已保存并分配到 ${confirmedLabels.join("、")}`;
                     } else if (confirmedLabels.length === 1) {
@@ -1377,7 +1377,7 @@ export function McpPage({
                 },
               );
               let failure =
-                "MCP 操作未确认完成，请核对管理列表和目标配置后再继续。";
+                "无法确认 MCP 操作是否完成，请核对管理列表和目标配置后再继续";
               const saved = await write(
                 editing === "new" ? "MCP 已添加" : "MCP 已更新",
                 async () => {
@@ -1437,7 +1437,7 @@ export function McpPage({
           if (removed) setDeleteTarget(null);
           else
             setDeleteError(
-              "删除未确认完成，部分目标可能已更改。请先核对管理列表和目标配置，再决定是否重试或取消。",
+              "无法确认是否已删除，部分目标可能已更改。请先核对管理列表和目标配置，再决定是否重试或取消。",
             );
         }}
       />
