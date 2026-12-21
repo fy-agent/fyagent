@@ -65,6 +65,31 @@ function project(
     })),
   };
 }
+export type AssignmentWriteReasonCode =
+  | "batch_limit_exceeded"
+  | "snapshot_size_exceeded";
+
+const MAX_ASSIGNMENT_BATCH_OPERATIONS = 512;
+
+function classifyAssignmentWriteReasonCode(
+  error: unknown,
+): AssignmentWriteReasonCode | undefined {
+  const raw =
+    typeof error === "string"
+      ? error
+      : error instanceof Error
+        ? error.message
+        : "";
+  if (!raw) return undefined;
+  if (/单次最多.*512|\b512\s*项/u.test(raw)) {
+    return "batch_limit_exceeded";
+  }
+  if (/64\s*MiB/iu.test(raw)) {
+    return "snapshot_size_exceeded";
+  }
+  return undefined;
+}
+
 async function submit(
   targetId: AssignmentKind,
   operations: BatchToggleOperation[],
@@ -72,6 +97,12 @@ async function submit(
   preconfigureOnly = false,
   remember?: (binding: Binding) => void,
 ) {
+  if (operations.length > MAX_ASSIGNMENT_BATCH_OPERATIONS) {
+    throw Object.assign(new Error("未能核对分配，请刷新后重试"), {
+      outcome: "uncommitted" as const,
+      reasonCode: "batch_limit_exceeded" as const,
+    });
+  }
   const request = { operationId, targetId, operations, preconfigureOnly };
   const ids = operations.map((o) => o.id);
   let write: WriteRequest;
@@ -81,15 +112,38 @@ async function submit(
       targetId,
     );
     if (write.operationId !== operationId) throw new Error();
-  } catch {
+  } catch (previewError) {
+    const reasonCode = classifyAssignmentWriteReasonCode(previewError);
     throw Object.assign(new Error("未能核对分配，请刷新后重试"), {
-      outcome: "uncommitted",
+      outcome: "uncommitted" as const,
+      ...(reasonCode ? { reasonCode } : {}),
     });
   }
   remember?.({ ids, write, preconfigureOnly });
-  return submitRecorded(write, ids.length, () =>
-    invoke<unknown>("apply_assignment_write", { request, write }),
-  );
+  let applyReasonCode: AssignmentWriteReasonCode | undefined;
+  try {
+    return await submitRecorded(write, ids.length, async () => {
+      try {
+        return await invoke<unknown>("apply_assignment_write", {
+          request,
+          write,
+        });
+      } catch (applyError) {
+        applyReasonCode = classifyAssignmentWriteReasonCode(applyError);
+        throw applyError;
+      }
+    });
+  } catch (error) {
+    if (applyReasonCode) {
+      throw Object.assign(
+        error instanceof Error
+          ? error
+          : new Error("暂时无法核对更改结果，请先检查当前配置，避免重复提交"),
+        { reasonCode: applyReasonCode },
+      );
+    }
+    throw error;
+  }
 }
 function assignmentOperations(
   targetId: AssignmentKind,

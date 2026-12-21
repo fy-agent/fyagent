@@ -7,6 +7,69 @@ import {
   type SkillTargetId,
 } from "./directory";
 
+export const MAX_SKILL_MATRIX_BATCH_OPERATIONS = 512;
+
+/** Map native Skill batch-assignment errors to static safe task-oriented Chinese copy.
+ * Never returns raw error.message or filesystem paths. */
+export function sanitizeSkillBatchAssignmentError(error: unknown): string {
+  if (error && typeof error === "object" && "reasonCode" in error) {
+    if (error.reasonCode === "batch_limit_exceeded") {
+      return "单次最多分配 512 项，请分批应用。";
+    }
+    if (error.reasonCode === "snapshot_size_exceeded") {
+      return "本批变更涉及的技能文件总大小超出安全备份限额，请分批提交。";
+    }
+  }
+  const structured = skillUpdateErrorMessage(error);
+  if (structured) return structured;
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  if (raw.includes("仅在 FyAgent 桌面应用中可用")) {
+    return "此功能仅在 FyAgent 桌面应用中可用。";
+  }
+  if (/单次最多.*512|\b512\s*项/u.test(raw)) {
+    return "单次最多分配 512 项，请分批应用。";
+  }
+  if (
+    /批量.*64\s*MiB|64\s*MiB.*批量|快照.*64\s*MiB|64\s*MiB.*快照/iu.test(raw)
+  ) {
+    return "本批变更涉及的技能文件总大小超出安全备份限额，请分批提交。";
+  }
+  if (/64\s*MiB/iu.test(raw)) {
+    return "技能体积超过 64 MiB 上限，无法同步到目标软件。";
+  }
+  if (/32\s*MiB/iu.test(raw)) {
+    return "单个技能目录超过 32 MiB 上限，无法同步到目标软件。";
+  }
+  if (/SKILL_LINK_READ_ONLY|链接已变更|只读链接/u.test(raw)) {
+    return "检测到只读链接目录，未执行更改，请在原来源调整后刷新。";
+  }
+  if (/正在恢复数据/u.test(raw)) {
+    return "正在恢复数据，请稍后重试。";
+  }
+  if (/冲突的批量操作/u.test(raw)) {
+    return "同一条目存在冲突的批量操作，请刷新后重新选择。";
+  }
+  if (/缺少条目、目标或启停状态/u.test(raw)) {
+    return "分配请求参数不完整，请刷新后重新选择。";
+  }
+  if (/未受管的\s*Skill/iu.test(raw)) {
+    return "无法停用未受管的 Skill，请先导入后再调整。";
+  }
+  if (
+    /已变更|已变化|已被外部修改|已被移除|Skill\s*不存在|并发冲突|\bconflict\b/iu.test(
+      raw,
+    )
+  ) {
+    return "技能内容或目标目录已变化，未覆盖现有文件，请刷新后核对。";
+  }
+  return "批量分配未完成，请刷新状态后重试。";
+}
+
 /** Interpret the existing native structured-error contract without displaying
  * raw native text, local paths or unvalidated target identifiers. */
 export function skillUpdateErrorMessage(error: unknown): string | undefined {

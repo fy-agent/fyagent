@@ -1,4 +1,11 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -1100,3 +1107,200 @@ it.each([
     expect(apply).not.toHaveBeenCalled();
   },
 );
+
+it("guards against same-frame synchronous double-clicks via applyingRef and supports 2D arrow-key grid navigation", async () => {
+  const user = userEvent.setup();
+  let resolveApply!: (value: { applied: number; failed: [] }) => void;
+  const onApplyChanges = vi.fn(
+    () =>
+      new Promise<{ applied: number; failed: [] }>((resolve) => {
+        resolveApply = resolve;
+      }),
+  );
+
+  render(
+    <TooltipProvider>
+      <ResourceAssignmentMatrix
+        kind="Skills"
+        items={items}
+        targets={targets}
+        onApplyChanges={onApplyChanges}
+      />
+    </TooltipProvider>,
+  );
+
+  // Verify named scroll region and 2D arrow-key focus movement across cells
+  expect(
+    screen.getByRole("region", { name: "Skills 分配表格" }),
+  ).toBeInTheDocument();
+  const topLeft = screen.getByRole("checkbox", {
+    name: "代码审查专家 · Codex",
+  });
+  const topMid = screen.getByRole("checkbox", {
+    name: "代码审查专家 · Claude Code",
+  });
+  const bottomMid = screen.getByRole("checkbox", {
+    name: "周报整理 · Claude Code",
+  });
+  topLeft.focus();
+  fireEvent.keyDown(topLeft, { key: "ArrowRight" });
+  expect(topMid).toHaveFocus();
+  fireEvent.keyDown(topMid, { key: "ArrowDown" });
+  expect(bottomMid).toHaveFocus();
+  fireEvent.keyDown(bottomMid, { key: "ArrowUp" });
+  expect(topMid).toHaveFocus();
+
+  await user.click(topMid);
+  await user.click(screen.getByRole("button", { name: "应用更改 (1)" }));
+
+  const confirmBtn = screen.getByRole("button", { name: "确认应用 (1)" });
+  // Fire two synchronous clicks in the exact same frame before React state re-renders
+  fireEvent.click(confirmBtn);
+  fireEvent.click(confirmBtn);
+
+  expect(onApplyChanges).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    resolveApply({ applied: 1, failed: [] });
+  });
+  expect(
+    await screen.findByText("已完成 1 项 Skills 分配变更。"),
+  ).toBeVisible();
+});
+
+it("uses roving tabIndex across grid cells (including readonly pills), supports Tab/Shift+Tab entry/exit, and repairs active cell on filtering", async () => {
+  const user = userEvent.setup();
+  const rovingItems: ResourceMatrixItem[] = [
+    {
+      id: "skill-review",
+      name: "代码审查专家",
+      apps: { codex: true, claude: false, opencode: true },
+      readOnlyTargets: ["opencode"],
+    },
+    {
+      id: "skill-weekly",
+      name: "周报整理",
+      apps: { codex: false, claude: true, opencode: false },
+    },
+  ];
+
+  const { container } = render(
+    <TooltipProvider>
+      <button type="button">前置按钮</button>
+      <ResourceAssignmentMatrix
+        kind="Skills"
+        items={rovingItems}
+        targets={targets}
+        onApplyChanges={vi.fn(async () => ({ applied: 0, failed: [] }))}
+      />
+      <button type="button">后置按钮</button>
+    </TooltipProvider>,
+  );
+
+  const cellControls = () =>
+    Array.from(
+      container.querySelectorAll<HTMLElement>(
+        "tbody td [data-matrix-cell-key]",
+      ),
+    );
+
+  // Exactly one grid cell has tabIndex=0 initially; all others (including readonly pill) have -1
+  expect(cellControls().filter((el) => el.tabIndex === 0)).toHaveLength(1);
+  const topLeft = screen.getByRole("checkbox", {
+    name: "代码审查专家 · Codex",
+  });
+  const topRightReadonly = screen.getByLabelText(
+    "代码审查专家 在 OpenCode 为只读链接",
+  );
+  const bottomLeft = screen.getByRole("checkbox", {
+    name: "周报整理 · Codex",
+  });
+  expect(topLeft).toHaveAttribute("tabindex", "0");
+  expect(topRightReadonly).toHaveAttribute("tabindex", "-1");
+  expect(bottomLeft).toHaveAttribute("tabindex", "-1");
+
+  // ArrowRight twice moves active cell onto the readonly pill and updates roving tabIndex
+  topLeft.focus();
+  fireEvent.keyDown(topLeft, { key: "ArrowRight" });
+  fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+  expect(topRightReadonly).toHaveFocus();
+  expect(topRightReadonly).toHaveAttribute("tabindex", "0");
+  expect(topLeft).toHaveAttribute("tabindex", "-1");
+  expect(cellControls().filter((el) => el.tabIndex === 0)).toHaveLength(1);
+
+  // Tab exits the matrix grid directly to the trailing button (not stepping through other cells)
+  const afterBtn = screen.getByRole("button", { name: "后置按钮" });
+  await user.tab();
+  expect(afterBtn).toHaveFocus();
+
+  // Shift+Tab re-enters directly at the remembered active cell
+  await user.tab({ shift: true });
+  expect(topRightReadonly).toHaveFocus();
+
+  // Filtering out the active row repairs tabIndex=0 onto the first remaining visible cell
+  await user.type(screen.getByLabelText("筛选 Skills"), "周报整理");
+  const visibleControls = cellControls();
+  expect(visibleControls.filter((el) => el.tabIndex === 0)).toHaveLength(1);
+  expect(
+    screen.getByRole("checkbox", { name: "周报整理 · Codex" }),
+  ).toHaveAttribute("tabindex", "0");
+});
+
+it("treats the entire matrix table as a single roving Tab stop when onSelectItem row detail buttons are rendered", async () => {
+  const user = userEvent.setup();
+  const onSelectItem = vi.fn();
+
+  const { container } = render(
+    <TooltipProvider>
+      <button type="button">前置按钮</button>
+      <ResourceAssignmentMatrix
+        kind="Skills"
+        items={items}
+        targets={targets}
+        onSelectItem={onSelectItem}
+        onApplyChanges={vi.fn(async () => ({ applied: 0, failed: [] }))}
+      />
+      <button type="button">后置按钮</button>
+    </TooltipProvider>,
+  );
+
+  const gridControls = () =>
+    Array.from(
+      container.querySelectorAll<HTMLElement>("tbody [data-matrix-cell-key]"),
+    );
+
+  // Only ONE control across row headers + data cells has tabIndex=0 initially
+  expect(gridControls().filter((el) => el.tabIndex === 0)).toHaveLength(1);
+  const row0Link = screen.getByRole("button", { name: "代码审查专家" });
+  const row1Link = screen.getByRole("button", { name: "周报整理" });
+  const row0Codex = screen.getByRole("checkbox", {
+    name: "代码审查专家 · Codex",
+  });
+  expect(row0Link).toHaveAttribute("tabindex", "0");
+  expect(row1Link).toHaveAttribute("tabindex", "-1");
+  expect(row0Codex).toHaveAttribute("tabindex", "-1");
+
+  // ArrowRight moves from row-header detail button onto first data cell; Tab exits the entire table (skipping row1Link)
+  row0Link.focus();
+  fireEvent.keyDown(row0Link, { key: "ArrowRight" });
+  expect(row0Codex).toHaveFocus();
+  expect(row0Codex).toHaveAttribute("tabindex", "0");
+  expect(row0Link).toHaveAttribute("tabindex", "-1");
+
+  const afterBtn = screen.getByRole("button", { name: "后置按钮" });
+  await user.tab();
+  expect(afterBtn).toHaveFocus();
+
+  // Shift+Tab returns directly to the remembered active cell
+  await user.tab({ shift: true });
+  expect(row0Codex).toHaveFocus();
+
+  // ArrowLeft back to row0Link, ArrowDown to row1Link, Enter activates onSelectItem
+  fireEvent.keyDown(row0Codex, { key: "ArrowLeft" });
+  expect(row0Link).toHaveFocus();
+  fireEvent.keyDown(row0Link, { key: "ArrowDown" });
+  expect(row1Link).toHaveFocus();
+  expect(row1Link).toHaveAttribute("tabindex", "0");
+  await user.keyboard("{Enter}");
+  expect(onSelectItem).toHaveBeenCalledWith("skill-full");
+});

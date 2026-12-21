@@ -4,6 +4,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -11,9 +12,18 @@ import {
 
 import { classNames } from "../../design-system/classNames";
 import { Button } from "../../ui/Button";
+import {
+  getBlockingModalOpenSnapshot,
+  subscribeBlockingModalOpen,
+} from "../../ui/blockingModalPresence";
 import type { DialogOriginRef } from "../../ui/dialogOrigin";
+import { ToastViewport } from "../../ui/ToastViewport";
 import { confirmUndoConflict } from "../change-snapshots";
-import { useOptionalFeatures } from "../provider";
+import {
+  useOptionalFeatures,
+  useOptionalToastHostStore,
+  type ToastHostSnapshot,
+} from "../provider";
 import {
   formatAppliedSummary,
   formatSnapshotAppLabel,
@@ -37,6 +47,19 @@ const CONFIRMED_DURATION_MS = 3_200;
 const ERROR_DURATION_MS = 8_000;
 const EXIT_TRANSITION_MS = 180;
 const MIN_RESUME_MS = 800;
+
+const EMPTY_TOAST_HOST_SNAPSHOT: ToastHostSnapshot = {
+  toasts: [],
+  hostOwner: null,
+};
+
+function noopSubscribe(): () => void {
+  return () => {};
+}
+
+function getEmptyToastHostSnapshot(): ToastHostSnapshot {
+  return EMPTY_TOAST_HOST_SNAPSHOT;
+}
 
 const LazyUndoConflictDialog = lazy(async () => {
   const { UndoConflictDialog } = await import("./ChangeHistoryDialog");
@@ -66,12 +89,14 @@ function durationForToast(toast: UndoToastItem): number {
 function UndoToastCard({
   toast,
   externallyPaused,
+  modalBlocked,
   undoLocked,
   conflictOriginRef,
   onUndo,
 }: {
   toast: UndoToastItem;
   externallyPaused: boolean;
+  modalBlocked: boolean;
   undoLocked: boolean;
   conflictOriginRef: DialogOriginRef;
   onUndo: (toast: UndoToastItem) => void;
@@ -85,8 +110,18 @@ function UndoToastCard({
   const remainingRef = useRef<number>(phaseDuration);
   const startedAtRef = useRef<number | null>(null);
 
+  // Clear hover/focus latches only when a blocking modal hides the region
+  // (display: none skips mouseleave/blur). Document visibility loss leaves the
+  // card in layout, so active hover/focus pause must survive tab switching.
+  if (modalBlocked) {
+    if (hovered) setHovered(false);
+    if (focused) setFocused(false);
+  }
   const paused =
     externallyPaused || hovered || focused || toast.status === "undoing";
+  if ((paused || leavingPhase !== phaseKey) && leavingPhase !== null) {
+    setLeavingPhase(null);
+  }
   const leaving = !paused && leavingPhase === phaseKey;
 
   useEffect(() => {
@@ -98,12 +133,16 @@ function UndoToastCard({
 
     if (paused) {
       if (startedAtRef.current !== null) {
-        const elapsed = Date.now() - startedAtRef.current;
-        const left = Math.max(0, remainingRef.current - elapsed);
-        remainingRef.current =
-          left <= EXIT_TRANSITION_MS ? Math.max(left, MIN_RESUME_MS) : left;
+        const elapsed = Math.max(0, Date.now() - startedAtRef.current);
+        remainingRef.current = Math.max(0, remainingRef.current - elapsed);
         startedAtRef.current = null;
       }
+      // Reserve full MIN_RESUME_MS of interactive ("open") time before the
+      // final EXIT_TRANSITION_MS pointer-disabled fade begins.
+      remainingRef.current = Math.max(
+        MIN_RESUME_MS + EXIT_TRANSITION_MS,
+        remainingRef.current,
+      );
       return;
     }
 
@@ -128,7 +167,7 @@ function UndoToastCard({
       window.clearTimeout(exitTimer);
       window.clearTimeout(removeTimer);
       if (startedAtRef.current !== null) {
-        const elapsed = Date.now() - startedAtRef.current;
+        const elapsed = Math.max(0, Date.now() - startedAtRef.current);
         remainingRef.current = Math.max(0, remainingRef.current - elapsed);
         startedAtRef.current = null;
       }
@@ -225,6 +264,7 @@ function UndoToastCard({
 
 export function UndoToastRegion() {
   const features = useOptionalFeatures();
+  const toastHostStore = useOptionalToastHostStore();
   const queryClient = useQueryClient();
   const toasts = useSyncExternalStore(
     subscribeUndoToasts,
@@ -236,6 +276,23 @@ export function UndoToastRegion() {
     getConflictModalPauseSnapshot,
     getConflictModalPauseSnapshot,
   );
+  const blockingModalOpen = useSyncExternalStore(
+    subscribeBlockingModalOpen,
+    getBlockingModalOpenSnapshot,
+    getBlockingModalOpenSnapshot,
+  );
+  const [hostOwner] = useState(() => Symbol("undo-toast-stack"));
+  useLayoutEffect(() => {
+    if (!toastHostStore) return;
+    return toastHostStore.claimHost(hostOwner);
+  }, [toastHostStore, hostOwner]);
+  const toastHostSnapshot = useSyncExternalStore(
+    toastHostStore ? toastHostStore.subscribe : noopSubscribe,
+    toastHostStore ? toastHostStore.getSnapshot : getEmptyToastHostSnapshot,
+    toastHostStore ? toastHostStore.getSnapshot : getEmptyToastHostSnapshot,
+  );
+  const ownsToastViewport =
+    toastHostStore !== null && toastHostSnapshot.hostOwner === hostOwner;
   const [documentHidden, setDocumentHidden] = useState(
     () => typeof document !== "undefined" && document.hidden,
   );
@@ -354,29 +411,38 @@ export function UndoToastRegion() {
     }
   }, [conflict, features, forcePending, queryClient]);
 
-  const externallyPaused =
-    documentHidden || conflict !== null || globalConflictModalOpen;
+  const modalBlocked =
+    blockingModalOpen || globalConflictModalOpen || conflict !== null;
+  const externallyPaused = documentHidden || modalBlocked;
   const undoLocked = activeUndoSnapshotId !== null || conflict !== null;
 
   return (
     <>
-      <div
-        className="fy-undo-toast-region"
-        aria-label="可撤销操作提示"
-        data-testid="undo-toast-region"
-      >
-        {toasts.map((toast) => (
-          <UndoToastCard
-            key={toast.id}
-            toast={toast}
-            externallyPaused={externallyPaused}
-            undoLocked={undoLocked}
-            conflictOriginRef={conflictOriginRef}
-            onUndo={(item) => {
-              void handleUndo(item);
-            }}
-          />
-        ))}
+      <div className="fy-toast-stack" data-testid="toast-stack">
+        <div
+          className="fy-undo-toast-region"
+          aria-label="可撤销操作提示"
+          data-testid="undo-toast-region"
+          data-modal-blocked={modalBlocked ? "true" : undefined}
+          aria-hidden={modalBlocked || undefined}
+        >
+          {toasts.map((toast) => (
+            <UndoToastCard
+              key={toast.id}
+              toast={toast}
+              externallyPaused={externallyPaused}
+              modalBlocked={modalBlocked}
+              undoLocked={undoLocked}
+              conflictOriginRef={conflictOriginRef}
+              onUndo={(item) => {
+                void handleUndo(item);
+              }}
+            />
+          ))}
+        </div>
+        {ownsToastViewport ? (
+          <ToastViewport messages={toastHostSnapshot.toasts} />
+        ) : null}
       </div>
       {conflict !== null ? (
         <Suspense fallback={null}>

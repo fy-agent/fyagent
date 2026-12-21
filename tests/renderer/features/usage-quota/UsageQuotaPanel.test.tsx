@@ -1,5 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -302,31 +309,29 @@ describe("UsageQuotaPanel & SessionUsageStrip", () => {
     ]);
 
     let resolveAccountA: ((reading: QuotaReading) => void) | null = null;
-    const quotaMock = vi.fn(
-      (channel: QuotaChannel): Promise<QuotaReading> => {
-        if (quotaMock.mock.calls.length === 1) {
-          // Account A: slow in-flight request
-          return new Promise<QuotaReading>((resolve) => {
-            resolveAccountA = resolve;
-          });
-        }
-        // Account B: fresh request after reopen
-        return Promise.resolve({
-          channel,
-          availability: "available",
-          reason: null,
-          queriedAt: Date.now(),
-          items: [
-            {
-              name: "five_hour",
-              remaining: 95,
-              unit: "%",
-              resetsAt: null,
-            },
-          ],
+    const quotaMock = vi.fn((channel: QuotaChannel): Promise<QuotaReading> => {
+      if (quotaMock.mock.calls.length === 1) {
+        // Account A: slow in-flight request
+        return new Promise<QuotaReading>((resolve) => {
+          resolveAccountA = resolve;
         });
-      },
-    );
+      }
+      // Account B: fresh request after reopen
+      return Promise.resolve({
+        channel,
+        availability: "available",
+        reason: null,
+        queriedAt: Date.now(),
+        items: [
+          {
+            name: "five_hour",
+            remaining: 95,
+            unit: "%",
+            resetsAt: null,
+          },
+        ],
+      });
+    });
     ports.usageQuota.quota = quotaMock;
 
     const firstRender = renderWithPorts(
@@ -656,7 +661,11 @@ describe("UsageQuotaPanel & SessionUsageStrip", () => {
         /已同步本机日志（新增 5 条，扫描 4 个文件），有 2 个写入中的日志文件待下次补读，有 1 项来源未能完整读取。/,
       ),
     ).toBeVisible();
-    expect(screen.getByText("gemini: 日志目录不可读")).toBeVisible();
+    expect(
+      screen.getByText(
+        "Gemini CLI：无法读取部分本机日志文件，请检查目录访问权限后重试。",
+      ),
+    ).toBeVisible();
     expect(slowQuotaMock).toHaveBeenCalledTimes(1);
   });
 
@@ -919,9 +928,9 @@ describe("UsageQuotaPanel & SessionUsageStrip", () => {
 
     // Initial load discovers Claude model in datalist
     await waitFor(() => {
-      const options = Array.from(container.querySelectorAll("datalist option")).map(
-        (el) => el.getAttribute("value"),
-      );
+      const options = Array.from(
+        container.querySelectorAll("datalist option"),
+      ).map((el) => el.getAttribute("value"));
       expect(options).toEqual(["claude-sonnet-4-6"]);
     });
 
@@ -961,9 +970,9 @@ describe("UsageQuotaPanel & SessionUsageStrip", () => {
     // Switching appType scopes datalist models so Claude models do not leak into Codex
     await user.selectOptions(screen.getByLabelText("软件筛选"), "codex");
     await waitFor(() => {
-      const options = Array.from(container.querySelectorAll("datalist option")).map(
-        (el) => el.getAttribute("value"),
-      );
+      const options = Array.from(
+        container.querySelectorAll("datalist option"),
+      ).map((el) => el.getAttribute("value"));
       expect(options).toEqual(["gpt-5.4"]);
     });
 
@@ -974,5 +983,636 @@ describe("UsageQuotaPanel & SessionUsageStrip", () => {
     expect(detectCodingPlanProvider("https://api.kimi.ai/coding/v1")).toBe(
       "kimi",
     );
+  });
+
+  it("redacts raw Windows/macOS paths, SQLite errors, and sync cursor internals across dashboard, breakdown, sync, and quota channels", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    let dashboardFail = true;
+    ports.usageQuota.dashboard = vi.fn(async () => {
+      if (dashboardFail) {
+        throw new Error(
+          "sqlite open failed at C:\\Users\\alice\\.gemini\\tmp\\usage.db: EACCES",
+        );
+      }
+      return {
+        summary: makeMetrics({ cacheHitRate: num(1.45) }),
+        trends: [{ date: "2026-12-01", metrics: makeMetrics() }],
+        sources: [
+          {
+            sourceId: "gemini:session_log",
+            appType: "gemini",
+            availability: "unavailable" as const,
+            reason: {
+              code: "io_error",
+              message:
+                "cannot open /Users/alice/.gemini/tmp/usage.db: permission denied",
+            },
+            lastSyncCompletedAt: null,
+            lastRecordedAt: null,
+          },
+        ],
+      };
+    });
+    ports.usageQuota.dayBreakdown = vi.fn(async () => {
+      throw new Error(
+        "rusqlite query failed on /Users/alice/.fyagent/fyagent.db: database is locked",
+      );
+    });
+
+    let syncAttempt = 0;
+    ports.usageQuota.sync = vi.fn(async () => {
+      syncAttempt += 1;
+      if (syncAttempt === 1) {
+        throw new Error(
+          "预取同步游标失败: unable to open database file C:\\Users\\alice\\.fyagent\\fyagent.db",
+        );
+      }
+      return {
+        imported: 1,
+        skipped: 0,
+        filesScanned: 2,
+        suspectedDuplicates: 0,
+        deferredFiles: 0,
+        errors: [
+          "预取同步游标失败: database is locked at /Users/alice/.fyagent/fyagent.db",
+          "codex 同步失败: 无法打开文件: C:\\Users\\alice\\.codex\\sessions\\01.jsonl (os error 13)",
+        ],
+      };
+    });
+
+    ports.usageQuota.listQuotaChannels = vi.fn(async () => [
+      {
+        kind: "officialSubscription" as const,
+        appType: "claude",
+        providerId: null,
+        label: "Claude Code",
+      },
+    ]);
+    ports.usageQuota.quota = vi.fn(async () => {
+      throw new Error(
+        "credential file unreadable at /Users/alice/.claude/.credentials.json: EACCES",
+      );
+    });
+
+    renderWithPorts(ports, <UsageQuotaPanel />);
+
+    expect(
+      await screen.findByText(
+        "无法读取本机用量记录，请检查本地数据访问权限后重试。",
+      ),
+    ).toBeVisible();
+
+    const claudeCard = await screen.findByTestId(
+      "uq-quota-card-officialSubscription:claude:",
+    );
+    expect(
+      await within(claudeCard).findByText(
+        "无法读取该渠道凭据或额度，请检查账号授权状态后重试。",
+      ),
+    ).toBeVisible();
+
+    // First sync throws cursor + path error -> redacted
+    await user.click(screen.getByRole("button", { name: "同步本机日志" }));
+    expect(
+      await screen.findByText("本机用量索引暂不可用，请稍后重新同步。"),
+    ).toBeVisible();
+
+    // Second sync succeeds with partial result.errors + dashboard loads with clamped progressbar
+    dashboardFail = false;
+    await user.click(screen.getByRole("button", { name: "同步本机日志" }));
+    expect(
+      await screen.findByText(/Codex：无法读取部分本机日志文件/),
+    ).toBeVisible();
+
+    // Cache hit rate > 100% clamps aria-valuenow strictly to [0, 100]
+    const cacheMeter = await screen.findByRole("progressbar", {
+      name: "输入缓存命中率",
+    });
+    expect(cacheMeter).toHaveAttribute("aria-valuenow", "100");
+
+    // Breakdown SQLite error is also redacted
+    expect(
+      await screen.findByText("读取当日用量明细失败，请稍后重试。"),
+    ).toBeVisible();
+
+    // Expand sources drawer and verify source reason path is redacted too
+    await user.click(screen.getByRole("button", { name: "来源明细" }));
+    expect(screen.getByTestId("uq-sources-detail")).toBeVisible();
+
+    const fullDomText = document.body.textContent ?? "";
+    expect(fullDomText).not.toContain("C:\\Users\\alice");
+    expect(fullDomText).not.toContain("/Users/alice");
+    expect(fullDomText).not.toContain("usage.db");
+    expect(fullDomText).not.toContain("fyagent.db");
+    expect(fullDomText).not.toContain(".credentials.json");
+    expect(fullDomText).not.toContain("EACCES");
+    expect(fullDomText).not.toContain("游标");
+  });
+
+  it("disables 全部刷新 while channel quota queries are in flight, syncs child card freshness clock, and handles backward system clock jumps", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const t0 = new Date("2026-12-10T12:00:00Z").getTime();
+    vi.setSystemTime(t0);
+
+    const ports = createBrowserFeaturePorts();
+    ports.usageQuota.dashboard = vi.fn(async () => ({
+      summary: makeMetrics({ cacheHitRate: num(-0.25) }),
+      trends: [{ date: "2026-12-10", metrics: makeMetrics() }],
+      sources: [
+        {
+          sourceId: "claude:session_log",
+          appType: "claude",
+          availability: "available" as const,
+          reason: null,
+          lastSyncCompletedAt: Date.now() - 30_000,
+          lastRecordedAt: Date.now() - 30_000,
+        },
+      ],
+    }));
+    ports.usageQuota.dayBreakdown = vi.fn(async ({ date }) => ({
+      date,
+      summary: makeMetrics(),
+      byApp: [],
+      byModel: [],
+      topSessions: [],
+      sessionCoverageReason: null,
+      sources: [],
+    }));
+    ports.usageQuota.listQuotaChannels = vi.fn(async () => [
+      {
+        kind: "officialSubscription" as const,
+        appType: "claude",
+        providerId: null,
+        label: "Claude Code",
+      },
+    ]);
+
+    let resolveQuota!: (reading: QuotaReading) => void;
+    const quotaMock = vi.fn(
+      () =>
+        new Promise<QuotaReading>((resolve) => {
+          resolveQuota = resolve;
+        }),
+    );
+    ports.usageQuota.quota = quotaMock;
+
+    renderWithPorts(ports, <UsageQuotaPanel />);
+
+    // Wait for listQuotaChannels to settle while channel quota HTTP request is still in flight
+    await waitFor(() => expect(quotaMock).toHaveBeenCalledTimes(1));
+    const refreshAllBtn = screen.getByRole("button", { name: "全部刷新" });
+    expect(refreshAllBtn).toBeDisabled();
+
+    // Negative cacheHitRate clamps aria-valuenow to 0
+    const cacheMeter = await screen.findByRole("progressbar", {
+      name: "输入缓存命中率",
+    });
+    expect(cacheMeter).toHaveAttribute("aria-valuenow", "0");
+
+    // Rapid clicks while channel fetch is active cannot trigger overlapping HTTP storms
+    fireEvent.click(refreshAllBtn);
+    fireEvent.click(refreshAllBtn);
+    expect(quotaMock).toHaveBeenCalledTimes(1);
+
+    // Complete first channel fetch
+    await act(async () => {
+      resolveQuota({
+        channel: {
+          kind: "officialSubscription",
+          appType: "claude",
+          providerId: null,
+        },
+        availability: "available",
+        reason: null,
+        queriedAt: Date.now(),
+        items: [
+          { name: "five_hour", remaining: 80, unit: "%", resetsAt: null },
+        ],
+      });
+    });
+
+    await waitFor(() => expect(refreshAllBtn).toBeEnabled());
+
+    // Simulate a 1-hour backward system clock jump -> reading must NOT get stuck or falsely age
+    const rolledBack = t0 - 3_600_000;
+    vi.setSystemTime(rolledBack);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+
+    // Trigger 全部刷新 with synchronous double-click: only ONE fresh channel query starts
+    fireEvent.click(refreshAllBtn);
+    fireEvent.click(refreshAllBtn);
+    await waitFor(() => expect(quotaMock).toHaveBeenCalledTimes(2));
+
+    await act(async () => {
+      resolveQuota({
+        channel: {
+          kind: "officialSubscription",
+          appType: "claude",
+          providerId: null,
+        },
+        availability: "available",
+        reason: null,
+        queriedAt: Date.now(),
+        items: [
+          { name: "five_hour", remaining: 79, unit: "%", resetsAt: null },
+        ],
+      });
+    });
+
+    const claudeCard = await screen.findByTestId(
+      "uq-quota-card-officialSubscription:claude:",
+    );
+    expect(await within(claudeCard).findByText("79%")).toBeVisible();
+    expect(within(claudeCard).queryByTestId("uq-quota-stale")).toBeNull();
+
+    // Advancing 15m + 2s after the rolled-back clock cleanly transitions to stale
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(902_000);
+    });
+    expect(within(claudeCard).getByTestId("uq-quota-stale")).toBeVisible();
+  });
+
+  it("blocks mixed-language SQLite, Bearer token, credential file, and IP diagnostics in text, title, aria-label, and SessionUsageStrip", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    ports.usageQuota.dashboard = vi.fn(async () => ({
+      summary: makeMetrics({
+        totalTokens: miss(
+          "unknown_err",
+          "读取失败：no such table: usage_events",
+        ),
+        cacheHitRate: miss("unknown_err", "查询失败：token=abc123"),
+        estimatedCostUsd: miss(
+          "unknown_err",
+          "认证失败: Bearer sk-proj-secret",
+        ),
+      }),
+      trends: [
+        {
+          date: "2026-12-10",
+          metrics: makeMetrics({
+            totalTokens: miss(
+              "unknown_err",
+              "读取失败：no such table: usage_events",
+            ),
+            estimatedCostUsd: num(1.25),
+          }),
+        },
+        {
+          date: "2026-12-11",
+          metrics: makeMetrics({
+            totalTokens: num(10_000),
+            estimatedCostUsd: num(0.5),
+          }),
+        },
+      ],
+      sources: [
+        {
+          sourceId: "claude:session_log",
+          appType: "claude",
+          availability: "unavailable" as const,
+          reason: {
+            code: "unknown_err",
+            message: "无法读取 .credentials.json",
+          },
+          lastSyncCompletedAt: null,
+          lastRecordedAt: null,
+        },
+      ],
+    }));
+    ports.usageQuota.dayBreakdown = vi.fn(async ({ date }) => ({
+      date,
+      summary: makeMetrics({
+        cacheHitRate: miss("unknown_err", "查询失败：token=abc123"),
+      }),
+      byApp: [],
+      byModel: [],
+      topSessions: [],
+      sessionCoverageReason: {
+        code: "unknown_err",
+        message: "连接 192.168.1.10:8080 失败",
+      },
+      sources: [],
+    }));
+    ports.usageQuota.listQuotaChannels = vi.fn(async () => [
+      {
+        kind: "officialSubscription" as const,
+        appType: "claude",
+        providerId: null,
+        label: "Claude Code",
+      },
+      {
+        kind: "codingPlan" as const,
+        appType: "codex",
+        providerId: "prov-unknown",
+        label: "Codex Plan",
+      },
+    ]);
+    ports.usageQuota.quota = vi.fn(async (channel) => {
+      if (channel.appType === "claude") {
+        return {
+          channel,
+          availability: "unavailable" as const,
+          reason: {
+            code: "unknown_err",
+            message: "连接 192.168.1.10:8080 失败",
+          },
+          queriedAt: Date.now(),
+          items: [],
+        };
+      }
+      return {
+        channel,
+        availability: "unavailable" as const,
+        reason: {
+          code: "unmapped_code",
+          message: "内部诊断详情 xyz-999",
+        },
+        queriedAt: Date.now(),
+        items: [],
+      };
+    });
+    ports.usageQuota.session = vi.fn(async () => ({
+      metrics: makeMetrics({
+        totalTokens: miss(
+          "unknown_err",
+          "读取失败：no such table: usage_events",
+        ),
+        inputTokens: num(100),
+        outputTokens: num(50),
+        cacheHitRate: miss("unknown_err", "查询失败：token=abc123"),
+        estimatedCostUsd: miss(
+          "unknown_err",
+          "认证失败: Bearer sk-proj-secret",
+        ),
+      }),
+      sources: [],
+    }));
+
+    const { container } = renderWithPorts(
+      ports,
+      <>
+        <UsageQuotaPanel />
+        <SessionUsageStrip appType="claude" sessionId="sess-leak-check" />
+      </>,
+    );
+
+    await screen.findByTestId("uq-kpi-tokens");
+    await screen.findByTestId("uq-session-coverage-reason");
+    const sessionStrip = await screen.findByTestId("session-usage-strip");
+    expect(await within(sessionStrip).findByText("100 / 50")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "来源明细" }));
+
+    // Quota card with unknown reason uses quota fallback, never dashboard fallback
+    const codexCard = await screen.findByTestId(
+      "uq-quota-card-codingPlan:codex:prov-unknown",
+    );
+    expect(
+      await within(codexCard).findByText("该渠道暂未返回可读取的额度数据"),
+    ).toBeVisible();
+    expect(codexCard.textContent).not.toContain("读取本机用量数据失败");
+
+    // Inspect visible text AND all title / aria-label attributes across the entire DOM
+    const allAttrsAndText = [
+      container.textContent ?? "",
+      ...Array.from(container.querySelectorAll("[title]")).map(
+        (el) => el.getAttribute("title") ?? "",
+      ),
+      ...Array.from(container.querySelectorAll("[aria-label]")).map(
+        (el) => el.getAttribute("aria-label") ?? "",
+      ),
+    ].join("\n");
+
+    for (const leaked of [
+      "no such table",
+      "usage_events",
+      "token=abc123",
+      "sk-proj-secret",
+      ".credentials.json",
+      "192.168.1.10:8080",
+      "xyz-999",
+    ]) {
+      expect(allAttrsAndText).not.toContain(leaked);
+    }
+  });
+
+  it("renders unavailable without invalid aria-valuenow or scaleX(NaN) when cacheHitRate or quota percentage is NaN", async () => {
+    const ports = createBrowserFeaturePorts();
+
+    ports.usageQuota.dashboard = vi.fn(async () => ({
+      summary: makeMetrics({ cacheHitRate: num(Number.NaN) }),
+      trends: [{ date: "2026-12-10", metrics: makeMetrics() }],
+      sources: [],
+    }));
+    ports.usageQuota.dayBreakdown = vi.fn(async ({ date }) => ({
+      date,
+      summary: makeMetrics(),
+      byApp: [],
+      byModel: [],
+      topSessions: [],
+      sessionCoverageReason: null,
+      sources: [],
+    }));
+    ports.usageQuota.listQuotaChannels = vi.fn(async () => [
+      {
+        kind: "officialSubscription" as const,
+        appType: "claude",
+        providerId: null,
+        label: "Claude Code",
+      },
+    ]);
+    ports.usageQuota.quota = vi.fn(async (channel) => ({
+      channel,
+      availability: "available" as const,
+      reason: null,
+      queriedAt: Date.now(),
+      items: [
+        { name: "five_hour", remaining: Number.NaN, unit: "%", resetsAt: null },
+      ],
+    }));
+
+    const { container } = renderWithPorts(ports, <UsageQuotaPanel />);
+
+    const cacheCard = await screen.findByTestId("uq-kpi-cache-hit");
+    expect(within(cacheCard).getByText("暂不可查")).toBeVisible();
+    expect(within(cacheCard).queryByRole("progressbar")).toBeNull();
+
+    const claudeCard = await screen.findByTestId(
+      "uq-quota-card-officialSubscription:claude:",
+    );
+    expect(await within(claudeCard).findByText("暂不可查")).toBeVisible();
+    expect(within(claudeCard).queryByRole("progressbar")).toBeNull();
+
+    expect(container.innerHTML).not.toContain("NaN");
+  });
+
+  it("self-rearms useFreshnessClock after a backward clock jump on an existing reading without refresh or focus events", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const t0 = new Date("2026-12-10T12:00:00Z").getTime();
+    vi.setSystemTime(t0);
+
+    const ports = createBrowserFeaturePorts();
+    ports.usageQuota.dashboard = vi.fn(async () => ({
+      summary: makeMetrics(),
+      trends: [{ date: "2026-12-10", metrics: makeMetrics() }],
+      sources: [],
+    }));
+    ports.usageQuota.dayBreakdown = vi.fn(async ({ date }) => ({
+      date,
+      summary: makeMetrics(),
+      byApp: [],
+      byModel: [],
+      topSessions: [],
+      sessionCoverageReason: null,
+      sources: [],
+    }));
+    ports.usageQuota.listQuotaChannels = vi.fn(async () => [
+      {
+        kind: "officialSubscription" as const,
+        appType: "claude",
+        providerId: null,
+        label: "Claude Code",
+      },
+    ]);
+    ports.usageQuota.quota = vi.fn(async (channel) => ({
+      channel,
+      availability: "available" as const,
+      reason: null,
+      queriedAt: t0,
+      items: [{ name: "five_hour", remaining: 88, unit: "%", resetsAt: null }],
+    }));
+
+    renderWithPorts(ports, <UsageQuotaPanel />);
+    const claudeCard = await screen.findByTestId(
+      "uq-quota-card-officialSubscription:claude:",
+    );
+    expect(await within(claudeCard).findByText("88%")).toBeVisible();
+    expect(within(claudeCard).queryByTestId("uq-quota-stale")).toBeNull();
+
+    // Advance 5 minutes (12:05), then roll system clock backward 1 hour to 11:05 WITHOUT clicking refresh or firing focus
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+    });
+    vi.setSystemTime(t0 - 55 * 60_000); // 11:05:00
+
+    // Original 15m timer fires early at wall time 11:15:01 -> stays fresh AND self-rearms for 12:15:00!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10 * 60_000 + 1_000);
+    });
+    expect(within(claudeCard).queryByTestId("uq-quota-stale")).toBeNull();
+
+    // Advance 59 minutes to 12:14:01 -> still fresh
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(59 * 60_000);
+    });
+    expect(within(claudeCard).queryByTestId("uq-quota-stale")).toBeNull();
+
+    // Advance 61 seconds to 12:15:02 -> re-armed timer fires and marks the existing reading stale!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(61_000);
+    });
+    expect(within(claudeCard).getByTestId("uq-quota-stale")).toBeVisible();
+  });
+
+  it("keeps existing channel cards mounted and keeps 全部刷新 disabled until in-flight native quota() settles even if listQuotaChannels refetch fails", async () => {
+    const ports = createBrowserFeaturePorts();
+
+    ports.usageQuota.dashboard = vi.fn(async () => ({
+      summary: makeMetrics(),
+      trends: [{ date: "2026-12-10", metrics: makeMetrics() }],
+      sources: [],
+    }));
+    ports.usageQuota.dayBreakdown = vi.fn(async ({ date }) => ({
+      date,
+      summary: makeMetrics(),
+      byApp: [],
+      byModel: [],
+      topSessions: [],
+      sessionCoverageReason: null,
+      sources: [],
+    }));
+
+    let listAttempt = 0;
+    ports.usageQuota.listQuotaChannels = vi.fn(async () => {
+      listAttempt += 1;
+      if (listAttempt === 2) {
+        throw new Error("网络连接超时");
+      }
+      return [
+        {
+          kind: "officialSubscription" as const,
+          appType: "claude",
+          providerId: null,
+          label: "Claude Code",
+        },
+      ];
+    });
+
+    let resolveSecondQuota!: (reading: QuotaReading) => void;
+    const quotaMock = vi.fn((channel: QuotaChannel) => {
+      if (quotaMock.mock.calls.length === 1) {
+        return Promise.resolve({
+          channel,
+          availability: "available" as const,
+          reason: null,
+          queriedAt: Date.now(),
+          items: [
+            { name: "five_hour", remaining: 82, unit: "%", resetsAt: null },
+          ],
+        });
+      }
+      return new Promise<QuotaReading>((resolve) => {
+        resolveSecondQuota = resolve;
+      });
+    });
+    ports.usageQuota.quota = quotaMock;
+
+    renderWithPorts(ports, <UsageQuotaPanel />);
+
+    const claudeCard = await screen.findByTestId(
+      "uq-quota-card-officialSubscription:claude:",
+    );
+    expect(await within(claudeCard).findByText("82%")).toBeVisible();
+    const refreshAllBtn = screen.getByRole("button", { name: "全部刷新" });
+    await waitFor(() => expect(refreshAllBtn).toBeEnabled());
+
+    // Click 全部刷新: listQuotaChannels fails quickly while the 2nd native quota() stays in flight
+    fireEvent.click(refreshAllBtn);
+    await waitFor(() => expect(quotaMock).toHaveBeenCalledTimes(2));
+
+    // Background list error banner is shown while existing card stays mounted & 全部刷新 remains disabled
+    expect(await screen.findByText("网络连接超时")).toBeVisible();
+    expect(
+      screen.getByTestId("uq-quota-card-officialSubscription:claude:"),
+    ).toBeVisible();
+    expect(refreshAllBtn).toBeDisabled();
+
+    // Extra click while native quota() is still pending cannot start a 3rd overlapping call
+    fireEvent.click(refreshAllBtn);
+    expect(quotaMock).toHaveBeenCalledTimes(2);
+
+    // Once native quota() settles, 全部刷新 re-enables cleanly
+    await act(async () => {
+      resolveSecondQuota({
+        channel: {
+          kind: "officialSubscription",
+          appType: "claude",
+          providerId: null,
+        },
+        availability: "available",
+        reason: null,
+        queriedAt: Date.now(),
+        items: [
+          { name: "five_hour", remaining: 80, unit: "%", resetsAt: null },
+        ],
+      });
+    });
+    await waitFor(() => expect(refreshAllBtn).toBeEnabled());
+    expect(await within(claudeCard).findByText("80%")).toBeVisible();
   });
 });

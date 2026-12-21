@@ -387,10 +387,14 @@ export function SkillDiscovery({
     return () => window.clearTimeout(timer);
   }, [search]);
 
+  const trimmedSearch = search.trim();
   const discoveryQuery = debouncedSearch.trim();
+  const skillsShInputReady = Array.from(trimmedSearch).length >= 2;
   const skillsShQueryReady = Array.from(discoveryQuery).length >= 2;
-  const skillsShWaitingForQuery = source === "skills_sh" && !skillsShQueryReady;
-  const curatedQueryText = search.trim().toLocaleLowerCase();
+  const skillsShWaitingForQuery = source === "skills_sh" && !skillsShInputReady;
+  const pendingDebouncedSearch =
+    trimmedSearch !== discoveryQuery && Array.from(trimmedSearch).length >= 2;
+  const curatedQueryText = trimmedSearch.toLocaleLowerCase();
   const installed = useInstalledSkills();
   const curatedQuery = useCuratedSkillScenes(true);
   const market = useSkillHubSearch(
@@ -731,8 +735,9 @@ export function SkillDiscovery({
             {firstMarketError ? null : (installed.data === undefined &&
                 installed.isPending) ||
               (!skillsShWaitingForQuery &&
-                activeSourceQuery.data === undefined &&
-                activeSourceQuery.isPending) ? (
+                ((activeSourceQuery.data === undefined &&
+                  activeSourceQuery.isPending) ||
+                  (pendingDebouncedSearch && skills.length === 0))) ? (
               <EmptyState title="正在加载发现内容">
                 <Spinner />
               </EmptyState>
