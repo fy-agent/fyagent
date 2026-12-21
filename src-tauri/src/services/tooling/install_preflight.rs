@@ -237,6 +237,7 @@ mod tests {
             "helper_pipe_interrupted",
             "helper_handshake_interrupted",
             "helper_quarantined",
+            "grok_tool_timed_out",
         ] {
             assert_eq!(
                 map_cli_helper_platform_error(WindowsDeploymentFailed, Some(code)),

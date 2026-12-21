@@ -218,7 +218,8 @@ fn windows_helper_left_state_unconfirmed(
             "helper_launch_pending"
             | "helper_pipe_interrupted"
             | "helper_handshake_interrupted"
-            | "helper_quarantined",
+            | "helper_quarantined"
+            | "grok_tool_timed_out",
         ) => matches!(action, GrokToolAction::Observe | GrokToolAction::Preflight),
         _ => false,
     }
@@ -560,22 +561,32 @@ fn windows_live_grok_action_command(
 async fn formal_windows_grok_version() -> ToolVersion {
     match grok::observe_windows_grok_via_helper().await {
         Ok(result) => {
-            let owner = result.owner.map(|owner| owner.as_str().to_string());
             let client = crate::proxy::http_client::get();
             let (latest_version, _, latest_authority) =
                 fetch_grok_latest_with_owner(&client, result.normalized_version.as_deref()).await;
-            ToolVersion {
-                name: "grok".to_string(),
-                version: result.normalized_version,
-                latest_version,
-                error: None,
-                installed_but_broken: false,
-                distribution_owner: owner.clone(),
-                latest_source: owner,
-                latest_authority: latest_authority.map(|authority| authority.wire().to_string()),
-            }
+            windows_grok_observation(result, latest_version, latest_authority)
         }
         Err(error) => ToolVersion::failed_windows_probe("grok", error),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_grok_observation(
+    result: fyagent_user_helper::ToolOperationResult,
+    latest_version: Option<String>,
+    latest_authority: Option<grok_npm::NpmVersionAuthority>,
+) -> ToolVersion {
+    let owner = result.owner.map(|owner| owner.as_str().to_string());
+    let broken = result.detected && result.normalized_version.is_none();
+    ToolVersion {
+        name: "grok".to_string(),
+        version: result.normalized_version,
+        latest_version,
+        error: broken.then(|| "已检测到 Grok Build，但无法读取版本，请检查安装状态。".to_string()),
+        installed_but_broken: broken,
+        distribution_owner: owner.clone(),
+        latest_source: owner,
+        latest_authority: latest_authority.map(|authority| authority.wire().to_string()),
     }
 }
 
@@ -3375,6 +3386,35 @@ mod tests {
     }
 
     #[test]
+    fn windows_grok_distinguishes_broken_from_missing_and_runnable() {
+        use fyagent_user_helper::{GrokOwner, ToolOperationResult};
+        for (detected, version, broken) in [
+            (false, None, false),
+            (true, None, true),
+            (true, Some("1.2.3"), false),
+        ] {
+            let owner = detected.then_some(GrokOwner::Npm);
+            let observation = windows_grok_observation(
+                ToolOperationResult::observed(detected, owner, version.map(str::to_owned)),
+                Some("2.0.0".to_owned()),
+                None,
+            );
+            assert_eq!(observation.is_detected(), detected);
+            assert_eq!(observation.installed_but_broken(), broken);
+            assert_eq!(
+                observation
+                    .error()
+                    .is_some_and(|message| !message.is_empty()),
+                broken
+            );
+            assert_eq!(
+                observation.distribution_owner(),
+                owner.map(GrokOwner::as_str)
+            );
+        }
+    }
+
+    #[test]
     fn helper_probe_requires_a_known_unconfirmed_reason() {
         use crate::codex_desktop::error::InstallerErrorCode::WindowsDeploymentFailed;
         use fyagent_user_helper::GrokToolAction::{Observe, Preflight};
@@ -3383,6 +3423,7 @@ mod tests {
             "shell_desktop_unavailable",
             "helper_launch_not_invoked",
             "helper_launch_pending",
+            "grok_tool_timed_out",
         ] {
             for action in [Observe, Preflight] {
                 assert!(windows_helper_left_state_unconfirmed(

@@ -12,11 +12,14 @@ struct Candidate {
     owner: ClaudeOwner,
 }
 
-fn observe_candidate() -> Result<Option<Candidate>, HelperErrorCode> {
+fn observe_candidate(
+    cancel: &OwnedKernelHandle,
+    npm: Option<&Path>,
+) -> Result<Option<Candidate>, HelperErrorCode> {
     let mut selected: Option<Candidate> = None;
     let mut paths = discover_tool_paths(OfficialNpmTool::Claude)?;
-    if let Some(npm) = find_path_program(&["npm.cmd", "npm.exe"]) {
-        if let Ok(prefix) = npm_prefix(&npm) {
+    if let Some(npm) = npm {
+        if let Some(prefix) = optional_probe(npm_prefix(cancel, npm))? {
             let entry = prefix.join("claude.cmd");
             if entry.is_file() {
                 paths.push(entry);
@@ -62,13 +65,31 @@ fn observe_candidate() -> Result<Option<Candidate>, HelperErrorCode> {
     Ok(selected)
 }
 
-fn version(candidate: &Candidate) -> Result<String, HelperErrorCode> {
-    let (output, _) = run_grok_binary(&candidate.binary, &["--version"], grok_version_timeout())?;
+fn version(cancel: &OwnedKernelHandle, candidate: &Candidate) -> Result<String, HelperErrorCode> {
+    let (output, _) = run_grok_binary(
+        cancel,
+        &candidate.binary,
+        &["--version"],
+        grok_version_timeout(),
+    )?;
     parse_normalized_version(&output).ok_or(HelperErrorCode::ToolNotDetected)
 }
 
-pub(super) fn npm_prefix(npm: &Path) -> Result<PathBuf, HelperErrorCode> {
-    let (output, _) = run_grok_binary(npm, &["prefix", "-g"], grok_version_timeout())?;
+fn observed_version(
+    cancel: &OwnedKernelHandle,
+    candidate: Option<&Candidate>,
+) -> Result<Option<String>, HelperErrorCode> {
+    match candidate {
+        Some(item) => optional_probe(version(cancel, item)),
+        None => Ok(None),
+    }
+}
+
+pub(super) fn npm_prefix(
+    cancel: &OwnedKernelHandle,
+    npm: &Path,
+) -> Result<PathBuf, HelperErrorCode> {
+    let (output, _) = run_grok_binary(cancel, npm, &["prefix", "-g"], grok_version_timeout())?;
     let text = output.trim();
     if text.is_empty() || text.chars().any(char::is_control) {
         return Err(HelperErrorCode::ToolHostMissing);
@@ -78,8 +99,16 @@ pub(super) fn npm_prefix(npm: &Path) -> Result<PathBuf, HelperErrorCode> {
     Ok(path)
 }
 
-pub(super) fn npm_cache(npm: &Path) -> Result<PathBuf, HelperErrorCode> {
-    let (output, _) = run_grok_binary(npm, &["config", "get", "cache"], grok_version_timeout())?;
+pub(super) fn npm_cache(
+    cancel: &OwnedKernelHandle,
+    npm: &Path,
+) -> Result<PathBuf, HelperErrorCode> {
+    let (output, _) = run_grok_binary(
+        cancel,
+        npm,
+        &["config", "get", "cache"],
+        grok_version_timeout(),
+    )?;
     let text = output.trim();
     if text.is_empty() || text.chars().any(char::is_control) {
         return Err(HelperErrorCode::ToolHostMissing);
@@ -90,17 +119,36 @@ pub(super) fn npm_cache(npm: &Path) -> Result<PathBuf, HelperErrorCode> {
 }
 
 pub(super) fn execute(
+    cancel: &OwnedKernelHandle,
     action: GrokToolAction,
     plan: Option<GrokNpmInstallPlan>,
 ) -> Result<ToolOperationResult, HelperErrorCode> {
-    execute_inner(action, plan)
+    let npm = find_path_program(&["npm.cmd", "npm.exe"]);
+    let before = observe_candidate(cancel, npm.as_deref())?;
+    execute_inner(cancel, action, plan, before, npm.as_deref())
 }
 
 fn execute_inner(
+    cancel: &OwnedKernelHandle,
     action: GrokToolAction,
     plan: Option<GrokNpmInstallPlan>,
+    before: Option<Candidate>,
+    npm: Option<&Path>,
 ) -> Result<ToolOperationResult, HelperErrorCode> {
-    let before = observe_candidate()?;
+    let preflight = action == GrokToolAction::Preflight;
+    if preflight
+        && before
+            .as_ref()
+            .is_some_and(|item| item.owner == ClaudeOwner::Native)
+    {
+        // The host rejects conversion of a Native installation. No npm
+        // destination, Node runtime or runnable version is required for that.
+        return Ok(ToolOperationResult::observed(
+            true,
+            Some(GrokOwner::Native),
+            None,
+        ));
+    }
     if action == GrokToolAction::Observe {
         return Ok(ToolOperationResult::observed(
             before.is_some(),
@@ -108,22 +156,20 @@ fn execute_inner(
                 ClaudeOwner::Npm => GrokOwner::Npm,
                 ClaudeOwner::Native | ClaudeOwner::External => GrokOwner::Native,
             }),
-            before.as_ref().and_then(|item| version(item).ok()),
+            observed_version(cancel, before.as_ref())?,
         ));
     }
-    let preflight = action == GrokToolAction::Preflight;
     if !preflight {
         match (action, before.as_ref()) {
             (GrokToolAction::Install, None) => {}
             (GrokToolAction::Update, Some(item)) if item.owner == ClaudeOwner::Npm => {
-                if plan.as_ref().is_some_and(|plan| {
-                    version(item).is_ok_and(|local| version_is_at_least(&local, plan.version()))
+                let local = optional_probe(version(cancel, item))?;
+                if let Some(local) = local.filter(|local| {
+                    plan.as_ref()
+                        .is_some_and(|plan| version_is_at_least(local, plan.version()))
                 }) {
-                    let mut result = ToolOperationResult::observed(
-                        true,
-                        Some(GrokOwner::Npm),
-                        Some(version(item)?),
-                    );
+                    let mut result =
+                        ToolOperationResult::observed(true, Some(GrokOwner::Npm), Some(local));
                     result.outcome = fyagent_user_helper::GrokOutcome::NoChange;
                     return Ok(result);
                 }
@@ -134,20 +180,25 @@ fn execute_inner(
             }
         }
     }
-    let npm = find_path_program(&["npm.cmd", "npm.exe"]).ok_or(HelperErrorCode::ToolHostMissing)?;
+    let npm = npm.ok_or(HelperErrorCode::ToolHostMissing)?;
     let node = npm
         .parent()
         .map(|directory| directory.join("node.exe"))
         .filter(|path| path.is_file())
         .or_else(|| find_path_program(&["node.exe"]))
         .ok_or(HelperErrorCode::ToolHostMissing)?;
-    let (node_version, _) = run_grok_binary(&node, &["--version"], grok_version_timeout())?;
+    let (node_version, _) = run_grok_binary(cancel, &node, &["--version"], grok_version_timeout())?;
     if parse_npm_major(node_version.trim().trim_start_matches('v'))
         .is_none_or(|major| major < CLAUDE_MIN_NODE_MAJOR)
     {
         return Err(HelperErrorCode::ToolHostMissing);
     }
-    let (node_arch, _) = run_grok_binary(&node, &["-p", "process.arch"], grok_version_timeout())?;
+    let (node_arch, _) = run_grok_binary(
+        cancel,
+        &node,
+        &["-p", "process.arch"],
+        grok_version_timeout(),
+    )?;
     let expected_arch = match std::env::consts::ARCH {
         "aarch64" => "arm64",
         "x86_64" => "x64",
@@ -156,7 +207,7 @@ fn execute_inner(
     if node_arch.trim() != expected_arch {
         return Err(HelperErrorCode::ToolHostMissing);
     }
-    let prefix = npm_prefix(&npm)?;
+    let prefix = npm_prefix(cancel, npm)?;
     ensure_install_directory_writable(&prefix)?;
     if let Some(before) = &before {
         let actual =
@@ -170,28 +221,21 @@ fn execute_inner(
             return Err(HelperErrorCode::ToolOwnerMismatch);
         }
     }
-    if observe_candidate()? != before {
+    if observe_candidate(cancel, Some(npm))? != before {
         return Err(HelperErrorCode::ToolOwnerMismatch);
     }
     if preflight {
-        let destination = inspect_npm_destination(&npm, plan.as_ref(), OfficialNpmTool::Claude)?;
+        let destination =
+            inspect_npm_destination(cancel, npm, plan.as_ref(), OfficialNpmTool::Claude)?;
         return Ok(ToolOperationResult::observed(
             before.is_some(),
-            before.as_ref().map(|item| {
-                if item.owner == ClaudeOwner::Npm {
-                    GrokOwner::Npm
-                } else {
-                    GrokOwner::Native
-                }
-            }),
-            before.as_ref().and_then(|item| version(item).ok()),
+            before.as_ref().map(|_| GrokOwner::Npm),
+            observed_version(cancel, before.as_ref())?,
         )
         .with_npm_destination(destination));
     }
     let plan = plan.ok_or(HelperErrorCode::ToolExecutionFailed)?;
-    if let Err(code) = execute_npm_plan(&npm, OfficialNpmTool::Claude, &plan) {
-        return Err(code);
-    }
+    execute_npm_plan(cancel, npm, OfficialNpmTool::Claude, &plan)?;
     // Inspect the admitted npm prefix even when a newly installed launcher has
     // not yet appeared on a reopened terminal's PATH.
     let binary = prefix
@@ -205,7 +249,7 @@ fn execute_inner(
         binary,
         owner: ClaudeOwner::Npm,
     };
-    let actual = version(&after)?;
+    let actual = version(cancel, &after)?;
     if actual != plan.version() {
         return Err(HelperErrorCode::ToolExecutionFailed);
     }
@@ -216,4 +260,41 @@ fn execute_inner(
         fyagent_user_helper::GrokOutcome::Updated
     };
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_preflight_reports_ownership_without_npm_or_node() {
+        let cancel = LocalSignal::new().unwrap();
+        let entry = PathBuf::from(r"C:\Users\Alice\.local\bin\claude.exe");
+        let native = Candidate {
+            binary: entry.clone(),
+            entry,
+            owner: ClaudeOwner::Native,
+        };
+        let result = execute_inner(
+            &cancel.0,
+            GrokToolAction::Preflight,
+            None,
+            Some(native),
+            None,
+        )
+        .unwrap();
+        let frame = encode_frame(&HelperMessage::ToolResult(result)).unwrap();
+        assert_eq!(
+            fyagent_user_helper::decode_frame(&frame).unwrap(),
+            HelperMessage::ToolResult(ToolOperationResult::observed(
+                true,
+                Some(GrokOwner::Native),
+                None
+            ))
+        );
+        assert_eq!(
+            execute_inner(&cancel.0, GrokToolAction::Preflight, None, None, None),
+            Err(HelperErrorCode::ToolHostMissing)
+        );
+    }
 }

@@ -408,14 +408,16 @@ pub(super) mod tests {
     fn interrupted_pre_install_observation_preserves_action_error_reason() {
         use crate::agent_install::{AgentActionErrorDto, AgentReasonCode};
 
-        let error = InstallerError::new(InstallerErrorCode::WindowsDeploymentFailed)
-            .with_platform_error_code("helper_pipe_interrupted");
-        let lifecycle_error = map_claude_helper_error(GrokToolAction::Observe, error);
-        let receipt = AgentActionErrorDto::from(AgentReasonCode::from(lifecycle_error));
-        assert_eq!(
-            serde_json::to_value(receipt).unwrap(),
-            serde_json::json!({ "reasonCode": "helper_observation_unconfirmed" })
-        );
+        for code in ["helper_pipe_interrupted", "grok_tool_timed_out"] {
+            let error = InstallerError::new(InstallerErrorCode::WindowsDeploymentFailed)
+                .with_platform_error_code(code);
+            let lifecycle_error = map_claude_helper_error(GrokToolAction::Observe, error);
+            let receipt = AgentActionErrorDto::from(AgentReasonCode::from(lifecycle_error));
+            assert_eq!(
+                serde_json::to_value(receipt).unwrap(),
+                serde_json::json!({ "reasonCode": "helper_observation_unconfirmed" })
+            );
+        }
     }
 
     #[test]
@@ -424,6 +426,7 @@ pub(super) mod tests {
             "helper_pipe_interrupted",
             "helper_handshake_interrupted",
             "helper_quarantined",
+            "grok_tool_timed_out",
         ] {
             for action in [GrokToolAction::Install, GrokToolAction::Update] {
                 let error = InstallerError::new(InstallerErrorCode::WindowsDeploymentFailed)

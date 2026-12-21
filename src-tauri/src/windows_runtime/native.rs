@@ -8,9 +8,10 @@ use windows::{
         Foundation::{CloseHandle, HANDLE, HWND},
         Security::{
             Authorization::ConvertSidToStringSidW, CheckTokenMembership, CreateWellKnownSid,
-            GetTokenInformation, TokenElevation, TokenSessionId, TokenUser,
-            WinBuiltinAdministratorsSid, PSID, SECURITY_MAX_SID_SIZE, TOKEN_DUPLICATE,
-            TOKEN_ELEVATION, TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_USER,
+            DuplicateToken, GetTokenInformation, SecurityIdentification, TokenElevation,
+            TokenSessionId, TokenUser, WinBuiltinAdministratorsSid, PSID, SECURITY_MAX_SID_SIZE,
+            TOKEN_ACCESS_MASK, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_IMPERSONATE, TOKEN_QUERY,
+            TOKEN_USER,
         },
         Storage::FileSystem::GetDriveTypeW,
         System::{
@@ -121,7 +122,7 @@ pub(super) fn runtime_privilege_status(
 fn probe_identity(
     capture_shell_environment: bool,
 ) -> Result<IdentityProbe, WindowsStartupErrorCode> {
-    let process_token = current_process_token()?;
+    let process_token = current_process_token(TOKEN_QUERY)?;
     let process_session_id = token_session_id(process_token.get())?;
     // Process identity is diagnostic only. A failure to render Bob's SID must
     // never select another user or invalidate an otherwise proven Alice Shell
@@ -236,9 +237,11 @@ pub(super) fn is_local_fixed_drive_path(path: &std::path::Path) -> bool {
     unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
 }
 
-fn current_process_token() -> Result<OwnedHandle, WindowsStartupErrorCode> {
+fn current_process_token(
+    access: TOKEN_ACCESS_MASK,
+) -> Result<OwnedHandle, WindowsStartupErrorCode> {
     let mut token = HANDLE::default();
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+    unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) }
         .map_err(|_| WindowsStartupErrorCode::InteractiveUserUnavailable)?;
     if token.is_invalid() {
         return Err(WindowsStartupErrorCode::InteractiveUserUnavailable);
@@ -402,7 +405,7 @@ fn token_session_id(token: HANDLE) -> Result<u32, WindowsStartupErrorCode> {
 // token owner (Administrators), even when its user SID is a different SID.
 #[cfg(any(test, all(feature = "test-hooks", debug_assertions)))]
 pub(crate) fn test_snapshot_sids() -> Result<(String, String), WindowsStartupErrorCode> {
-    let token = current_process_token()?;
+    let token = current_process_token(TOKEN_QUERY)?;
     Ok((token_user_sid(token.get())?, token_owner_sid(token.get())?))
 }
 
@@ -547,30 +550,48 @@ pub(super) fn machine_program_files_directories() -> Vec<PathBuf> {
 }
 
 fn process_privilege_facts() -> Option<(bool, bool, Option<String>)> {
-    let token = current_process_token().ok()?;
+    let token = current_process_token(TOKEN_QUERY | TOKEN_DUPLICATE).ok()?;
     let process_sid = token_user_sid(token.get()).ok();
 
     let elevated = token_is_elevated(token.get()).unwrap_or(false);
 
+    // Check the process even when the calling thread impersonates the Shell user.
+    let mut duplicate = HANDLE::default();
+    unsafe { DuplicateToken(token.get(), SecurityIdentification, &mut duplicate) }.ok()?;
+    let impersonation = OwnedHandle(duplicate);
+    let local_administrator = administrator_membership(Some(impersonation.get())).ok()?;
+    Some((elevated, local_administrator, process_sid))
+}
+
+fn administrator_membership(token: Option<HANDLE>) -> windows::core::Result<bool> {
     let mut administrators =
-        vec![0_usize; (SECURITY_MAX_SID_SIZE as usize).div_ceil(std::mem::size_of::<usize>(),)];
+        [0_usize; (SECURITY_MAX_SID_SIZE as usize).div_ceil(std::mem::size_of::<usize>())];
     let mut administrators_len = SECURITY_MAX_SID_SIZE;
     let administrators_sid = PSID(administrators.as_mut_ptr().cast());
-    let local_administrator = unsafe {
+    let mut member = BOOL::default();
+    unsafe {
         CreateWellKnownSid(
             WinBuiltinAdministratorsSid,
             None,
             Some(administrators_sid),
             &mut administrators_len,
-        )
+        )?;
+        CheckTokenMembership(token, administrators_sid, &mut member)?;
     }
-    .is_ok()
-        && {
-            let mut member = BOOL::default();
-            unsafe { CheckTokenMembership(Some(token.get()), administrators_sid, &mut member) }
-                .is_ok()
-                && member.as_bool()
-        };
+    Ok(member.as_bool())
+}
 
-    Some((elevated, local_administrator, process_sid))
+#[test]
+fn process_administrator_matches_windows_effective_membership() {
+    // On a fresh thread, a null token asks Windows to duplicate the process
+    // token itself. A failed explicit check must not pass as a non-member.
+    std::thread::spawn(|| {
+        let expected = administrator_membership(None).unwrap();
+        let (_, member, sid) = process_privilege_facts().expect("query process privilege facts");
+        assert!(sid.is_some());
+        assert_eq!(member, expected);
+        assert_eq!(runtime_privilege_status(None).local_administrator, expected);
+    })
+    .join()
+    .unwrap();
 }
