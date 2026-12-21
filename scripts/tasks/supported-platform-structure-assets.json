@@ -143,7 +143,7 @@
     ],
     [
       "src-tauri/src/codex_desktop/platform/windows/mod.rs",
-      "acdddcc1ed372213201fb4d58e6af151c55b08ac0fb00c1f8f61ba8254ab1e86"
+      "9b6a44c597ced9a9bc9226ebaa6b880a3834f7c689740d15b46c7ed1a51f6d69"
     ],
     [
       "src-tauri/src/codex_desktop/temp.rs",
@@ -483,11 +483,11 @@
     ],
     [
       "src-tauri/src/services/tooling.rs",
-      "17938ad0580e6bbdceb21d798b6b00aa9ab698d3382093cae698a8ccc2ca0f66"
+      "bebff527c0274c6a12685193eded86844531e01a5fe599a77ec76fc71bb969ab"
     ],
     [
       "src-tauri/src/services/tooling/claude.rs",
-      "018d6fda80791887b63fa04b01f255b00bea4b8308f8035bd4cca13a7555d0b2"
+      "90571b0438c66d2f6b4c64eed22be148c9193d25ab9dd1467f94e1c75f44cf7c"
     ],
     [
       "src-tauri/src/services/tooling/discovery.rs",
@@ -499,11 +499,11 @@
     ],
     [
       "src-tauri/src/services/tooling/grok.rs",
-      "345062fa9e40b4d0e8f958b5064afed7b632e174d088b517427015091cc2fc16"
+      "bb89ab2e6d990e711923400b844bc813db1f723092392aabd616d4dc04ab2ae7"
     ],
     [
       "src-tauri/src/services/tooling/install_preflight.rs",
-      "6c481487cf624c86b3a586787412cc6c4f7b91b0789bcac665ec91ca63cb0f4f"
+      "f9d9463228df2b08162ada1566ec890153734e883ac39a483e4d4aabc17e8d70"
     ],
     [
       "src-tauri/src/services/tooling/lifecycle.rs",
@@ -695,7 +695,7 @@
     ],
     [
       "src-tauri/user-helper/Cargo.toml",
-      "b35f02ecde55b82598a22677ceb70e59f5e9b856a037f0904d2d6c591b22627e"
+      "d9b8b01414c77d6afc4843c530a0b63b008a9917e0fa447d32b0a0bf5d05f42a"
     ],
     [
       "src-tauri/user-helper/src/cli.rs",
@@ -723,7 +723,7 @@
     ],
     [
       "tests/codexUserHelperContract.test.ts",
-      "2d2897b8c83060236eac76c81e6a7c1c5e784a3dbd39bbbf006eb806b37420fb"
+      "5852b2c8005b71341f3ac4ce36ab77df64dca5bdfa02a133c3c8e5877d07d80e"
     ],
     [
       "tests/codexWindowsUserScopeContract.test.ts",

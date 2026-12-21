@@ -10,6 +10,8 @@ use super::npm_runtime::execution_path as grok_execution_path;
 use super::ToolLifecycleAction;
 #[cfg(any(target_os = "macos", test))]
 use super::*;
+#[cfg(any(target_os = "macos", test))]
+use std::future::Future;
 #[cfg(target_os = "macos")]
 use std::path::Path;
 use std::sync::Mutex;
@@ -21,10 +23,12 @@ pub(super) const GROK_DISTRIBUTION_NATIVE: &str = "native_internal";
 #[cfg(any(target_os = "macos", test))]
 pub(super) const GROK_DISTRIBUTION_NPM: &str = "official_npm";
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const GROK_INSTALL_SCRIPT_URL: &str = "https://x.ai/cli/install.sh";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const GROK_INSTALL_SCRIPT_MAX_BYTES: usize = 1024 * 1024;
+#[cfg(any(target_os = "macos", test))]
+const GROK_INSTALL_SCRIPT_MAX_REDIRECTS: usize = 10;
 #[cfg(target_os = "macos")]
 const GROK_INSTALL_SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(target_os = "macos")]
@@ -472,7 +476,11 @@ pub(super) fn parse_grok_update_check(
 
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn grok_installer_url_is_allowed(url: &url::Url) -> bool {
-    if url.scheme() != "https" || url.username() != "" || url.password().is_some() {
+    if url.scheme() != "https"
+        || url.port_or_known_default() != Some(443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return false;
     }
     match url.host_str() {
@@ -697,31 +705,65 @@ async fn run_native_fresh_install(action: ToolLifecycleAction) -> Result<(), Str
 
 #[cfg(target_os = "macos")]
 async fn fetch_official_installer_script() -> Result<Vec<u8>, &'static str> {
-    let client = crate::proxy::http_client::get();
-    let request = client
-        .get(GROK_INSTALL_SCRIPT_URL)
-        .timeout(GROK_INSTALL_SCRIPT_TIMEOUT);
-    let response = request
-        .send()
-        .await
-        .map_err(|_| "official_source_unreachable")?;
-    if !response.status().is_success() {
-        return Err("official_source_unreachable");
+    // This scoped client honors the installer proxy and never follows redirects itself.
+    let client = super::grok_npm::metadata_client().ok_or("official_source_unreachable")?;
+    tokio::time::timeout(
+        GROK_INSTALL_SCRIPT_TIMEOUT,
+        download_installer_script(|url| {
+            client.get(url).timeout(GROK_INSTALL_SCRIPT_TIMEOUT).send()
+        }),
+    )
+    .await
+    .ok()
+    .flatten()
+    .ok_or("official_source_unreachable")
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn download_installer_script<F>(mut send: impl FnMut(url::Url) -> F) -> Option<Vec<u8>>
+where
+    F: Future<Output = Result<reqwest::Response, reqwest::Error>>,
+{
+    use reqwest::StatusCode;
+    let mut url = url::Url::parse(GROK_INSTALL_SCRIPT_URL).ok()?;
+    for _ in 0..=GROK_INSTALL_SCRIPT_MAX_REDIRECTS {
+        if !grok_installer_url_is_allowed(&url) {
+            return None;
+        }
+        let mut response = send(url.clone()).await.ok()?;
+        match response.status() {
+            StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT => {
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)?
+                    .to_str()
+                    .ok()?;
+                url = url.join(location).ok()?;
+                continue;
+            }
+            StatusCode::OK => {}
+            _ => return None,
+        }
+        if response
+            .content_length()
+            .is_some_and(|size| size > GROK_INSTALL_SCRIPT_MAX_BYTES as u64)
+        {
+            return None;
+        }
+        let mut script = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if chunk.len() > GROK_INSTALL_SCRIPT_MAX_BYTES - script.len() {
+                return None;
+            }
+            script.extend_from_slice(&chunk);
+        }
+        return script.starts_with(b"#!").then_some(script);
     }
-    if !grok_installer_url_is_allowed(response.url()) {
-        return Err("official_source_unreachable");
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| "official_source_unreachable")?;
-    if bytes.is_empty() || bytes.len() > GROK_INSTALL_SCRIPT_MAX_BYTES {
-        return Err("official_source_unreachable");
-    }
-    if !bytes.starts_with(b"#!") {
-        return Err("official_source_unreachable");
-    }
-    Ok(bytes.to_vec())
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -1303,25 +1345,36 @@ pub(super) async fn run_windows_grok_helper_lifecycle(
             .map(|_| ())
             .map_err(|error| map_grok_helper_error(tool_action, error));
         }
-        let mut last_error = None;
-        for plan in plans {
-            match crate::codex_desktop::platform::windows::run_grok_tool_operation(
+        run_grok_registry_attempts(plans.into_iter().map(|plan| {
+            crate::codex_desktop::platform::windows::run_grok_tool_operation(
                 context,
                 tool_action,
                 expected_owner,
                 Some(plan),
-            ) {
-                Ok(_) => return Ok(()),
-                Err(error) => last_error = Some(error),
-            }
-        }
-        Err(map_grok_helper_error(
-            tool_action,
-            last_error.expect("at least one plan"),
-        ))
+            )
+            .map(|_| ())
+        }))
+        .map_err(|error| map_grok_helper_error(tool_action, error))
     })
     .await
     .map_err(|error| format!("tool lifecycle task join error: {error}"))?
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn run_grok_registry_attempts(
+    mut attempts: impl Iterator<Item = Result<(), crate::codex_desktop::error::InstallerError>>,
+) -> Result<(), crate::codex_desktop::error::InstallerError> {
+    let mut result = attempts.next().expect("at least one plan");
+    while let Err(error) = &result {
+        if error.to_dto().details.platform_error_code.as_deref()
+            != Some("grok_tool_execution_failed")
+        {
+            break;
+        }
+        let Some(next) = attempts.next() else { break };
+        result = next;
+    }
+    result
 }
 
 #[cfg(target_os = "windows")]
@@ -1419,6 +1472,9 @@ fn map_grok_helper_error(
 ) -> String {
     use fyagent_user_helper::HelperErrorCode;
     match error.to_dto().details.platform_error_code.as_deref() {
+        code if super::windows_helper_left_state_unconfirmed(action, error.code(), code) => {
+            super::WINDOWS_HELPER_UNCONFIRMED_MESSAGE
+        }
         Some("grok_tool_host_missing") => HelperErrorCode::ToolHostMissing.redacted_message(),
         Some("grok_tool_timed_out") => HelperErrorCode::ToolTimedOut.redacted_message(),
         Some("grok_tool_output_limit") => HelperErrorCode::ToolOutputLimit.redacted_message(),
@@ -1434,9 +1490,6 @@ fn map_grok_helper_error(
             HelperErrorCode::ToolCandidateConflict.redacted_message()
         }
         Some("tool_target_changed") => HelperErrorCode::ToolTargetChanged.redacted_message(),
-        code if super::windows_helper_left_state_unconfirmed(action, error.code(), code) => {
-            super::WINDOWS_HELPER_UNCONFIRMED_MESSAGE
-        }
         _ => "Grok Build is unavailable for the current Windows user.",
     }
     .to_owned()
@@ -1458,12 +1511,66 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn registry_retry_preserves_the_first_non_execution_failure() {
+        for code in [
+            "helper_launch_pending",
+            "helper_pipe_interrupted",
+            "helper_quarantined",
+            "grok_tool_timed_out",
+            "agent_installer_user_cancelled",
+            "insufficient_disk_space",
+            "tool_target_changed",
+            "grok_tool_owner_mismatch",
+            "tool_permission_denied",
+        ] {
+            let mut attempts = [
+                "grok_tool_execution_failed",
+                code,
+                "helper_launch_not_invoked",
+            ]
+            .into_iter()
+            .map(|reason| {
+                Err(
+                    InstallerError::new(InstallerErrorCode::WindowsDeploymentFailed)
+                        .with_platform_error_code(reason),
+                )
+            });
+            let error = run_grok_registry_attempts(&mut attempts).unwrap_err();
+            assert_eq!(
+                error.to_dto().details.platform_error_code.as_deref(),
+                Some(code)
+            );
+            assert_eq!(attempts.len(), 1);
+        }
+    }
+
+    #[test]
+    fn registry_retry_stops_after_success() {
+        let execution_failure = InstallerError::new(InstallerErrorCode::WindowsDeploymentFailed)
+            .with_platform_error_code("grok_tool_execution_failed");
+        let mut attempts = [Err(execution_failure), Ok(()), Ok(())].into_iter();
+        run_grok_registry_attempts(&mut attempts).unwrap();
+        assert_eq!(attempts.len(), 1);
+    }
+
+    #[test]
+    fn timed_out_observation_is_not_a_failed_install() {
+        let error = InstallerError::new(InstallerErrorCode::WindowsDeploymentFailed)
+            .with_platform_error_code("grok_tool_timed_out");
+        assert_eq!(
+            probe_failure(error).error(),
+            Some(super::super::WINDOWS_HELPER_UNCONFIRMED_MESSAGE)
+        );
+    }
+
+    #[test]
     fn interrupted_write_keeps_lifecycle_failure() {
         for code in [
             "helper_launch_pending",
             "helper_pipe_interrupted",
             "helper_handshake_interrupted",
             "helper_quarantined",
+            "grok_tool_timed_out",
         ] {
             for action in [GrokToolAction::Install, GrokToolAction::Update] {
                 let error = InstallerError::new(InstallerErrorCode::WindowsDeploymentFailed)
@@ -1695,6 +1802,130 @@ pub(super) mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn installer_resolves_relative_hops_at_the_last_allowed_host() {
+        let script = download_installer_script(|url| {
+            let response = match url.as_str() {
+                GROK_INSTALL_SCRIPT_URL => http::Response::builder()
+                    .status(301)
+                    .header(
+                        http::header::LOCATION,
+                        "https://cdn.x.ai:443/releases/current",
+                    )
+                    .body(""),
+                "https://cdn.x.ai/releases/current" => http::Response::builder()
+                    .status(302)
+                    .header(http::header::LOCATION, "install.sh")
+                    .body(""),
+                "https://cdn.x.ai/releases/install.sh" => {
+                    http::Response::builder().body("#!/bin/sh\n")
+                }
+                _ => panic!("unexpected installer destination"),
+            };
+            std::future::ready(Ok(response.unwrap().into()))
+        })
+        .await;
+        assert_eq!(script.unwrap(), b"#!/bin/sh\n");
+    }
+
+    #[tokio::test]
+    async fn installer_rejects_unsafe_intermediate_redirects_before_sending() {
+        for location in [
+            "http://x.ai/install.sh",
+            "https://x.ai:8443/install.sh",
+            "https://x.ai.example.org/",
+            "https://user@cdn.x.ai/",
+        ] {
+            let mut calls = 0;
+            let script = download_installer_script(|_| {
+                calls += 1;
+                let target = match calls {
+                    1 => "https://cdn.x.ai:443/scripts/first",
+                    2 => location,
+                    _ => panic!("attempted a forbidden redirect"),
+                };
+                let response = http::Response::builder()
+                    .status(302)
+                    .header(http::header::LOCATION, target)
+                    .body("")
+                    .unwrap();
+                std::future::ready(Ok(response.into()))
+            })
+            .await;
+            assert!(script.is_none());
+            assert_eq!(calls, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn installer_bounds_relative_redirect_loops() {
+        let mut calls = 0;
+        let script = download_installer_script(|_| {
+            calls += 1;
+            assert!(calls <= GROK_INSTALL_SCRIPT_MAX_REDIRECTS + 1);
+            let response = http::Response::builder()
+                .status(307)
+                .header(http::header::LOCATION, "install.sh")
+                .body("")
+                .unwrap();
+            std::future::ready(Ok(response.into()))
+        })
+        .await;
+        assert!(script.is_none());
+        assert_eq!(calls, GROK_INSTALL_SCRIPT_MAX_REDIRECTS + 1);
+    }
+
+    #[tokio::test]
+    async fn installer_stops_polling_on_the_first_oversize_chunk() {
+        for extra in [0, 1] {
+            let script = download_installer_script(|_| {
+                let chunks = [
+                    b"#!".to_vec(),
+                    vec![b'x'; GROK_INSTALL_SCRIPT_MAX_BYTES - 2 + extra],
+                ]
+                .into_iter()
+                .map(Ok::<_, std::io::Error>)
+                .chain(std::iter::from_fn(move || {
+                    assert_eq!(extra, 0, "read past the size limit");
+                    None
+                }));
+                let body = reqwest::Body::wrap_stream(futures::stream::iter(chunks));
+                std::future::ready(Ok(http::Response::new(body).into()))
+            })
+            .await;
+            assert_eq!(
+                script.map(|s| s.len()),
+                (extra == 0).then_some(GROK_INSTALL_SCRIPT_MAX_BYTES)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn installer_discards_a_script_when_the_stream_is_interrupted() {
+        let script = download_installer_script(|_| {
+            let chunks = [
+                Ok(b"#!/bin/sh".as_slice()),
+                Err(std::io::Error::other("interrupted")),
+            ];
+            let body = reqwest::Body::wrap_stream(futures::stream::iter(chunks));
+            std::future::ready(Ok(http::Response::new(body).into()))
+        })
+        .await;
+        assert!(script.is_none());
+    }
+
+    #[tokio::test]
+    async fn installer_rejects_non_script_and_partial_responses() {
+        for (status, body) in [(200u16, ""), (200, "not a script"), (206, "#!/bin/sh")] {
+            let script = download_installer_script(|_| {
+                let response = http::Response::builder().status(status).body(body).unwrap();
+                std::future::ready(Ok(response.into()))
+            })
+            .await;
+            assert!(script.is_none());
+        }
+    }
+
     #[test]
     fn redaction_hides_home_query_and_tokens() {
         let home = crate::config::get_home_dir();
@@ -1716,6 +1947,7 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn renderer_facing_grok_errors_omit_registry_urls_and_npm_commands() {
         let message = fail_job(
             ToolLifecycleAction::Install,
@@ -1739,6 +1971,7 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn failed_snapshot_is_terminal_and_persists() {
         let message = fail_job(
             ToolLifecycleAction::Update,

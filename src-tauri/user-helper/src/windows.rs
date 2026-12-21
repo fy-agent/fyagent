@@ -14,7 +14,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -61,10 +60,16 @@ use windows::{
         System::{
             Com::CoTaskMemFree,
             Environment::GetEnvironmentVariableW,
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            },
+            Pipes::PeekNamedPipe,
             SystemServices::FILE_PERSISTENT_ACLS,
             Threading::{
                 CreateEventW, GetCurrentProcess, GetExitCodeProcess, OpenEventW, OpenProcessToken,
-                SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+                SetEvent, WaitForMultipleObjects, WaitForSingleObject, CREATE_SUSPENDED,
                 SYNCHRONIZATION_ACCESS_RIGHTS,
             },
             WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
@@ -287,9 +292,16 @@ fn run_cli_tool_session(
     }
     channel.mark_admitted()?;
     let result = match tool {
-        OfficialNpmTool::Grok => execute_grok_tool(tool_action, expected_owner, npm_plan),
-        OfficialNpmTool::Claude => claude::execute(tool_action, npm_plan),
+        OfficialNpmTool::Grok => {
+            execute_grok_tool(&controls.cancel, tool_action, expected_owner, npm_plan)
+        }
+        OfficialNpmTool::Claude => claude::execute(&controls.cancel, tool_action, npm_plan),
     };
+    // The parent has abandoned the session. Do not spend its cancellation
+    // grace period waiting for progress or terminal writes to a stalled pipe.
+    if let Err(code) = check_cancel(&controls.cancel) {
+        return Err(HelperRunError::OperationFailed(code));
+    }
     match result {
         Ok(result) => {
             let _ = channel.send_progress(100);
@@ -308,6 +320,7 @@ struct GrokCandidate {
 }
 
 fn execute_grok_tool(
+    cancel: &OwnedKernelHandle,
     action: GrokToolAction,
     expected_owner: Option<GrokOwner>,
     npm_plan: Option<GrokNpmInstallPlan>,
@@ -321,12 +334,12 @@ fn execute_grok_tool(
             },
         )?;
     match plan {
-        GrokPlanKind::Observe => Ok(observe_grok_result(&candidates, observation)),
+        GrokPlanKind::Observe => observe_grok_result(cancel, &candidates, observation),
         GrokPlanKind::Preflight => {
             if observation.owner() == Some(GrokOwner::Native) {
                 let binary = preferred_candidate(&candidates, GrokOwner::Native)
                     .ok_or(HelperErrorCode::ToolNotDetected)?;
-                run_grok_binary(&binary.path, &["--version"], grok_version_timeout())?;
+                run_grok_binary(cancel, &binary.path, &["--version"], grok_version_timeout())?;
                 ensure_install_directory_writable(
                     binary
                         .path
@@ -340,33 +353,37 @@ fn execute_grok_tool(
                     find_path_program(&["npm.cmd", "npm.exe"])
                 }
                 .ok_or(HelperErrorCode::ToolHostMissing)?;
-                let _ = npm_major_from(&npm)?;
-                let destination =
-                    inspect_npm_destination(&npm, npm_plan.as_ref(), OfficialNpmTool::Grok)?;
-                return Ok(
-                    observe_grok_result(&candidates, observation).with_npm_destination(destination)
-                );
+                npm_major_from(cancel, &npm)?;
+                let destination = inspect_npm_destination(
+                    cancel,
+                    &npm,
+                    npm_plan.as_ref(),
+                    OfficialNpmTool::Grok,
+                )?;
+                return Ok(observe_grok_result(cancel, &candidates, observation)?
+                    .with_npm_destination(destination));
             }
-            Ok(observe_grok_result(&candidates, observation))
+            observe_grok_result(cancel, &candidates, observation)
         }
         GrokPlanKind::NativeFresh => {
-            run_native_fresh_install()?;
-            finalize_after_mutation(GrokToolAction::Install, expected_owner)
+            run_native_fresh_install(cancel)?;
+            finalize_after_mutation(cancel, GrokToolAction::Install, expected_owner)
         }
         GrokPlanKind::NativeUpdate => {
             let binary = preferred_candidate(&candidates, GrokOwner::Native)
                 .ok_or(HelperErrorCode::ToolNotDetected)?;
-            run_grok_binary(&binary.path, &["update"], grok_lifecycle_timeout())?;
-            finalize_after_mutation(GrokToolAction::Update, expected_owner)
+            run_grok_binary(cancel, &binary.path, &["update"], grok_lifecycle_timeout())?;
+            finalize_after_mutation(cancel, GrokToolAction::Update, expected_owner)
         }
         GrokPlanKind::OfficialNpm => {
-            run_official_npm_install(action, &candidates, npm_plan.as_ref())?;
-            finalize_after_mutation(action, expected_owner)
+            run_official_npm_install(cancel, action, &candidates, npm_plan.as_ref())?;
+            finalize_after_mutation(cancel, action, expected_owner)
         }
     }
 }
 
 fn finalize_after_mutation(
+    cancel: &OwnedKernelHandle,
     action: GrokToolAction,
     expected_owner: Option<GrokOwner>,
 ) -> Result<ToolOperationResult, HelperErrorCode> {
@@ -382,7 +399,7 @@ fn finalize_after_mutation(
                     return Err(HelperErrorCode::ToolOwnerMismatch);
                 }
             }
-            let mut result = observe_grok_result(&candidates, observation);
+            let mut result = observe_grok_result(cancel, &candidates, observation)?;
             result.outcome = match action {
                 GrokToolAction::Install => fyagent_user_helper::GrokOutcome::Installed,
                 GrokToolAction::Update => fyagent_user_helper::GrokOutcome::Updated,
@@ -395,26 +412,50 @@ fn finalize_after_mutation(
     }
 }
 
+// A broken optional probe need not hide an installation, but interruption
+// must stop the session, including when a mutation would otherwise follow.
+fn optional_probe<T>(result: Result<T, HelperErrorCode>) -> Result<Option<T>, HelperErrorCode> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(code @ (HelperErrorCode::ParentCancelled | HelperErrorCode::ToolTimedOut)) => Err(code),
+        Err(_) => Ok(None),
+    }
+}
+
+fn grok_version(
+    cancel: &OwnedKernelHandle,
+    candidate: Option<&GrokCandidate>,
+) -> Result<Option<String>, HelperErrorCode> {
+    let Some(candidate) = candidate else {
+        return Ok(None);
+    };
+    Ok(optional_probe(run_grok_binary(
+        cancel,
+        &candidate.path,
+        &["--version"],
+        grok_version_timeout(),
+    ))?
+    .and_then(|(output, _)| parse_normalized_version(&output)))
+}
+
 fn observe_grok_result(
+    cancel: &OwnedKernelHandle,
     candidates: &[GrokCandidate],
     observation: fyagent_user_helper::GrokOwnerObservation,
-) -> ToolOperationResult {
+) -> Result<ToolOperationResult, HelperErrorCode> {
     let owner = observation.owner();
-    let version = owner.and_then(|wanted| {
-        preferred_candidate(candidates, wanted).and_then(|candidate| {
-            run_grok_binary(&candidate.path, &["--version"], grok_version_timeout())
-                .ok()
-                .and_then(|(output, _)| parse_normalized_version(&output))
-        })
-    });
-    ToolOperationResult::observed(
+    let version = grok_version(
+        cancel,
+        owner.and_then(|wanted| preferred_candidate(candidates, wanted)),
+    )?;
+    Ok(ToolOperationResult::observed(
         !matches!(
             observation,
             fyagent_user_helper::GrokOwnerObservation::Absent
         ),
         owner,
         version,
-    )
+    ))
 }
 
 fn preferred_candidate(candidates: &[GrokCandidate], owner: GrokOwner) -> Option<&GrokCandidate> {
@@ -539,7 +580,7 @@ fn read_grok_config_owner(profile: &Path) -> Option<GrokOwner> {
     parse_cli_installer_hint(&text)
 }
 
-fn run_native_fresh_install() -> Result<(), HelperErrorCode> {
+fn run_native_fresh_install(cancel: &OwnedKernelHandle) -> Result<(), HelperErrorCode> {
     let powershell = system_powershell()?;
     let encoded = grok_native_windows_powershell_command();
     let Some(encoded) =
@@ -548,6 +589,7 @@ fn run_native_fresh_install() -> Result<(), HelperErrorCode> {
         return Err(HelperErrorCode::ToolExecutionFailed);
     };
     run_program(
+        cancel,
         &powershell,
         &[
             "-NoProfile",
@@ -562,6 +604,7 @@ fn run_native_fresh_install() -> Result<(), HelperErrorCode> {
 }
 
 fn run_official_npm_install(
+    cancel: &OwnedKernelHandle,
     action: GrokToolAction,
     candidates: &[GrokCandidate],
     plan: Option<&GrokNpmInstallPlan>,
@@ -576,27 +619,21 @@ fn run_official_npm_install(
         find_path_program(&["npm.cmd", "npm.exe"]).ok_or(HelperErrorCode::ToolHostMissing)?
     };
     if is_update {
-        if let Some(local) = preferred_candidate(candidates, GrokOwner::Npm).and_then(|candidate| {
-            run_grok_binary(&candidate.path, &["--version"], grok_version_timeout())
-                .ok()
-                .and_then(|(output, _)| parse_normalized_version(&output))
-        }) {
+        if let Some(local) = grok_version(cancel, preferred_candidate(candidates, GrokOwner::Npm))?
+        {
             if version_is_at_least(&local, plan.version()) {
                 return Ok(());
             }
         }
     }
     execute_npm_plan(
+        cancel,
         &npm,
         fyagent_user_helper::grok_npm::OfficialNpmTool::Grok,
         plan,
     )?;
     let (_, after) = discover_grok_candidates()?;
-    let observed = preferred_candidate(&after, GrokOwner::Npm).and_then(|candidate| {
-        run_grok_binary(&candidate.path, &["--version"], grok_version_timeout())
-            .ok()
-            .and_then(|(output, _)| parse_normalized_version(&output))
-    });
+    let observed = grok_version(cancel, preferred_candidate(&after, GrokOwner::Npm))?;
     if observed.as_deref() != Some(plan.version()) {
         return Err(HelperErrorCode::ToolExecutionFailed);
     }
@@ -646,12 +683,13 @@ fn ensure_install_directory_writable(path: &Path) -> Result<(), HelperErrorCode>
 }
 
 fn inspect_npm_destination(
+    cancel: &OwnedKernelHandle,
     npm: &Path,
     plan: Option<&GrokNpmInstallPlan>,
     tool: OfficialNpmTool,
 ) -> Result<NpmDestinationObservation, HelperErrorCode> {
-    let prefix = claude::npm_prefix(npm)?;
-    let cache = claude::npm_cache(npm)?;
+    let prefix = claude::npm_prefix(cancel, npm)?;
+    let cache = claude::npm_cache(cancel, npm)?;
     let temp = observe_npm_temp()?;
     ensure_install_directory_writable(&prefix)?;
     ensure_install_directory_writable(&cache)?;
@@ -744,11 +782,12 @@ fn closed_dep_helper_error(error: ClosedDepDocumentError) -> HelperErrorCode {
 }
 
 fn execute_npm_plan(
+    cancel: &OwnedKernelHandle,
     npm: &Path,
     tool: OfficialNpmTool,
     plan: &GrokNpmInstallPlan,
 ) -> Result<(), HelperErrorCode> {
-    let plan = plan.clone().with_npm_major(npm_major_from(npm)?);
+    let plan = plan.clone().with_npm_major(npm_major_from(cancel, npm)?);
     let invocation =
         pinned_npm_install_invocation(Some(&plan), tool).map_err(|error| match error {
             fyagent_user_helper::GrokNpmPlanError::UnsupportedDependency => {
@@ -760,7 +799,7 @@ fn execute_npm_plan(
             fyagent_user_helper::GrokNpmPlanError::Missing => HelperErrorCode::ToolTargetChanged,
             _ => HelperErrorCode::ToolExecutionFailed,
         })?;
-    let observed = inspect_npm_destination(npm, Some(&plan), tool)?;
+    let observed = inspect_npm_destination(cancel, npm, Some(&plan), tool)?;
     fyagent_user_helper::admit_confirmed_npm_target(plan.npm_target(), &observed).map_err(
         |error| match error {
             fyagent_user_helper::NpmTargetError::Missing
@@ -782,11 +821,11 @@ fn execute_npm_plan(
     if tool == OfficialNpmTool::Grok {
         env.push((GROK_NPM_REGISTRY_ENV, plan.registry_url()));
     }
-    run_grok_binary_with_env(program, &refs, grok_lifecycle_timeout(), &env).map(|_| ())
+    run_grok_binary_with_env(cancel, program, &refs, grok_lifecycle_timeout(), &env).map(|_| ())
 }
 
-fn npm_major_from(npm: &Path) -> Result<u32, HelperErrorCode> {
-    let (output, _) = run_grok_binary(npm, &["--version"], grok_version_timeout())?;
+fn npm_major_from(cancel: &OwnedKernelHandle, npm: &Path) -> Result<u32, HelperErrorCode> {
+    let (output, _) = run_grok_binary(cancel, npm, &["--version"], grok_version_timeout())?;
     parse_npm_major(&output).ok_or(HelperErrorCode::ToolHostMissing)
 }
 
@@ -824,27 +863,30 @@ fn quote_windows_cmd_arg(value: &str) -> String {
 }
 
 fn run_grok_binary_with_env(
+    cancel: &OwnedKernelHandle,
     program: &Path,
     args: &[&str],
     timeout: Duration,
     extra_env: &[(&str, &str)],
 ) -> Result<(String, i32), HelperErrorCode> {
     if is_windows_command_script(program) {
-        run_command_script(program, args, timeout, extra_env)
+        run_command_script(cancel, program, args, timeout, extra_env)
     } else {
-        run_program_with_env(program, args, timeout, extra_env)
+        run_program_with_env(cancel, program, args, timeout, extra_env)
     }
 }
 
 fn run_grok_binary(
+    cancel: &OwnedKernelHandle,
     program: &Path,
     args: &[&str],
     timeout: Duration,
 ) -> Result<(String, i32), HelperErrorCode> {
-    run_grok_binary_with_env(program, args, timeout, &[])
+    run_grok_binary_with_env(cancel, program, args, timeout, &[])
 }
 
 fn run_command_script(
+    cancel: &OwnedKernelHandle,
     program: &Path,
     args: &[&str],
     timeout: Duration,
@@ -854,18 +896,20 @@ fn run_command_script(
     let command_line = command_script_line(program, args);
     let mut command = Command::new(&cmd);
     command.args(["/D", "/S", "/C"]).raw_arg(&command_line);
-    run_spawned_command(command, timeout, extra_env)
+    run_spawned_command(cancel, command, timeout, extra_env)
 }
 
 fn run_program(
+    cancel: &OwnedKernelHandle,
     program: &Path,
     args: &[&str],
     timeout: Duration,
 ) -> Result<(String, i32), HelperErrorCode> {
-    run_program_with_env(program, args, timeout, &[])
+    run_program_with_env(cancel, program, args, timeout, &[])
 }
 
 fn run_program_with_env(
+    cancel: &OwnedKernelHandle,
     program: &Path,
     args: &[&str],
     timeout: Duration,
@@ -873,128 +917,195 @@ fn run_program_with_env(
 ) -> Result<(String, i32), HelperErrorCode> {
     let mut command = Command::new(program);
     command.args(args);
-    run_spawned_command(command, timeout, extra_env)
+    run_spawned_command(cancel, command, timeout, extra_env)
 }
 
 fn run_spawned_command(
+    cancel: &OwnedKernelHandle,
     mut command: Command,
     timeout: Duration,
     extra_env: &[(&str, &str)],
 ) -> Result<(String, i32), HelperErrorCode> {
+    check_cancel(cancel)?;
+    let job = command_job()?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED.0);
     for (key, value) in extra_env {
         command.env(key, value);
     }
     let mut child = command
         .spawn()
         .map_err(|_| HelperErrorCode::ToolHostMissing)?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or(HelperErrorCode::ToolExecutionFailed)?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or(HelperErrorCode::ToolExecutionFailed)?;
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let overflow = Arc::new(AtomicBool::new(false));
-    let stdout_thread = spawn_bounded_reader(stdout, captured.clone(), overflow.clone());
-    let stderr_thread = spawn_bounded_reader(stderr, captured.clone(), overflow.clone());
-    let deadline = Instant::now() + timeout;
-    loop {
-        if overflow.load(Ordering::Acquire) {
-            return terminate_child(
-                &mut child,
-                stdout_thread,
-                stderr_thread,
-                HelperErrorCode::ToolOutputLimit,
-            );
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return terminate_child(
-                &mut child,
-                stdout_thread,
-                stderr_thread,
-                HelperErrorCode::ToolTimedOut,
-            );
-        }
-        let wait = remaining.min(WAIT_SLICE);
-        let result =
-            unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), duration_millis(wait)) };
-        if result == WAIT_OBJECT_0 {
-            let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
-            if overflow.load(Ordering::Acquire) {
-                return Err(HelperErrorCode::ToolOutputLimit);
+    let process = HANDLE(child.as_raw_handle());
+    let pid = child.id();
+    let result = (|| {
+        unsafe { AssignProcessToJobObject(job.raw(), process) }
+            .map_err(|_| HelperErrorCode::ToolExecutionFailed)?;
+        let stdout = child
+            .stdout
+            .as_mut()
+            .ok_or(HelperErrorCode::ToolExecutionFailed)?;
+        let stderr = child
+            .stderr
+            .as_mut()
+            .ok_or(HelperErrorCode::ToolExecutionFailed)?;
+        check_cancel(cancel)?;
+        resume_command(pid)?;
+        let deadline = Instant::now() + timeout;
+        let mut output = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(HelperErrorCode::ToolTimedOut);
             }
-            let mut code = 1_u32;
-            unsafe {
-                GetExitCodeProcess(HANDLE(child.as_raw_handle()), &mut code)
-                    .map_err(|_| HelperErrorCode::ToolExecutionFailed)?;
+            let wait = remaining.min(Duration::from_millis(25));
+            let result = unsafe {
+                WaitForMultipleObjects(&[cancel.raw(), process], false, duration_millis(wait))
+            };
+            if result == WAIT_OBJECT_0 {
+                return Err(HelperErrorCode::ParentCancelled);
             }
-            drop(child);
-            if code != 0 {
+            let exited = result.0 == WAIT_OBJECT_0.0 + 1;
+            if !exited && result != WAIT_TIMEOUT {
                 return Err(HelperErrorCode::ToolExecutionFailed);
             }
-            let output = captured
-                .lock()
-                .map_err(|_| HelperErrorCode::ToolExecutionFailed)?;
-            return Ok((String::from_utf8_lossy(&output).into_owned(), code as i32));
+            read_available(stdout, &mut output)?;
+            read_available(stderr, &mut output)?;
+            if exited {
+                let mut code = 1;
+                unsafe { GetExitCodeProcess(process, &mut code) }
+                    .map_err(|_| HelperErrorCode::ToolExecutionFailed)?;
+                if code != 0 {
+                    return Err(HelperErrorCode::ToolExecutionFailed);
+                }
+                return Ok((String::from_utf8_lossy(&output).into_owned(), code as i32));
+            }
         }
-        if result == WAIT_FAILED || result != WAIT_TIMEOUT {
-            return terminate_child(
-                &mut child,
-                stdout_thread,
-                stderr_thread,
-                HelperErrorCode::ToolExecutionFailed,
-            );
+    })();
+    // Closing our sole job handle also stops descendants holding output pipes,
+    // even on normal root exit. Assignment failure leaves a suspended root
+    // outside the job, so always cover it directly on error.
+    drop(job);
+    if result.is_err() {
+        let _ = child.kill();
+        if unsafe { WaitForSingleObject(process, 500) } != WAIT_OBJECT_0 {
+            return Err(HelperErrorCode::ToolTimedOut);
         }
+    }
+    result
+}
+
+fn check_cancel(cancel: &OwnedKernelHandle) -> Result<(), HelperErrorCode> {
+    match unsafe { WaitForSingleObject(cancel.raw(), 0) } {
+        WAIT_TIMEOUT => Ok(()),
+        WAIT_OBJECT_0 => Err(HelperErrorCode::ParentCancelled),
+        _ => Err(HelperErrorCode::ToolExecutionFailed),
     }
 }
 
-fn terminate_child(
-    child: &mut std::process::Child,
-    stdout_thread: thread::JoinHandle<()>,
-    stderr_thread: thread::JoinHandle<()>,
-    code: HelperErrorCode,
-) -> Result<(String, i32), HelperErrorCode> {
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = stdout_thread.join();
-    let _ = stderr_thread.join();
-    Err(code)
+fn command_job() -> Result<OwnedKernelHandle, HelperErrorCode> {
+    let failed = HelperErrorCode::ToolExecutionFailed;
+    let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(|_| failed)?;
+    let job = OwnedKernelHandle::new(handle).map_err(|_| failed)?;
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    unsafe {
+        SetInformationJobObject(
+            job.raw(),
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    }
+    .map_err(|_| failed)?;
+    Ok(job)
 }
 
-fn spawn_bounded_reader(
-    mut pipe: impl Read + Send + 'static,
-    captured: Arc<Mutex<Vec<u8>>>,
-    overflow: Arc<AtomicBool>,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut buffer = [0_u8; 4096];
-        loop {
-            match pipe.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => {
-                    let Ok(mut guard) = captured.lock() else {
-                        break;
-                    };
-                    if guard.len().saturating_add(read) > GROK_OUTPUT_LIMIT {
-                        overflow.store(true, Ordering::Release);
-                        break;
+// The supported Rust toolchain does not expose Child's primary thread handle.
+// Resolve the initial suspended thread across all snapshot entries for `pid`
+// (skipping any unsuspended threads injected by endpoint security/shims) and
+// verify its owner after opening it.
+fn resume_command(pid: u32) -> Result<(), HelperErrorCode> {
+    use windows::Win32::System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+        },
+        Threading::{
+            GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
+            THREAD_SUSPEND_RESUME,
+        },
+    };
+    let failed = HelperErrorCode::ToolExecutionFailed;
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }.map_err(|_| failed)?;
+    let snapshot = OwnedKernelHandle::new(snapshot).map_err(|_| failed)?;
+    let mut entry = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    unsafe { Thread32First(snapshot.raw(), &mut entry) }.map_err(|_| failed)?;
+    loop {
+        if entry.th32OwnerProcessID == pid {
+            if let Ok(raw_thread) = unsafe {
+                OpenThread(
+                    THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+                    false,
+                    entry.th32ThreadID,
+                )
+            } {
+                if let Ok(thread) = OwnedKernelHandle::new(raw_thread) {
+                    if unsafe { GetProcessIdOfThread(thread.raw()) } == pid
+                        && unsafe { ResumeThread(thread.raw()) } == 1
+                    {
+                        return Ok(());
                     }
-                    guard.extend_from_slice(&buffer[..read]);
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
             }
         }
-    })
+        if unsafe { Thread32Next(snapshot.raw(), &mut entry) }.is_err() {
+            break;
+        }
+    }
+    Err(failed)
+}
+
+// Only this thread reads each pipe. Consume at most the bytes already queued;
+// never wait for EOF from a descendant or block joining an output thread.
+fn read_available(
+    pipe: &mut (impl Read + AsRawHandle),
+    output: &mut Vec<u8>,
+) -> Result<(), HelperErrorCode> {
+    let mut available = 0;
+    if let Err(error) = unsafe {
+        PeekNamedPipe(
+            HANDLE(pipe.as_raw_handle()),
+            None,
+            0,
+            None,
+            Some(&mut available),
+            None,
+        )
+    } {
+        if error.code() == windows::Win32::Foundation::ERROR_BROKEN_PIPE.to_hresult() {
+            return Ok(());
+        }
+        return Err(HelperErrorCode::ToolExecutionFailed);
+    }
+    let mut remaining = available as usize;
+    if remaining > GROK_OUTPUT_LIMIT - output.len() {
+        return Err(HelperErrorCode::ToolOutputLimit);
+    }
+    let mut buffer = [0; 4096];
+    while remaining > 0 {
+        let size = remaining.min(buffer.len());
+        pipe.read_exact(&mut buffer[..size])
+            .map_err(|_| HelperErrorCode::ToolExecutionFailed)?;
+        output.extend_from_slice(&buffer[..size]);
+        remaining -= size;
+    }
+    Ok(())
 }
 
 fn grok_lifecycle_timeout() -> Duration {
@@ -1386,7 +1497,7 @@ fn finish_terminal(
 }
 
 fn duration_millis(duration: Duration) -> u32 {
-    duration.as_millis().clamp(1, u32::MAX as u128) as u32
+    duration.as_millis().clamp(1, (u32::MAX - 1) as u128) as u32
 }
 
 fn hold_ambiguous_submission(_package_pin: &PinnedPackageFile) -> ! {
@@ -2556,6 +2667,104 @@ const fn hresult_from_win32(value: u32) -> HRESULT {
 mod tests {
     use super::*;
     use fyagent_user_helper::BridgeOperationId;
+
+    #[test]
+    fn cancel_stops_the_running_command_and_its_pipe_holding_descendant() {
+        use windows::Win32::{
+            Foundation::WAIT_ABANDONED,
+            System::Threading::{CreateMutexW, ReleaseMutex},
+        };
+
+        // Re-enter this one test in fresh processes. Only the grandchild
+        // owns the mutex and signals readiness, after inheriting both pipes.
+        const ROLE: &str = "FYAGENT_COMMAND_TEST_ROLE";
+        const SESSION: &str = "FYAGENT_COMMAND_TEST_SESSION";
+        let role = std::env::var(ROLE).ok();
+        let session = std::env::var(SESSION).unwrap_or_else(|_| std::process::id().to_string());
+        let ready_name = HSTRING::from(format!(r"Local\FyAgentReady-{session}"));
+        let owner_name = HSTRING::from(format!(r"Local\FyAgentOwner-{session}"));
+        let ready = OwnedKernelHandle::new(
+            unsafe { CreateEventW(None, true, false, &ready_name) }.unwrap(),
+        )
+        .unwrap();
+        let owner =
+            OwnedKernelHandle::new(unsafe { CreateMutexW(None, false, &owner_name) }.unwrap())
+                .unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "windows::tests::cancel_stops_the_running_command_and_its_pipe_holding_descendant",
+            "--nocapture",
+        ]);
+        match role.as_deref() {
+            Some("root") => {
+                let mut descendant = command.env(ROLE, "descendant").spawn().unwrap();
+                let _ = descendant.wait().unwrap();
+                return;
+            }
+            Some("descendant") => {
+                assert_eq!(
+                    unsafe { WaitForSingleObject(owner.raw(), 0) },
+                    WAIT_OBJECT_0
+                );
+                println!("ready");
+                unsafe { SetEvent(ready.raw()) }.unwrap();
+                std::thread::sleep(Duration::from_secs(8));
+                unsafe { ReleaseMutex(owner.raw()) }.unwrap();
+                return;
+            }
+            _ => {}
+        }
+
+        let cancel = LocalSignal::new().unwrap();
+        let signal = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            optional_probe(run_spawned_command(
+                &signal.0,
+                command,
+                grok_version_timeout(),
+                &[(ROLE, "root"), (SESSION, &session)],
+            ))
+        });
+        let started = unsafe { WaitForSingleObject(ready.raw(), 5000) };
+        let sent = Instant::now();
+        unsafe { SetEvent(cancel.raw()) }.unwrap();
+        let result = worker.join().unwrap();
+        assert_eq!(started, WAIT_OBJECT_0);
+        assert_eq!(result, Err(HelperErrorCode::ParentCancelled));
+        assert_eq!(
+            unsafe { WaitForSingleObject(owner.raw(), 1000) },
+            WAIT_ABANDONED
+        );
+        unsafe { ReleaseMutex(owner.raw()) }.unwrap();
+        assert!(sent.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn command_deadline_survives_optional_probe_and_output_is_bounded() {
+        let cancel = LocalSignal::new().unwrap();
+        let run = |line: &str, timeout| {
+            let mut command = Command::new(system_command_processor().unwrap());
+            command.args(["/D", "/S", "/C"]).raw_arg(line);
+            run_spawned_command(&cancel.0, command, timeout, &[])
+        };
+        assert_eq!(
+            optional_probe(run(
+                "for /L %i in (1,1,100000000) do @rem",
+                Duration::from_millis(50)
+            )),
+            Err(HelperErrorCode::ToolTimedOut)
+        );
+        assert_eq!(
+            run(
+                "for /L %i in (1,1,2048) do @echo 12345678901234567890123456789012",
+                grok_version_timeout()
+            ),
+            Err(HelperErrorCode::ToolOutputLimit)
+        );
+        let (output, _) = run("echo probe-ok", grok_version_timeout()).unwrap();
+        assert_eq!(output.trim(), "probe-ok");
+    }
 
     fn operation_id() -> BridgeOperationId {
         BridgeOperationId::new([0xab; 32]).expect("nonzero operation ID")

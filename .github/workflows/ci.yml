@@ -527,6 +527,11 @@ jobs:
           RUST_TEST_THREADS: "1"
         run: cargo test --workspace --features fyagent/test-hooks --locked --manifest-path src-tauri/Cargo.toml --no-fail-fast
 
+      - name: Test Windows helper runtime
+        id: helper-runtime-tests
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: cargo test --locked --manifest-path src-tauri/user-helper/Cargo.toml --features helper-runtime --bin fyagent-user-helper
+
       - name: Exercise Credential Manager SecretRef CRUD
         id: secretref-hil
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
@@ -545,7 +550,7 @@ jobs:
       - name: Evaluate collected diagnostics
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         env:
-          CI_REQUIRED_STEPS: setup-pnpm,setup-node,setup-rust,cache-cargo-registry,toolchains,frontend-placeholder,prepare-helper,rust-check,clippy,rust-tests,secretref-hil
+          CI_REQUIRED_STEPS: setup-pnpm,setup-node,setup-rust,cache-cargo-registry,toolchains,frontend-placeholder,prepare-helper,rust-check,clippy,rust-tests,helper-runtime-tests,secretref-hil
           CI_STEP_RESULTS: ${{ toJSON(steps) }}
         run: node scripts/ci/evaluate-step-outcomes.mjs
 
