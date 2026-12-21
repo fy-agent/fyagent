@@ -1,4 +1,5 @@
 import { beforeEach, expect, it, vi } from "vitest";
+import { sanitizeSkillBatchAssignmentError } from "@/shared/features/skills";
 import { createChangeSnapshotsPort } from "@/shared/platform/tauri/feature-ports/changeSnapshots";
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
@@ -533,4 +534,90 @@ it("only confirms delivery for the exact final native receipt after readback", a
     "acknowledge_assignment",
     { operationId, deliveryId },
   ]);
+});
+
+it("propagates closed batch_limit_exceeded and snapshot_size_exceeded reasonCodes through submitMatrix without forwarding raw backend text", async () => {
+  const port = createChangeSnapshotsPort();
+
+  // 1. > 512 operations rejected pre-flight as uncommitted with closed reasonCode and zero IPC calls
+  const oversizedOps = Array.from({ length: 513 }, (_, index) => ({
+    id: `skill-${index}`,
+    target: "codex" as const,
+    enabled: true,
+  }));
+  let caughtLimit: unknown;
+  try {
+    await port.batchToggleSkillApp({ operationId, operations: oversizedOps });
+  } catch (error) {
+    caughtLimit = error;
+  }
+  expect(caughtLimit).toMatchObject({
+    outcome: "uncommitted",
+    reasonCode: "batch_limit_exceeded",
+  });
+  expect(sanitizeSkillBatchAssignmentError(caughtLimit)).toBe(
+    "单次最多分配 512 项，请分批应用。",
+  );
+  expect(invoke).not.toHaveBeenCalled();
+
+  // 2. Preview rejecting with 64 MiB limit propagates closed reasonCode without leaking raw diagnostic
+  invoke.mockRejectedValueOnce(
+    new Error("Skill 批量快照超过 64 MiB: C:\\Users\\alice\\.claude\\skills"),
+  );
+  let caughtPreviewLimit: unknown;
+  try {
+    await port.batchToggleSkillApp({
+      operationId,
+      operations: [{ id: "s1", target: "codex", enabled: true }],
+    });
+  } catch (error) {
+    caughtPreviewLimit = error;
+  }
+  expect(caughtPreviewLimit).toMatchObject({
+    outcome: "uncommitted",
+    reasonCode: "snapshot_size_exceeded",
+  });
+  expect(
+    caughtPreviewLimit instanceof Error ? caughtPreviewLimit.message : "",
+  ).not.toContain("C:\\Users\\alice");
+  expect(sanitizeSkillBatchAssignmentError(caughtPreviewLimit)).toBe(
+    "本批变更涉及的技能文件总大小超出安全备份限额，请分批提交。",
+  );
+
+  // 3. Apply rejecting with 64 MiB limit preserves uncertain-write receipt lookup and propagates closed reasonCode
+  invoke.mockReset();
+  invoke
+    .mockResolvedValueOnce({ ...preview, targetId: "skill.bulk" })
+    .mockRejectedValueOnce(
+      new Error("Skill 批量快照超过 64 MiB: /Users/alice/.claude/skills"),
+    )
+    .mockResolvedValueOnce(null);
+  let caughtApplyLimit: unknown;
+  try {
+    await port.batchToggleSkillApp({
+      operationId,
+      operations: [{ id: "s1", target: "codex", enabled: true }],
+    });
+  } catch (error) {
+    caughtApplyLimit = error;
+  }
+  expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual([
+    "preview_assignment_write",
+    "apply_assignment_write",
+    "get_write_operation_receipt",
+  ]);
+  expect(caughtApplyLimit).toMatchObject({
+    reasonCode: "snapshot_size_exceeded",
+  });
+  expect(
+    caughtApplyLimit &&
+      typeof caughtApplyLimit === "object" &&
+      "outcome" in caughtApplyLimit,
+  ).toBe(false);
+  expect(
+    caughtApplyLimit instanceof Error ? caughtApplyLimit.message : "",
+  ).not.toContain("/Users/alice");
+  expect(sanitizeSkillBatchAssignmentError(caughtApplyLimit)).toBe(
+    "本批变更涉及的技能文件总大小超出安全备份限额，请分批提交。",
+  );
 });

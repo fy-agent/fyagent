@@ -175,11 +175,16 @@ export function describeMatrixCellFailure({
   readonly flagMatches: boolean;
   readonly hasCommitEvidence: boolean;
 }): ResourceMatrixFailedChange {
+  const observedMissing = readbackOk && observed === undefined;
+  const identityDrifted =
+    readbackOk && observed !== undefined && !identityValid;
   const driftedAfterWrite =
-    writeErrorMessage === null &&
-    readbackOk &&
-    observed !== undefined &&
-    (!identityValid || !untouchedValid);
+    observedMissing ||
+    identityDrifted ||
+    (writeErrorMessage === null &&
+      readbackOk &&
+      observed !== undefined &&
+      !untouchedValid);
   const missingFlag =
     writeErrorMessage === null &&
     readbackOk &&
@@ -188,17 +193,22 @@ export function describeMatrixCellFailure({
     untouchedValid &&
     !flagMatches &&
     typeof observed.apps[change.targetId] !== "boolean";
-  const reason =
-    writeErrorMessage !== null
-      ? writeErrorMessage || "写入失败，请刷新状态后重试"
-      : !readbackOk
-        ? "写入后读取最新状态失败，请刷新确认"
-        : !identityValid && observed !== undefined
-          ? "写入后资源配置发生变化，请刷新核对"
+  const reason = observedMissing
+    ? writeErrorMessage !== null
+      ? "资源已被移除，未应用更改，请刷新核对"
+      : "写入后资源已不存在，请刷新核对"
+    : identityDrifted
+      ? writeErrorMessage !== null
+        ? "资源配置已变化，未应用更改，请刷新核对"
+        : "写入后资源配置发生变化，请刷新核对"
+      : writeErrorMessage !== null
+        ? writeErrorMessage || "写入失败，请刷新状态后重试"
+        : !readbackOk
+          ? "写入后读取最新状态失败，请刷新确认"
           : !untouchedValid && observed !== undefined
             ? "分配后未触碰的已有绑定发生变化，未确认完成，请核对最新状态"
             : missingFlag
-              ? "写入后读回缺少目标分配状态，未能确认结果，请刷新核对"
+              ? "写入后读取缺少目标分配状态，未能确认结果，请刷新核对"
               : !flagMatches
                 ? "分配状态未生效，请刷新后重试"
                 : !hasCommitEvidence

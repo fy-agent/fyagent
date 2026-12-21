@@ -26,8 +26,10 @@ import {
   notifyUndoableChange,
   resetUndoToastStore,
 } from "@/shared/features/change-snapshots-ui/undoToastStore";
-import { FeatureProvider } from "@/shared/features/provider";
+import { FeatureProvider, useFeatures } from "@/shared/features/provider";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
+import { Dialog, getBlockingModalOpenSnapshot } from "@/shared/ui/Dialog";
+import { PopoverPrimitive } from "@/shared/ui/vendor";
 import { AppShell } from "@/widgets/app-shell/AppShell";
 import { TopBar } from "@/widgets/app-shell/TopBar";
 
@@ -221,6 +223,8 @@ describe("UndoToastRegion", () => {
     expect(invalidatedKeys).toContainEqual(["fyagent", "skills"]);
     expect(invalidatedKeys).toContainEqual(["fyagent", "mcp"]);
     expect(invalidatedKeys).toContainEqual(["fyagent", "agents"]);
+    expect(invalidatedKeys).toContainEqual(["fyagent", "config-pack"]);
+    expect(invalidatedKeys).toContainEqual(["fyagent", "usage-quota"]);
     expect(invalidatedKeys).toContainEqual(["fyagent", "settings"]);
     expect(invalidatedKeys).toContainEqual(["fyagent", "first-use-guide"]);
 
@@ -448,7 +452,7 @@ describe("UndoToastRegion", () => {
     await waitFor(() => expect(secondUndoBtn).toBeEnabled());
   });
 
-  it("pauses all undo toast countdowns while ChangeHistoryDialog has an open conflict modal", async () => {
+  it("pauses all undo toast countdowns while ChangeHistoryDialog and its nested conflict modal remain open", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const ports = createBrowserFeaturePorts();
     const conflictSnapshot = makeSnapshot({
@@ -463,7 +467,7 @@ describe("UndoToastRegion", () => {
       conflictPaths: ["~/.claude/settings.json"],
     }));
 
-    render(
+    const { rerender } = render(
       <FeatureProvider ports={ports}>
         <ChangeHistoryDialog open onClose={vi.fn()} />
         <UndoToastRegion />
@@ -484,11 +488,15 @@ describe("UndoToastRegion", () => {
       await Promise.resolve();
     });
 
-    // 5 seconds pass on toast
+    // While ChangeHistoryDialog is open, toast is paused & hidden from modal overlay
     act(() => {
       vi.advanceTimersByTime(5_000);
     });
     expect(screen.getByTestId("undo-toast")).toBeInTheDocument();
+    expect(screen.getByTestId("undo-toast-region")).toHaveAttribute(
+      "data-modal-blocked",
+      "true",
+    );
 
     // Open conflict modal from ChangeHistoryDialog
     const historyDialog = screen.getByRole("dialog", {
@@ -513,15 +521,43 @@ describe("UndoToastRegion", () => {
     });
     expect(screen.getByTestId("undo-toast")).toBeInTheDocument();
 
-    // Close conflict modal -> remaining 5s resumes and dismisses toast
+    // Closing only the inner conflict modal keeps Undo Toast paused while ChangeHistoryDialog is still open
     await act(async () => {
       fireEvent.click(
         within(conflictDialog).getByRole("button", { name: "取消" }),
       );
       await Promise.resolve();
+      await Promise.resolve();
     });
     act(() => {
-      vi.advanceTimersByTime(5_100);
+      vi.advanceTimersByTime(15_000);
+    });
+    expect(screen.getByTestId("undo-toast")).toBeInTheDocument();
+    expect(screen.getByTestId("undo-toast-region")).toHaveAttribute(
+      "data-modal-blocked",
+      "true",
+    );
+
+    // Closing ChangeHistoryDialog too resumes the full 10s countdown and dismisses cleanly
+    await act(async () => {
+      rerender(
+        <FeatureProvider ports={ports}>
+          <ChangeHistoryDialog open={false} onClose={vi.fn()} />
+          <UndoToastRegion />
+        </FeatureProvider>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("undo-toast-region")).not.toHaveAttribute(
+      "data-modal-blocked",
+    );
+    act(() => {
+      vi.advanceTimersByTime(9_900);
+    });
+    expect(screen.getByTestId("undo-toast")).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(200);
     });
     expect(screen.queryByTestId("undo-toast")).not.toBeInTheDocument();
   });
@@ -749,6 +785,9 @@ describe("ChangeHistoryDialog and shell integration", () => {
     const nav = screen.getByRole("navigation", { name: "主导航" });
     const safety = within(nav).getByRole("button", { name: "系统与安全" });
     await user.click(safety);
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
     const drawer = await screen.findByRole("dialog", { name: "系统与安全" });
     const history = within(drawer).getByRole("button", { name: "变更历史" });
     expect(history).toBe(screen.getByTestId("change-history-trigger"));
@@ -1247,5 +1286,670 @@ describe("撤销确认只对应用户看到的那次外部修改", () => {
       (await port.undo(id, true, stale.conflictPaths, stale.conflictReviewId))
         .status,
     ).toBe("undone");
+  });
+});
+
+describe("Issue #494 Undo Toast modal pause, MIN_RESUME_MS floor, stack coordination & history lifecycle", () => {
+  it("reserves full 800ms interactive open window on resume after pausing via document.hidden during final 180ms leaving window", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const ports = createBrowserFeaturePorts();
+    const undoMock = vi.fn(async () => ({
+      status: "undone" as const,
+      snapshot: makeSnapshot({
+        snapshotId: SNAPSHOT_A,
+        undoneAt: "2026-12-02T01:41:00.000Z",
+        canUndo: false,
+      }),
+      conflictPaths: [],
+    }));
+    ports.changeSnapshots.undo = undoMock;
+
+    render(
+      <FeatureProvider ports={ports}>
+        <UndoToastRegion />
+      </FeatureProvider>,
+    );
+
+    act(() => {
+      notifyUndoableChange({
+        snapshotId: SNAPSHOT_A,
+        summary: "切换 Codex 模型为 DeepSeek",
+        apps: ["codex"],
+        durationMs: 1_000,
+      });
+    });
+
+    const toast = screen.getByTestId("undo-toast");
+    expect(toast).toHaveAttribute("data-state", "open");
+
+    // Advance 900ms (inside final 180ms exit window -> leaving state, pointer-events: none)
+    act(() => {
+      vi.advanceTimersByTime(900);
+    });
+    expect(screen.getByTestId("undo-toast")).toHaveAttribute(
+      "data-state",
+      "leaving",
+    );
+
+    // Pause via reachable document.hidden trigger (not hovering a pointer-disabled element)
+    act(() => {
+      setDocumentHidden(true);
+    });
+    expect(screen.getByTestId("undo-toast")).toHaveAttribute(
+      "data-state",
+      "open",
+    );
+    act(() => {
+      vi.advanceTimersByTime(5_000);
+    });
+    expect(screen.getByTestId("undo-toast")).toHaveAttribute(
+      "data-state",
+      "open",
+    );
+
+    // Resume: must stay interactive ("open") for the full 800ms BEFORE entering 180ms leaving fade
+    act(() => {
+      setDocumentHidden(false);
+    });
+    expect(screen.getByTestId("undo-toast")).toHaveAttribute(
+      "data-state",
+      "open",
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(790);
+    });
+    expect(screen.getByTestId("undo-toast")).toHaveAttribute(
+      "data-state",
+      "open",
+    );
+    const undoBtn = within(screen.getByTestId("undo-toast")).getByRole(
+      "button",
+      { name: "撤销" },
+    );
+    expect(undoBtn).toBeEnabled();
+
+    // Advance past 800ms -> enters 180ms leaving phase; still mounted until 980ms
+    act(() => {
+      vi.advanceTimersByTime(20); // 810ms elapsed
+    });
+    expect(screen.getByTestId("undo-toast")).toHaveAttribute(
+      "data-state",
+      "leaving",
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(180); // 990ms elapsed -> dismissed
+    });
+    expect(screen.queryByTestId("undo-toast")).toBeNull();
+
+    // Second toast: hover while still open near the end, resume, and verify Undo is clickable at +790ms
+    act(() => {
+      notifyUndoableChange({
+        snapshotId: SNAPSHOT_A,
+        summary: "切换 Codex 模型为 DeepSeek",
+        apps: ["codex"],
+        durationMs: 1_000,
+      });
+    });
+    act(() => {
+      vi.advanceTimersByTime(750);
+    });
+    const secondToast = screen.getByTestId("undo-toast");
+    expect(secondToast).toHaveAttribute("data-state", "open");
+    fireEvent.mouseEnter(secondToast);
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
+    fireEvent.mouseLeave(secondToast);
+    act(() => {
+      vi.advanceTimersByTime(790);
+    });
+    expect(screen.getByTestId("undo-toast")).toHaveAttribute(
+      "data-state",
+      "open",
+    );
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByTestId("undo-toast")).getByRole("button", {
+          name: "撤销",
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(undoMock).toHaveBeenCalledWith(SNAPSHOT_A, false);
+  });
+
+  it("pauses and hides Undo Toast across nested modals, ChangeHistoryDialog, and full Dialog exit unmount while keeping ordinary notify() toasts visible above modals", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const ports = createBrowserFeaturePorts();
+
+    function NotifyHarness({
+      modalAOpen,
+      modalBOpen,
+      historyOpen,
+    }: {
+      modalAOpen: boolean;
+      modalBOpen: boolean;
+      historyOpen: boolean;
+    }) {
+      const { notify } = useFeatures();
+      return (
+        <>
+          <button
+            type="button"
+            onClick={() => {
+              notify({ tone: "info", title: "通知 1" });
+              notify({ tone: "info", title: "通知 2" });
+            }}
+          >
+            发送通知
+          </button>
+          <Dialog
+            open={modalAOpen}
+            originRef={undefined}
+            onOpenChange={vi.fn()}
+            title="Skills 批量分配"
+          >
+            <p>逐项分配结果</p>
+          </Dialog>
+          <Dialog
+            open={modalBOpen}
+            originRef={undefined}
+            onOpenChange={vi.fn()}
+            title="二次确认"
+          >
+            <p>确认细节</p>
+          </Dialog>
+          <ChangeHistoryDialog open={historyOpen} onClose={vi.fn()} />
+          <UndoToastRegion />
+        </>
+      );
+    }
+
+    const { rerender, unmount } = render(
+      <FeatureProvider ports={ports}>
+        <NotifyHarness modalAOpen modalBOpen={false} historyOpen={false} />
+      </FeatureProvider>,
+    );
+
+    const dialogA = screen.getByRole("dialog", {
+      name: "Skills 批量分配",
+    });
+
+    act(() => {
+      notifyUndoableChange({
+        snapshotId: SNAPSHOT_A,
+        summary: "批量更新 3 项 Skill 分配",
+        apps: ["claude"],
+      });
+    });
+
+    // Both UndoToastRegion and blocking modal snapshot reflect pause/suppression
+    expect(getBlockingModalOpenSnapshot()).toBe(true);
+    expect(screen.getByTestId("undo-toast-region")).toHaveAttribute(
+      "data-modal-blocked",
+      "true",
+    );
+
+    // Open nested Modal B on top of Modal A (blocking modal count 1 -> 2)
+    await act(async () => {
+      rerender(
+        <FeatureProvider ports={ports}>
+          <NotifyHarness modalAOpen modalBOpen historyOpen={false} />
+        </FeatureProvider>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      screen.getByRole("dialog", { name: "二次确认" }),
+    ).toBeInTheDocument();
+
+    // 15 seconds pass while nested modals A + B are open -> toast must NOT expire
+    act(() => {
+      vi.advanceTimersByTime(15_000);
+    });
+    expect(screen.getByTestId("undo-toast")).toBeInTheDocument();
+
+    // Close Modal B only (count 2 -> 1) -> Modal A is still open, so Undo Toast MUST remain paused
+    await act(async () => {
+      rerender(
+        <FeatureProvider ports={ports}>
+          <NotifyHarness modalAOpen modalBOpen={false} historyOpen={false} />
+        </FeatureProvider>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getBlockingModalOpenSnapshot()).toBe(true);
+    expect(screen.getByTestId("undo-toast-region")).toHaveAttribute(
+      "data-modal-blocked",
+      "true",
+    );
+    act(() => {
+      vi.advanceTimersByTime(15_000);
+    });
+    expect(screen.getByTestId("undo-toast")).toBeInTheDocument();
+
+    // Close Modal A -> verify blocking presence stays true throughout data-motion-phase="exit"
+    // until DialogLayer actually unmounts!
+    let blockedDuringExit: boolean | null = null;
+    const observer = new MutationObserver(() => {
+      if (dialogA.dataset.motionPhase === "exit") {
+        blockedDuringExit = getBlockingModalOpenSnapshot();
+      }
+    });
+    observer.observe(dialogA, { attributes: true });
+    await act(async () => {
+      rerender(
+        <FeatureProvider ports={ports}>
+          <NotifyHarness
+            modalAOpen={false}
+            modalBOpen={false}
+            historyOpen={false}
+          />
+        </FeatureProvider>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    observer.disconnect();
+    expect(blockedDuringExit).toBe(true);
+    expect(getBlockingModalOpenSnapshot()).toBe(false);
+    expect(screen.getByTestId("undo-toast-region")).not.toHaveAttribute(
+      "data-modal-blocked",
+    );
+
+    // Opening ChangeHistoryDialog also pauses & hides the Undo Toast (no exemption)
+    await act(async () => {
+      rerender(
+        <FeatureProvider ports={ports}>
+          <NotifyHarness modalAOpen={false} modalBOpen={false} historyOpen />
+        </FeatureProvider>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      screen.getByRole("dialog", { name: "变更历史" }),
+    ).toBeInTheDocument();
+    expect(getBlockingModalOpenSnapshot()).toBe(true);
+    expect(screen.getByTestId("undo-toast-region")).toHaveAttribute(
+      "data-modal-blocked",
+      "true",
+    );
+    act(() => {
+      vi.advanceTimersByTime(15_000);
+    });
+    expect(screen.getByTestId("undo-toast")).toBeInTheDocument();
+
+    // Ordinary notify() toasts share .fy-toast-stack (z-index: 320, NEVER lowered below modal overlay)
+    fireEvent.click(screen.getByText("发送通知", { selector: "button" }));
+    const stack = screen.getByTestId("toast-stack");
+    expect(stack.querySelectorAll(".fy-toast")).toHaveLength(2);
+    expect(document.querySelectorAll(".fy-toast-host")).toHaveLength(1);
+    const css = readFileSync(
+      path.resolve(
+        process.cwd(),
+        "src",
+        "shared",
+        "features",
+        "change-snapshots-ui",
+        "change-snapshots.css",
+      ),
+      "utf8",
+    );
+    expect(css).not.toMatch(/\.fy-toast-stack[^}]*z-index:\s*190/);
+    expect(css).toMatch(/\.fy-toast-stack\s*\{[^}]*z-index:\s*320;/s);
+
+    // Close ChangeHistoryDialog -> full 10s countdown runs and expires cleanly
+    await act(async () => {
+      rerender(
+        <FeatureProvider ports={ports}>
+          <NotifyHarness
+            modalAOpen={false}
+            modalBOpen={false}
+            historyOpen={false}
+          />
+        </FeatureProvider>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getBlockingModalOpenSnapshot()).toBe(false);
+    act(() => {
+      vi.advanceTimersByTime(9_500);
+    });
+    expect(screen.getByTestId("undo-toast")).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(screen.queryByTestId("undo-toast")).toBeNull();
+
+    act(() => {
+      unmount();
+    });
+  });
+
+  it("does not re-render unrelated useFeatures() consumers when notify() fires or auto-dismisses", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const ports = createBrowserFeaturePorts();
+    let consumerRenders = 0;
+
+    function UnrelatedConsumer() {
+      useFeatures();
+      consumerRenders += 1;
+      return <span data-testid="unrelated-consumer">ok</span>;
+    }
+
+    function Notifier() {
+      const { notify } = useFeatures();
+      return (
+        <button
+          type="button"
+          onClick={() => notify({ tone: "info", title: "独立通知" })}
+        >
+          触发普通通知
+        </button>
+      );
+    }
+
+    render(
+      <FeatureProvider ports={ports}>
+        <UnrelatedConsumer />
+        <Notifier />
+        <UndoToastRegion />
+      </FeatureProvider>,
+    );
+
+    const baselineRenders = consumerRenders;
+    fireEvent.click(screen.getByRole("button", { name: "触发普通通知" }));
+    expect(screen.getByText("独立通知")).toBeInTheDocument();
+    expect(consumerRenders).toBe(baselineRenders);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("独立通知")).toBeNull();
+    });
+    expect(consumerRenders).toBe(baselineRenders);
+  });
+
+  it("resets hovered and focused latches when externally paused by a blocking Dialog so closing the modal resumes auto-dismiss", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const ports = createBrowserFeaturePorts();
+
+    const { rerender } = render(
+      <FeatureProvider ports={ports}>
+        <Dialog
+          open={false}
+          originRef={undefined}
+          onOpenChange={vi.fn()}
+          title="确认操作"
+        >
+          <p>内容</p>
+        </Dialog>
+        <UndoToastRegion />
+      </FeatureProvider>,
+    );
+
+    act(() => {
+      notifyUndoableChange({
+        snapshotId: SNAPSHOT_A,
+        summary: "切换 Codex 模型为 DeepSeek",
+        apps: ["codex"],
+      });
+    });
+
+    // Latch both hover and focus on the toast, then hide it via blocking modal WITHOUT mouseLeave/blur
+    const toast = screen.getByTestId("undo-toast");
+    fireEvent.mouseEnter(toast);
+    fireEvent.focus(toast);
+
+    await act(async () => {
+      rerender(
+        <FeatureProvider ports={ports}>
+          <Dialog
+            open
+            originRef={undefined}
+            onOpenChange={vi.fn()}
+            title="确认操作"
+          >
+            <p>内容</p>
+          </Dialog>
+          <UndoToastRegion />
+        </FeatureProvider>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("undo-toast-region")).toHaveAttribute(
+      "data-modal-blocked",
+      "true",
+    );
+
+    // Close the blocking Dialog without dispatching mouseLeave or blur
+    await act(async () => {
+      rerender(
+        <FeatureProvider ports={ports}>
+          <Dialog
+            open={false}
+            originRef={undefined}
+            onOpenChange={vi.fn()}
+            title="确认操作"
+          >
+            <p>内容</p>
+          </Dialog>
+          <UndoToastRegion />
+        </FeatureProvider>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("undo-toast-region")).not.toHaveAttribute(
+      "data-modal-blocked",
+    );
+
+    // Countdown must resume (not stay stuck on stale hover/focus latch) and auto-dismiss after 10s
+    act(() => {
+      vi.advanceTimersByTime(10_100);
+    });
+    expect(screen.queryByTestId("undo-toast")).toBeNull();
+  });
+
+  it("preserves active hover pause across document.hidden tab switches until mouseLeave occurs", () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const ports = createBrowserFeaturePorts();
+
+    render(
+      <FeatureProvider ports={ports}>
+        <UndoToastRegion />
+      </FeatureProvider>,
+    );
+
+    act(() => {
+      notifyUndoableChange({
+        snapshotId: SNAPSHOT_A,
+        summary: "切换 Codex 模型为 DeepSeek",
+        apps: ["codex"],
+      });
+    });
+
+    const toast = screen.getByTestId("undo-toast");
+    fireEvent.mouseEnter(toast);
+
+    // Hide and restore document visibility without moving the pointer off the toast
+    act(() => {
+      setDocumentHidden(true);
+    });
+    act(() => {
+      vi.advanceTimersByTime(5_000);
+    });
+    act(() => {
+      setDocumentHidden(false);
+    });
+
+    // Hover pause MUST still be active upon returning to the tab
+    act(() => {
+      vi.advanceTimersByTime(15_000);
+    });
+    expect(screen.getByTestId("undo-toast")).toBeInTheDocument();
+
+    // Only after mouseLeave does the countdown resume and dismiss
+    fireEvent.mouseLeave(toast);
+    act(() => {
+      vi.advanceTimersByTime(10_100);
+    });
+    expect(screen.queryByTestId("undo-toast")).toBeNull();
+  });
+
+  it("does not hide Undo Toast via CSS when a non-modal Radix Popover (role=dialog) such as Skills 更多 is open", () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const ports = createBrowserFeaturePorts();
+
+    render(
+      <FeatureProvider ports={ports}>
+        <PopoverPrimitive.Root defaultOpen>
+          <PopoverPrimitive.Trigger asChild>
+            <button type="button">更多</button>
+          </PopoverPrimitive.Trigger>
+          <PopoverPrimitive.Portal>
+            <PopoverPrimitive.Content aria-label="更多 Skill 操作">
+              <button type="button">备份恢复</button>
+            </PopoverPrimitive.Content>
+          </PopoverPrimitive.Portal>
+        </PopoverPrimitive.Root>
+        <UndoToastRegion />
+      </FeatureProvider>,
+    );
+
+    act(() => {
+      notifyUndoableChange({
+        snapshotId: SNAPSHOT_A,
+        summary: "批量更新 1 项 Skill 分配",
+        apps: ["claude"],
+      });
+    });
+
+    // Non-modal Radix Popover sets role="dialog" without mounting DialogLayer
+    const popoverDialog = screen.getByRole("dialog", {
+      name: "更多 Skill 操作",
+    });
+    expect(popoverDialog).toBeVisible();
+    expect(getBlockingModalOpenSnapshot()).toBe(false);
+
+    const region = screen.getByTestId("undo-toast-region");
+    expect(region).not.toHaveAttribute("data-modal-blocked");
+    expect(screen.getByTestId("undo-toast")).toBeVisible();
+    expect(window.getComputedStyle(region).display).not.toBe("none");
+
+    // While the non-modal popover stays open, the toast remains visibly rendered as time elapses
+    act(() => {
+      vi.advanceTimersByTime(5_000);
+    });
+    expect(screen.getByTestId("undo-toast")).toBeVisible();
+    act(() => {
+      vi.advanceTimersByTime(5_100);
+    });
+    expect(screen.queryByTestId("undo-toast")).toBeNull();
+
+    // CSS must gate display: none exclusively on [data-modal-blocked="true"], never generic [role="dialog"]
+    const css = readFileSync(
+      path.resolve(
+        process.cwd(),
+        "src",
+        "shared",
+        "features",
+        "change-snapshots-ui",
+        "change-snapshots.css",
+      ),
+      "utf8",
+    );
+    expect(css).not.toContain('body:has([role="dialog"])');
+    expect(css).toMatch(
+      /\.fy-undo-toast-region\[data-modal-blocked="true"\]\s*\{[^}]*display:\s*none;/s,
+    );
+  });
+
+  it("clears stale feedback when ChangeHistoryDialog reopens and prevents dismissing outer dialog while conflict confirmation is open", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const onClose = vi.fn();
+
+    const { rerender } = render(
+      <FeatureProvider ports={ports}>
+        <ChangeHistoryDialog open onClose={onClose} />
+      </FeatureProvider>,
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "变更历史" });
+    const entries = await within(dialog).findAllByTestId(
+      "change-snapshot-entry",
+    );
+
+    // Undo first entry -> feedback banner appears
+    await user.click(within(entries[0]).getByRole("button", { name: "撤销" }));
+    expect(
+      await within(dialog).findByText(
+        "已撤销「切换 Codex 模型为 DeepSeek」并恢复原配置。",
+      ),
+    ).toBeVisible();
+
+    // Close and reopen while keeping ChangeHistoryDialog mounted (same as TopBar)
+    rerender(
+      <FeatureProvider ports={ports}>
+        <ChangeHistoryDialog open={false} onClose={onClose} />
+      </FeatureProvider>,
+    );
+    rerender(
+      <FeatureProvider ports={ports}>
+        <ChangeHistoryDialog open onClose={onClose} />
+      </FeatureProvider>,
+    );
+
+    const reopened = await screen.findByRole("dialog", { name: "变更历史" });
+    expect(
+      within(reopened).queryByText(
+        "已撤销「切换 Codex 模型为 DeepSeek」并恢复原配置。",
+      ),
+    ).toBeNull();
+
+    // Trigger external conflict on second entry -> outer ChangeHistoryDialog close button is locked
+    const reopenedEntries = await within(reopened).findAllByTestId(
+      "change-snapshot-entry",
+    );
+    await user.click(
+      within(reopenedEntries[1]).getByRole("button", { name: "撤销" }),
+    );
+    const conflictDialog = await screen.findByRole("dialog", {
+      name: "检测到外部修改",
+    });
+    expect(
+      within(reopened).getByRole("button", { name: "关闭", hidden: true }),
+    ).toBeDisabled();
+    expect(
+      within(reopened).getByRole("button", { name: "关闭窗口", hidden: true }),
+    ).toBeDisabled();
+    fireEvent.click(
+      within(reopened).getByRole("button", { name: "关闭", hidden: true }),
+    );
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Cancelling inner conflict dialog unlocks outer ChangeHistoryDialog dismissal
+    await user.click(
+      within(conflictDialog).getByRole("button", { name: "取消" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "检测到外部修改" }),
+      ).toBeNull(),
+    );
+    const closeBtn = within(reopened).getByRole("button", { name: "关闭" });
+    expect(closeBtn).toBeEnabled();
+    await user.click(closeBtn);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

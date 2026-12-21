@@ -114,6 +114,7 @@ import { transportOf } from "./constants";
 import "./page.css";
 
 const INSTALLED_SPLIT_LABELS = ["调整列表与详情的宽度", "调整详情与分配的宽度"];
+const MAX_MCP_MATRIX_BATCH_OPERATIONS = 512;
 
 export function McpPage({
   creationTarget,
@@ -128,6 +129,29 @@ export function McpPage({
   const [tab, setTab] = useState<"installed" | "discovery">("installed");
   const [layoutMode, setLayoutMode] = useState<"detail" | "matrix">("detail");
   const [matrixDraft, setMatrixDraft] = useState<ResourceMatrixDraft>({});
+  const [matrixEmptyNotice, setMatrixEmptyNotice] = useState<{
+    readonly tone: "warning" | "error";
+    readonly summary: string;
+    readonly details: readonly {
+      readonly key: string;
+      readonly label: string;
+      readonly reason: string;
+    }[];
+  } | null>(null);
+  const [prevServerCount, setPrevServerCount] = useState(servers.length);
+  if (servers.length !== prevServerCount) {
+    setPrevServerCount(servers.length);
+    if (servers.length === 0 && Object.keys(matrixDraft).length > 0) {
+      setMatrixDraft({});
+    }
+    if (
+      prevServerCount === 0 &&
+      servers.length > 0 &&
+      matrixEmptyNotice !== null
+    ) {
+      setMatrixEmptyNotice(null);
+    }
+  }
   const [search, setSearch] = useState("");
   const [bulkOpen, setBulkOpen] = useState(false);
   const [editing, setEditing, editingKey] = useDialogState<McpServer | "new">();
@@ -183,6 +207,7 @@ export function McpPage({
   const [deleteTarget, setDeleteTarget] = useState<McpServer | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [matrixApplying, setMatrixApplying] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [importSources, setImportSources] = useState<McpImportSourceId[]>([]);
   const [importReport, setImportReport] = useState<McpImportReport | null>(
@@ -236,6 +261,7 @@ export function McpPage({
     if (writeLock.current) return false;
     writeLock.current = true;
     setBusy(true);
+    setMatrixEmptyNotice(null);
     try {
       await operation();
       await refresh();
@@ -402,6 +428,8 @@ export function McpPage({
     }
     writeLock.current = true;
     setBusy(true);
+    setMatrixApplying(true);
+    setMatrixEmptyNotice(null);
     let applied = 0;
     const workbuddyEnabledIds: string[] = [];
     const failed: ResourceMatrixFailedChange[] = [];
@@ -520,7 +548,17 @@ export function McpPage({
       const pendingOps = requestedOps.filter(
         (op) => isMcpExtendedTargetId(op.target) || admittedPrimary.has(op),
       );
-      if (pendingOps.length > 0) {
+      if (pendingOps.length > MAX_MCP_MATRIX_BATCH_OPERATIONS) {
+        for (const { change } of pendingOps) {
+          failed.push({
+            itemId: change.itemId,
+            itemName: change.itemName,
+            targetId: change.targetId,
+            targetLabel: change.targetLabel,
+            reason: "单次最多分配 512 项，请分批应用。",
+          });
+        }
+      } else if (pendingOps.length > 0) {
         const preWriteApps = new Map(
           pendingOps.map(
             ({ change }) =>
@@ -638,15 +676,27 @@ export function McpPage({
             continue;
           }
           if (result === "conflict") {
+            const observedMissing = readbackOk && observed === undefined;
+            const observedDrifted =
+              readbackOk && observed !== undefined && !identityValid;
             failed.push({
               itemId: change.itemId,
               itemName: change.itemName,
               targetId: target,
               targetLabel: change.targetLabel,
-              reason: !untouchedValid
-                ? "分配后未触碰的已有绑定发生变化，未确认完成，请核对最新状态。"
-                : "分配结果与当前配置不一致。请核对后重新预览。",
-              ...(received || !untouchedValid ? { drifted: true } : {}),
+              reason: observedMissing
+                ? "资源已被移除，未应用更改，请刷新核对。"
+                : observedDrifted
+                  ? "资源配置已变化，未应用更改，请刷新核对。"
+                  : !untouchedValid
+                    ? "分配后未触碰的已有绑定发生变化，未确认完成，请核对最新状态。"
+                    : "分配结果与当前配置不一致。请核对后重新预览。",
+              ...(received ||
+              !untouchedValid ||
+              observedMissing ||
+              observedDrifted
+                ? { drifted: true }
+                : {}),
             });
             continue;
           }
@@ -688,6 +738,27 @@ export function McpPage({
           });
         }
       }
+      if (failed.length > 0) {
+        const pendingCount = failed.filter(
+          (entry) => entry.pendingVerification,
+        ).length;
+        const driftedOnly = failed.every((entry) => entry.drifted);
+        setMatrixEmptyNotice({
+          tone: "warning",
+          summary: `已应用 ${applied} 项，${failed.length} 项未完成，${
+            pendingCount > 0
+              ? `${pendingCount} 项仍待核对，已暂停重复提交。`
+              : driftedOnly
+                ? "资源已变化，未自动应用，请核对后重新选择。"
+                : "未能确认最终结果，请刷新状态后核对。"
+          }`,
+          details: failed.map((entry, index) => ({
+            key: `${entry.itemId}:${entry.targetId}:${index}`,
+            label: `${entry.itemName ?? entry.itemId} · ${entry.targetLabel ?? entry.targetId}`,
+            reason: entry.reason ?? "写入或状态确认失败",
+          })),
+        });
+      }
       return { applied, failed };
     } finally {
       try {
@@ -695,6 +766,7 @@ export function McpPage({
       } catch {
         /* Release lock even if refresh fails. */
       } finally {
+        setMatrixApplying(false);
         setBusy(false);
         writeLock.current = false;
         if (workbuddyEnabledIds.length > 0) {
@@ -742,7 +814,10 @@ export function McpPage({
           id="mcp-view-tabs"
           label="MCP 视图"
           value={tab}
-          onChange={setTab}
+          disabled={matrixApplying}
+          onChange={(nextTab) => {
+            if (!matrixApplying) setTab(nextTab);
+          }}
           options={[
             { id: "installed", label: "已安装" },
             { id: "discovery", label: "发现" },
@@ -1019,13 +1094,40 @@ export function McpPage({
             actions={<Button onClick={() => void query.refetch()}>重试</Button>}
           />
         ) : servers.length === 0 ? (
-          <EmptyState
-            title="还没有 MCP 服务"
-            description="添加新的 MCP，从现有 Agent 配置导入，或到发现页浏览精选"
-            actions={
-              <Button onClick={() => setTab("discovery")}>浏览发现</Button>
-            }
-          />
+          <>
+            {matrixEmptyNotice ? (
+              <InlineNotice tone={matrixEmptyNotice.tone}>
+                <div className="fy-matrix-feedback">
+                  <p className="fy-matrix-feedback-summary">
+                    {matrixEmptyNotice.summary}
+                  </p>
+                  {matrixEmptyNotice.details.length > 0 ? (
+                    <ul
+                      className="fy-matrix-feedback-list"
+                      aria-label="变更执行明细"
+                    >
+                      {matrixEmptyNotice.details.map((detail) => (
+                        <li
+                          key={detail.key}
+                          className="fy-matrix-feedback-item"
+                        >
+                          <strong>{detail.label}</strong>
+                          <span>：{detail.reason}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+              </InlineNotice>
+            ) : null}
+            <EmptyState
+              title="还没有 MCP 服务"
+              description="添加新的 MCP，从现有 Agent 配置导入，或到发现页浏览精选"
+              actions={
+                <Button onClick={() => setTab("discovery")}>浏览发现</Button>
+              }
+            />
+          </>
         ) : (
           <div className="fy-feature-workspace">
             <div className="fy-feature-toolbar fy-installed-toolbar">
@@ -1048,7 +1150,10 @@ export function McpPage({
                     layoutMode === "detail" && "fy-view-mode-button-active",
                   )}
                   aria-pressed={layoutMode === "detail"}
-                  onClick={() => setLayoutMode("detail")}
+                  disabled={matrixApplying}
+                  onClick={() => {
+                    if (!matrixApplying) setLayoutMode("detail");
+                  }}
                 >
                   列表详情
                 </Button>
@@ -1058,7 +1163,10 @@ export function McpPage({
                     layoutMode === "matrix" && "fy-view-mode-button-active",
                   )}
                   aria-pressed={layoutMode === "matrix"}
-                  onClick={() => setLayoutMode("matrix")}
+                  disabled={matrixApplying}
+                  onClick={() => {
+                    if (!matrixApplying) setLayoutMode("matrix");
+                  }}
                 >
                   分配矩阵
                 </Button>

@@ -34,6 +34,11 @@ export function isNativeOnlyError(error: unknown): boolean {
 }
 
 export function sanitizeMcpConfigurationError(error: unknown): string {
+  if (error && typeof error === "object" && "reasonCode" in error) {
+    if (error.reasonCode === "batch_limit_exceeded") {
+      return "单次最多分配 512 项，请分批应用。";
+    }
+  }
   const message = rawErrorMessage(error);
   const importConflict = message.match(
     /配置冲突；未合并 (claude|codex|gemini|grokbuild|opencode|hermes|workbuddy|qoderwork|trae-work) 分配/i,

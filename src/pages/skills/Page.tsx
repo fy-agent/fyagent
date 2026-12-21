@@ -12,7 +12,11 @@ import {
   UserFacingError,
 } from "../../shared/features/helpers";
 import { useFeatures } from "../../shared/features/provider";
-import { skillUpdateErrorMessage } from "../../shared/features/skills";
+import {
+  MAX_SKILL_MATRIX_BATCH_OPERATIONS,
+  sanitizeSkillBatchAssignmentError,
+  skillUpdateErrorMessage,
+} from "../../shared/features/skills";
 import { useWideFeatureLayout } from "../../shared/features/responsive";
 import {
   useAssignmentTargetInstallStates,
@@ -154,6 +158,16 @@ export function SkillsPage() {
     | null
   >(null);
   const [busy, setBusy] = useState(false);
+  const [matrixApplying, setMatrixApplying] = useState(false);
+  const [matrixEmptyNotice, setMatrixEmptyNotice] = useState<{
+    readonly tone: "warning" | "error";
+    readonly summary: string;
+    readonly details: readonly {
+      readonly key: string;
+      readonly label: string;
+      readonly reason: string;
+    }[];
+  } | null>(null);
   const [bulkOpen, setBulkOpen] = useState(false);
   const [pendingZipPath, setPendingZipPath, zipKey] = useDialogState<string>();
   const [progress, setProgress] = useState<{
@@ -170,6 +184,22 @@ export function SkillsPage() {
     () => installedQuery.data ?? [],
     [installedQuery.data],
   );
+  const [prevInstalledCount, setPrevInstalledCount] = useState(
+    installed.length,
+  );
+  if (installed.length !== prevInstalledCount) {
+    setPrevInstalledCount(installed.length);
+    if (installed.length === 0 && Object.keys(matrixDraft).length > 0) {
+      setMatrixDraft({});
+    }
+    if (
+      prevInstalledCount === 0 &&
+      installed.length > 0 &&
+      matrixEmptyNotice !== null
+    ) {
+      setMatrixEmptyNotice(null);
+    }
+  }
   const matrixTargets = useMemo<ResourceMatrixTarget[]>(
     () =>
       SKILL_TARGETS.map((target) => ({
@@ -239,6 +269,7 @@ export function SkillsPage() {
     if (writeLock.current) return;
     writeLock.current = true;
     setBusy(true);
+    setMatrixEmptyNotice(null);
     try {
       await operation();
       await refreshAll();
@@ -385,6 +416,8 @@ export function SkillsPage() {
     }
     writeLock.current = true;
     setBusy(true);
+    setMatrixApplying(true);
+    setMatrixEmptyNotice(null);
     let applied = 0;
     let skippedReadOnly = 0;
     const failed: ResourceMatrixFailedChange[] = [];
@@ -486,7 +519,17 @@ export function SkillsPage() {
         requestedOps,
         failed,
       );
-      if (pendingOps.length > 0) {
+      if (pendingOps.length > MAX_SKILL_MATRIX_BATCH_OPERATIONS) {
+        for (const { change } of pendingOps) {
+          failed.push({
+            itemId: change.itemId,
+            itemName: change.itemName,
+            targetId: change.targetId,
+            targetLabel: change.targetLabel,
+            reason: "单次最多分配 512 项，请分批应用。",
+          });
+        }
+      } else if (pendingOps.length > 0) {
         const operationId = createBulkAssignmentOperationId();
         let writeErrorMessage: string | null = null;
         let uncommitted = false;
@@ -510,7 +553,10 @@ export function SkillsPage() {
               "outcome" in error &&
               error.outcome === "uncommitted",
           );
-          writeErrorMessage = errorMessage(error);
+          writeErrorMessage =
+            error instanceof UserFacingError
+              ? error.message
+              : sanitizeSkillBatchAssignmentError(error);
         }
 
         let readbackOk = false;
@@ -583,13 +629,22 @@ export function SkillsPage() {
             continue;
           }
           if (result === "conflict") {
+            const observedMissing = readbackOk && observed === undefined;
+            const observedDrifted =
+              readbackOk && observed !== undefined && !identityValid;
             failed.push({
               itemId: change.itemId,
               itemName: change.itemName,
               targetId: target,
               targetLabel: change.targetLabel,
-              reason: "分配结果与当前配置不一致。请核对后重新预览。",
-              ...(received ? { drifted: true } : {}),
+              reason: observedMissing
+                ? "资源已被移除，未应用更改，请刷新核对。"
+                : observedDrifted
+                  ? "资源内容已变化，未应用更改，请刷新核对。"
+                  : "分配结果与当前配置不一致。请核对后重新预览。",
+              ...(received || observedMissing || observedDrifted
+                ? { drifted: true }
+                : {}),
             });
             continue;
           }
@@ -605,25 +660,29 @@ export function SkillsPage() {
             batchConfirmed += 1;
             confirmedApps.add(target);
           } else {
-            const driftedAfterWrite =
-              writeErrorMessage === null &&
-              readbackOk &&
-              observed !== undefined &&
-              !identityValid;
+            const observedMissing = readbackOk && observed === undefined;
+            const identityDrifted =
+              readbackOk && observed !== undefined && !identityValid;
+            const drifted = observedMissing || identityDrifted;
             failed.push({
               itemId: change.itemId,
               itemName: change.itemName,
               targetId: change.targetId,
               targetLabel: change.targetLabel,
-              reason:
-                writeErrorMessage !== null
-                  ? writeErrorMessage || "写入失败，请刷新状态后重试"
-                  : !readbackOk
-                    ? "写入后读取最新状态失败，请刷新确认"
-                    : driftedAfterWrite
-                      ? "写入后资源内容发生变化，请刷新核对"
+              reason: observedMissing
+                ? writeErrorMessage !== null
+                  ? "资源已被移除，未应用更改，请刷新核对"
+                  : "写入后资源已不存在，请刷新核对"
+                : identityDrifted
+                  ? writeErrorMessage !== null
+                    ? "资源内容已变化，未应用更改，请刷新核对"
+                    : "写入后资源内容发生变化，请刷新核对"
+                  : writeErrorMessage !== null
+                    ? writeErrorMessage || "写入失败，请刷新状态后重试"
+                    : !readbackOk
+                      ? "写入后读取最新状态失败，请刷新确认"
                       : "分配状态未生效，请刷新后重试",
-              ...(driftedAfterWrite ? { drifted: true } : {}),
+              ...(drifted ? { drifted: true } : {}),
             });
           }
         }
@@ -636,6 +695,27 @@ export function SkillsPage() {
           });
         }
       }
+      if (failed.length > 0) {
+        const pendingCount = failed.filter(
+          (entry) => entry.pendingVerification,
+        ).length;
+        const driftedOnly = failed.every((entry) => entry.drifted);
+        setMatrixEmptyNotice({
+          tone: "warning",
+          summary: `已应用 ${applied} 项，${failed.length} 项未完成，${
+            pendingCount > 0
+              ? `${pendingCount} 项仍待核对，已暂停重复提交。`
+              : driftedOnly
+                ? "资源已变化，未自动应用，请核对后重新选择。"
+                : "未能确认最终结果，请刷新状态后核对。"
+          }`,
+          details: failed.map((entry, index) => ({
+            key: `${entry.itemId}:${entry.targetId}:${index}`,
+            label: `${entry.itemName ?? entry.itemId} · ${entry.targetLabel ?? entry.targetId}`,
+            reason: entry.reason ?? "写入或状态确认失败",
+          })),
+        });
+      }
       return { applied, failed, skippedReadOnly, skippedItems };
     } finally {
       try {
@@ -643,6 +723,7 @@ export function SkillsPage() {
       } catch {
         /* Release lock even if refresh fails. */
       } finally {
+        setMatrixApplying(false);
         setBusy(false);
         writeLock.current = false;
       }
@@ -934,7 +1015,10 @@ export function SkillsPage() {
           id="skills-view-tabs"
           label="Skills 视图"
           value={tab}
-          onChange={setTab}
+          disabled={matrixApplying}
+          onChange={(nextTab) => {
+            if (!matrixApplying) setTab(nextTab);
+          }}
           options={[
             { id: "installed", label: "已安装" },
             { id: "discovery", label: "发现" },
@@ -979,15 +1063,18 @@ export function SkillsPage() {
             </Button>
           )}
           <PopoverPrimitive.Root
-            open={dialog === "more"}
-            onOpenChange={(open) =>
+            open={!matrixApplying && dialog === "more"}
+            onOpenChange={(open) => {
+              if (matrixApplying) return;
               setDialog((current) =>
                 open ? "more" : current === "more" ? null : current,
-              )
-            }
+              );
+            }}
           >
             <PopoverPrimitive.Trigger asChild>
-              <Button ref={menuTriggerRef}>更多</Button>
+              <Button ref={menuTriggerRef} disabled={matrixApplying}>
+                更多
+              </Button>
             </PopoverPrimitive.Trigger>
             <PopoverPrimitive.Portal>
               <PopoverPrimitive.Content
@@ -1079,18 +1166,45 @@ export function SkillsPage() {
               }
             />
           ) : installed.length === 0 ? (
-            <EmptyState
-              title="还没有安装 Skill"
-              description="从发现页、ZIP 或已安装的应用中导入第一个 Skill。"
-              actions={
-                <Button
-                  className="fy-control-button-primary"
-                  onClick={() => setTab("discovery")}
-                >
-                  浏览发现
-                </Button>
-              }
-            />
+            <>
+              {matrixEmptyNotice ? (
+                <InlineNotice tone={matrixEmptyNotice.tone}>
+                  <div className="fy-matrix-feedback">
+                    <p className="fy-matrix-feedback-summary">
+                      {matrixEmptyNotice.summary}
+                    </p>
+                    {matrixEmptyNotice.details.length > 0 ? (
+                      <ul
+                        className="fy-matrix-feedback-list"
+                        aria-label="变更执行明细"
+                      >
+                        {matrixEmptyNotice.details.map((detail) => (
+                          <li
+                            key={detail.key}
+                            className="fy-matrix-feedback-item"
+                          >
+                            <strong>{detail.label}</strong>
+                            <span>：{detail.reason}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </div>
+                </InlineNotice>
+              ) : null}
+              <EmptyState
+                title="还没有安装 Skill"
+                description="从发现页、ZIP 或已安装的应用中导入第一个 Skill。"
+                actions={
+                  <Button
+                    className="fy-control-button-primary"
+                    onClick={() => setTab("discovery")}
+                  >
+                    浏览发现
+                  </Button>
+                }
+              />
+            </>
           ) : (
             <div className="fy-feature-workspace">
               <div className="fy-feature-toolbar fy-installed-toolbar">
@@ -1113,7 +1227,10 @@ export function SkillsPage() {
                       layoutMode === "detail" && "fy-view-mode-button-active",
                     )}
                     aria-pressed={layoutMode === "detail"}
-                    onClick={() => setLayoutMode("detail")}
+                    disabled={matrixApplying}
+                    onClick={() => {
+                      if (!matrixApplying) setLayoutMode("detail");
+                    }}
                   >
                     列表详情
                   </Button>
@@ -1123,7 +1240,10 @@ export function SkillsPage() {
                       layoutMode === "matrix" && "fy-view-mode-button-active",
                     )}
                     aria-pressed={layoutMode === "matrix"}
-                    onClick={() => setLayoutMode("matrix")}
+                    disabled={matrixApplying}
+                    onClick={() => {
+                      if (!matrixApplying) setLayoutMode("matrix");
+                    }}
                   >
                     分配矩阵
                   </Button>

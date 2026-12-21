@@ -20,6 +20,8 @@ const UNDO_INVALIDATION_KEYS: ReadonlyArray<readonly string[]> = [
   ["fyagent", "agents"],
   ["fyagent", "managed-auth"],
   ["fyagent", "change-plans"],
+  ["fyagent", "config-pack"],
+  ["fyagent", "usage-quota"],
   ["fyagent", "settings"],
   ["fyagent", "first-use-guide"],
 ];

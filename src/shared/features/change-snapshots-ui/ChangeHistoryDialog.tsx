@@ -184,6 +184,16 @@ export function ChangeHistoryDialog({
   const [conflict, setConflict] = useState<PendingConflict | null>(null);
   const [forcePending, setForcePending] = useState(false);
   const [conflictError, setConflictError] = useState<string | null>(null);
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    setFeedback(null);
+    if (!open) {
+      setConflict(null);
+      setConflictError(null);
+    }
+  }
+  const canDismiss = undoingId === null && !forcePending && conflict === null;
 
   const snapshotsQuery = useQuery({
     queryKey: SNAPSHOT_LIST_KEY,
@@ -344,9 +354,9 @@ export function ChangeHistoryDialog({
         open={open}
         originRef={originRef}
         initialFocusRef={closeRef}
-        dismissible={undoingId === null && !forcePending}
+        dismissible={canDismiss}
         onOpenChange={(next) => {
-          if (!next && undoingId === null && !forcePending) onClose();
+          if (!next && canDismiss) onClose();
         }}
         size="wide"
         title="变更历史"
@@ -369,8 +379,10 @@ export function ChangeHistoryDialog({
                   event.preventDefault();
               }
             }}
-            disabled={undoingId !== null || forcePending}
-            onClick={onClose}
+            disabled={!canDismiss}
+            onClick={() => {
+              if (canDismiss) onClose();
+            }}
           >
             关闭
           </Button>

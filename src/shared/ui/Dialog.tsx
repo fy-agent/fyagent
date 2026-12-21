@@ -32,6 +32,13 @@ import {
 import { usePersistentVisibility } from "./PersistentSurface";
 import { DialogPrimitive } from "./vendor";
 import { useDialogResize } from "./useDialogResize";
+import {
+  enterBlockingModalPresence,
+  getBlockingModalOpenSnapshot,
+  subscribeBlockingModalOpen,
+} from "./blockingModalPresence";
+
+export { getBlockingModalOpenSnapshot, subscribeBlockingModalOpen };
 
 export interface DialogProps {
   open: boolean;
@@ -103,6 +110,9 @@ function DialogLayer({
   dismissible = true,
 }: DialogProps) {
   const [present, safeToRemove] = usePresence();
+  // Retain blocking-modal presence for the entire mounted DialogLayer lifetime,
+  // including animated exit, until Radix actually unmounts the portal.
+  useLayoutEffect(() => enterBlockingModalPresence(), []);
   const reduce = useReducedMotion();
   const contentRef = useRef<HTMLDivElement | null>(null);
   const committedNodeRef = useRef<HTMLDivElement | null>(null);

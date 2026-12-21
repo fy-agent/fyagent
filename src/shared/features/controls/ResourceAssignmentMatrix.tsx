@@ -1,4 +1,11 @@
-import { useCallback, useId, useMemo, useState } from "react";
+import {
+  useCallback,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import { classNames } from "../../design-system/classNames";
 import { Button } from "../../ui/Button";
 import { FeatureSearch } from "../../ui/FeatureSearch";
@@ -188,6 +195,10 @@ function cellKey(itemId: string, targetId: string): string {
   return `${itemId}\u0000${targetId}`;
 }
 
+function rowLinkCellKey(itemId: string): string {
+  return `${itemId}\u0000__row__`;
+}
+
 export function resolvePendingMatrixChanges(
   draft: ResourceMatrixDraft,
   items: readonly ResourceMatrixItem[],
@@ -225,6 +236,65 @@ export function resolvePendingMatrixChanges(
     }
   }
   return list;
+}
+
+function moveMatrixGridFocus(
+  event: KeyboardEvent<HTMLTableElement>,
+  onActivateCell: (key: string) => void,
+): void {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const delta =
+    event.key === "ArrowRight"
+      ? [0, 1]
+      : event.key === "ArrowLeft"
+        ? [0, -1]
+        : event.key === "ArrowDown"
+          ? [1, 0]
+          : event.key === "ArrowUp"
+            ? [-1, 0]
+            : null;
+  if (!delta) return;
+  const target = event.target instanceof HTMLElement ? event.target : null;
+  const cell = target?.closest("tbody th, tbody td");
+  const row = cell?.parentElement;
+  const tbody = row?.parentElement;
+  if (!cell || !row || !tbody) return;
+  const rows = Array.from(
+    tbody.querySelectorAll<HTMLTableRowElement>(":scope > tr"),
+  );
+  const rowIndex = rows.indexOf(row as HTMLTableRowElement);
+  const cells = Array.from(
+    row.querySelectorAll<HTMLTableCellElement>(":scope > th, :scope > td"),
+  );
+  const colIndex = cells.indexOf(cell as HTMLTableCellElement);
+  if (rowIndex < 0 || colIndex < 0) return;
+
+  let nextRow = rowIndex + delta[0];
+  let nextCol = colIndex + delta[1];
+  while (
+    nextRow >= 0 &&
+    nextRow < rows.length &&
+    nextCol >= 0 &&
+    nextCol < cells.length
+  ) {
+    const candidateCell = rows[nextRow].querySelectorAll<HTMLTableCellElement>(
+      ":scope > th, :scope > td",
+    )[nextCol];
+    const focusable = candidateCell?.querySelector<HTMLElement>(
+      "input:not(:disabled), button:not(:disabled), .fy-matrix-readonly-pill",
+    );
+    if (focusable) {
+      event.preventDefault();
+      const nextKey = focusable.dataset.matrixCellKey;
+      if (nextKey) {
+        onActivateCell(nextKey);
+      }
+      focusable.focus();
+      return;
+    }
+    nextRow += delta[0];
+    nextCol += delta[1];
+  }
 }
 
 // WebKit can leave Tab focus outside the scroller or under the sticky name
@@ -289,8 +359,10 @@ export function ResourceAssignmentMatrix({
     null,
   );
   const [applying, setApplying] = useState(false);
+  const applyingRef = useRef(false);
   const [feedback, setFeedback] = useState<MatrixFeedback | null>(null);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
+  const [activeCellKey, setActiveCellKey] = useState<string | null>(null);
 
   const isControlled = controlledDraft !== undefined && onDraftChange != null;
   const draft = isControlled ? controlledDraft : uncontrolledDraft;
@@ -541,6 +613,37 @@ export function ResourceAssignmentMatrix({
   const showPreview = previewOpen && pendingChanges.length > 0;
   const locked = busy || applying;
 
+  const focusableCellKeys = useMemo(() => {
+    const keys: string[] = [];
+    for (const item of visibleItems) {
+      if (onSelectItem && !locked) {
+        keys.push(rowLinkCellKey(item.id));
+      }
+      for (const target of visibleTargets) {
+        if (item.unsupportedTargets?.includes(target.id)) continue;
+        const key = cellKey(item.id, target.id);
+        if (item.readOnlyTargets?.includes(target.id)) {
+          keys.push(key);
+          continue;
+        }
+        const pending = item.lockedTargets?.includes(target.id);
+        const baseline = Boolean(item.apps[target.id]);
+        const isDirty = key in draft;
+        const revokeLocked =
+          Boolean(target.revokeOnly) && !baseline && !isDirty;
+        if (!locked && !pending && !revokeLocked) {
+          keys.push(key);
+        }
+      }
+    }
+    return keys;
+  }, [visibleItems, visibleTargets, draft, locked, onSelectItem]);
+
+  const effectiveActiveCellKey =
+    activeCellKey !== null && focusableCellKeys.includes(activeCellKey)
+      ? activeCellKey
+      : (focusableCellKeys[0] ?? null);
+
   const revealAllDrafts = useCallback(() => {
     setSearch("");
     setFilterMode("draft");
@@ -572,7 +675,7 @@ export function ResourceAssignmentMatrix({
   ]);
 
   const discardAllDrafts = useCallback(() => {
-    if (locked) return;
+    if (locked || applyingRef.current) return;
     updateDraft({});
     setPreviewOpen(false);
     setConfirmedHiddenKey(null);
@@ -581,7 +684,7 @@ export function ResourceAssignmentMatrix({
   }, [locked, updateDraft]);
 
   const discardVisibleDrafts = useCallback(() => {
-    if (locked) return;
+    if (locked || applyingRef.current) return;
     const visibleKeys = new Set(
       visiblePendingChanges.map((change) =>
         cellKey(change.itemId, change.targetId),
@@ -607,7 +710,7 @@ export function ResourceAssignmentMatrix({
     target: ResourceMatrixTarget,
     nextEnabled: boolean,
   ) => {
-    if (locked) return;
+    if (locked || applyingRef.current) return;
     if (
       item.lockedTargets?.includes(target.id) ||
       item.readOnlyTargets?.includes(target.id) ||
@@ -646,7 +749,7 @@ export function ResourceAssignmentMatrix({
   };
 
   const removeDraftKey = (key: string) => {
-    if (locked) return;
+    if (locked || applyingRef.current) return;
     setFeedback(null);
     setConfirmedHiddenKey(null);
     const remainingCount = pendingChanges.filter(
@@ -665,7 +768,8 @@ export function ResourceAssignmentMatrix({
   const handleApply = async (
     changesToSubmit: readonly ResourceMatrixChange[],
   ) => {
-    if (locked || changesToSubmit.length === 0) return;
+    if (applyingRef.current || locked || changesToSubmit.length === 0) return;
+    applyingRef.current = true;
     setApplying(true);
     setFeedback(null);
     const submittedByKey = new Map(
@@ -859,6 +963,7 @@ export function ResourceAssignmentMatrix({
         details: [],
       });
     } finally {
+      applyingRef.current = false;
       setApplying(false);
     }
   };
@@ -1307,10 +1412,19 @@ export function ResourceAssignmentMatrix({
             </span>
           </div>
 
-          <div className="fy-matrix-scroll" tabIndex={0} {...visibleFocus}>
+          <div
+            className="fy-matrix-scroll"
+            role="region"
+            aria-label={`${kind} 分配表格`}
+            tabIndex={0}
+            {...visibleFocus}
+          >
             <table
               className="fy-matrix-table"
               aria-label={`${kind} 跨软件分配状态`}
+              onKeyDown={(event) =>
+                moveMatrixGridFocus(event, setActiveCellKey)
+              }
             >
               <thead>
                 <tr>
@@ -1360,7 +1474,24 @@ export function ResourceAssignmentMatrix({
                             type="button"
                             className="fy-matrix-item-link"
                             title={item.name}
-                            onClick={() => onSelectItem(item.id)}
+                            disabled={locked}
+                            data-matrix-cell-key={rowLinkCellKey(item.id)}
+                            tabIndex={
+                              locked
+                                ? -1
+                                : effectiveActiveCellKey ===
+                                    rowLinkCellKey(item.id)
+                                  ? 0
+                                  : -1
+                            }
+                            onMouseDown={() =>
+                              setActiveCellKey(rowLinkCellKey(item.id))
+                            }
+                            onClick={() => {
+                              if (!locked && !applyingRef.current) {
+                                onSelectItem(item.id);
+                              }
+                            }}
                           >
                             {item.name}
                           </button>
@@ -1425,7 +1556,11 @@ export function ResourceAssignmentMatrix({
                             <Tooltip label="只读链接资源，请在原来源管理，不可在此修改">
                               <span
                                 className="fy-matrix-readonly-pill"
-                                tabIndex={0}
+                                data-matrix-cell-key={key}
+                                tabIndex={
+                                  effectiveActiveCellKey === key ? 0 : -1
+                                }
+                                onMouseDown={() => setActiveCellKey(key)}
                                 aria-label={`${item.name} 在 ${target.label} 为只读链接`}
                               >
                                 {baseline ? "只读" : "锁定"}
@@ -1488,6 +1623,15 @@ export function ResourceAssignmentMatrix({
                               checked={checked}
                               disabled={locked || pending || revokeLocked}
                               label={checkboxLabel}
+                              data-matrix-cell-key={key}
+                              tabIndex={
+                                locked || pending || revokeLocked
+                                  ? -1
+                                  : effectiveActiveCellKey === key
+                                    ? 0
+                                    : -1
+                              }
+                              onMouseDown={() => setActiveCellKey(key)}
                               onCheckedChange={(next) =>
                                 toggleCell(item, target, next)
                               }
