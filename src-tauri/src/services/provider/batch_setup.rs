@@ -552,7 +552,7 @@ pub fn preview_batch_provider_setup(
     Ok(BatchProviderPreviewResult { items })
 }
 
-const INSTALL_WARNING: &str = "未确认目标软件已安装，请检查安装状态后重新预览";
+const INSTALL_WARNING: &str = "无法确认目标软件是否已安装。请检查安装状态后重新预览。";
 
 // A preset specifies the user's final per-client selection. It cannot authorize
 // an additional protocol change or accept a partial list on their behalf.
@@ -1102,7 +1102,7 @@ fn apply_workbuddy_checked(
                 "write_failed",
                 Outcome::Unknown,
             ),
-            message: "WorkBuddy 配置未确认，请重新检查".to_string(),
+            message: "无法确认 WorkBuddy 配置是否已保存。请检查当前配置后再试。".to_string(),
             paths,
         },
     }
@@ -1197,7 +1197,7 @@ fn apply_claude(
                     "readback_failed",
                     Outcome::NotWritten,
                 ),
-                message: "无法预览 Claude 配置，本次未写入".to_string(),
+                message: "无法预览 Claude 配置，本次未修改原文件。请检查配置后重试。".to_string(),
                 paths,
             };
         }
@@ -1507,7 +1507,7 @@ fn apply_omp_checked(
             target: BatchSetupTargetId::Omp,
             status: BatchTargetStatus::Failed,
             receipt: *receipt,
-            message: "omp 配置未确认，请重新检查".to_string(),
+            message: "无法确认 omp 配置是否已保存。请检查当前配置后再试。".to_string(),
             paths,
         },
     }

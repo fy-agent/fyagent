@@ -27,7 +27,7 @@ export function SessionEvidenceDetails({
         <>
           <div>来源 ID：{preview.origin.originId}</div>
           <div>快照 ID：{preview.snapshotId}</div>
-          <div>内容 digest：{preview.contentDigest}</div>
+          <div>内容校验码：{preview.contentDigest}</div>
           <div>提取规则：{preview.extraction.ruleId}</div>
           {preview.origin.cliVersion && (
             <div>来源 CLI 版本：{preview.origin.cliVersion}</div>
@@ -42,7 +42,7 @@ export function SessionEvidenceDetails({
           <div>恢复尝试 ID：{attempt.attemptId}</div>
           <div>来源 ID：{attempt.origin.originId}</div>
           <div>快照 ID：{attempt.snapshotId}</div>
-          <div>内容 digest：{attempt.contentDigest}</div>
+          <div>内容校验码：{attempt.contentDigest}</div>
           <div>目标原生 ID：{attempt.targetNativeId || "待分配"}</div>
           <div>导入结果状态：{RESTORE_STAGE_LABELS[attempt.stage]}</div>
           {attempt.userAttestation?.note?.trim() ? (

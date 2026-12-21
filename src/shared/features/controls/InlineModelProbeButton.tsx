@@ -187,7 +187,7 @@ export function InlineModelProbeButton({
     ? [
         current.result.message,
         verifiedAtLabel ? `上次核验 ${verifiedAtLabel}` : null,
-        "尚未在目标工具内验证",
+        "请在目标软件中检查模型是否可用",
       ]
         .filter(Boolean)
         .join(" · ")

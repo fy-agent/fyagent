@@ -83,7 +83,7 @@ it.each(["workbuddy", "opencode"] as const)(
     ).toEqual(["Codex MCP 分配"]);
     expect(dialog.getByRole("switch")).not.toBeChecked();
     expect(dialog.getByText(/仅保存预配置/)).toBeVisible();
-    expect(dialog.getByText(/暂未确认.*OpenCode/)).toBeVisible();
+    expect(dialog.getByText(/安装状态未知.*OpenCode/)).toBeVisible();
     fillManual(dialog);
     await user.click(dialog.getByRole("button", { name: "保存" }));
     await waitFor(() =>
@@ -104,7 +104,7 @@ it("安装状态尚未返回时不能勾选，返回后也不会代替用户选�
   });
   const dialog = await open("codex");
   expect(dialog.queryByRole("switch")).toBeNull();
-  expect(dialog.getByText(/暂未确认.*Codex/)).toBeVisible();
+  expect(dialog.getByText(/安装状态未知.*Codex/)).toBeVisible();
   release();
   expect(
     await dialog.findByRole("switch", { name: "Codex MCP 分配" }),

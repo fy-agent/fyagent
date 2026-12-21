@@ -261,7 +261,7 @@ describe("SkillsPage bulk assignment execution and reconciliation (#499 AC-1..4)
     // First verify fails (lookupAssignment throws): must NOT treat as uncommitted, must keep pending lock!
     await user.click(dialog.getByRole("button", { name: "刷新核对" }));
     await waitFor(() =>
-      expect(dialog.getByText(/只读核对失败，暂未确认提交状态/)).toBeVisible(),
+      expect(dialog.getByText(/无法核对提交结果/)).toBeVisible(),
     );
     expect(lookupAssignment).toHaveBeenCalledTimes(1);
     expect(lookupAssignment).toHaveBeenCalledWith(capturedOpId);

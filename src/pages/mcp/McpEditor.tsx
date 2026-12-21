@@ -960,7 +960,7 @@ export function McpEditor({
           )}
           {unknown.length > 0 && (
             <p className="fy-feature-description">
-              暂未确认安装状态的软件有{" "}
+              安装状态未知的软件有{" "}
               {unknown.map(({ label }) => label).join("、")}，可先保存到 MCP
               库。
             </p>

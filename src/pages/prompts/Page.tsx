@@ -732,13 +732,13 @@ function PromptsWorkspace({
             "提示词文件不是有效 UTF-8，未导入。请保留原文件，将副本转换为 UTF-8 后重试。",
             "无法读取提示词文件，未导入。请检查文件类型和读取权限后重试。",
             "无法读取提示词文件，未导入。请检查文件是否可读后重试。",
-            "提示词导入未确认完成。请先刷新管理列表核对结果，再决定是否重试。",
+            "无法确认提示词是否已导入。请先刷新管理列表核对结果，再决定是否重试。",
           ];
           if (typeof message === "string" && safeMessages.includes(message))
             throw new UserFacingError(message);
           if (isNativeOnlyError(error)) throw error;
           throw new UserFacingError(
-            "提示词导入未确认完成。请先刷新管理列表核对结果，再决定是否重试。",
+            "无法确认提示词是否已导入。请先刷新管理列表核对结果，再决定是否重试。",
           );
         }
       },

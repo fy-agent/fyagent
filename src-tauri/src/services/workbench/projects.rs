@@ -193,7 +193,7 @@ impl State {
             } else if task.completed {
                 ("completed", "本机已核实完整答复")
             } else if task.reviewed {
-                ("unknown", "已人工核对，未确认完成")
+                ("unknown", "已人工核对，但不计为已完成")
             } else {
                 pending.push(json!({"id":task.id,"title":"核对上次请求的结果","atMs":task.at,"itemId":task.id,"agentId":"codex"}));
                 ("unknown", "暂未核实结果，请先查看服务记录")

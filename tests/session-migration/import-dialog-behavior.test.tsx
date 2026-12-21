@@ -361,7 +361,7 @@ describe("session package import behavior", () => {
     expect(screen.getByRole("dialog")).toBeVisible();
 
     pending.resolve([attempt("nativeWritten")]);
-    await screen.findByText("已写入，待读回验证", { exact: true });
+    await screen.findByText("已写入，历史待核对", { exact: true });
   });
 
   it("retries only the same complete request after receipts prove no side effect", async () => {
@@ -389,7 +389,7 @@ describe("session package import behavior", () => {
     expect(screen.queryByText(/不要重新提交整个批次/u)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "重新配置" })).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "重试同一恢复" }));
-    await screen.findByText("已写入，待读回验证", { exact: true });
+    await screen.findByText("已写入，历史待核对", { exact: true });
     expect(onRestore.mock.calls[1][0]).toEqual(onRestore.mock.calls[0][0]);
   });
 
@@ -631,14 +631,14 @@ describe("session package import behavior", () => {
     );
     await screen.findByText("目标恢复调用 · 未收到完整结果");
     await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
-    await screen.findByText("目标读回调用失败");
+    await screen.findByText("无法读取目标历史");
     expect(onVerifyReadback).toHaveBeenCalledTimes(1);
     expect(
       screen.queryByRole("button", { name: "系统读回核验" }),
     ).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "重新校验" })).toBeVisible();
     expect(
-      screen.getAllByText("已写入目标会话，完整历史尚未通过目标读回。").length,
+      screen.getAllByText("已写入目标会话，但无法确认历史是否完整。").length,
     ).toBeGreaterThan(0);
     expect(screen.getByRole("button", { name: "重新配置" })).toBeDisabled();
     expect(onRestore).toHaveBeenCalledTimes(1);
@@ -1022,9 +1022,7 @@ describe("session package import behavior", () => {
       exact: true,
       selector: "strong",
     });
-    expect(
-      screen.getByText("已写入，目标完整历史已通过系统读回。"),
-    ).toBeVisible();
+    expect(screen.getByText("已写入目标会话，历史完整。")).toBeVisible();
     expect(screen.getByText(/目标会话完整写入状态待核对/u)).toBeVisible();
     expect(screen.getByRole("button", { name: "重新配置" })).toBeDisabled();
   });
@@ -1235,7 +1233,7 @@ describe("session package import behavior", () => {
       screen.getByRole("button", { name: "确认恢复至目标软件" }),
     );
 
-    await screen.findByText("目标读回校验失败");
+    await screen.findByText("目标历史核对未通过");
     expect(screen.queryByText(/SECRET/u)).toBeNull();
     const retryBtn = screen.getByRole("button", { name: "重新校验" });
     expect(retryBtn).toBeVisible();
@@ -1651,7 +1649,7 @@ describe("issue #493 import deadlock recovery", () => {
     await user.click(
       screen.getByRole("button", { name: "确认恢复至目标软件" }),
     );
-    await screen.findByText("目标读回调用失败");
+    await screen.findByText("无法读取目标历史");
     const retries = screen.getAllByRole("button", { name: "重新校验" });
     expect(retries).toHaveLength(2);
 
@@ -1663,7 +1661,7 @@ describe("issue #493 import deadlock recovery", () => {
         1,
       ),
     );
-    expect(screen.getByRole("alert")).toHaveTextContent("目标读回调用失败");
+    expect(screen.getByRole("alert")).toHaveTextContent("无法读取目标历史");
 
     await user.click(screen.getByRole("button", { name: "重新校验" }));
     expect(
@@ -1732,13 +1730,9 @@ describe("issue #493 import deadlock recovery", () => {
     expect(alert).toHaveTextContent("本次未写入任何会话");
     expect(alert).not.toHaveTextContent("点击「选择目录」");
     expect(alert).not.toHaveTextContent("请点击「上一步」");
-    expect(
-      screen.queryByRole("button", { name: "返回编辑位置" }),
-    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "返回编辑位置" })).toBeNull();
     expect(screen.getByRole("button", { name: "重新配置" })).toBeDisabled();
-    expect(
-      screen.getByRole("button", { name: "重试同一恢复" }),
-    ).toBeEnabled();
+    expect(screen.getByRole("button", { name: "重试同一恢复" })).toBeEnabled();
     expect(onRestore.mock.calls[1][0].requestId).toBe(
       onRestore.mock.calls[0][0].requestId,
     );
@@ -2099,7 +2093,7 @@ describe("issue #493 import deadlock recovery", () => {
     await user.click(
       screen.getByRole("button", { name: "确认恢复至目标软件" }),
     );
-    await screen.findByText("目标读回调用失败");
+    await screen.findByText("无法读取目标历史");
 
     const retries = screen.getAllByRole("button", { name: "重新校验" });
     expect(retries).toHaveLength(2);
@@ -2111,9 +2105,10 @@ describe("issue #493 import deadlock recovery", () => {
 
     // Card 1 deduplicated to 1 call; card 2 started concurrently -> 2 initial + 2 retries = 4
     expect(onVerifyReadback).toHaveBeenCalledTimes(4);
-    expect(
-      onVerifyReadback.mock.calls.slice(2).map(([id]) => id),
-    ).toEqual(["written-1", "written-2"]);
+    expect(onVerifyReadback.mock.calls.slice(2).map(([id]) => id)).toEqual([
+      "written-1",
+      "written-2",
+    ]);
 
     // Mid-flight close MUST be blocked (Escape + header X button + 完成 button)
     await waitFor(() =>
@@ -2179,7 +2174,9 @@ describe("issue #493 import deadlock recovery", () => {
   it("blocks same-tick Escape and disables header close while restore is in flight", async () => {
     const user = userEvent.setup();
     const pendingRestore = deferred<RestoreAttempt[]>();
-    const onRestore = vi.fn((_request: RestoreRequest) => pendingRestore.promise);
+    const onRestore = vi.fn(
+      (_request: RestoreRequest) => pendingRestore.promise,
+    );
     const { props } = renderDialog({ onRestore });
     await readPackage(user);
 
@@ -2252,7 +2249,7 @@ describe("issue #493 import deadlock recovery", () => {
     await user.click(
       screen.getByRole("button", { name: "确认恢复至目标软件" }),
     );
-    await screen.findByText("目标读回调用失败");
+    await screen.findByText("无法读取目标历史");
 
     const retries = screen.getAllByRole("button", { name: "重新校验" });
     fireEvent.click(retries[0]);

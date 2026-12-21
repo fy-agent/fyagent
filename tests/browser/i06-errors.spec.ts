@@ -332,7 +332,7 @@ test("I06 MCP failed delete keeps confirmation and permits cancellation", async 
   });
   await expect(dialog).toHaveAttribute("data-motion-settled", "true");
   await dialog.getByRole("button", { name: "确认", exact: true }).click();
-  await expect(dialog).toContainText("删除未确认完成，部分目标可能已更改");
+  await expect(dialog).toContainText("无法确认是否已删除，部分目标可能已更改");
   await expect(dialog).toContainText("请先核对管理列表和目标配置");
   const cancel = dialog.getByRole("button", { name: "取消", exact: true });
   await expect(cancel).toBeEnabled();
@@ -458,7 +458,7 @@ test("I06 Prompt unknown import failure hides raw details and asks for result re
   ).toBeVisible();
   await scope.getByRole("button", { name: "从文件导入", exact: true }).click();
   const error = scope.getByText(
-    "提示词导入遇到问题：提示词导入未确认完成。请先刷新管理列表核对结果，再决定是否重试。",
+    "提示词导入遇到问题：无法确认提示词是否已导入。请先刷新管理列表核对结果，再决定是否重试。",
     { exact: true },
   );
   await expectPhysicallyVisible(error);

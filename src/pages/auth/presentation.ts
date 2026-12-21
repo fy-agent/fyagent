@@ -56,7 +56,7 @@ const reasonCopies: Record<ManagedAuthReasonCode, string> = {
   opencode_store_ambiguous:
     "无法确定要使用的登录记录。请先在 OpenCode 中确认账号。",
   refresh_outcome_unknown:
-    "还无法确认上次续期的结果，已暂停重试。请先核对账号，必要时重新登录。",
+    "还无法确认上次续期的结果，已暂停重试。请先检查账号状态，必要时重新登录。",
   refresh_paused: "未能连接服务，稍后会再试。网络恢复后也可以解除本地暂停。",
   refresh_rate_limited: "服务暂时限制了请求频率，请稍后再试。",
   operation_conflict: "已有账号操作正在进行，请先完成或取消。",

@@ -983,12 +983,12 @@ impl UserConfigWrite {
                     })
                     .map_err(|error| match error {
                         AppError::Message(text) if text == PARTIAL_DELETE => text,
-                        _ => "配置更新未确认，请刷新后核对。".to_string(),
+                        _ => "无法确认配置是否已更新。请刷新后核对。".to_string(),
                     })
             }
         })
         .await
-        .map_err(|_| "配置更新未确认，请刷新后核对。".to_string())?
+        .map_err(|_| "无法确认配置是否已更新。请刷新后核对。".to_string())?
     }
 }
 

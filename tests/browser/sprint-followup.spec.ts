@@ -406,7 +406,7 @@ test("Skills imports one of seventy only after preview confirmation, then verifi
   );
   await bulk.getByRole("button", { name: "确认执行 · 1", exact: true }).click();
   await expect(
-    bulk.getByText("完成：分配状态已读回", { exact: true }),
+    bulk.getByText("完成：分配已更新", { exact: true }),
   ).toBeVisible();
   await expectSingleAssignment(page, "skill.bulk", {
     id: "local:sprint-directory-69",
@@ -434,7 +434,7 @@ test("Skills imports one of seventy only after preview confirmation, then verifi
   await expectHealthyPage(page, health);
 });
 
-const mcpDone = "完成：分配状态已读回";
+const mcpDone = "完成：分配已更新";
 const batchWrites = (s: SprintSnapshot) =>
   writes(s, "apply_assignment_write").map(({ payload }) => {
     const { targetId, operations } = payload.request as {
@@ -683,7 +683,7 @@ test("Sessions collapses technical stage facts inside advanced diagnostics and o
     name: "会话能力与恢复阶段",
     exact: true,
   });
-  for (const label of ["包导入", "目标写入", "目标读回", "实机闭环"])
+  for (const label of ["包导入", "目标写入", "目标历史核对", "打开与续聊"])
     await expect(stages.getByText(label, { exact: true })).toBeVisible();
   await expect(
     stages.getByText("系统已验证下一轮请求；真实回复尚未核验", { exact: true }),
@@ -697,8 +697,8 @@ test("Sessions collapses technical stage facts inside advanced diagnostics and o
   for (const [index, label] of [
     "包导入",
     "目标写入",
-    "目标读回",
-    "实机闭环",
+    "目标历史核对",
+    "打开与续聊",
   ].entries()) {
     const fact = stages.getByText(label, { exact: true });
     const value = fact.locator("xpath=following-sibling::dd[1]");

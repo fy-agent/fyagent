@@ -75,15 +75,15 @@ describe("Renderer feature helpers", () => {
       sanitizeMcpConfigurationError(
         new Error("Authorization header contains secret-token"),
       ),
-    ).toBe("MCP 操作未确认完成，请检查敏感字段格式并核对目标配置");
+    ).toBe("无法确认 MCP 操作是否完成，请检查敏感字段格式并核对目标配置");
     expect(sanitizeMcpConfigurationError(new Error("URL is required"))).toBe(
-      "MCP 操作未确认完成，请检查连接地址并核对目标配置",
+      "无法确认 MCP 操作是否完成，请检查连接地址并核对目标配置",
     );
     expect(
       sanitizeMcpConfigurationError(
         new Error("value xyz-unknown was rejected"),
       ),
-    ).toBe("MCP 操作未确认完成，请核对管理列表和目标配置后再继续");
+    ).toBe("无法确认 MCP 操作是否完成，请核对管理列表和目标配置后再继续");
   });
 
   it("classifies native configuration read failures without echoing source details or claiming zero writes", () => {

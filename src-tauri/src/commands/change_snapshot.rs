@@ -104,7 +104,7 @@ pub(crate) async fn keep_interrupted_config(
             .map_err(|_| "未能确认当前配置，请刷新变更历史并重新核对".to_owned())
     })
     .await
-    .map_err(|_| "结果尚未确认，请刷新变更历史".to_owned())?
+    .map_err(|_| "无法确认结果，请刷新变更历史".to_owned())?
 }
 
 #[tauri::command]

@@ -1460,10 +1460,10 @@ describe("BulkAssignment #499 independent review Batch 2", () => {
       name: "核对结果",
     });
     expect(
-      within(verifiedRegion).getByText("完成：分配状态已读回"),
+      within(verifiedRegion).getByText("完成：分配已更新"),
     ).toBeInTheDocument();
     expect(
-      within(verifiedRegion).getByText(/冲突：配置已漂移或目标受限/),
+      within(verifiedRegion).getByText(/冲突：配置有变化或目标受限/),
     ).toBeInTheDocument();
     expect(
       within(verifiedRegion).getByText(/失败：可能存在部分写入/),
@@ -1501,10 +1501,10 @@ describe("BulkAssignment #499 independent review Batch 2", () => {
     );
     const persistedRegion = screen.getByRole("region", { name: "核对结果" });
     expect(
-      within(persistedRegion).getByText("完成：分配状态已读回"),
+      within(persistedRegion).getByText("完成：分配已更新"),
     ).toBeInTheDocument();
     expect(
-      within(persistedRegion).getByText(/冲突：配置已漂移或目标受限/),
+      within(persistedRegion).getByText(/冲突：配置有变化或目标受限/),
     ).toBeInTheDocument();
     expect(
       within(persistedRegion).getByText(/失败：可能存在部分写入/),

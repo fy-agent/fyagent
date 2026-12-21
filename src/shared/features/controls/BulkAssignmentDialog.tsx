@@ -99,7 +99,7 @@ function formatResultStatusLabel(
   switch (result.status) {
     case "confirmed":
       if (!result.preconfiguredOnly && !preconfigureOnly)
-        return "完成：分配状态已读回";
+        return "完成：分配已更新";
       if (enabled === undefined) return "已核对预配置，未改变软件中的分配。";
       return enabled
         ? "已保存预配置（未安装）：仅写入管理库，安装后需手动应用"
@@ -110,10 +110,10 @@ function formatResultStatusLabel(
         : "无需更改：已是目标状态";
     case "pending_verification":
       return result.verificationReason === "submitted_readback_failed"
-        ? "已提交，待核对：已收到提交记录但读回状态失败，请先刷新核对，勿盲目重试"
-        : "结果待核对：未收到最终状态返回，请先刷新核对，严禁自动重试";
+        ? "已提交，待核对：无法读取最新设置，请先刷新核对，不要重复提交"
+        : "结果待核对：无法确认是否已更新，请先刷新核对，不要重复提交";
     case "conflict":
-      return "冲突：配置已漂移或目标受限，未覆盖写入，请刷新后重新预览";
+      return "冲突：配置有变化或目标受限，未覆盖现有设置，请刷新后重新预览";
     case "drift":
       return "未执行：来源或分配状态已变化，请重新预览";
     case "read_only":
@@ -893,7 +893,7 @@ export function BulkAssignmentDialog({
 
     if (!onVerifyPending && !onRefresh) {
       setVerifyFeedback(
-        "当前视图暂未接入只读对账接口，请关闭后刷新列表核对最新状态，严禁自动重试写入。",
+        "无法在这里核对分配结果。请关闭窗口，刷新列表检查最新设置，不要重复提交。",
       );
       return;
     }
@@ -1001,7 +1001,7 @@ export function BulkAssignmentDialog({
     } catch {
       if (executionEpochRef.current === verifyEpoch) {
         setVerifyFeedback(
-          "只读核对失败，暂未确认提交状态；请稍后再次刷新核对，严禁自动重试写入。",
+          "无法核对提交结果。请稍后再次刷新核对，不要重复提交。",
         );
       }
     } finally {
@@ -1024,7 +1024,7 @@ export function BulkAssignmentDialog({
         activeTargetInFlightLocks.length > 0 &&
           activeTargetPendingLocks.length === 0
           ? "当前仍有操作正在后台执行，暂未收到最终结果，已继续锁定禁止重复提交。"
-          : "当前视图暂未接入只读对账接口，请关闭后刷新列表核对最新状态，严禁自动重试写入。",
+          : "无法在这里核对分配结果。请关闭窗口，刷新列表检查最新设置，不要重复提交。",
       );
       return;
     }
@@ -1242,7 +1242,7 @@ export function BulkAssignmentDialog({
     } catch {
       if (executionEpochRef.current === verifyEpoch) {
         setVerifyFeedback(
-          "只读核对失败，暂未确认提交状态；相关条目仍保持锁定，请稍后再试。",
+          "无法核对提交结果。相关项目仍不能修改，请稍后再次核对。",
         );
       }
     } finally {
@@ -1675,7 +1675,7 @@ export function BulkAssignmentDialog({
 
           {executionError ? (
             <InlineNotice tone="error">
-              读取或执行失败；不能确认完成。请刷新后重新预览。
+              读取或执行出错，无法确认分配是否完成。请刷新后重新预览。
             </InlineNotice>
           ) : null}
 
@@ -1683,10 +1683,10 @@ export function BulkAssignmentDialog({
             <InlineNotice tone="warning">
               {executionSummary.submittedReadbackFailedCount > 0 &&
               executionSummary.responseLostCount > 0
-                ? `已提交，待核对 ${executionSummary.submittedReadbackFailedCount} 项；结果待核对（提交未知）${executionSummary.responseLostCount} 项。请先点击「刷新核对」执行只读查询，严禁自动重试写入。`
+                ? `已提交，待核对 ${executionSummary.submittedReadbackFailedCount} 项；另有 ${executionSummary.responseLostCount} 项结果待核对。请先点击「刷新核对」，不要重复提交。`
                 : executionSummary.responseLostCount > 0
-                  ? `结果待核对（${executionSummary.responseLostCount} 项未收到最终状态返回或提交未知）。请先点击「刷新核对」执行只读查询，严禁自动重试写入。`
-                  : `已提交，待核对（${executionSummary.submittedReadbackFailedCount} 项已收到提交记录但状态读回失败）。请先点击「刷新核对」执行只读查询，勿盲目重试写入。`}
+                  ? `结果待核对（${executionSummary.responseLostCount} 项无法确认是否已更新）。请先点击「刷新核对」，不要重复提交。`
+                  : `已提交，待核对（${executionSummary.submittedReadbackFailedCount} 项已提交，但无法读取最新设置）。请先点击「刷新核对」，不要重复提交。`}
             </InlineNotice>
           ) : null}
 

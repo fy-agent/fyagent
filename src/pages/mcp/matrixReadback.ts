@@ -206,9 +206,9 @@ export function describeMatrixCellFailure({
         : !readbackOk
           ? "写入后读取最新状态失败，请刷新确认"
           : !untouchedValid && observed !== undefined
-            ? "分配后未触碰的已有绑定发生变化，未确认完成，请核对最新状态"
+            ? "未选择更改的绑定也发生了变化，无法确认分配结果，请核对最新设置"
             : missingFlag
-              ? "写入后读取缺少目标分配状态，未能确认结果，请刷新核对"
+              ? "无法查看目标的最新分配状态。请刷新核对后再继续"
               : !flagMatches
                 ? "分配状态未生效，请刷新后重试"
                 : !hasCommitEvidence

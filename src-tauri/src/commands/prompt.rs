@@ -109,7 +109,7 @@ fn prompt_import_error(error: AppError) -> String {
             key: "home_dir_not_found",
             ..
         } => "无法确定提示词配置目录，未导入。请检查用户主目录。".into(),
-        _ => "提示词导入未确认完成。请先刷新管理列表核对结果，再决定是否重试。".into(),
+        _ => "无法确认提示词是否已导入。请先刷新管理列表核对结果，再决定是否重试。".into(),
     }
 }
 
@@ -165,7 +165,10 @@ mod import_error_tests {
             assert!(message.contains("未导入"));
         }
         let unknown = prompt_import_error(AppError::Database("private-db-detail".into()));
-        assert!(unknown.contains("未确认完成"));
+        assert_eq!(
+            unknown,
+            "无法确认提示词是否已导入。请先刷新管理列表核对结果，再决定是否重试。"
+        );
         assert!(!unknown.contains("未导入"));
         assert!(!unknown.contains("private-db"));
     }
