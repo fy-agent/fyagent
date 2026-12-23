@@ -42,11 +42,7 @@ import type { McpImportReport } from "@/shared/features/mcp";
 
 const MCP_SNAPSHOT_ID = "44444444-4444-4444-8444-444444444444";
 
-afterEach(async () => {
-  // Let the initial assignment recovery microtask settle before unmounting.
-  await act(async () => {
-    await Promise.resolve();
-  });
+afterEach(() => {
   cleanup();
   resetUndoToastStore();
   resetBulkAssignmentPendingLocks();
@@ -716,7 +712,11 @@ describe("MCP management", () => {
 
   it("keeps MCP import and manual creation without discovery", async () => {
     const ports = createBrowserFeaturePorts();
-    renderFeature(<McpPage />, ports);
+    // Recover pending assignments during mount, before assertions and teardown.
+    await act(async () => {
+      renderFeature(<McpPage />, ports);
+    });
+    expect(await screen.findByText("还没有 MCP 服务")).toBeVisible();
 
     const header = document.querySelector("header.fy-feature-header");
     expect(header).not.toBeNull();
@@ -1444,7 +1444,11 @@ describe("MCP management", () => {
 describe("Skills management", () => {
   it("keeps ZIP, import and updates without discovery", async () => {
     const ports = createBrowserFeaturePorts();
-    renderFeature(<SkillsPage />, ports);
+    // Recover pending assignments during mount, before assertions and teardown.
+    await act(async () => {
+      renderFeature(<SkillsPage />, ports);
+    });
+    expect(await screen.findByText("还没有安装 Skill")).toBeVisible();
 
     const header = document.querySelector("header.fy-feature-header");
     expect(header).not.toBeNull();
