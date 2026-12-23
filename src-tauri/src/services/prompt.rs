@@ -505,8 +505,9 @@ impl PromptService {
             }
         };
 
-        // 检查内容是否为空
-        if content.trim().is_empty() {
+        // An empty prompt library can trigger this on every restart. A persona
+        // publication must never become an enabled whole-file prompt.
+        if content.trim().is_empty() || super::managed_block::contains_persona(content.as_bytes()) {
             return Ok(0);
         }
 
@@ -590,6 +591,31 @@ mod tests {
         assert!(live.starts_with(home.path()));
         fs::create_dir_all(live.parent().unwrap()).unwrap();
         (home, guard, state, live)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn startup_skips_persona_publications_and_keeps_plain_prompt_import() {
+        let (home, _guard, state, _) = setup();
+        let path = prompt_file_path(&AppType::Codex).unwrap();
+        assert!(path.starts_with(home.path()));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let import =
+            || PromptService::import_from_file_on_first_launch(&state, AppType::Codex).unwrap();
+        for content in [
+            "<!-- fuyu:persona:start -->\n规则\n<!-- fuyu:persona:end -->\n",
+            "手写内容\n<!-- fuyu:persona:start -->\n规则\n<!-- fuyu:persona:end -->\n",
+            "手写内容\n<!-- fuyu:persona:start -->\n中断",
+        ] {
+            fs::write(&path, content).unwrap();
+            assert_eq!(import(), 0);
+            assert!(state.db.get_prompts("codex").unwrap().is_empty());
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        }
+        fs::write(&path, "手写内容").unwrap();
+        assert_eq!(import(), 1);
+        assert_eq!(import(), 0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "手写内容");
     }
 
     #[test]

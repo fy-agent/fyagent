@@ -58,6 +58,10 @@ cannot establish current file contents or model adoption. Preview before
 confirming any retry. Group progress by document across resolved files.
 Completion requires all of its files to be verified. A missing terminal
 report leaves results uncertain. Replay uses recorded events without writes.
+Preview equality never counts as verification. Use the current run's per-file
+events until the final report arrives, then count each verified destination
+once even if another destination of the same document failed. Keep recovery
+actions inside the active home above its scrolling list.
 
 ## 2. Signatures
 

@@ -1014,9 +1014,10 @@ impl MultiAppConfig {
             }
         };
 
-        // 检查内容是否为空
-        if content.trim().is_empty() {
-            log::debug!("提示词文件内容为空，跳过导入: {file_path:?}");
+        // Match the database-backed startup importer. A mixed file stays intact.
+        if content.trim().is_empty()
+            || crate::services::managed_block::contains_persona(content.as_bytes())
+        {
             return Ok(false);
         }
 
@@ -1275,6 +1276,22 @@ mod tests {
             fs::create_dir_all(parent).expect("create parent dir");
         }
         fs::write(path, content).expect("write prompt");
+    }
+
+    #[test]
+    #[serial]
+    fn startup_skips_persona_publications_in_legacy_config() {
+        let home = TempHome::new();
+        let path = prompt_file_path(&AppType::Codex).unwrap();
+        assert!(path.starts_with(home.dir.path()));
+        let content = "手写内容\n<!-- fuyu:persona:start -->\n规则\n<!-- fuyu:persona:end -->\n";
+        write_prompt_file(AppType::Codex, content);
+        let mut config = MultiAppConfig::default();
+        assert!(
+            !MultiAppConfig::auto_import_prompt_if_exists(&mut config, AppType::Codex).unwrap()
+        );
+        assert!(config.prompts.codex.prompts.is_empty());
+        assert_eq!(fs::read_to_string(path).unwrap(), content);
     }
 
     #[test]
