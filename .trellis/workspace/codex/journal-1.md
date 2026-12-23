@@ -290,3 +290,31 @@ Integrated upstream migration, aggregation and account quota; retained Windows f
 ### Status
 
 [OK] **Completed**
+
+
+## Session 15: FyAgent 0.4.20 本地构建、三端数字人格和恢复修复
+<!-- trellis-session: v=2 fp=aeb4cd91643ce289 -->
+
+**Date**: 2026-12-23
+**Task**: FyAgent 0.4.20 本地构建、三端数字人格和恢复修复
+**Branch**: `codex/0420-1223`
+
+### Summary
+
+移除 Skills 与 MCP 市场，保留管理和诊断，修复账号与分配恢复。三席复核通过。macOS 试用版在独立目录完成三端写入、重启及撤回。5 轮集成检查，最后一次完整检查仅缺版本日志，补充后该项单独通过，未再整套复跑。没有发布或执行真人账号、Windows 和模型采纳验证。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `2a72f8a3e` | feat: prepare FyAgent 0.4.20 persona publishing, local management and recovery |
+| `512f634ef` | fix: align account recovery controls, platform constraints and 0.4.20 build inputs |
+| `39cad9f75` | fix: preserve unassigned persona drafts, pinned OMP recovery and stable receipt identities |
+| `195f1b016` | fix: allow reviewed persona rebinding without overwriting external text |
+| `042b5ea07` | test: include OpenCode persona config in the macOS path contract |
+| `70a79e89c` | test: await initial recovery and loaded state for MCP and Skills |
+| `cb887d2db` | docs: record 0.4.20 changes for the version contract |
+
+### Status
+
+[OK] **Completed**
