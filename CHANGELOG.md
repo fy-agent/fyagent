@@ -8,6 +8,32 @@ records.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.20] - 2026-12-23
+
+### Added
+
+- Save and edit personal and project instructions as separate documents.
+  Preview, confirm, verify and undo updates to managed sections for Codex,
+  OpenCode and Oh My Pi.
+
+### Changed
+
+- Keep Skills and MCP focused on installed items. Remove marketplace discovery
+  and recommendations while retaining local imports, ZIP installation, manual
+  MCP setup, tool lists and diagnostics.
+
+### Fixed
+
+- Preserve handwritten instructions and report conflicting external edits.
+  Allow a fresh preview after a profile change or manual conflict resolution.
+- Prevent ZIP installation from overwriting unrelated files. Keep automatically
+  assigned Skills independent and preserve OpenCode configuration formatting.
+- Check database identity and target state during assignment recovery and
+  undo. Keep existing workspace archives intact when a replacement fails
+  before publication.
+- Correct account selection and refresh ownership during account changes.
+  Preserve model configuration drafts after failed saves.
+
 ## [0.4.19] - 2026-12-14
 
 ### Added
