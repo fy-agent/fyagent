@@ -172,6 +172,12 @@ function summarizeReport(
         text: `已写入 ${writtenCount} 项目标文件，其余项未完成，请查看下方状态。`,
       };
     }
+    if (
+      report.files.length > 0 &&
+      report.files.every((f) => f.status === "unchanged")
+    ) {
+      return { tone: "info", text: "目标文件内容已经一致，无需重复写入。" };
+    }
     return {
       tone: "warning",
       text: "未写入目标文件，请查看下方状态与差异。",

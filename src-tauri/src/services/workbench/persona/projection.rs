@@ -196,26 +196,33 @@ fn inspect(item: &mut Prepared, link: Option<&Link>, undo: Option<Uuid>) -> Resu
     }
     item.view.document_ids = item.desired.sources.iter().map(|(id, _)| *id).collect();
     item.view.after = item.desired.body.clone().unwrap_or_default();
-    if link.is_some_and(|l| {
-        Some(l.parent) != parent
-            || l.instances
-                .iter()
-                .any(|(a, id)| item.instances.get(a) != Some(id))
-    }) || history.current.body != live
-    {
+    let changed_parent = link.is_some_and(|l| Some(l.parent) != parent);
+    let changed_instance = link.is_some_and(|l| {
+        l.instances
+            .iter()
+            .any(|(a, id)| item.instances.get(a) != Some(id))
+    });
+    let drift = history.current.body != live;
+    // Undo is always pinned. Forward publication may rebind a confirmed
+    // destination, never with an old token or over different external text.
+    if undo.is_some() && (changed_parent || changed_instance || drift) {
         return Err(Stale);
     }
     let applied = render(bytes, live.as_deref(), item.desired.body.as_deref())?;
+    let adopt = drift && live.is_some();
+    if adopt && (link.is_none() || applied.next.is_some()) {
+        return Err(Stale);
+    }
     item.desired.body = applied
         .base
         .map(|b| String::from_utf8(b).map_err(|_| UnsafeInput))
         .transpose()?;
     item.view.after = item.desired.body.clone().unwrap_or_default();
     if undo.is_none() {
-        item.desired.created =
-            item.desired.body.is_some() && (bytes.is_none() || history.current.created);
+        item.desired.created = item.desired.body.is_some()
+            && (bytes.is_none() || (!drift && !changed_parent && history.current.created));
     }
-    item.view.status = if applied.next.is_none() {
+    item.view.status = if applied.next.is_none() && !adopt {
         Status::Unchanged
     } else {
         Status::Ready
@@ -445,7 +452,7 @@ impl Workspace {
         file: &Prepared,
         root: Option<&Path>,
         receipt: Option<Uuid>,
-    ) -> Result<()> {
+    ) -> Result<Status> {
         let path = &file.path;
         if path_of(path)? != *path || !self.active() {
             return Err(Stale);
@@ -481,19 +488,51 @@ impl Workspace {
             book.value.links.len() - 1
         };
         let link = &mut book.value.links[index];
-        if link.parent != parent {
-            return Err(Stale);
-        }
-        if let Some(stage) = link.history.pending.as_ref().and_then(|p| p.stage.as_ref()) {
-            native(|| dest.clear_rule_stage(stage))?;
-        }
-        let previous = link.history.observed(bytes);
-        if previous.current.body != live || live.as_deref().unwrap_or_default() != file.view.before
+        let mut previous = link.history.observed(bytes);
+        if live.as_deref().unwrap_or_default() != file.view.before
+            || (receipt.is_none()
+                && (link.parent != parent
+                    || link.instances != file.instances
+                    || previous.current.body != live))
         {
             return Err(Stale);
         }
         let output = render(bytes, live.as_deref(), file.desired.body.as_deref())?;
-        let next = output.next.ok_or(Stale)?;
+        if previous.current.body != live && live.is_some() && output.next.is_some() {
+            return Err(Stale);
+        }
+        if link.parent == parent {
+            if let Some(stage) = link.history.pending.as_ref().and_then(|p| p.stage.as_ref()) {
+                native(|| dest.clear_rule_stage(stage))?;
+            }
+        } else {
+            previous.current.created = false;
+        }
+        if receipt.is_some() {
+            link.parent = parent;
+            link.root = root.map(Path::to_path_buf);
+        }
+        link.instances = file.instances.clone();
+        let Some(next) = output.next else {
+            // The user aligned the stored documents with an external edit.
+            // Confirm just the new baseline, without a write or an undo receipt.
+            if receipt.is_none() || live.is_none() || live != file.desired.body {
+                return Err(Stale);
+            }
+            link.history = History {
+                current: file.desired.clone(),
+                ..Default::default()
+            };
+            book.stamp = Some(
+                store::write(key, book.stamp, &book.value, || self.active()).map_err(storage)?,
+            );
+            return Ok(Status::Unchanged);
+        };
+        if live.is_none() {
+            // A section that was removed outside FyAgent must stay absent
+            // when this fresh binding is undone.
+            previous = History::default();
+        }
         let remove = previous.current.created && next.is_empty() && file.desired.body.is_none();
         let expected = (!remove).then_some(next.as_slice());
         let undo = receipt.map(|receipt| UndoPoint {
@@ -501,7 +540,6 @@ impl Workspace {
             previous: previous.current.clone(),
             removed_file: remove,
         });
-        link.instances = file.instances.clone();
         link.history = previous;
         link.history.pending = Some(Pending {
             next: file.desired.clone(),
@@ -543,7 +581,11 @@ impl Workspace {
         }
         book.stamp =
             Some(store::write(key, book.stamp, &book.value, || self.active()).map_err(storage)?);
-        Ok(())
+        Ok(if receipt.is_some() {
+            Status::Written
+        } else {
+            Status::Undone
+        })
     }
 
     fn write_prepared(
@@ -565,8 +607,7 @@ impl Workspace {
                         self.publish_persona(&key, &mut book, &file, root, receipt)
                     });
                 file.view.status = match action {
-                    Ok(()) if receipt.is_some() => Status::Written,
-                    Ok(()) => Status::Undone,
+                    Ok(status) => status,
                     Err(Stale) => Status::Conflict,
                     Err(_) => Status::Failed,
                 };

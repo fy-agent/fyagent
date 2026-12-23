@@ -347,3 +347,121 @@ fn persona_undo_deleted_omp_file_keeps_the_shared_fallback_intact() {
         assert_eq!(fs::read(&shared).unwrap(), other);
     });
 }
+
+fn switched_profile(app: App, root: Option<&Path>) -> Result<Destination> {
+    let mut dest = resolve_test(app, root)?;
+    if app == App::Codex {
+        dest.instance = "codex-two".into();
+    }
+    Ok(dest)
+}
+
+fn codex_plan(w: &Workspace, state: &State, resolver: Resolver) -> (Option<Plan>, Report) {
+    w.plan_persona(
+        Preview {
+            scope: state.scope,
+            revision: state.revision,
+            targets: vec![App::Codex],
+        },
+        None,
+        resolver,
+    )
+    .unwrap()
+}
+
+#[test]
+#[serial_test::serial]
+fn persona_profile_change_requires_fresh_preview_but_not_permanent_conflict() {
+    fixture(|w, home| {
+        let scope = Scope::Personal;
+        let state = save(w, scope, vec![doc("第一版")]);
+        let mut docs = state.documents;
+        write(w, &w.persona_read(scope).unwrap(), None);
+        docs[0].body = "第二版".into();
+        let updated = save(w, scope, docs);
+        let stale = codex_plan(w, &updated, resolve_test).0.unwrap();
+        assert_eq!(
+            w.apply_with(stale, switched_profile).unwrap().files[0].status,
+            Status::Conflict
+        );
+        let (plan, view) = codex_plan(w, &updated, switched_profile);
+        assert_eq!(view.files[0].status, Status::Ready);
+        let report = w.apply_with(plan.unwrap(), switched_profile).unwrap();
+        let receipt = report.receipt.unwrap();
+        assert!(w.undo_with(Undo { scope, receipt }, resolve_test).is_err());
+        assert_eq!(
+            w.undo_with(Undo { scope, receipt }, switched_profile)
+                .unwrap()
+                .files[0]
+                .status,
+            Status::Undone
+        );
+        assert!(fs::read_to_string(home.join(".codex/AGENTS.md"))
+            .unwrap()
+            .contains("第一版"));
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn persona_rebinds_only_after_conflict_is_cleared_and_reviewed_again() {
+    fixture(|w, home| {
+        let scope = Scope::Personal;
+        let state = save(w, scope, vec![doc("原文")]);
+        write(w, &state, None);
+        let folder = home.join(".codex");
+        let path = folder.join("AGENTS.md");
+        let edited = fs::read_to_string(&path)
+            .unwrap()
+            .replace("原文", "手动改动");
+        fs::write(&path, &edited).unwrap();
+        let (plan, report) = codex_plan(w, &state, resolve_test);
+        assert!(plan.is_none());
+        assert_eq!(report.files[0].status, Status::Conflict);
+        fs::rename(&folder, home.join("previous")).unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(&path, "我的说明\n").unwrap();
+        let (plan, view) = codex_plan(w, &state, resolve_test);
+        assert_eq!(view.files[0].status, Status::Ready);
+        let published = w.apply_with(plan.unwrap(), resolve_test).unwrap();
+        let receipt = published.receipt.unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("原文"));
+        w.undo_with(Undo { scope, receipt }, resolve_test).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "我的说明\n");
+        assert_eq!(
+            fs::read_to_string(home.join("previous/AGENTS.md")).unwrap(),
+            edited
+        );
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn persona_matching_external_edit_can_be_confirmed_without_rewriting_the_file() {
+    fixture(|w, home| {
+        let scope = Scope::Personal;
+        let state = save(w, scope, vec![doc("原文")]);
+        write(w, &state, None);
+        let path = home.join(".codex/AGENTS.md");
+        let external = fs::read_to_string(&path)
+            .unwrap()
+            .replace("原文", "用户校正");
+        fs::write(&path, &external).unwrap();
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut docs = state.documents;
+        docs[0].body = "用户校正".into();
+        let aligned = save(w, scope, docs);
+        let plan = codex_plan(w, &aligned, resolve_test).0.unwrap();
+        let result = w.apply_with(plan, resolve_test).unwrap();
+        assert_eq!(result.files[0].status, Status::Unchanged);
+        assert!(result.receipt.is_none());
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+        assert_eq!(fs::read_to_string(&path).unwrap(), external);
+        let mut docs = aligned.documents;
+        docs[0].body = "继续修改".into();
+        let updated = save(w, scope, docs);
+        let plan = codex_plan(w, &updated, resolve_test).0.unwrap();
+        let report = w.apply_with(plan, resolve_test).unwrap();
+        assert_eq!(report.files[0].status, Status::Written);
+    });
+}
