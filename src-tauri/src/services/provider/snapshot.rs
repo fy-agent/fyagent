@@ -210,17 +210,14 @@ async fn restore_workbuddy_runtime(state: &AppState, target: &Value) -> Result<(
             failed = true;
         }
         if prev_was_running && !state.proxy_service.is_running().await {
-            if state.proxy_service.start().await.is_err() {
-                failed = true;
-            } else if !prev_global.proxy_enabled
-                && state
-                    .db
-                    .update_global_proxy_config(prev_global)
-                    .await
-                    .is_err()
-            {
-                failed = true;
-            }
+            let restart_failed = state.proxy_service.start().await.is_err();
+            failed |= restart_failed
+                || (!prev_global.proxy_enabled
+                    && state
+                        .db
+                        .update_global_proxy_config(prev_global)
+                        .await
+                        .is_err());
         }
         if failed {
             return Err(AppError::Config("snapshot_compensation_incomplete".into()));

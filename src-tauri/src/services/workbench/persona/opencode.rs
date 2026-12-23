@@ -4,7 +4,7 @@
 //! `ConfigInstructionPlugin` in `opencode-cli`) and OpenCode 1.x:
 //! - Personal config directory priority:
 //!   FyAgent explicit `opencode_config_dir` override > `OPENCODE_CONFIG_DIR`
-//!   > `$XDG_CONFIG_HOME/opencode` > `<home>/.config/opencode`.
+//!   > `<config_home>/opencode` > `<home>/.config/opencode`.
 //! - Personal instruction target: `<config_dir>/AGENTS.md` (takes precedence over
 //!   `~/.claude/CLAUDE.md` fallback; never mutates Claude Code's file).
 //! - Project instruction target: `<project>/AGENTS.md` (takes precedence over
@@ -32,7 +32,7 @@ struct ResolverEnv {
     home: PathBuf,
     override_dir: Option<PathBuf>,
     opencode_config_dir: Option<OsString>,
-    xdg_config_home: Option<OsString>,
+    config_home: Option<OsString>,
     project_disable_v2: Option<OsString>,
     project_disable_legacy: Option<OsString>,
 }
@@ -52,11 +52,11 @@ fn current_env() -> ResolverEnv {
     // Windows signed builds run elevated; never trust ambient admin-process
     // environment variables for the Explorer Shell user's OpenCode paths.
     #[cfg(target_os = "windows")]
-    let (opencode_config_dir, xdg_config_home, project_disable_v2, project_disable_legacy) =
+    let (opencode_config_dir, config_home, project_disable_v2, project_disable_legacy) =
         (None, None, None, None);
 
     #[cfg(target_os = "macos")]
-    let (opencode_config_dir, xdg_config_home, project_disable_v2, project_disable_legacy) = (
+    let (opencode_config_dir, config_home, project_disable_v2, project_disable_legacy) = (
         std::env::var_os("OPENCODE_CONFIG_DIR"),
         std::env::var_os("XDG_CONFIG_HOME"),
         std::env::var_os("OPENCODE_CONFIG_PROJECT_DISABLE"),
@@ -67,7 +67,7 @@ fn current_env() -> ResolverEnv {
         home,
         override_dir,
         opencode_config_dir,
-        xdg_config_home,
+        config_home,
         project_disable_v2,
         project_disable_legacy,
     }
@@ -129,10 +129,14 @@ fn resolve_personal_config_dir(env: &ResolverEnv) -> Result<PathBuf, AppError> {
         return Ok(dir);
     }
 
-    if let Some(raw) = env.xdg_config_home.as_deref().filter(|v| !v.is_empty()) {
-        let xdg = PathBuf::from(raw);
-        validate_clean_absolute_path(&xdg, "XDG_CONFIG_HOME 环境变量必须是有效的绝对路径", false)?;
-        return Ok(xdg.join("opencode"));
+    if let Some(raw) = env.config_home.as_deref().filter(|v| !v.is_empty()) {
+        let config_base = PathBuf::from(raw);
+        validate_clean_absolute_path(
+            &config_base,
+            "OpenCode 配置根目录必须是有效的绝对路径",
+            false,
+        )?;
+        return Ok(config_base.join("opencode"));
     }
 
     validate_clean_absolute_path(&env.home, "无法确定有效的用户主目录", false)?;
@@ -280,7 +284,7 @@ mod tests {
             home: home.to_path_buf(),
             override_dir: None,
             opencode_config_dir: None,
-            xdg_config_home: None,
+            config_home: None,
             project_disable_v2: None,
             project_disable_legacy: None,
         }
@@ -304,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn personal_defaults_to_xdg_config_opencode_and_is_stable_across_creation() {
+    fn personal_defaults_to_config_home_opencode_and_is_stable_across_creation() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("alice-home");
         fs::create_dir_all(&home).unwrap();
@@ -343,7 +347,7 @@ mod tests {
     fn personal_config_dir_priority_matches_native_opencode_rules() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
-        let xdg = temp.path().join("xdg");
+        let config_base = temp.path().join("config_base");
         let custom_env_dir = temp.path().join("custom-env");
         let override_dir = temp.path().join("override-dir");
         fs::create_dir_all(&home).unwrap();
@@ -356,24 +360,27 @@ mod tests {
         // 1. Default when env vars are absent or empty strings.
         let mut env = test_env(&home);
         env.opencode_config_dir = Some(OsString::new());
-        env.xdg_config_home = Some(OsString::new());
+        env.config_home = Some(OsString::new());
         let default_dest = resolve_with(None, &env, probe).unwrap();
         assert_eq!(
             default_dest.path,
             home.join(".config").join("opencode").join("AGENTS.md")
         );
 
-        // 2. XDG_CONFIG_HOME overrides default ~/.config/opencode.
-        env.xdg_config_home = Some(xdg.as_os_str().to_os_string());
-        let xdg_dest = resolve_with(None, &env, probe).unwrap();
-        assert_eq!(xdg_dest.path, xdg.join("opencode").join("AGENTS.md"));
-        assert_ne!(xdg_dest.instance, default_dest.instance);
+        // 2. The OS configuration root overrides default ~/.config/opencode.
+        env.config_home = Some(config_base.as_os_str().to_os_string());
+        let config_base_dest = resolve_with(None, &env, probe).unwrap();
+        assert_eq!(
+            config_base_dest.path,
+            config_base.join("opencode").join("AGENTS.md")
+        );
+        assert_ne!(config_base_dest.instance, default_dest.instance);
 
-        // 3. OPENCODE_CONFIG_DIR overrides XDG_CONFIG_HOME.
+        // 3. OPENCODE_CONFIG_DIR overrides the OS configuration root.
         env.opencode_config_dir = Some(custom_env_dir.as_os_str().to_os_string());
         let env_dest = resolve_with(None, &env, probe).unwrap();
         assert_eq!(env_dest.path, custom_env_dir.join("AGENTS.md"));
-        assert_ne!(env_dest.instance, xdg_dest.instance);
+        assert_ne!(env_dest.instance, config_base_dest.instance);
 
         // 4. FyAgent explicit opencode_config_dir override takes top precedence.
         env.override_dir = Some(override_dir.clone());
@@ -488,9 +495,9 @@ mod tests {
             .to_string()
             .contains("sentinel"));
 
-        let mut bad_xdg = test_env(&home);
-        bad_xdg.xdg_config_home = Some(OsString::from("rel-xdg-sentinel"));
-        assert!(!resolve_with(None, &bad_xdg, probe)
+        let mut bad_config_base = test_env(&home);
+        bad_config_base.config_home = Some(OsString::from("rel-config_base-sentinel"));
+        assert!(!resolve_with(None, &bad_config_base, probe)
             .unwrap_err()
             .to_string()
             .contains("sentinel"));

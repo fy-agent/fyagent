@@ -1259,7 +1259,7 @@ describe("durable supported-platform surface contract", () => {
       (item): item is RustAllowance & { block: string } =>
         Boolean(item.block) && item.id.startsWith("guarded-"),
     );
-    expect(operations).toHaveLength(10);
+    expect(operations).toHaveLength(9);
     for (const operation of operations) {
       const { file, block, id } = operation;
       const source = fs.readFileSync(path.join(ROOT, file), "utf8");

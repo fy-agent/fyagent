@@ -21,7 +21,8 @@ export default function CodexReloadBanner() {
     queryKey: featureKeys.codexReloadStatus,
     queryFn: () => ports.providers.getCodexReloadStatus(),
     retry: false,
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
 
   const status = statusQuery.isError ? null : statusQuery.data;

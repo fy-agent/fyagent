@@ -5,6 +5,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ChangePlanWorkspace } from "@/shared/features/change-plans-ui/ChangePlanWorkspace";
@@ -364,6 +365,108 @@ describe("Models Change Plan connection", () => {
 
     expect(screen.getByRole("button", { name: "预览更改" })).toBeDisabled();
     expect(screen.getByText(/暂时无法确定需要修改的配置文件/)).toBeVisible();
+  });
+
+  it("routes AC-1 credential actions with preserved return context and balances onBusyChange on rejected apply", async () => {
+    function LocationProbe() {
+      const location = useLocation();
+      return (
+        <output data-testid="switch-location">
+          {location.pathname}
+          {location.search}
+        </output>
+      );
+    }
+
+    const create = vi
+      .fn()
+      .mockRejectedValueOnce("managed_binding_unavailable")
+      .mockResolvedValueOnce({
+        ...changePlanWire,
+        planId: "plan-targetA",
+        targetProviderId: "targetA",
+        targetProviderName: "Target A",
+      })
+      .mockResolvedValueOnce({
+        ...changePlanWire,
+        planId: "plan-targetA-2",
+        targetProviderId: "targetA",
+        targetProviderName: "Target A",
+      });
+    const apply = vi.fn(async () => ({
+      kind: "rejected" as const,
+      errorCode: "credential_read_failed" as const,
+    }));
+    const onBusyChange = vi.fn();
+    const ports = createBrowserFeaturePorts();
+    Object.assign(ports.changePlans, {
+      createCodexProviderSwitchPlan: create,
+      applyChangePlan: apply,
+      listRecoverableChangeJobs: vi.fn(async () => []),
+    });
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/auth?consumer=codex&view=connections&agentReturn=codex&agentSection=models",
+        ]}
+      >
+        <FeatureProvider ports={ports}>
+          <ChangePlanWorkspace
+            writeTargets={[
+              {
+                path: "~/.codex/config.toml",
+                backupPath: "~/.codex/config.toml.fyagent.backup",
+                exists: true,
+              },
+            ]}
+            active
+            currentId="current"
+            providers={{
+              current: { id: "current", name: "Current" },
+              targetA: { id: "targetA", name: "Target A" },
+            }}
+            onBusyChange={onBusyChange}
+          />
+        </FeatureProvider>
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    // 1. Preview rejection with managed_binding_unavailable exposes "前往账号与认证" and "重新检查"
+    fireEvent.click(screen.getByRole("button", { name: "预览更改" }));
+    const openAuthBtn = await screen.findByRole("button", {
+      name: "前往账号与认证",
+    });
+    fireEvent.click(openAuthBtn);
+    expect(screen.getByTestId("switch-location")).toHaveTextContent(
+      "/auth?consumer=codex&view=accounts&agentReturn=codex&agentSection=models",
+    );
+
+    // 2. Regenerate ("重新检查") creates plan -> apply rejects with credential_read_failed -> balances onBusyChange(false) & exposes "检查凭据"
+    fireEvent.click(screen.getByRole("button", { name: "重新检查" }));
+    const confirmBtn = await screen.findByRole("button", { name: "应用更改" });
+    onBusyChange.mockClear();
+    await act(async () => {
+      fireEvent.click(confirmBtn);
+    });
+    expect(onBusyChange).toHaveBeenCalledWith(true);
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    expect(
+      await screen.findByRole("heading", { name: "无法读取系统凭据" }),
+    ).toBeVisible();
+    const inspectCredBtn = screen.getByRole("button", { name: "检查凭据" });
+    fireEvent.click(inspectCredBtn);
+    expect(screen.getByTestId("switch-location")).toHaveTextContent(
+      "/models?target=codex&agentReturn=codex&agentSection=models",
+    );
+
+    // 3. In-place "重新验证" re-runs createCodexProviderSwitchPlan
+    fireEvent.click(screen.getByRole("button", { name: "重新验证" }));
+    expect(
+      await screen.findByRole("button", { name: "应用更改" }),
+    ).toBeEnabled();
+    expect(create).toHaveBeenCalledTimes(3);
   });
 });
 

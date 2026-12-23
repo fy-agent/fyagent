@@ -6,7 +6,7 @@
 //!   `OMP_PROFILE` > `PI_PROFILE`, `PI_CONFIG_DIR`, and default-profile
 //!   `PI_CODING_AGENT_DIR` (with `~` expansion; ignored for named profiles).
 //! - Project context: depth-0 priority order `native` (`.omp/AGENTS.md`, 100)
-//!   > `claude` (`.claude/CLAUDE.md`, 80) > `agents` (`.agent/AGENTS.md` then
+//!   then `claude` (`.claude/CLAUDE.md`, 80) > `agents` (`.agent/AGENTS.md` then
 //!   `.agents/AGENTS.md`, 70) > `agents-md` (`AGENTS.md`, 10).
 //! - Respects `disabledProviders` (both bare IDs and path-scoped entries) and
 //!   `disabledExtensions` across global, project `.omp/{settings.json,config.yml}`,

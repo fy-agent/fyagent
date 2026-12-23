@@ -1,3 +1,5 @@
+import type { ChangePlanErrorCode } from "./change-plans";
+
 export const MAX_HEADER_RULES = 64;
 export const MAX_HEADER_VALUE_BYTES = 2480;
 
@@ -585,12 +587,44 @@ export function assertHeaderApply(value: unknown): HeaderApply {
   };
 }
 
+type NonHeaderChangePlanErrorCode = Exclude<
+  ChangePlanErrorCode,
+  "stale" | "repreview_required"
+>;
+
+const NON_HEADER_CHANGE_PLAN_ERROR_RECORD: Record<
+  NonHeaderChangePlanErrorCode,
+  true
+> = {
+  unsupported_operation: true,
+  invalid_target: true,
+  target_not_found: true,
+  target_already_current: true,
+  proxy_route_required: true,
+  credential_read_failed: true,
+  managed_binding_unavailable: true,
+  invalid_configuration: true,
+  missing_api_key: true,
+  secret_dependency_unavailable: true,
+  invalid_digest: true,
+  expired: true,
+  consumed: true,
+  plan_not_found: true,
+  job_not_found: true,
+  internal: true,
+};
+
+const NON_HEADER_CHANGE_PLAN_ERROR_CODES: ReadonlySet<string> = new Set(
+  Object.keys(NON_HEADER_CHANGE_PLAN_ERROR_RECORD),
+);
+
 function parseHeaderErrorObject(value: unknown): HeaderError | null {
   if (
     !isPlainRecord(value) ||
     !hasRequiredAndOptionalKeys(value, ["code"], ["rowId"]) ||
     typeof value.code !== "string" ||
-    !HEADER_ERROR_CODE_REGEX.test(value.code)
+    !HEADER_ERROR_CODE_REGEX.test(value.code) ||
+    NON_HEADER_CHANGE_PLAN_ERROR_CODES.has(value.code)
   ) {
     return null;
   }

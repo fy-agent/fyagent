@@ -1,5 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useInRouterContext, useLocation, useNavigate } from "react-router-dom";
 
+import {
+  agentReturnDescriptorFromManagementSearch,
+  appendAgentReturnToPath,
+} from "../agent-navigation";
 import {
   matchesChangeJob,
   type ChangePlan,
@@ -17,7 +29,31 @@ import { ChangePlanReceipts } from "./ChangePlanReceipts";
 import { ApplyWorkspace } from "./ApplyWorkspace";
 import { changePlanErrorCode, isActiveJobStatus } from "./changePlanErrors";
 import { useChangeJob } from "./useChangeJob";
-import { hasUnconfirmedAuthority } from "./view-model";
+import {
+  hasUnconfirmedAuthority,
+  type CredentialErrorActionKind,
+} from "./view-model";
+
+function WorkspaceRouterBridge({
+  navigateRef,
+  searchRef,
+}: {
+  readonly navigateRef: { current: ((to: string) => void) | null };
+  readonly searchRef: { current: string };
+}) {
+  const navigate = useNavigate();
+  const { search } = useLocation();
+  useLayoutEffect(() => {
+    navigateRef.current = (to: string) => {
+      navigate(to);
+    };
+    searchRef.current = search;
+    return () => {
+      navigateRef.current = null;
+    };
+  }, [navigate, navigateRef, search, searchRef]);
+  return null;
+}
 
 export function ChangePlanWorkspace({
   active,
@@ -37,6 +73,9 @@ export function ChangePlanWorkspace({
   onTerminal?: (job: ChangeJobSnapshot) => Promise<void>;
 }) {
   const { ports } = useFeatures();
+  const inRouter = useInRouterContext();
+  const navigateRef = useRef<((to: string) => void) | null>(null);
+  const searchRef = useRef("");
   const targets = useMemo(
     () =>
       Object.values(providers).filter((provider) => provider.id !== currentId),
@@ -207,6 +246,7 @@ export function ChangePlanWorkspace({
         }
         setError({ code: outcome.errorCode });
         setWritePending(false);
+        onBusyChange?.(false);
         return;
       }
       if (!matchesChangeJob(outcome.job, plan))
@@ -235,8 +275,42 @@ export function ChangePlanWorkspace({
     }
   };
 
+  const navigateWithReturn = useCallback((basePath: string) => {
+    const navigate = navigateRef.current;
+    if (!navigate) return;
+    const descriptor = agentReturnDescriptorFromManagementSearch(
+      searchRef.current,
+    );
+    navigate(
+      descriptor ? appendAgentReturnToPath(basePath, descriptor) : basePath,
+    );
+  }, []);
+
+  const handleCredentialAction = (kind: CredentialErrorActionKind) => {
+    if (locked) return;
+    switch (kind) {
+      case "open_auth":
+        navigateWithReturn("/auth?consumer=codex&view=accounts");
+        break;
+      case "retry_credential":
+      case "focus_configuration":
+      case "focus_api_key":
+        navigateWithReturn("/models?target=codex");
+        break;
+      case "recheck_credential":
+        void createPlan();
+        break;
+    }
+  };
+
   return (
     <section className="fy-source-switch" aria-label="切换已保存配置">
+      {inRouter ? (
+        <WorkspaceRouterBridge
+          navigateRef={navigateRef}
+          searchRef={searchRef}
+        />
+      ) : null}
       <div className="fy-source-switch-fields">
         <h3>切换已保存配置</h3>
         <ChangePlanReceipts active={active} operation="codex_provider_switch" />
@@ -351,9 +425,11 @@ export function ChangePlanWorkspace({
           plan={visiblePlan}
           job={visibleJob}
           busy={locked}
+          actionsDisabled={locked}
           error={displayError}
           onConfirm={applyPlan}
           onRegenerate={() => void createPlan()}
+          onCredentialAction={handleCredentialAction}
           onClose={() => {
             if (locked) return;
             requestRevision.current += 1;

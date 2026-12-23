@@ -414,6 +414,77 @@ describe("#502 provider header wire contracts", () => {
         }),
       ).toBeNull();
     });
+
+    it("excludes ChangePlan credential and non-header plan error codes while preserving forward-compatible structured HeaderError objects", () => {
+      for (const nonHeaderCode of [
+        "credential_read_failed",
+        "managed_binding_unavailable",
+        "invalid_configuration",
+        "missing_api_key",
+        "secret_dependency_unavailable",
+        "unsupported_operation",
+        "invalid_target",
+        "target_not_found",
+        "target_already_current",
+        "proxy_route_required",
+        "invalid_digest",
+        "expired",
+        "consumed",
+        "plan_not_found",
+        "job_not_found",
+        "internal",
+      ] as const) {
+        expect(parseHeaderError({ code: nonHeaderCode })).toBeNull();
+        expect(
+          parseHeaderError({ code: nonHeaderCode, rowId: "hdr_1" }),
+        ).toBeNull();
+        expect(
+          parseHeaderError(JSON.stringify({ code: nonHeaderCode })),
+        ).toBeNull();
+        expect(
+          parseHeaderError(new Error(JSON.stringify({ code: nonHeaderCode }))),
+        ).toBeNull();
+        expect(parseHeaderError(nonHeaderCode)).toBeNull();
+      }
+
+      // Overlapping header/plan codes remain valid HeaderError payloads
+      expect(parseHeaderError({ code: "stale" })).toEqual({ code: "stale" });
+      expect(parseHeaderError({ code: "repreview_required" })).toEqual({
+        code: "repreview_required",
+      });
+
+      // Forward-compatible structured HeaderError objects (current Rust variants & future codes) continue to parse
+      expect(parseHeaderError({ code: "invalid_input" })).toEqual({
+        code: "invalid_input",
+      });
+      expect(
+        parseHeaderError({
+          code: "authentication_conflict",
+          rowId: "hdr_gateway_auth",
+        }),
+      ).toEqual({
+        code: "authentication_conflict",
+        rowId: "hdr_gateway_auth",
+      });
+      expect(
+        parseHeaderError({
+          code: "future_header_policy_violation",
+          rowId: "hdr_gateway_auth",
+        }),
+      ).toEqual({
+        code: "future_header_policy_violation",
+        rowId: "hdr_gateway_auth",
+      });
+      expect(
+        parseHeaderError(
+          JSON.stringify({ code: "future_header_policy_violation" }),
+        ),
+      ).toEqual({
+        code: "future_header_policy_violation",
+      });
+      // Bare unknown string without structured object must remain null
+      expect(parseHeaderError("future_header_policy_violation")).toBeNull();
+    });
   });
 
   describe("parseChangePlan requestHeaderPreview integration", () => {

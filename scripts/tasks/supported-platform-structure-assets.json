@@ -31,7 +31,7 @@
     ],
     [
       "scripts/tasks/supported-platform-check.mjs",
-      "79e5a7fe4562870c1abcaa02e613d1963bea5e7356c5d30cb7540875a868d3c2"
+      "b82df4dd78dff239a8b0df9e9bc79cdcb31ceeb56126d2ffcf93fe25f11d927f"
     ],
     [
       "scripts/tasks/system-check.mjs",
@@ -267,7 +267,7 @@
     ],
     [
       "src-tauri/src/omp_config/context.rs",
-      "ef9688a85b4feadbc0b383602efaaeadebfdfa3da148b2addb35013eebcb770a"
+      "0c382ed4178c0e8d7d6a66dd2f5315b0ccce214bf2a50fdec94a1123069d9ef2"
     ],
     [
       "src-tauri/src/omp_config/mod.rs",
@@ -335,7 +335,7 @@
     ],
     [
       "src-tauri/src/services/change_snapshot/undo.rs",
-      "807911d7d906b501dc44e7b39f267f7b272759997d64300d2de31cc40b478d03"
+      "f8875af7c7d0c0add562546d5bb07d6837fae14691cded40c76c198725886117"
     ],
     [
       "src-tauri/src/services/config_pack/files.rs",
@@ -547,7 +547,7 @@
     ],
     [
       "src-tauri/src/services/workbench/persona/opencode.rs",
-      "406e67a5a86288f1d63f3393f5f8eaf8351232bb7eab0373590cbb4730cc49d1"
+      "06089370a0390e8f99e396249f3acf2b7916077b67c8207856f7c380f797a1de"
     ],
     [
       "src-tauri/src/services/workbuddy/config.rs",
@@ -767,7 +767,7 @@
     ],
     [
       "tests/remainingPlatformSurface.test.ts",
-      "c68faa7a7a845ef1a15c9e11cf1284597c17bd252f29b7011e638fcd55fb064a"
+      "aa236305317ec2496f825f61b16c7bbc2166f2d1c71328628f1aeef9861f4193"
     ],
     [
       "tests/singleInstanceActivationContract.test.ts",

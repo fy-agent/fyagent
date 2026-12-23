@@ -1186,6 +1186,17 @@ const DIRECTORY_IDENTIFIER = SURFACE_MARKERS.directoryConvention;
 const DIRECTORY_MARKER_PATTERN = new RegExp(DIRECTORY_IDENTIFIER, "iu");
 const DIRECTORY_OCCURRENCE_CONTRACT = Object.freeze(
   [
+    [
+      "src-tauri/src/services/workbench/persona/opencode.rs",
+      `std::env::var_os("${DIRECTORY_IDENTIFIER.toUpperCase()}_CONFIG_HOME"),`,
+      `#[cfg(target_os = "macos")]
+    let (opencode_config_dir, config_home, project_disable_v2, project_disable_legacy) = (
+        std::env::var_os("OPENCODE_CONFIG_DIR"),
+        std::env::var_os("${DIRECTORY_IDENTIFIER.toUpperCase()}_CONFIG_HOME"),
+        std::env::var_os("OPENCODE_CONFIG_PROJECT_DISABLE"),
+        std::env::var_os("OPENCODE_DISABLE_PROJECT_CONFIG"),
+    );`,
+    ],
     ...TRUSTED_ALIAS_MACOS.split("\n")
       .filter((line) => DIRECTORY_MARKER_PATTERN.test(line))
       .map((line) => [TRUSTED_ALIAS_PATH, line.trim(), TRUSTED_ALIAS_MACOS]),

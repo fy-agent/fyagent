@@ -563,16 +563,12 @@ fn compensate_journal(
     })?;
     let mut failed = false;
     if !document.is_null() && domain_attempted {
-        if domain.compensate(document, current_domain).is_err() {
-            failed = true;
-        } else if commit_tx(db, |db| {
-            db.execute("UPDATE undo_journal SET domain_done=0 WHERE id=?", [id])?;
-            Ok(())
-        })
-        .is_err()
-        {
-            failed = true;
-        }
+        failed = domain.compensate(document, current_domain).is_err()
+            || commit_tx(db, |db| {
+                db.execute("UPDATE undo_journal SET domain_done=0 WHERE id=?", [id])?;
+                Ok(())
+            })
+            .is_err();
     }
     for file in writes.iter_mut().rev() {
         // A failed or interrupted write may have reached disk before its

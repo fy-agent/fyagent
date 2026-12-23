@@ -1,4 +1,4 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { focusManager, useQueryClient } from "@tanstack/react-query";
 import {
   act,
   render,
@@ -182,5 +182,32 @@ describe("CodexReloadBanner", () => {
     expect(banner).toHaveTextContent("从系统托盘退出");
     expect(banner.textContent).not.toContain("⌘");
     expect(banner.textContent).not.toContain("macOS");
+  });
+
+  it("does not re-scan Codex processes on repeated window focus events after staleTime expires", async () => {
+    const ports = createBrowserFeaturePorts();
+    const load = vi.fn(async () => ({ daemon: false, others: false }));
+    ports.providers.getCodexReloadStatus = load;
+
+    render(
+      <FeatureProvider ports={ports}>
+        <CodexReloadBanner />
+      </FeatureProvider>,
+    );
+    await waitFor(() => expect(load).toHaveBeenCalledOnce());
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+        window.dispatchEvent(new Event("focus"));
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(load).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
