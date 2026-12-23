@@ -762,6 +762,11 @@ pub fn openai_to_anthropic(body: Value) -> Result<Value, ProxyError> {
             usage
                 .pointer("/prompt_tokens_details/cached_tokens")
                 .and_then(|v| v.as_u64())
+        })
+        .or_else(|| {
+            usage
+                .get("prompt_cache_hit_tokens")
+                .and_then(|v| v.as_u64())
         });
     let cache_creation = usage
         .get("cache_creation_input_tokens")

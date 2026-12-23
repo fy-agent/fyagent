@@ -38,18 +38,13 @@ impl ReportedTokenObserver {
     }
 
     pub(crate) fn observe_gemini(&self, usage: &Value) {
-        let prompt = usage
-            .get("promptTokenCount")
-            .and_then(Value::as_u64)
-            .is_some();
-        // Gemini output is derived from total minus prompt.
+        let prompt = usage.get("promptTokenCount").and_then(Value::as_u64);
+        let total = usage.get("totalTokenCount").and_then(Value::as_u64);
+        let candidates = usage.get("candidatesTokenCount").and_then(Value::as_u64);
+        let thoughts = usage.get("thoughtsTokenCount").and_then(Value::as_u64);
         self.observe(
-            prompt,
-            prompt
-                && usage
-                    .get("totalTokenCount")
-                    .and_then(Value::as_u64)
-                    .is_some(),
+            prompt.is_some(),
+            gemini_output_is_complete(prompt, total, candidates, thoughts),
         );
     }
 
@@ -67,7 +62,7 @@ impl ReportedTokenObserver {
     }
 }
 
-fn openai_cache_read_tokens(usage: &Value) -> Option<u32> {
+pub(crate) fn openai_cache_read_tokens(usage: &Value) -> Option<u32> {
     usage
         .get("cache_read_input_tokens")
         .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
@@ -83,13 +78,49 @@ fn openai_cache_read_tokens(usage: &Value) -> Option<u32> {
         .map(|v| v as u32)
 }
 
-fn openai_cache_write_tokens(usage: &Value) -> Option<u32> {
+pub(crate) fn openai_cache_write_tokens(usage: &Value) -> Option<u32> {
     usage
         .get("cache_creation_input_tokens")
         .or_else(|| usage.pointer("/input_tokens_details/cache_write_tokens"))
         .or_else(|| usage.pointer("/prompt_tokens_details/cache_write_tokens"))
         .and_then(Value::as_u64)
         .map(|v| v as u32)
+}
+
+/// 判定 Gemini 输出 token 证据是否完整：
+/// 仅上报 `thoughtsTokenCount` 而同时缺失 `candidatesTokenCount` 与可用 `totalTokenCount` 时，
+/// 可见候选输出分量未知，保留已测思考 token 数但不得标记 `output_reported = true`（Pass-14 P1 #2）。
+pub(crate) fn gemini_output_is_complete(
+    prompt_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    candidates_tokens: Option<u64>,
+    thoughts_tokens: Option<u64>,
+) -> bool {
+    if candidates_tokens.is_some() {
+        return true;
+    }
+    match (prompt_tokens, total_tokens) {
+        (Some(prompt), Some(total)) => total >= prompt.saturating_add(thoughts_tokens.unwrap_or(0)),
+        _ => false,
+    }
+}
+
+/// 统一解析 Gemini 输出 token 数：
+/// 在 `totalTokenCount - promptTokenCount` 与 `candidatesTokenCount + thoughtsTokenCount` 之间取较大值，
+/// 避免占位 `totalTokenCount: 0`、缺失或未随尾块递增的陈旧 `totalTokenCount` 吞掉最终输出/思考 token。
+pub(crate) fn resolve_gemini_output_tokens(
+    prompt_tokens: u64,
+    total_tokens: Option<u64>,
+    candidates_tokens: Option<u64>,
+    thoughts_tokens: Option<u64>,
+) -> u64 {
+    let derived_from_total = total_tokens
+        .map(|total| total.saturating_sub(prompt_tokens))
+        .unwrap_or(0);
+    let derived_from_parts = candidates_tokens
+        .unwrap_or(0)
+        .saturating_add(thoughts_tokens.unwrap_or(0));
+    derived_from_total.max(derived_from_parts)
 }
 
 /// Session 日志 request_id 前缀，与 `session_usage.rs` 中的格式保持一致
@@ -278,12 +309,15 @@ impl TokenUsage {
                     }
                     "message_delta" => {
                         if let Some(delta_usage) = event.get("usage") {
-                            // 从 message_delta 获取 output_tokens
+                            // 从 message_delta 获取 output_tokens（防止尾部占位 0 覆写已测正数）
                             if let Some(output) =
                                 delta_usage.get("output_tokens").and_then(|v| v.as_u64())
                             {
                                 usage.output_reported = true;
-                                usage.output_tokens = output as u32;
+                                let output = output as u32;
+                                if output > 0 || usage.output_tokens == 0 {
+                                    usage.output_tokens = output;
+                                }
                             }
 
                             let delta_input = delta_usage
@@ -491,22 +525,97 @@ impl TokenUsage {
     /// 从 OpenAI Chat Completions API 流式响应解析
     pub fn from_openai_stream_events(events: &[Value]) -> Option<Self> {
         log::debug!("[Codex] 解析 OpenAI 流式事件，共 {} 个事件", events.len());
-        // OpenAI 流式响应在最后一个 chunk 中包含 usage
-        for event in events.iter().rev() {
-            if let Some(usage) = event.get("usage") {
-                if !usage.is_null() {
-                    log::debug!("[Codex] 找到非空 usage 字段");
-                    let mut parsed = Self::from_openai_response(event)?;
-                    if parsed.message_id.is_none() {
-                        parsed.message_id =
-                            events.iter().find_map(|chunk| response_id(chunk, "id"));
-                    }
-                    return Some(parsed);
+        let mut prompt_tokens: Option<u32> = None;
+        let mut completion_tokens: Option<u32> = None;
+        let mut cache_read_tokens: Option<u32> = None;
+        let mut cache_creation_tokens: Option<u32> = None;
+        let mut model: Option<String> = None;
+        let mut message_id: Option<String> = None;
+
+        for event in events {
+            if model.is_none() {
+                if let Some(m) = event
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.is_empty())
+                {
+                    model = Some(m.to_string());
+                }
+            }
+            if message_id.is_none() {
+                message_id = response_id(event, "id");
+            }
+
+            let Some(usage_val) = event.get("usage") else {
+                continue;
+            };
+            let Some(usage) = usage_val.as_object() else {
+                continue;
+            };
+            if usage.is_empty() {
+                continue;
+            }
+
+            let mut matched_usage_field = false;
+            if let Some(prompt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+                let prompt = prompt as u32;
+                if prompt > 0 || prompt_tokens.is_none() {
+                    prompt_tokens = Some(prompt);
+                }
+                matched_usage_field = true;
+            }
+            if let Some(completion) = usage.get("completion_tokens").and_then(Value::as_u64) {
+                let completion = completion as u32;
+                if completion > 0 || completion_tokens.is_none() {
+                    completion_tokens = Some(completion);
+                }
+                matched_usage_field = true;
+            }
+            if let Some(cached) = openai_cache_read_tokens(usage_val) {
+                if cached > 0 || cache_read_tokens.is_none() {
+                    cache_read_tokens = Some(cached);
+                }
+                matched_usage_field = true;
+            }
+            if let Some(cache_write) = openai_cache_write_tokens(usage_val) {
+                if cache_write > 0 || cache_creation_tokens.is_none() {
+                    cache_creation_tokens = Some(cache_write);
+                }
+                matched_usage_field = true;
+            }
+
+            if matched_usage_field {
+                if let Some(m) = event
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.is_empty())
+                {
+                    model = Some(m.to_string());
+                }
+                if let Some(id) = response_id(event, "id") {
+                    message_id = Some(id);
                 }
             }
         }
-        log::debug!("[Codex] 未找到 usage 信息");
-        None
+
+        let (Some(input_tokens), Some(output_tokens)) = (prompt_tokens, completion_tokens) else {
+            log::debug!("[Codex] 未找到完整 usage 信息");
+            return None;
+        };
+        log::debug!("[Codex] 找到非空 usage 字段");
+
+        Some(Self {
+            input_tokens,
+            output_tokens,
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: cache_read_tokens.is_some(),
+            cache_creation_reported: cache_creation_tokens.is_some(),
+            cache_read_tokens: cache_read_tokens.unwrap_or(0),
+            cache_creation_tokens: cache_creation_tokens.unwrap_or(0),
+            model,
+            message_id,
+        })
     }
 
     /// 从 Gemini API 非流式响应解析
@@ -518,18 +627,34 @@ impl TokenUsage {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        let prompt_tokens = usage.get("promptTokenCount")?.as_u64()? as u32;
-        let total_tokens = usage.get("totalTokenCount")?.as_u64()? as u32;
+        let prompt_tokens = usage.get("promptTokenCount")?.as_u64()?;
+        let total_tokens = usage.get("totalTokenCount").and_then(Value::as_u64);
+        let candidates_tokens = usage.get("candidatesTokenCount").and_then(Value::as_u64);
+        let thoughts_tokens = usage.get("thoughtsTokenCount").and_then(Value::as_u64);
+        if total_tokens.is_none() && candidates_tokens.is_none() && thoughts_tokens.is_none() {
+            return None;
+        }
 
-        // 输出 tokens = 总 tokens - 输入 tokens
-        // 这包含了 candidatesTokenCount + thoughtsTokenCount
-        let output_tokens = total_tokens.saturating_sub(prompt_tokens);
+        // 输出 tokens：统一使用 total - prompt 与 candidates + thoughts 的较大值，
+        // 兼容占位 totalTokenCount=0 或陈旧 total 的上游。
+        let output_tokens = resolve_gemini_output_tokens(
+            prompt_tokens,
+            total_tokens,
+            candidates_tokens,
+            thoughts_tokens,
+        ) as u32;
+        let output_reported = gemini_output_is_complete(
+            Some(prompt_tokens),
+            total_tokens,
+            candidates_tokens,
+            thoughts_tokens,
+        );
 
         Some(Self {
-            input_tokens: prompt_tokens,
+            input_tokens: prompt_tokens as u32,
             output_tokens,
             input_reported: true,
-            output_reported: true,
+            output_reported,
             cache_read_reported: usage
                 .get("cachedContentTokenCount")
                 .and_then(Value::as_u64)
@@ -550,29 +675,46 @@ impl TokenUsage {
     pub fn from_gemini_stream_chunks(chunks: &[Value]) -> Option<Self> {
         let mut total_input = 0u32;
         let mut total_tokens = 0u32;
+        let mut candidates_tokens = 0u32;
+        let mut thoughts_tokens = 0u32;
         let mut total_cache_read: Option<u32> = None;
         let mut input_reported = false;
         let mut total_reported = false;
+        let mut candidates_reported = false;
+        let mut thoughts_reported = false;
         let mut model: Option<String> = None;
         let mut message_id: Option<String> = None;
 
         for chunk in chunks {
             if let Some(usage) = chunk.get("usageMetadata") {
-                // 输入 tokens (通常在所有 chunk 中保持不变；后续 chunk 省略时保留已观测值)
+                // 输入 tokens (通常在所有 chunk 中保持不变；后续 chunk 省略或归零时保留已观测最大值)
                 if let Some(prompt) = usage.get("promptTokenCount").and_then(Value::as_u64) {
                     input_reported = true;
-                    total_input = prompt as u32;
+                    total_input = total_input.max(prompt as u32);
                 }
 
                 // 总 tokens (包含输入 + 输出 + 思考)
                 if let Some(total) = usage.get("totalTokenCount").and_then(Value::as_u64) {
                     total_reported = true;
-                    total_tokens = total as u32;
+                    total_tokens = total_tokens.max(total as u32);
                 }
 
-                // 缓存读取 tokens（后续 chunk 省略该字段时保留已观测值）
+                if let Some(candidates) = usage.get("candidatesTokenCount").and_then(Value::as_u64)
+                {
+                    candidates_reported = true;
+                    candidates_tokens = candidates_tokens.max(candidates as u32);
+                }
+
+                if let Some(thoughts) = usage.get("thoughtsTokenCount").and_then(Value::as_u64) {
+                    thoughts_reported = true;
+                    thoughts_tokens = thoughts_tokens.max(thoughts as u32);
+                }
+
+                // 缓存读取 tokens（后续 chunk 省略或归零时保留已观测最大值）
                 if let Some(cached) = usage.get("cachedContentTokenCount").and_then(Value::as_u64) {
-                    total_cache_read = Some(cached as u32);
+                    let cached = cached as u32;
+                    total_cache_read =
+                        Some(total_cache_read.map_or(cached, |prev| prev.max(cached)));
                 }
             }
 
@@ -587,9 +729,18 @@ impl TokenUsage {
             }
         }
 
-        let output_reported = input_reported && total_reported;
-        // 输出 tokens = 总 tokens - 输入 tokens
-        let total_output = total_tokens.saturating_sub(total_input);
+        let output_reported = gemini_output_is_complete(
+            input_reported.then_some(total_input as u64),
+            total_reported.then_some(total_tokens as u64),
+            candidates_reported.then_some(candidates_tokens as u64),
+            thoughts_reported.then_some(thoughts_tokens as u64),
+        );
+        let total_output = resolve_gemini_output_tokens(
+            total_input as u64,
+            total_reported.then_some(total_tokens as u64),
+            candidates_reported.then_some(candidates_tokens as u64),
+            thoughts_reported.then_some(thoughts_tokens as u64),
+        ) as u32;
 
         if total_input > 0 || total_output > 0 {
             Some(Self {
@@ -1446,5 +1597,122 @@ mod tests {
         assert!(observed.output_reported);
         assert!(observed.cache_read_reported);
         assert!(!observed.cache_creation_reported);
+    }
+
+    #[test]
+    fn from_openai_stream_events_skips_trailing_empty_usage_object() {
+        // 复现 5D：有效 usage 之后出现尾部空 `usage: {}` 不得导致整个响应归零
+        let events = vec![
+            json!({
+                "id": "chatcmpl-5d",
+                "model": "gpt-4o",
+                "choices": [{"delta": {"content": "hello"}}],
+                "usage": null
+            }),
+            json!({
+                "id": "chatcmpl-5d",
+                "model": "gpt-4o",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 45,
+                    "prompt_tokens_details": { "cached_tokens": 30 }
+                }
+            }),
+            json!({
+                "choices": [],
+                "usage": {}
+            }),
+        ];
+
+        let usage = TokenUsage::from_openai_stream_events(&events)
+            .expect("trailing empty usage object must not drop earlier valid usage");
+        assert_eq!(usage.input_tokens, 120);
+        assert_eq!(usage.output_tokens, 45);
+        assert_eq!(usage.cache_read_tokens, 30);
+        assert!(usage.cache_read_reported);
+        assert_eq!(usage.model.as_deref(), Some("gpt-4o"));
+        assert_eq!(usage.message_id.as_deref(), Some("chatcmpl-5d"));
+    }
+
+    #[test]
+    fn gemini_thoughts_only_usage_is_partial_across_observer_response_and_stream() {
+        use std::sync::atomic::AtomicU8;
+        use std::sync::Arc;
+
+        // 1) 仅有 thoughtsTokenCount（缺 candidatesTokenCount 与 totalTokenCount）：保留 50 token 但 output_reported=false
+        let thoughts_only_body = json!({
+            "modelVersion": "gemini-2.5-pro",
+            "candidates": [{"content": {"parts": [{"text": "visible answer"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 1000,
+                "cachedContentTokenCount": 0,
+                "thoughtsTokenCount": 50
+            }
+        });
+        let resp_partial = TokenUsage::from_gemini_response(&thoughts_only_body).unwrap();
+        assert_eq!(resp_partial.input_tokens, 1000);
+        assert_eq!(resp_partial.output_tokens, 50);
+        assert!(resp_partial.input_reported);
+        assert!(
+            !resp_partial.output_reported,
+            "Pass-14 P1 #2: 仅 thoughtsTokenCount 不得标记完整输出"
+        );
+
+        let obs_flags = Arc::new(AtomicU8::new(0));
+        let observer = ReportedTokenObserver(Some(obs_flags));
+        observer.observe_gemini(&thoughts_only_body["usageMetadata"]);
+        let mut observed_u = TokenUsage::default();
+        observer.apply(&mut observed_u);
+        assert!(observed_u.input_reported);
+        assert!(!observed_u.output_reported);
+
+        let stream_partial = TokenUsage::from_gemini_stream_chunks(&[thoughts_only_body]).unwrap();
+        assert_eq!(stream_partial.output_tokens, 50);
+        assert!(!stream_partial.output_reported);
+
+        // 2) 显式 candidatesTokenCount = 0 正向对照：输出证据完整（output_reported = true）
+        let explicit_zero_cand = json!({
+            "modelVersion": "gemini-2.5-pro",
+            "usageMetadata": {
+                "promptTokenCount": 1000,
+                "cachedContentTokenCount": 0,
+                "candidatesTokenCount": 0,
+                "thoughtsTokenCount": 50
+            }
+        });
+        let resp_zero_cand = TokenUsage::from_gemini_response(&explicit_zero_cand).unwrap();
+        assert_eq!(resp_zero_cand.output_tokens, 50);
+        assert!(resp_zero_cand.output_reported);
+
+        let obs_zero = ReportedTokenObserver(Some(Arc::new(AtomicU8::new(0))));
+        obs_zero.observe_gemini(&explicit_zero_cand["usageMetadata"]);
+        let mut obs_zero_u = TokenUsage::default();
+        obs_zero.apply(&mut obs_zero_u);
+        assert!(obs_zero_u.output_reported);
+
+        let stream_zero_cand =
+            TokenUsage::from_gemini_stream_chunks(&[explicit_zero_cand]).unwrap();
+        assert_eq!(stream_zero_cand.output_tokens, 50);
+        assert!(stream_zero_cand.output_reported);
+
+        // 3) 可用 totalTokenCount - promptTokenCount 正向对照（以及 total=0 占位负向对照）
+        let usable_total = json!({
+            "usageMetadata": { "promptTokenCount": 1000, "totalTokenCount": 1080 }
+        });
+        let resp_total = TokenUsage::from_gemini_response(&usable_total).unwrap();
+        assert_eq!(resp_total.output_tokens, 80);
+        assert!(resp_total.output_reported);
+
+        let placeholder_zero_total = json!({
+            "usageMetadata": {
+                "promptTokenCount": 1000,
+                "thoughtsTokenCount": 50,
+                "totalTokenCount": 0
+            }
+        });
+        let resp_placeholder = TokenUsage::from_gemini_response(&placeholder_zero_total).unwrap();
+        assert_eq!(resp_placeholder.output_tokens, 50);
+        assert!(!resp_placeholder.output_reported);
     }
 }
