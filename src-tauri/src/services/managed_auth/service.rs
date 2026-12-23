@@ -631,14 +631,13 @@ where
     ) -> Result<ManagedAuthMutationResult, ManagedAuthCoreError> {
         let authority = self.authority_lock()?;
         let rows = self.credentials_for_account(account_id)?;
-        if rows.is_empty() {
+        let Some(primary) = rows.first() else {
             return Err(ManagedAuthCoreError::NotFound);
-        }
-        let sibling_refs: Vec<&CredentialWithIdentity> = rows.iter().collect();
-        if account_summary_revision(&sibling_refs) != expected_revision {
+        };
+        if account_revision(primary) != expected_revision {
             return Err(ManagedAuthCoreError::Stale);
         }
-        let provider = rows[0].identity.provider;
+        let provider = primary.identity.provider;
         let (purpose, consumer) = purpose_for_provider(provider);
         let Some(selected) = rows.iter().find(|row| {
             row.credential.provider == provider
@@ -679,11 +678,10 @@ where
     ) -> Result<ManagedAuthAccountRemovalPreview, ManagedAuthCoreError> {
         self.upsert_proxy_connections()?;
         let rows = self.credentials_for_account(account_id)?;
-        if rows.is_empty() {
+        let Some(selected) = rows.first() else {
             return Err(ManagedAuthCoreError::NotFound);
-        }
-        let sibling_refs: Vec<&CredentialWithIdentity> = rows.iter().collect();
-        let actual_revision = account_summary_revision(&sibling_refs);
+        };
+        let actual_revision = account_revision(selected);
         if actual_revision != expected_revision {
             return Err(ManagedAuthCoreError::Stale);
         }
@@ -2311,21 +2309,6 @@ pub(super) fn account_revision(row: &CredentialWithIdentity) -> String {
     ])
 }
 
-pub(super) fn account_summary_revision(rows: &[&CredentialWithIdentity]) -> String {
-    match rows {
-        [single] => account_revision(single),
-        _ => {
-            let identity_id = rows
-                .first()
-                .map(|row| row.identity.identity_id.as_str())
-                .unwrap_or_default();
-            let mut parts: Vec<String> = rows.iter().map(|row| account_revision(row)).collect();
-            parts.sort_unstable();
-            stable_revision(&[identity_id, &parts.join("|")])
-        }
-    }
-}
-
 fn account_summary(
     row: &CredentialWithIdentity,
     all: &[CredentialWithIdentity],
@@ -2444,7 +2427,7 @@ fn account_summary(
         quota_revision: None,
         reauth_consumers,
         account_id: row.identity.identity_id.clone(),
-        revision: account_summary_revision(&siblings),
+        revision: account_revision(row),
         provider: row.identity.provider,
         login,
         display_name: row
@@ -4762,8 +4745,9 @@ mod tests {
             .iter()
             .find(|account| account.account_id == proxy_b.identity_id)
             .expect("updated account B");
+        assert_eq!(summary_b.revision, updated_b.revision);
         service
             .preview_account_removal(&updated_b.account_id, &updated_b.revision)
-            .expect("removal preview uses matching multi-credential revision");
+            .expect("removal preview uses primary action revision");
     }
 }

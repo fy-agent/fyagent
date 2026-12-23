@@ -21,6 +21,8 @@ impl Fixture {
         let home = tempfile::tempdir().unwrap();
         let home_guard = crate::config::TestHomeGuard::set(&home.path().canonicalize().unwrap());
         let db = Arc::new(Database::memory().unwrap());
+        // Mirror startup before the first recorded preview, including restart tests.
+        db.ensure_route_incarnation().unwrap();
         let prior_snapshots = list(None)
             .unwrap()
             .into_iter()

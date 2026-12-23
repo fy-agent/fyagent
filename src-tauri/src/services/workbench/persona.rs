@@ -153,10 +153,7 @@ fn resolve(app: App, root: Option<&Path>) -> Result<Destination> {
 }
 
 fn validate_targets(targets: &[App]) -> Result<()> {
-    if targets.is_empty()
-        || targets.len() > 3
-        || targets.iter().collect::<BTreeSet<_>>().len() != targets.len()
-    {
+    if targets.len() > 3 || targets.iter().collect::<BTreeSet<_>>().len() != targets.len() {
         return Err(UnsafeInput);
     }
     Ok(())

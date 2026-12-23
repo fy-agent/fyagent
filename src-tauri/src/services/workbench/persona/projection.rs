@@ -13,6 +13,8 @@ struct Image {
 struct UndoPoint {
     receipt: Uuid,
     previous: Image,
+    #[serde(default)]
+    removed_file: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -187,6 +189,9 @@ fn inspect(item: &mut Prepared, link: Option<&Link>, undo: Option<Uuid>) -> Resu
     let history = link.map(|l| l.history.observed(bytes)).unwrap_or_default();
     if let Some(receipt) = undo {
         let point = history.undo.filter(|p| p.receipt == receipt).ok_or(Stale)?;
+        if point.removed_file && item.existed {
+            return Err(Stale);
+        }
         item.desired = point.previous;
     }
     item.view.document_ids = item.desired.sources.iter().map(|(id, _)| *id).collect();
@@ -240,8 +245,11 @@ impl Workspace {
         targets: &[App],
         resolver: Resolver,
         book: &Book,
-        undo: Option<Uuid>,
+        undo: Option<(&Link, Uuid)>,
     ) -> Result<Vec<Prepared>> {
+        if targets.is_empty() {
+            return Err(UnsafeInput);
+        }
         validate_targets(targets)?;
         if (state.scope == Scope::Project) != root.is_some() {
             return Err(UnsafeInput);
@@ -255,7 +263,7 @@ impl Workspace {
         for app in targets {
             let destination =
                 resolver(*app, root).and_then(|dest| Ok((path_of(&dest.path)?, dest)));
-            let Ok((path, dest)) = destination else {
+            let Ok((mut path, dest)) = destination else {
                 // An unavailable configuration must not silently redirect this
                 // reader or prevent the other independent results from appearing.
                 let view = FileResult {
@@ -280,6 +288,26 @@ impl Workspace {
                 });
                 continue;
             };
+            // Removing our last native OMP section may cause OMP to fall
+            // back to an existing project AGENTS.md. Only restore the exact
+            // deleted file. Never redirect this undo to the fallback.
+            if let (App::Omp, Some((pin, receipt)), Some(dir)) = (app, undo, selected_root.as_ref())
+            {
+                if pin.path != path
+                    && pin.path == dir.join(".omp/AGENTS.md")
+                    && pin.instances.get(app) == Some(&dest.instance)
+                    && pin
+                        .history
+                        .observed(None)
+                        .undo
+                        .is_some_and(|point| point.receipt == receipt && point.removed_file)
+                {
+                    path = path_of(&pin.path)?;
+                    if path != pin.path {
+                        return Err(Stale);
+                    }
+                }
+            }
             if let Some(dir) = selected_root.as_ref() {
                 if !path.starts_with(dir) || dir.parent().is_none() {
                     return Err(UnsafeInput);
@@ -349,7 +377,7 @@ impl Workspace {
             };
             if undo.is_none() && !item.view.missing.is_empty() {
                 item.view.status = Status::Incomplete;
-            } else if let Err(error) = inspect(&mut item, link, undo) {
+            } else if let Err(error) = inspect(&mut item, link, undo.map(|(_, id)| id)) {
                 item.view.status = if matches!(error, Stale | UnsafeInput) {
                     Status::Conflict
                 } else {
@@ -471,6 +499,7 @@ impl Workspace {
         let undo = receipt.map(|receipt| UndoPoint {
             receipt,
             previous: previous.current.clone(),
+            removed_file: remove,
         });
         link.instances = file.instances.clone();
         link.history = previous;
@@ -624,7 +653,7 @@ impl Workspace {
                 &apps,
                 resolver,
                 &book,
-                Some(receipt),
+                Some((link, receipt)),
             )?;
             if prepared.len() != 1
                 || prepared[0].path != link.path

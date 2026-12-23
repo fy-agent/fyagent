@@ -269,3 +269,81 @@ fn persona_invalid_destination_does_not_mask_an_independent_reader() {
             .any(|f| f.targets == [App::Codex] && f.status == Status::Ready));
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn persona_unassigned_document_can_be_saved_but_preview_still_needs_a_target() {
+    fixture(|w, _| {
+        let mut draft = doc("待分配");
+        draft.targets.clear();
+        let state = save(w, Scope::Personal, vec![draft]);
+        assert!(state.documents[0].targets.is_empty());
+        assert!(matches!(
+            w.plan_persona(
+                Preview {
+                    scope: Scope::Personal,
+                    revision: state.revision,
+                    targets: vec![],
+                },
+                None,
+                resolve_test
+            ),
+            Err(UnsafeInput)
+        ));
+        assert!(preview(w, &state, None).0.is_none());
+    });
+}
+
+fn omp_priority(app: App, root: Option<&Path>) -> Result<Destination> {
+    if app != App::Omp {
+        return resolve_test(app, root);
+    }
+    let mut dest = resolve(app, root)?;
+    dest.missing.clear();
+    Ok(dest)
+}
+
+#[test]
+#[serial_test::serial]
+fn persona_undo_deleted_omp_file_keeps_the_shared_fallback_intact() {
+    fixture(|w, home| {
+        let project = home.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let scope = Scope::Project;
+        let publish = |state: State| {
+            let (plan, _) = w
+                .plan_persona(
+                    Preview {
+                        scope,
+                        revision: state.revision,
+                        targets: vec![App::Codex, App::Omp],
+                    },
+                    Some(project.clone()),
+                    omp_priority,
+                )
+                .unwrap();
+            w.apply_with(plan.unwrap(), omp_priority).unwrap()
+        };
+        let state = save(w, scope, vec![doc("保留这一段")]);
+        let mut docs = state.documents.clone();
+        publish(state);
+        let own = project.join(".omp/AGENTS.md");
+        let shared = project.join("AGENTS.md");
+        let original = fs::read(&own).unwrap();
+        let other = fs::read(&shared).unwrap();
+        docs[0].targets = vec![App::Codex];
+        let report = publish(save(w, scope, docs));
+        let receipt = report.receipt.unwrap();
+        assert!(!own.exists());
+        assert_eq!(omp_priority(App::Omp, Some(&project)).unwrap().path, shared);
+        fs::write(&own, "外部新建").unwrap();
+        let conflict = w.undo_with(Undo { scope, receipt }, omp_priority).unwrap();
+        assert_eq!(conflict.files[0].status, Status::Conflict);
+        assert_eq!(fs::read_to_string(&own).unwrap(), "外部新建");
+        fs::remove_file(&own).unwrap();
+        let result = w.undo_with(Undo { scope, receipt }, omp_priority).unwrap();
+        assert_eq!(result.files[0].status, Status::Undone);
+        assert_eq!(fs::read(&own).unwrap(), original);
+        assert_eq!(fs::read(&shared).unwrap(), other);
+    });
+}

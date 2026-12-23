@@ -467,7 +467,7 @@
     ],
     [
       "src-tauri/src/services/skill/bulk_assignment/tests.rs",
-      "9dfd4ec1ca1e50a5fadf7677659b4d495dc0f773cc2dbf86aa923ec6867f0563"
+      "49f7f7d31aa0312c4f13c173d68356ca2e1d6b85b1210eeb210820209df537b6"
     ],
     [
       "src-tauri/src/services/skill/issue_489_zip_pack_tests.rs",

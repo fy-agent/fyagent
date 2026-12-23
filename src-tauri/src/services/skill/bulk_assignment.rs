@@ -894,7 +894,13 @@ fn project_locked(
     )?;
     draft.add_affected_paths(&[database_path()]);
     let db_identity = crate::services::change_snapshot::business_database_identity(db)?;
-    let db_incarnation = db.ensure_route_incarnation()?;
+    // A recorded batch already has a receipt scoped to the database at
+    // preview time. Never create a new incarnation underneath that receipt.
+    let db_incarnation = if publication.is_some() {
+        db.route_incarnation()?
+    } else {
+        db.ensure_route_incarnation()?
+    };
     let mut baseline_hashes = before
         .trees
         .iter()
