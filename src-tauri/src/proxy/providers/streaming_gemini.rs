@@ -235,6 +235,246 @@ fn encode_sse(event_name: &str, payload: &Value) -> Bytes {
     ))
 }
 
+/// 按字段合并 Gemini 流式 `usageMetadata`（仅投影已消费的 5 个单调数值字段，保持 O(1) 内存）：
+/// - 即使尾块 `candidates` 为空或缺失，也会持续更新；
+/// - 后续块省略或回退为更小值时，保留先前已上报的非零 `cachedContentTokenCount` 等字段；
+/// - 丢弃任意扩展键，防止长流携带成千上万个不同扩展键造成状态无界膨胀；
+/// - 无论尾块省略 `totalTokenCount`、传占位 `0` 还是重复陈旧值，只要
+///   `prompt + candidates + thoughts` 更大，均同步推进 `totalTokenCount`。
+pub(crate) fn merge_gemini_usage_metadata(target: &mut Option<Value>, incoming: &Value) {
+    let Some(incoming_obj) = incoming.as_object() else {
+        return;
+    };
+    if incoming_obj.is_empty() {
+        return;
+    }
+
+    const KNOWN_COUNTERS: [&str; 5] = [
+        "promptTokenCount",
+        "candidatesTokenCount",
+        "thoughtsTokenCount",
+        "cachedContentTokenCount",
+        "totalTokenCount",
+    ];
+
+    let mut matched_any = false;
+    for key in KNOWN_COUNTERS {
+        if incoming_obj.get(key).and_then(Value::as_u64).is_some() {
+            matched_any = true;
+            break;
+        }
+    }
+    if !matched_any {
+        return;
+    }
+
+    let merged = target
+        .get_or_insert_with(|| Value::Object(serde_json::Map::new()))
+        .as_object_mut();
+    let Some(merged) = merged else {
+        return;
+    };
+
+    for key in KNOWN_COUNTERS {
+        let Some(new_val) = incoming_obj.get(key).and_then(Value::as_u64) else {
+            continue;
+        };
+        let existing = merged.get(key).and_then(Value::as_u64);
+        if existing.is_none_or(|prev| new_val >= prev) {
+            merged.insert(key.to_string(), json!(new_val));
+        }
+    }
+
+    let prompt = merged
+        .get("promptTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let candidates = merged
+        .get("candidatesTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let thoughts = merged
+        .get("thoughtsTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let derived_total = prompt.saturating_add(candidates).saturating_add(thoughts);
+    if let Some(existing_total) = merged.get("totalTokenCount").and_then(Value::as_u64) {
+        if derived_total > existing_total {
+            merged.insert("totalTokenCount".to_string(), json!(derived_total));
+        }
+    }
+}
+
+#[derive(Default)]
+struct GeminiAnthropicStreamState {
+    message_id: Option<String>,
+    current_model: Option<String>,
+    has_sent_message_start: bool,
+    accumulated_text: String,
+    text_block_index: Option<u32>,
+    next_content_index: u32,
+    open_indices: HashSet<u32>,
+    tool_call_snapshots: Vec<GeminiToolCallMeta>,
+    text_thought_signature: Option<String>,
+    latest_usage: Option<Value>,
+    latest_finish_reason: Option<String>,
+    blocked_text: Option<String>,
+    done: bool,
+}
+
+impl GeminiAnthropicStreamState {
+    fn process_sse_block(
+        &mut self,
+        block: &str,
+        tool_schema_hints: Option<&AnthropicToolSchemaHints>,
+        observer: &ReportedTokenObserver,
+    ) -> Vec<Bytes> {
+        let mut emitted = Vec::new();
+        if self.done || block.trim().is_empty() {
+            return emitted;
+        }
+
+        let mut data_lines: Vec<String> = Vec::new();
+        for line in block.lines() {
+            if let Some(data) = strip_sse_field(line, "data") {
+                data_lines.push(data.to_string());
+            }
+        }
+        if data_lines.is_empty() {
+            return emitted;
+        }
+
+        let data = data_lines.join("\n");
+        if data.trim() == "[DONE]" {
+            self.done = true;
+            return emitted;
+        }
+
+        let Ok(chunk_json) = serde_json::from_str::<Value>(&data) else {
+            return emitted;
+        };
+
+        if let Some(usage) = chunk_json.get("usageMetadata") {
+            merge_gemini_usage_metadata(&mut self.latest_usage, usage);
+            if let Some(merged_usage) = self.latest_usage.as_ref() {
+                observer.observe_gemini(merged_usage);
+            }
+        }
+        if self.message_id.is_none() {
+            self.message_id = chunk_json
+                .get("responseId")
+                .and_then(|value| value.as_str())
+                .map(ToString::to_string);
+        }
+        if self.current_model.is_none() {
+            self.current_model = chunk_json
+                .get("modelVersion")
+                .and_then(|value| value.as_str())
+                .map(ToString::to_string);
+        }
+
+        if !self.has_sent_message_start {
+            let event = json!({
+                "type": "message_start",
+                "message": {
+                    "id": self.message_id.clone().unwrap_or_default(),
+                    "type": "message",
+                    "role": "assistant",
+                    "model": self.current_model.clone().unwrap_or_default(),
+                    "usage": build_anthropic_usage(self.latest_usage.as_ref())
+                }
+            });
+            emitted.push(encode_sse("message_start", &event));
+            self.has_sent_message_start = true;
+        }
+
+        if let Some(reason) = chunk_json
+            .get("promptFeedback")
+            .and_then(|value| value.get("blockReason"))
+            .and_then(|value| value.as_str())
+        {
+            self.blocked_text = Some(format!(
+                "Request blocked by Gemini safety filters: {reason}"
+            ));
+        }
+
+        if let Some(candidate) = chunk_json
+            .get("candidates")
+            .and_then(|value| value.as_array())
+            .and_then(|value| value.first())
+        {
+            if let Some(reason) = candidate
+                .get("finishReason")
+                .and_then(|value| value.as_str())
+            {
+                self.latest_finish_reason = Some(reason.to_string());
+            }
+            if let Some(parts) = candidate
+                .get("content")
+                .and_then(|value| value.get("parts"))
+                .and_then(|value| value.as_array())
+            {
+                let mut rectified_parts = parts.clone();
+                rectify_tool_call_parts(&mut rectified_parts, tool_schema_hints);
+                if let Some(signature) = extract_text_thought_signature(parts) {
+                    self.text_thought_signature = Some(signature);
+                }
+                merge_tool_call_snapshots(
+                    &mut self.tool_call_snapshots,
+                    extract_tool_calls(&rectified_parts, tool_schema_hints),
+                );
+                let visible_text = extract_visible_text(&rectified_parts);
+                if !visible_text.is_empty() {
+                    let is_cumulative = visible_text.starts_with(&self.accumulated_text);
+                    let delta = if is_cumulative {
+                        visible_text[self.accumulated_text.len()..].to_string()
+                    } else {
+                        visible_text.clone()
+                    };
+
+                    if !delta.is_empty() {
+                        let index = *self.text_block_index.get_or_insert_with(|| {
+                            let assigned = self.next_content_index;
+                            self.next_content_index += 1;
+                            assigned
+                        });
+
+                        if !self.open_indices.contains(&index) {
+                            let start_event = json!({
+                                "type": "content_block_start",
+                                "index": index,
+                                "content_block": {
+                                    "type": "text",
+                                    "text": ""
+                                }
+                            });
+                            emitted.push(encode_sse("content_block_start", &start_event));
+                            self.open_indices.insert(index);
+                        }
+
+                        let delta_event = json!({
+                            "type": "content_block_delta",
+                            "index": index,
+                            "delta": {
+                                "type": "text_delta",
+                                "text": delta
+                            }
+                        });
+                        emitted.push(encode_sse("content_block_delta", &delta_event));
+                        if is_cumulative {
+                            self.accumulated_text = visible_text;
+                        } else {
+                            self.accumulated_text.push_str(&delta);
+                        }
+                    }
+                }
+            }
+        }
+
+        emitted
+    }
+}
+
 #[cfg(test)]
 pub fn create_anthropic_sse_stream_from_gemini<E: std::error::Error + Send + 'static>(
     stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
@@ -265,18 +505,7 @@ pub(crate) fn create_anthropic_sse_stream_from_gemini_observed<
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let mut buffer = SseBuffer::default();
-        let mut message_id: Option<String> = None;
-        let mut current_model: Option<String> = None;
-        let mut has_sent_message_start = false;
-        let mut accumulated_text = String::new();
-        let mut text_block_index: Option<u32> = None;
-        let mut next_content_index: u32 = 0;
-        let mut open_indices: HashSet<u32> = HashSet::new();
-        let mut tool_call_snapshots: Vec<GeminiToolCallMeta> = Vec::new();
-        let mut text_thought_signature: Option<String> = None;
-        let mut latest_usage: Option<Value> = None;
-        let mut latest_finish_reason: Option<String> = None;
-        let mut blocked_text: Option<String> = None;
+        let mut state = GeminiAnthropicStreamState::default();
         tokio::pin!(stream);
 
         while let Some(chunk) = stream.next().await {
@@ -290,144 +519,15 @@ pub(crate) fn create_anthropic_sse_stream_from_gemini_observed<
                                 return;
                             }
                         };
-                        if block.trim().is_empty() {
-                            continue;
+                        for event in state.process_sse_block(
+                            &block,
+                            tool_schema_hints.as_ref(),
+                            &observer,
+                        ) {
+                            yield Ok(event);
                         }
-
-                        let mut data_lines: Vec<String> = Vec::new();
-                        for line in block.lines() {
-                            if let Some(data) = strip_sse_field(line, "data") {
-                                data_lines.push(data.to_string());
-                            }
-                        }
-
-                        if data_lines.is_empty() {
-                            continue;
-                        }
-
-                        let data = data_lines.join("\n");
-                        if data.trim() == "[DONE]" {
+                        if state.done {
                             break;
-                        }
-
-                        let chunk_json: Value = match serde_json::from_str(&data) {
-                            Ok(value) => value,
-                            Err(_) => continue,
-                        };
-
-                        if let Some(usage) = chunk_json.get("usageMetadata") {
-                            observer.observe_gemini(usage);
-                        }
-                        if message_id.is_none() {
-                            message_id = chunk_json
-                                .get("responseId")
-                                .and_then(|value| value.as_str())
-                                .map(ToString::to_string);
-                        }
-                        if current_model.is_none() {
-                            current_model = chunk_json
-                                .get("modelVersion")
-                                .and_then(|value| value.as_str())
-                                .map(ToString::to_string);
-                        }
-                        if latest_usage.is_none() {
-                            latest_usage = chunk_json.get("usageMetadata").cloned();
-                        }
-
-                        if !has_sent_message_start {
-                            let event = json!({
-                                "type": "message_start",
-                                "message": {
-                                    "id": message_id.clone().unwrap_or_default(),
-                                    "type": "message",
-                                    "role": "assistant",
-                                    "model": current_model.clone().unwrap_or_default(),
-                                    "usage": build_anthropic_usage(chunk_json.get("usageMetadata"))
-                                }
-                            });
-                            yield Ok(encode_sse("message_start", &event));
-                            has_sent_message_start = true;
-                        }
-
-                        if let Some(reason) = chunk_json
-                            .get("promptFeedback")
-                            .and_then(|value| value.get("blockReason"))
-                            .and_then(|value| value.as_str())
-                        {
-                            blocked_text = Some(format!("Request blocked by Gemini safety filters: {reason}"));
-                        }
-
-                        if let Some(candidate) = chunk_json
-                            .get("candidates")
-                            .and_then(|value| value.as_array())
-                            .and_then(|value| value.first())
-                        {
-                            if let Some(reason) = candidate.get("finishReason").and_then(|value| value.as_str()) {
-                                latest_finish_reason = Some(reason.to_string());
-                            }
-                            if let Some(usage) = chunk_json.get("usageMetadata") {
-                                latest_usage = Some(usage.clone());
-                            }
-                            if let Some(parts) = candidate
-                                .get("content")
-                                .and_then(|value| value.get("parts"))
-                                .and_then(|value| value.as_array())
-                            {
-                                let mut rectified_parts = parts.clone();
-                                rectify_tool_call_parts(&mut rectified_parts, tool_schema_hints.as_ref());
-                                if let Some(signature) = extract_text_thought_signature(parts) {
-                                    text_thought_signature = Some(signature);
-                                }
-                                merge_tool_call_snapshots(
-                                    &mut tool_call_snapshots,
-                                    extract_tool_calls(&rectified_parts, tool_schema_hints.as_ref()),
-                                );
-                                let visible_text = extract_visible_text(&rectified_parts);
-                                if !visible_text.is_empty() {
-                                    let is_cumulative = visible_text.starts_with(&accumulated_text);
-                                    let delta = if is_cumulative {
-                                        visible_text[accumulated_text.len()..].to_string()
-                                    } else {
-                                        visible_text.clone()
-                                    };
-
-                                    if !delta.is_empty() {
-                                        let index = *text_block_index.get_or_insert_with(|| {
-                                            let assigned = next_content_index;
-                                            next_content_index += 1;
-                                            assigned
-                                        });
-
-                                        if !open_indices.contains(&index) {
-                                            let start_event = json!({
-                                                "type": "content_block_start",
-                                                "index": index,
-                                                "content_block": {
-                                                    "type": "text",
-                                                    "text": ""
-                                                }
-                                            });
-                                            yield Ok(encode_sse("content_block_start", &start_event));
-                                            open_indices.insert(index);
-                                        }
-
-                                        let delta_event = json!({
-                                            "type": "content_block_delta",
-                                            "index": index,
-                                            "delta": {
-                                                "type": "text_delta",
-                                                "text": delta
-                                            }
-                                        });
-                                        yield Ok(encode_sse("content_block_delta", &delta_event));
-                                        if is_cumulative {
-                                            accumulated_text = visible_text;
-                                        } else {
-                                            accumulated_text.push_str(&delta);
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -438,29 +538,38 @@ pub(crate) fn create_anthropic_sse_stream_from_gemini_observed<
             }
         }
 
-        if !has_sent_message_start {
+        // 流 EOF 前通过与常规分块完全相同的处理器刷新尾部残留事件，确保
+        // 剥离末尾空行的代理网关不会丢失最终文本增量、工具调用或 usageMetadata。
+        let tail = buffer.take_tail();
+        if !tail.trim().is_empty() && !state.done {
+            for event in state.process_sse_block(&tail, tool_schema_hints.as_ref(), &observer) {
+                yield Ok(event);
+            }
+        }
+
+        if !state.has_sent_message_start {
             let event = json!({
                 "type": "message_start",
                 "message": {
-                    "id": message_id.clone().unwrap_or_default(),
+                    "id": state.message_id.clone().unwrap_or_default(),
                     "type": "message",
                     "role": "assistant",
-                    "model": current_model.clone().unwrap_or_default(),
-                    "usage": build_anthropic_usage(latest_usage.as_ref())
+                    "model": state.current_model.clone().unwrap_or_default(),
+                    "usage": build_anthropic_usage(state.latest_usage.as_ref())
                 }
             });
             yield Ok(encode_sse("message_start", &event));
         }
 
-        if accumulated_text.is_empty() {
-            if let Some(blocked_text) = blocked_text.clone() {
-                let index = *text_block_index.get_or_insert_with(|| {
-                    let assigned = next_content_index;
-                    next_content_index += 1;
+        if state.accumulated_text.is_empty() {
+            if let Some(blocked_text) = state.blocked_text.clone() {
+                let index = *state.text_block_index.get_or_insert_with(|| {
+                    let assigned = state.next_content_index;
+                    state.next_content_index += 1;
                     assigned
                 });
 
-                if !open_indices.contains(&index) {
+                if !state.open_indices.contains(&index) {
                     let start_event = json!({
                         "type": "content_block_start",
                         "index": index,
@@ -470,7 +579,7 @@ pub(crate) fn create_anthropic_sse_stream_from_gemini_observed<
                         }
                     });
                     yield Ok(encode_sse("content_block_start", &start_event));
-                    open_indices.insert(index);
+                    state.open_indices.insert(index);
                 }
 
                 let delta_event = json!({
@@ -485,8 +594,8 @@ pub(crate) fn create_anthropic_sse_stream_from_gemini_observed<
             }
         }
 
-        if let Some(index) = text_block_index {
-            if open_indices.remove(&index) {
+        if let Some(index) = state.text_block_index {
+            if state.open_indices.remove(&index) {
                 let stop_event = json!({
                     "type": "content_block_stop",
                     "index": index
@@ -500,15 +609,15 @@ pub(crate) fn create_anthropic_sse_stream_from_gemini_observed<
             provider_id.as_deref(),
             session_id.as_deref(),
         ) {
-            let tool_calls = tool_call_snapshots.clone();
-            let shadow_text = if accumulated_text.is_empty() {
-                blocked_text.as_deref()
+            let tool_calls = state.tool_call_snapshots.clone();
+            let shadow_text = if state.accumulated_text.is_empty() {
+                state.blocked_text.as_deref()
             } else {
-                Some(accumulated_text.as_str())
+                Some(state.accumulated_text.as_str())
             };
             let shadow_parts = build_shadow_assistant_parts(
                 shadow_text,
-                text_thought_signature.as_deref(),
+                state.text_thought_signature.as_deref(),
                 &tool_calls,
             );
             if !shadow_parts.is_empty() {
@@ -548,10 +657,10 @@ pub(crate) fn create_anthropic_sse_stream_from_gemini_observed<
         // segment the accumulated text into multiple content blocks at
         // tool-call boundaries, and flush in original order.
         // ------------------------------------------------------------------
-        let tool_calls = tool_call_snapshots;
+        let tool_calls = state.tool_call_snapshots;
         for tool_call in &tool_calls {
-            let index = next_content_index;
-            next_content_index += 1;
+            let index = state.next_content_index;
+            state.next_content_index += 1;
 
             let start_event = json!({
                 "type": "content_block_start",
@@ -582,11 +691,11 @@ pub(crate) fn create_anthropic_sse_stream_from_gemini_observed<
         }
 
         let stop_reason = map_finish_reason(
-            latest_finish_reason.as_deref(),
+            state.latest_finish_reason.as_deref(),
             !tool_calls.is_empty(),
-            blocked_text.is_some(),
+            state.blocked_text.is_some(),
         );
-        let usage = build_anthropic_usage(latest_usage.as_ref());
+        let usage = build_anthropic_usage(state.latest_usage.as_ref());
         let message_delta = json!({
             "type": "message_delta",
             "delta": {
@@ -1079,5 +1188,91 @@ mod tests {
             shadow["parts"][0]["thoughtSignature"], "sig-keep",
             "prior thoughtSignature must survive a later chunk that omits it: {shadow}"
         );
+    }
+
+    #[test]
+    fn merges_trailing_usage_without_candidates_and_preserves_cached_tokens() {
+        // 复现 5C：Chunk1 上报 cached=500，Chunk2 省略 cached，Chunk3 无 candidates 仅携带最终用量
+        let output = collect_stream_output(vec![
+            "data: {\"responseId\":\"r5c\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1000,\"cachedContentTokenCount\":500,\"candidatesTokenCount\":10,\"totalTokenCount\":1010}}\n\n",
+            "data: {\"responseId\":\"r5c\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi there\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1000,\"candidatesTokenCount\":100,\"totalTokenCount\":1100}}\n\n",
+            "data: {\"responseId\":\"r5c\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[],\"usageMetadata\":{\"promptTokenCount\":1000,\"candidatesTokenCount\":300,\"totalTokenCount\":1300}}",
+        ]);
+
+        let delta_line = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .find(|event| event.get("type").and_then(Value::as_str) == Some("message_delta"))
+            .expect("message_delta event must be emitted");
+        assert_eq!(delta_line["usage"]["input_tokens"], 500);
+        assert_eq!(delta_line["usage"]["cache_read_input_tokens"], 500);
+        assert_eq!(delta_line["usage"]["output_tokens"], 300);
+    }
+
+    #[test]
+    fn stale_or_zero_total_token_count_does_not_suppress_final_candidates_and_thoughts() {
+        for trailing_total in ["0", "1010"] {
+            let tail_chunk = format!(
+                "data: {{\"responseId\":\"rp28\",\"modelVersion\":\"gemini-2.5-pro\",\"usageMetadata\":{{\"candidatesTokenCount\":300,\"thoughtsTokenCount\":50,\"totalTokenCount\":{trailing_total}}}}}\n\n"
+            );
+            let output = collect_stream_output(vec![
+                "data: {\"responseId\":\"rp28\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1000,\"cachedContentTokenCount\":500,\"candidatesTokenCount\":10,\"totalTokenCount\":1010}}\n\n",
+                &tail_chunk,
+            ]);
+            let delta = output
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+                .find(|event| event.get("type").and_then(Value::as_str) == Some("message_delta"))
+                .expect("message_delta must be emitted");
+            assert_eq!(delta["usage"]["input_tokens"], 500);
+            assert_eq!(delta["usage"]["cache_read_input_tokens"], 500);
+            assert_eq!(
+                delta["usage"]["output_tokens"], 350,
+                "trailing totalTokenCount={trailing_total} must not hide candidates+thoughts=350"
+            );
+        }
+    }
+
+    #[test]
+    fn unterminated_eof_tail_emits_identical_text_tool_calls_and_usage_as_delimited() {
+        let chunk1 = "data: {\"responseId\":\"reof\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}]}}],\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":3,\"totalTokenCount\":103}}\n\n";
+        let tail_payload = "data: {\"responseId\":\"reof\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"Hello\"},{\"functionCall\":{\"id\":\"call_eof\",\"name\":\"lookup\",\"args\":{\"q\":\"ok\"}}}]}}],\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":25,\"totalTokenCount\":125}}";
+        let tail_delimited = format!("{tail_payload}\n\n");
+
+        let without_newline = collect_stream_output(vec![chunk1, tail_payload]);
+        let with_newline = collect_stream_output(vec![chunk1, &tail_delimited]);
+        assert_eq!(
+            without_newline, with_newline,
+            "未以空行结尾的 EOF 尾块必须产出与常规分块完全一致的文本增量、工具调用与用量"
+        );
+        assert!(without_newline.contains("\"text\":\"lo\""));
+        assert!(without_newline.contains("\"name\":\"lookup\""));
+        assert!(without_newline.contains("\"output_tokens\":25"));
+    }
+
+    #[test]
+    fn merge_gemini_usage_metadata_ignores_unbounded_extension_keys() {
+        let mut merged: Option<Value> = None;
+        for i in 0..10_000u64 {
+            let incoming = json!({
+                "promptTokenCount": 500,
+                "candidatesTokenCount": i,
+                "totalTokenCount": 500 + i,
+                format!("extKey{i}"): format!("payload-{i}")
+            });
+            merge_gemini_usage_metadata(&mut merged, &incoming);
+        }
+        let obj = merged
+            .as_ref()
+            .and_then(Value::as_object)
+            .expect("merged metadata object");
+        assert!(
+            obj.len() <= 5,
+            "merged usageMetadata must retain at most 5 typed keys, got {}",
+            obj.len()
+        );
+        assert_eq!(obj["candidatesTokenCount"], 9_999);
     }
 }

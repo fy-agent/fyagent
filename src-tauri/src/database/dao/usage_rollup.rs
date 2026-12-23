@@ -203,6 +203,276 @@ impl Database {
         conn.execute(&aggregation_sql, [cutoff])
             .map_err(|e| AppError::Database(format!("Rollup aggregation failed: {e}")))?;
 
+        // 剪枝前为历史上尚未落入 session_usage_dedup 的会话明细补写持久去重键；
+        // 对旧版回退主键（gemini_session:<sid>:unknown / grok_session:<sid>:idx<N>:<model>）
+        // 写入包含完整属性（session_id、created_at、model、input、output、cache_read）与
+        // 逐条序号（:rank0, :rank1, ...）的 legacy semantic_id（has_entry_id = 0），
+        // 仅供无 ID 回退消息按 1 对 1 消费匹配，绝不误吞同秒兄弟消息或带稳定 ID 的新消息。
+        conn.execute(
+            "WITH base_logs AS (
+                 SELECT l.data_source,
+                        l.request_id,
+                        l.session_id,
+                        l.created_at,
+                        l.model,
+                        l.input_tokens,
+                        l.output_tokens,
+                        l.cache_read_tokens,
+                        COALESCE(
+                            NULLIF(l.session_id, ''),
+                            NULLIF(
+                                substr(
+                                    l.request_id,
+                                    14,
+                                    MAX(0, instr(substr(l.request_id, 14), ':') - 1)
+                                ),
+                                ''
+                            ),
+                            'unknown'
+                        ) AS grok_sid
+                 FROM proxy_request_logs l
+                 WHERE l.created_at < ?1
+                   AND l.data_source IN ('gemini_session', 'grok_session', 'opencode_session')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM session_usage_dedup d0
+                       WHERE d0.data_source = l.data_source
+                         AND d0.request_id = l.request_id
+                   )
+             ),
+             pruned AS (
+                 SELECT b.data_source,
+                        b.request_id,
+                        b.model,
+                        b.grok_sid,
+                        CASE
+                            WHEN b.data_source = 'gemini_session'
+                                 AND b.request_id LIKE 'gemini_session:%:unknown'
+                            THEN 'gemini_session_legacy:'
+                                 || COALESCE(
+                                     NULLIF(b.session_id, ''),
+                                     substr(
+                                         b.request_id,
+                                         16,
+                                         MAX(0, length(b.request_id) - 15 - 8)
+                                     )
+                                 )
+                                 || ':' || b.created_at
+                                 || ':' || b.model
+                                 || ':' || b.input_tokens
+                                 || ':' || b.output_tokens
+                                 || ':' || b.cache_read_tokens
+                            WHEN b.data_source = 'grok_session'
+                                 AND substr(
+                                     b.request_id,
+                                     1,
+                                     length('grok_session:' || b.grok_sid || ':idx')
+                                 ) = 'grok_session:' || b.grok_sid || ':idx'
+                                 AND substr(
+                                     b.request_id,
+                                     length(b.request_id) - length(':' || b.model) + 1
+                                 ) = ':' || b.model
+                                 AND length(b.request_id)
+                                     > length('grok_session:' || b.grok_sid || ':idx')
+                                       + length(':' || b.model)
+                                 AND NOT (
+                                     substr(
+                                         b.request_id,
+                                         length('grok_session:' || b.grok_sid || ':idx') + 1,
+                                         length(b.request_id)
+                                             - length('grok_session:' || b.grok_sid || ':idx')
+                                             - length(':' || b.model)
+                                     ) GLOB '*[^0-9]*'
+                                 )
+                            THEN 'grok_session_legacy:'
+                                 || b.grok_sid
+                                 || ':' || b.created_at
+                                 || ':' || b.model
+                                 || ':' || b.input_tokens
+                                 || ':' || b.output_tokens
+                                 || ':' || b.cache_read_tokens
+                            ELSE NULL
+                        END AS legacy_alias_base,
+                        CASE
+                            WHEN b.data_source = 'grok_session'
+                                 AND substr(
+                                     b.request_id,
+                                     1,
+                                     length('grok_session:' || b.grok_sid || ':fallback:')
+                                 ) = 'grok_session:' || b.grok_sid || ':fallback:'
+                                 AND substr(
+                                     b.request_id,
+                                     length(b.request_id) - length(':' || b.model) + 1
+                                 ) = ':' || b.model
+                                 AND length(b.request_id)
+                                     >= length('grok_session:' || b.grok_sid || ':fallback:')
+                                        + 64
+                                        + length(':' || b.model)
+                                 AND NOT (
+                                     substr(
+                                         b.request_id,
+                                         length('grok_session:' || b.grok_sid || ':fallback:') + 1,
+                                         64
+                                     ) GLOB '*[^0-9a-f]*'
+                                 )
+                                 AND (
+                                     length(b.request_id)
+                                         = length('grok_session:' || b.grok_sid || ':fallback:')
+                                           + 64
+                                           + length(':' || b.model)
+                                     OR (
+                                         length(b.request_id)
+                                             > length('grok_session:' || b.grok_sid || ':fallback:')
+                                               + 65
+                                               + length(':' || b.model)
+                                         AND substr(
+                                             b.request_id,
+                                             length('grok_session:' || b.grok_sid || ':fallback:') + 65,
+                                             1
+                                         ) = '#'
+                                         AND NOT (
+                                             substr(
+                                                 b.request_id,
+                                                 length('grok_session:' || b.grok_sid || ':fallback:') + 66,
+                                                 length(b.request_id)
+                                                     - length('grok_session:' || b.grok_sid || ':fallback:')
+                                                     - 65
+                                                     - length(':' || b.model)
+                                             ) GLOB '*[^0-9]*'
+                                         )
+                                     )
+                                 )
+                            THEN 1
+                            ELSE 0
+                        END AS is_grok_gen_fallback
+                 FROM base_logs b
+             )
+             INSERT OR IGNORE INTO session_usage_dedup
+                 (data_source, request_id, semantic_id, has_entry_id)
+             SELECT p.data_source,
+                    p.request_id,
+                    CASE
+                        WHEN p.legacy_alias_base IS NOT NULL
+                        THEN p.legacy_alias_base
+                             || ':rank'
+                             || (
+                                 (SELECT COUNT(*) FROM session_usage_dedup d
+                                  WHERE d.data_source = p.data_source
+                                    AND substr(d.semantic_id, 1, length(p.legacy_alias_base) + 5)
+                                        = p.legacy_alias_base || ':rank')
+                                 + ROW_NUMBER() OVER (
+                                     PARTITION BY p.data_source, p.legacy_alias_base
+                                     ORDER BY p.request_id
+                                 ) - 1
+                             )
+                        WHEN p.data_source = 'grok_session'
+                             AND p.is_grok_gen_fallback != 0
+                        THEN 'grok_session_semantic:'
+                             || substr(
+                                 p.request_id,
+                                 length('grok_session:' || p.grok_sid || ':fallback:') + 1
+                             )
+                        WHEN p.data_source = 'grok_session'
+                             AND p.is_grok_gen_fallback = 0
+                        THEN 'grok_session_model:' || p.model
+                        ELSE p.request_id
+                    END,
+                    CASE
+                        WHEN p.data_source = 'grok_session'
+                        THEN CASE
+                            WHEN p.is_grok_gen_fallback != 0
+                              OR p.model = 'unknown'
+                              OR p.legacy_alias_base IS NOT NULL
+                            THEN 0
+                            ELSE 1
+                        END
+                        WHEN p.request_id LIKE '%:fallback:%'
+                          OR p.request_id LIKE '%:unknown'
+                          OR p.legacy_alias_base IS NOT NULL
+                        THEN 0
+                        ELSE 1
+                    END
+             FROM pruned p",
+            [cutoff],
+        )
+        .map_err(|e| AppError::Database(format!("Backfilling session_usage_dedup failed: {e}")))?;
+
+        // 在删除即将归档的会话明细前，将既有账本行（排除指向其它主键的转发别名、`*_prune_bound:` 与 `*_legacy:`）
+        // 刷新/附加为权威最终 `\x1f<in>:<out>:<cr>` 计数器指纹（Pass-14 P1 #4/#5/#7 & Pass-28 P1 #4），使归档后的稳定所有者与无 ID 回退行
+        // 在后续多成员碰撞组或回滚扫描中始终保有剪枝时刻的精确最终 token 计数。
+        conn.execute(
+            "UPDATE session_usage_dedup
+             SET semantic_id = (
+                     CASE
+                         WHEN instr(session_usage_dedup.semantic_id, char(31)) > 0
+                         THEN substr(
+                             session_usage_dedup.semantic_id,
+                             1,
+                             instr(session_usage_dedup.semantic_id, char(31)) - 1
+                         )
+                         ELSE session_usage_dedup.semantic_id
+                     END
+                 )
+                 || char(31)
+                 || (
+                     SELECT MAX(0, l.input_tokens)
+                            || ':' || MAX(0, l.output_tokens)
+                            || ':' || MAX(0, l.cache_read_tokens)
+                     FROM proxy_request_logs l
+                     WHERE l.data_source = session_usage_dedup.data_source
+                       AND l.request_id = session_usage_dedup.request_id
+                 )
+             WHERE data_source IN ('gemini_session', 'grok_session')
+               AND semantic_id NOT GLOB 'gemini_session_prune_bound:*'
+               AND semantic_id NOT GLOB 'grok_session_prune_bound:*'
+               AND semantic_id NOT GLOB 'gemini_session_legacy:*'
+               AND semantic_id NOT GLOB 'grok_session_legacy:*'
+               AND semantic_id NOT GLOB 'gemini_session_forwarded:*'
+               AND NOT (
+                   has_entry_id = 1
+                   AND semantic_id != request_id
+                   AND (
+                       semantic_id GLOB 'gemini_session:*'
+                       OR semantic_id GLOB 'grok_session:*'
+                       OR semantic_id GLOB 'grok_session_ambiguous:*'
+                   )
+               )
+               AND EXISTS (
+                   SELECT 1 FROM proxy_request_logs l
+                   WHERE l.created_at < ?1
+                     AND l.data_source = session_usage_dedup.data_source
+                     AND l.request_id = session_usage_dedup.request_id
+               )",
+            [cutoff],
+        )
+        .map_err(|e| {
+            AppError::Database(format!(
+                "Enriching session_usage_dedup counters before prune failed: {e}"
+            ))
+        })?;
+
+        // Pass-28 P1 #9 & Pass-29 P2 #15：在剪枝删除 grokbuild 代理直录明细前，将其权威整秒时间戳按 20 位零填充定宽十进制键
+        // 持久化至 `session_usage_dedup` (`data_source = 'grok_proxy_ts'`)，并与实时窗口查询共享完全相同的 `data_source_expr("l")` 谓词
+        // （`COALESCE(l.data_source, 'proxy') = 'proxy'`），确保 `'proxy'`、历史 `NULL`、显式空串 `''` 与 `'grok_session'` 在剪枝前后判定完全一致。
+        let proxy_source_sql = crate::services::usage_stats::data_source_expr("l");
+        let persist_grok_proxy_ts_sql = format!(
+            "INSERT OR IGNORE INTO session_usage_dedup
+                 (data_source, request_id, semantic_id, has_entry_id)
+             SELECT DISTINCT 'grok_proxy_ts',
+                    printf('%020d', MAX(0, l.created_at)),
+                    CAST(l.created_at AS TEXT),
+                    1
+             FROM proxy_request_logs l
+             WHERE l.created_at < ?1
+               AND {proxy_source_sql} = 'proxy'
+               AND l.app_type = 'grokbuild'"
+        );
+        conn.execute(&persist_grok_proxy_ts_sql, [cutoff])
+            .map_err(|e| {
+                AppError::Database(format!(
+                    "Persisting grokbuild proxy activity timestamps before prune failed: {e}"
+                ))
+            })?;
+
         // INSERT uses the effective-log filter to exclude duplicate session rows.
         // DELETE intentionally prunes all old details so those duplicates are discarded.
         let deleted = conn
@@ -551,10 +821,10 @@ mod tests {
             conn.execute(
                 "INSERT INTO proxy_request_logs (
                     request_id, provider_id, app_type, model, request_model, pricing_model,
-                    input_tokens, output_tokens, total_cost_usd,
-                    latency_ms, status_code, created_at
+                    input_tokens, output_tokens, input_reported, output_reported, cache_read_reported,
+                    total_cost_usd, latency_ms, status_code, created_at
                 ) VALUES ('prune-backfill', 'p1', 'codex', 'gpt-5.5', 'gpt-5.5', 'gpt-5.5',
-                          1000000, 0, '0', 100, 200, ?1)",
+                          1000000, 0, 1, 1, 1, '0', 100, 200, ?1)",
                 rusqlite::params![old_ts],
             )?;
         }

@@ -92,10 +92,25 @@ pub(crate) fn usage_rate_denominator_reported_sql(alias: &str) -> String {
 
 pub(crate) fn usage_priced_sql(alias: &str) -> String {
     // Legacy Grok session totals can be positive lower bounds without local pricing.
+    // Legacy rows with NULL cost_complete must also have complete token evidence:
+    // - cache-inclusive rows with input_tokens > 0 require cache_read evidence;
+    // - v28+ I/O-evidence-tracked rows (carrying input_reported or output_reported)
+    //   require both input_reported and output_reported so thoughts-only Gemini rows
+    //   (input_reported = 1, output_reported = 0, output_tokens > 0) are never treated as priced,
+    //   while v27 rows (cache_read_reported = 1, input_reported = 0, output_reported = 0)
+    //   remain valid when both input_tokens > 0 and output_tokens > 0.
+    let inclusive = inclusive_input_sql(alias);
     format!("(COALESCE({alias}.cost_complete,
-        CAST({alias}.total_cost_usd AS REAL) > 0 AND ({alias}.data_source <> 'grok_session' OR
+        CAST({alias}.total_cost_usd AS REAL) > 0
+        AND ({alias}.data_source <> 'grok_session' OR
             CAST({alias}.input_cost_usd AS REAL) > 0 OR CAST({alias}.output_cost_usd AS REAL) > 0 OR
-            CAST({alias}.cache_read_cost_usd AS REAL) > 0)) OR
+            CAST({alias}.cache_read_cost_usd AS REAL) > 0)
+        AND (NOT {inclusive} OR {alias}.input_tokens = 0 OR
+            ({alias}.cache_read_reported OR {alias}.cache_read_tokens > 0))
+        AND ({alias}.input_reported OR {alias}.input_tokens > 0)
+        AND ({alias}.output_reported OR {alias}.output_tokens > 0)
+        AND (NOT ({alias}.input_reported OR {alias}.output_reported)
+             OR ({alias}.input_reported AND {alias}.output_reported))) OR
         trim({alias}.cost_multiplier) = '0' OR
         (trim({alias}.cost_multiplier) GLOB '0.0*' AND trim(substr(trim({alias}.cost_multiplier), 3), '0') = ''))")
 }

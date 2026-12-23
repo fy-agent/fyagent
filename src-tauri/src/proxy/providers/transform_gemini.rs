@@ -1209,10 +1209,15 @@ pub(crate) fn build_anthropic_usage(usage: Option<&Value>) -> Value {
         .get("promptTokenCount")
         .and_then(|value| value.as_u64())
         .unwrap_or(0);
+    let candidates_tokens = usage
+        .get("candidatesTokenCount")
+        .and_then(|value| value.as_u64());
+    let thoughts_tokens = usage
+        .get("thoughtsTokenCount")
+        .and_then(|value| value.as_u64());
     let total_tokens = usage
         .get("totalTokenCount")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0);
+        .and_then(|value| value.as_u64());
     let cached_tokens = usage
         .get("cachedContentTokenCount")
         .and_then(|value| value.as_u64());
@@ -1220,10 +1225,16 @@ pub(crate) fn build_anthropic_usage(usage: Option<&Value>) -> Value {
     // 语义下 input_tokens 必须是不含 cache 的 fresh input、cache_read 单列。本路径转成
     // Anthropic 后以 app_type=claude 记账，calculator 对 claude 设 input_includes_cache_read
     // =false 不再从 input 扣 cache，因此这里必须先扣减，否则缓存 token 会被双重计费
-    // （一次按完整 input 价、一次按 cache_read 价）。output 仍按 total-prompt 计算
-    // （prompt 是总输入，扣减只作用于 input/cache 的拆分，不影响 output）。
+    // （一次按完整 input 价、一次按 cache_read 价）。output 优先按 total-prompt 计算
+    // （prompt 是总输入，扣减只作用于 input/cache 的拆分，不影响 output），若尾块未提供
+    // totalTokenCount 则回退到 candidatesTokenCount + thoughtsTokenCount。
     let input_tokens = prompt_tokens.saturating_sub(cached_tokens.unwrap_or(0));
-    let output_tokens = total_tokens.saturating_sub(prompt_tokens);
+    let output_tokens = crate::proxy::usage::parser::resolve_gemini_output_tokens(
+        prompt_tokens,
+        total_tokens,
+        candidates_tokens,
+        thoughts_tokens,
+    );
 
     let mut result = json!({
         "input_tokens": input_tokens,

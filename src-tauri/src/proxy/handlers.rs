@@ -508,7 +508,7 @@ async fn write_claude_usage_log(state: &ProxyState, log: ClaudeUsageLog) {
     .await;
 }
 
-fn spawn_claude_usage_log(
+async fn spawn_claude_usage_log(
     state: &ProxyState,
     ctx: &RequestContext,
     response: &Value,
@@ -516,7 +516,7 @@ fn spawn_claude_usage_log(
     is_streaming: bool,
     reported: &ReportedTokenObserver,
 ) {
-    if !usage_logging_enabled(state) {
+    if !usage_logging_enabled(state).await {
         return;
     }
     let Some(log) = prepare_claude_usage_log(ctx, response, status_code, is_streaming, reported)
@@ -568,7 +568,7 @@ async fn handle_claude_transform(
         transform_responses::anthropic_web_search_tool_name(original_body).map(ToString::to_string);
     let hosted_web_search_max_uses =
         transform_responses::anthropic_web_search_max_uses(original_body);
-    let reported = ReportedTokenObserver::new(usage_logging_enabled(state));
+    let reported = ReportedTokenObserver::new(usage_logging_enabled(state).await);
 
     if use_streaming {
         // 根据 api_format 选择流式转换器
@@ -601,7 +601,7 @@ async fn handle_claude_transform(
         };
 
         // 创建使用量收集器；关闭 usage logging 时不要再解析转换后的 SSE。
-        let usage_collector = if usage_logging_enabled(state) {
+        let usage_collector = if usage_logging_enabled(state).await {
             let state = state.clone();
             let provider_id = ctx.provider.id.clone();
             let request_model = ctx.request_model.clone();
@@ -830,7 +830,7 @@ async fn handle_claude_transform(
         Ok(response) => response,
         Err(error) => {
             log::error!("[Claude] 转换响应失败: {}", get_log_error_message(&error));
-            if usage_logging_enabled(state) {
+            if usage_logging_enabled(state).await {
                 if let Some(log) = raw_usage_response.as_ref().and_then(|response| {
                     prepare_claude_usage_log(ctx, response, status.as_u16(), false, &reported)
                 }) {
@@ -853,7 +853,8 @@ async fn handle_claude_transform(
         status.as_u16(),
         false,
         &reported,
-    );
+    )
+    .await;
 
     // 构建响应
     let mut builder = axum::response::Response::builder().status(status);
@@ -1289,7 +1290,8 @@ async fn handle_codex_native_compaction_response(
     let compaction_stream = super::providers::codex_compaction::create_native_compaction_sse_stream(
         response.bytes_stream(),
     );
-    let usage_collector = create_usage_collector(ctx, state, status.as_u16(), &CODEX_PARSER_CONFIG);
+    let usage_collector =
+        create_usage_collector(ctx, state, status.as_u16(), &CODEX_PARSER_CONFIG).await;
     let logged_stream = create_logged_passthrough_stream(
         compaction_stream,
         ctx.tag,
@@ -1588,7 +1590,8 @@ async fn handle_codex_late_arguments_repair(
         super::providers::responses_late_arguments::create_late_arguments_repair_stream(
             response.bytes_stream(),
         );
-    let usage_collector = create_usage_collector(ctx, state, status.as_u16(), &CODEX_PARSER_CONFIG);
+    let usage_collector =
+        create_usage_collector(ctx, state, status.as_u16(), &CODEX_PARSER_CONFIG).await;
     let logged_stream = create_logged_passthrough_stream(
         repair_stream,
         ctx.tag,
@@ -1644,7 +1647,7 @@ async fn handle_codex_xai_native_responses_rewrite(
                 restore_map,
             );
         let usage_collector =
-            create_usage_collector(ctx, state, status.as_u16(), &CODEX_PARSER_CONFIG);
+            create_usage_collector(ctx, state, status.as_u16(), &CODEX_PARSER_CONFIG).await;
         let logged_stream = create_logged_passthrough_stream(
             restore_stream,
             ctx.tag,
@@ -1776,7 +1779,7 @@ async fn handle_codex_chat_to_responses_transform(
         let stream = response.bytes_stream();
         let raw_usage = std::sync::Arc::new(std::sync::Mutex::new(TokenUsage::default()));
         let observed = raw_usage.clone();
-        let logging = usage_logging_enabled(state);
+        let logging = usage_logging_enabled(state).await;
         let sse_stream =
             create_responses_sse_stream_with_usage_observer(stream, tool_context, move |chunk| {
                 if logging {
@@ -1788,7 +1791,7 @@ async fn handle_codex_chat_to_responses_transform(
             });
         let sse_stream = record_responses_sse_stream(sse_stream, state.codex_chat_history.clone());
 
-        let usage_collector = if usage_logging_enabled(state) {
+        let usage_collector = if usage_logging_enabled(state).await {
             let state = state.clone();
             let provider_id = ctx.provider.id.clone();
             let request_model = ctx.request_model.clone();
@@ -2032,7 +2035,7 @@ async fn handle_codex_anthropic_to_responses_transform(
     // Preserve live streaming when the gateway marks SSE correctly or omits an
     // explicit JSON media type. Explicit JSON is buffered below so 2xx error
     // envelopes and gateways that ignore stream:true can be converted faithfully.
-    let reported = ReportedTokenObserver::new(usage_logging_enabled(state));
+    let reported = ReportedTokenObserver::new(usage_logging_enabled(state).await);
     if response.is_sse() || (is_stream && !response.is_json()) {
         let stream = response.bytes_stream();
         let sse_stream = create_responses_sse_stream_from_anthropic_observed(
@@ -2047,7 +2050,8 @@ async fn handle_codex_anthropic_to_responses_transform(
             status,
             connection_guard,
             reported,
-        );
+        )
+        .await;
     }
 
     let body_timeout =
@@ -2103,7 +2107,8 @@ async fn handle_codex_anthropic_to_responses_transform(
             status,
             connection_guard,
             reported,
-        );
+        )
+        .await;
     }
 
     let _connection_guard = connection_guard;
@@ -2188,7 +2193,7 @@ async fn handle_codex_anthropic_to_responses_transform(
         })
 }
 
-fn build_codex_anthropic_sse_response(
+async fn build_codex_anthropic_sse_response(
     sse_stream: impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     ctx: &RequestContext,
     state: &ProxyState,
@@ -2196,7 +2201,7 @@ fn build_codex_anthropic_sse_response(
     connection_guard: Option<ActiveConnectionGuard>,
     reported: ReportedTokenObserver,
 ) -> Result<axum::response::Response, ProxyError> {
-    let usage_collector = if usage_logging_enabled(state) {
+    let usage_collector = if usage_logging_enabled(state).await {
         let state = state.clone();
         let provider_id = ctx.provider.id.clone();
         let request_model = ctx.request_model.clone();
@@ -3288,6 +3293,10 @@ async fn log_forward_error(
 ) {
     use super::usage::logger::UsageLogger;
 
+    if !usage_logging_enabled(state).await {
+        return;
+    }
+
     let status_code = map_proxy_error_to_status(error);
     let error_message = get_log_error_message(error);
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -3348,7 +3357,7 @@ async fn log_usage(
 ) {
     use super::usage::logger::UsageLogger;
 
-    if !usage_logging_enabled(state) {
+    if !usage_logging_enabled(state).await {
         return;
     }
 
@@ -4487,5 +4496,101 @@ mod stack_tests {
         .await
         .expect("models");
         assert_eq!(body, json!({ "data": [], "has_more": false }));
+    }
+
+    async fn make_error_log_ctx(state: &ProxyState, id: &str) -> RequestContext {
+        let request = json!({ "model": "claude-sonnet-4-5", "messages": [] });
+        let provider = crate::provider::Provider::with_id(
+            id.to_string(),
+            format!("Provider {id}"),
+            json!({}),
+            None,
+        );
+        RequestContext::new(
+            state,
+            &request,
+            &Default::default(),
+            crate::app_config::AppType::Claude,
+            "Claude",
+            "claude",
+            Some(crate::mode::stack::StackTarget {
+                provider,
+                original_model: "claude-sonnet-4-5".into(),
+                upstream_model: "claude-sonnet-4-5".into(),
+            }),
+        )
+        .await
+        .expect("build test RequestContext")
+    }
+
+    #[tokio::test]
+    async fn log_forward_error_skips_write_when_logging_disabled() {
+        let state = proxy_state();
+        state.config.write().await.enable_logging = false;
+
+        let ctx = make_error_log_ctx(&state, "p-disabled").await;
+        let error = ProxyError::Timeout("upstream timeout".to_string());
+        log_forward_error(&state, &ctx, true, &error).await;
+
+        let count: i64 = state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "enable_logging=false 时失败请求也不得写入日志表");
+    }
+
+    #[tokio::test]
+    async fn log_forward_error_stays_disabled_under_config_write_lock_contention_and_logs_when_enabled(
+    ) {
+        // 1) enable_logging=false 且配置写锁正被持有时，不得 fail-open 越权写入
+        let disabled_state = proxy_state();
+        let ctx_disabled = make_error_log_ctx(&disabled_state, "p-contended").await;
+        let write_guard = {
+            let mut guard = disabled_state.config.write().await;
+            guard.enable_logging = false;
+            guard
+        };
+        let state_task = disabled_state.clone();
+        let task = tokio::spawn(async move {
+            let error = ProxyError::Timeout("upstream timeout".to_string());
+            log_forward_error(&state_task, &ctx_disabled, true, &error).await;
+        });
+        tokio::task::yield_now().await;
+        drop(write_guard);
+        task.await.unwrap();
+
+        let disabled_count: i64 = disabled_state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            disabled_count, 0,
+            "配置写锁竞争期间 enable_logging=false 仍必须 fail-closed 不落库"
+        );
+
+        // 2) 正向对照：enable_logging=true 时失败请求正常写入 1 条错误日志
+        let enabled_state = proxy_state();
+        enabled_state.config.write().await.enable_logging = true;
+        let ctx_enabled = make_error_log_ctx(&enabled_state, "p-enabled").await;
+        let error = ProxyError::Timeout("upstream timeout".to_string());
+        log_forward_error(&enabled_state, &ctx_enabled, true, &error).await;
+
+        let enabled_count: i64 = enabled_state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            enabled_count, 1,
+            "enable_logging=true 时应写入 1 条失败请求日志"
+        );
     }
 }
