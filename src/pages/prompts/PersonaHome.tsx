@@ -803,6 +803,7 @@ export function PersonaHome({
   loading,
   error,
   toolbar,
+  overlay,
   onRefresh,
   onNew,
   onAssign,
@@ -1415,6 +1416,10 @@ export function PersonaHome({
                 : "选 Agent"}
             </button>
           </div>
+        )}
+
+        {overlay !== null && overlay !== undefined && overlay !== false && (
+          <div className="fy-ph-overlay">{overlay}</div>
         )}
 
         <div className="fy-ph-scroll" ref={scrollRef}>

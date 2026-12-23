@@ -301,6 +301,12 @@ function Catalog({
         busy={!!intent}
         error={[...new Set(errors.filter(Boolean))].join(" ")}
         toolbar={toolbar}
+        overlay={
+          <>
+            {capabilities.overlay}
+            {memories.overlay}
+          </>
+        }
         onRefresh={() => {
           refreshLibrary();
           capabilities.refresh();
@@ -310,8 +316,6 @@ function Catalog({
         onAssign={assign}
         onNew={() => open({ kind: "new", scope: "personal" })}
       />
-      {capabilities.overlay}
-      {memories.overlay}
       <AnimatePresence>
         {intent && (
           <PersonaEditor

@@ -36,6 +36,7 @@ export interface PersonaHomeProps {
   loading: boolean;
   error?: string;
   toolbar: ReactNode;
+  overlay?: ReactNode;
   onRefresh: () => void;
   onNew: () => void;
   onAssign: (ids: string[]) => void;

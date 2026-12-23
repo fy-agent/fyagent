@@ -53,11 +53,14 @@ function branch(
     any("conflict") ||
     any("failed") ||
     files.some((row) => last(row) === "failed");
-  const verified = files.every(
-    (row) =>
-      row.file.status === "unchanged" ||
-      (done ? row.file.status === "written" : last(row) === "verified"),
-  );
+  // Preview equality can go stale before confirmation. In live and replay
+  // frames only this run's event counts. Its final report supersedes events.
+  const isVerified = (row: FileStep) =>
+    !lost &&
+    (done
+      ? row.file.status === "written" || row.file.status === "unchanged"
+      : last(row) === "verified");
+  const verified = files.every(isVerified);
   const status: WriteBranch["status"] =
     lost || any("unverified")
       ? "uncertain"
@@ -128,19 +131,21 @@ function branch(
       !events.length ||
       (done && last(row) !== "verified" && last(row) !== "restored")
     ) {
-      const text =
-        file.status === "unchanged"
-          ? "与原文一致"
-          : file.status === "written"
-            ? "已写入并核对"
-            : file.status === "restored"
-              ? "已恢复原状"
-              : lost
-                ? "结果待核对"
+      const waiting = !done;
+      const text = lost
+        ? "结果待核对"
+        : waiting
+          ? "等待处理"
+          : file.status === "unchanged"
+            ? "与原文一致"
+            : file.status === "written"
+              ? "已写入并核对"
+              : file.status === "restored"
+                ? "已恢复原状"
                 : "等待处理";
       steps.push({
         label: prefix + text,
-        status: lost ? "error" : file.status === "ready" ? "pending" : "done",
+        status: lost ? "error" : waiting ? "pending" : "done",
       });
     }
   }
@@ -183,6 +188,10 @@ function branch(
     steps,
     summary: summary[status],
     paths: files.map((row) => row.file.path).filter(Boolean),
+    verifiedPaths: files
+      .filter(isVerified)
+      .map((row) => row.file.path)
+      .filter(Boolean),
   };
 }
 

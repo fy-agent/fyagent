@@ -42,6 +42,54 @@ const run: WriteRun = {
   ],
 };
 describe("document-level persona progress", () => {
+  it("waits for an unchanged preview target and counts a mixed result per file in replay", () => {
+    const pending: WriteRun = {
+      ...run,
+      preview: {
+        ...preview,
+        files: [
+          file("a", ["2"]),
+          { ...file("b", ["2"]), status: "unchanged", before: "text" },
+        ],
+      },
+      events: run.events.slice(0, 2),
+    };
+    const [row] = writeBranches(pending, titles, 6);
+    expect(row.status).toBe("running");
+    expect(row.steps.at(-1)?.status).toBe("pending");
+    expect(row.verifiedPaths).toEqual(["a"]);
+
+    const frames = recordedFrames(
+      {
+        ...pending,
+        events: [...pending.events, { fileIndex: 1, stage: "failed", atMs: 7 }],
+        phase: "finished",
+        result: {
+          ...pending.preview,
+          token: null,
+          receipt: "batch",
+          files: [
+            { ...pending.preview.files[0], status: "written" },
+            {
+              ...pending.preview.files[1],
+              status: "conflict",
+              before: "external",
+            },
+          ],
+        },
+      },
+      titles,
+    );
+    expect(
+      frames.map(({ branches: [b] }) => [b.status, b.verifiedPaths]),
+    ).toEqual([
+      ["running", []],
+      ["running", ["a"]],
+      ["failed", ["a"]],
+      ["failed", ["a"]],
+    ]);
+  });
+
   it("shares a file across documents and waits for every target before completion", () => {
     const rows = writeBranches(run, titles, 12);
     expect(rows.map((r) => [r.title, r.status, r.elapsedMs])).toEqual([

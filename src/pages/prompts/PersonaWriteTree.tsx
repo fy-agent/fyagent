@@ -22,6 +22,7 @@ export interface WriteBranch {
   }[];
   summary: string;
   paths: string[];
+  verifiedPaths: string[];
 }
 
 export interface WriteTreeProps {
@@ -102,24 +103,18 @@ function uniquePathsOf(branches: readonly WriteBranch[]): string[] {
 }
 
 function countVerifiedPaths(branches: readonly WriteBranch[]): number {
-  const pathStatuses = new Map<string, boolean>();
+  const verified = new Set<string>();
   for (const branch of branches) {
-    const branchOk = branch.status === "verified";
-    for (const rawPath of branch.paths) {
+    if (!branch.verifiedPaths.length) continue;
+    const branchPaths = new Set(branch.paths.map((path) => path.trim()));
+    for (const rawPath of branch.verifiedPaths) {
       const trimmed = rawPath.trim();
-      if (!trimmed) continue;
-      const prev = pathStatuses.get(trimmed);
-      pathStatuses.set(
-        trimmed,
-        prev === undefined ? branchOk : prev && branchOk,
-      );
+      if (trimmed && branchPaths.has(trimmed)) {
+        verified.add(trimmed);
+      }
     }
   }
-  let verified = 0;
-  for (const ok of pathStatuses.values()) {
-    if (ok) verified += 1;
-  }
-  return verified;
+  return verified.size;
 }
 
 function branchVisualState(status: WriteBranch["status"]): VisualTone {
@@ -230,6 +225,7 @@ function buildSourceKey(
       branch.summary,
       branch.steps.map((step) => [step.label, step.status]),
       branch.paths,
+      branch.verifiedPaths,
     ]),
   ]);
 }
@@ -248,6 +244,7 @@ function cloneBranch(branch: WriteBranch): WriteBranch {
     ...branch,
     steps: branch.steps.map((step) => ({ ...step })),
     paths: [...branch.paths],
+    verifiedPaths: [...branch.verifiedPaths],
   };
 }
 
@@ -263,6 +260,7 @@ function buildReplayFrames(branches: readonly WriteBranch[]): ReplayFrame[] {
     steps: [],
     summary: "",
     paths: [...branch.paths],
+    verifiedPaths: [],
   }));
 
   const frames: ReplayFrame[] = [
@@ -331,6 +329,7 @@ function buildReplayFrames(branches: readonly WriteBranch[]): ReplayFrame[] {
           elapsedMs: sanitizeMs(source.elapsedMs),
           steps: visibleSteps,
           summary: source.summary,
+          verifiedPaths: source.verifiedPaths,
         };
       } else {
         working[branchIndex] = {
@@ -358,6 +357,7 @@ function buildReplayFrames(branches: readonly WriteBranch[]): ReplayFrame[] {
       status: source.status,
       elapsedMs: sanitizeMs(source.elapsedMs),
       summary: source.summary,
+      verifiedPaths: source.verifiedPaths,
     };
     frames.push({
       phase: "running",

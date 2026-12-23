@@ -27,6 +27,7 @@ function makeBranch(overrides: Partial<WriteBranch> = {}): WriteBranch {
     ],
     summary: "",
     paths: ["/Users/demo/.codex/AGENTS.md"],
+    verifiedPaths: [],
     ...overrides,
   };
 }
@@ -460,6 +461,57 @@ describe("PersonaWriteTree", () => {
       "live",
     );
     expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it("counts verified files from verifiedPaths in live and replay modes for a partial mixed branch", () => {
+    vi.useFakeTimers();
+
+    const pathA = "/Users/demo/.codex/a.md";
+    const pathB = "/Users/demo/.codex/b.md";
+    const { container } = renderTree({
+      phase: "finished",
+      branches: [
+        makeBranch({
+          id: "b-mixed",
+          title: "多端规则文档",
+          status: "failed",
+          elapsedMs: 920,
+          steps: [
+            { label: "已写入 a.md", status: "done" },
+            { label: "写入 b.md 时发现冲突", status: "error" },
+          ],
+          summary: "部分文件未能写入",
+          paths: [pathA, pathB],
+          verifiedPaths: [pathA, pathA, "/Users/demo/.codex/outside.md"],
+        }),
+      ],
+    });
+
+    const readStats = () => {
+      const footer = container.querySelector("footer.fw-foot");
+      expect(footer).not.toBeNull();
+      return Array.from(
+        (footer as HTMLElement).querySelectorAll(".fw-stat"),
+      ).map((node) => [
+        node.querySelector("span")?.textContent,
+        node.querySelector("b")?.textContent,
+      ]);
+    };
+
+    expect(readStats()).toContainEqual(["已核对", "0/1"]);
+    expect(readStats()).toContainEqual(["文件", "1/2"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "回看过程" }));
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+
+    expect(container.querySelector("section.fyw")).toHaveAttribute(
+      "data-mode",
+      "replay",
+    );
+    expect(readStats()).toContainEqual(["已核对", "0/1"]);
+    expect(readStats()).toContainEqual(["文件", "1/2"]);
   });
 
   it("preserves confirmed CSS geometry, dark theme selectors, reduced motion rules, and no standalone dialog overlay", () => {

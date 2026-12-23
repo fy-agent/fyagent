@@ -54,6 +54,16 @@ afterEach(() => {
 });
 
 describe("PersonaHome", () => {
+  it("keeps recovery actions inside the home and outside the scrolling list", () => {
+    const { container } = renderHome({
+      overlay: <button type="button">重新读取核对</button>,
+    });
+    const recovery = screen.getByRole("button", { name: "重新读取核对" });
+    const scroll = container.querySelector(".fy-ph-scroll");
+    expect(scroll?.parentElement).toContainElement(recovery);
+    expect(scroll).not.toContainElement(recovery);
+  });
+
   it("renders default all view, mascot, 7 real kinds and 4 states with live counts", () => {
     const entries: CatalogEntry[] = [
       makeEntry({ id: "e-ins", kind: "instruction", state: "kept" }),

@@ -402,15 +402,26 @@
 }
 
 .fy-workspace-stage:has(
-  > :not([hidden]) :is(.fy-split-page, .fy-feature-workspace, .fy-sessions-page)
+  > :not([hidden])
+    :is(
+      .fy-split-page,
+      .fy-feature-workspace,
+      .fy-sessions-page,
+      .fy-persona-home
+    )
 ) {
   overflow: hidden;
 }
 
 .fy-workspace-stage
-  > :has(> :is(.fy-split-page, .fy-feature-workspace, .fy-sessions-page)):not(
-    [hidden]
-  ) {
+  > :has(
+    > :is(
+      .fy-split-page,
+      .fy-feature-workspace,
+      .fy-sessions-page,
+      .fy-persona-home
+    )
+  ):not([hidden]) {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;

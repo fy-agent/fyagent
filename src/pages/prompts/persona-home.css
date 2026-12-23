@@ -631,6 +631,45 @@
   color: var(--ph-fg);
 }
 
+/* ===== Overlay Notices Region (fixed above list scroll) ===== */
+.fy-ph-overlay {
+  width: min(calc(100% - 2 * var(--ph-gap)), var(--ph-max));
+  margin: 0 auto;
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.fy-ph-overlay:empty {
+  display: none;
+}
+
+.fy-ph-overlay
+  :is(.fy-persona-cap-overlay-notices, .fy-pm-overlay-notices):empty {
+  display: none;
+}
+
+.fy-ph-overlay:has(> :not(:empty)) {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 0;
+  max-height: min(24vh, 180px);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-bottom: 1px solid var(--ph-line);
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--ph-fg) 18%, transparent) transparent;
+}
+
+.fy-ph-overlay :is(.fy-persona-cap-overlay-notices, .fy-pm-overlay-notices) {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  min-width: 0;
+}
+
 /* ===== Scroll Region ===== */
 .fy-ph-scroll {
   flex: 1 1 auto;
