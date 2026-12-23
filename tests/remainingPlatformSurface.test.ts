@@ -835,6 +835,29 @@ describe("durable supported-platform surface contract", () => {
         expect.objectContaining({ rule: "macos-posix:unexpected-variable" }),
       ]),
     );
+    const personaRead = checker.MACOS_POSIX_CONTRACT.find(
+      (contract) => contract.id === "persona-opencode-macos-config",
+    )!;
+    const movedRead = entries.map((entry) =>
+      entry.path === personaRead.file
+        ? {
+            ...entry,
+            source: entry.source.replace(
+              personaRead.snippet,
+              personaRead.snippet.replace(
+                'target_os = "macos"',
+                'target_os = "windows"',
+              ),
+            ),
+          }
+        : entry,
+    );
+    expect(checker.scanDirectoryConventionContract(movedRead)).toContainEqual(
+      expect.objectContaining({
+        path: personaRead.file,
+        rule: "macos-posix:contract-drift",
+      }),
+    );
     const cliRead = checker.MACOS_POSIX_CONTRACT.find(
       (contract) => contract.id === "cli-bin-macos-read",
     );
