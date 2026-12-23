@@ -318,3 +318,31 @@ Integrated upstream migration, aggregation and account quota; retained Windows f
 ### Status
 
 [OK] **Completed**
+
+
+## Session 16: 0.4.20 数字人格首页与逐项写入
+<!-- trellis-session: v=2 fp=e39a56a41b1f6b36 -->
+
+**Date**: 2026-12-24
+**Task**: 0.4.20 数字人格首页与逐项写入
+**Branch**: `codex/0420-1223`
+
+### Summary
+
+统一四类内容，接入可中止的逐项写入与核对。修正长列表滚动、部分成功文件计数、重开后重复导入。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `53d2de43d` | feat(persona): integrate the unified library and cancellable verified write tree |
+| `5911bb58c` | fix(persona): keep recovery actions visible and count only verified files |
+| `1adb859fa` | fix(prompts): prevent reimporting persona publications on restart |
+
+### Testing
+
+- [OK] 本机确认三款软件的独立配置目录写入及撤回。复核跨软件冲突和重启时的导入，前端 5 项、Rust 2 项定向检查通过。三席复核通过。整版已用 5 轮，未再跑整套检查。
+
+### Status
+
+[OK] **Completed**
