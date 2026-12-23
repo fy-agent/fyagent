@@ -113,7 +113,11 @@ separate when the active project changes.
 ### Replacement and compatibility
 
 - Browser and Tauri use `createHashRouter`. The index redirects to
-  `/workbench` with history replacement.
+  `/knowledge/instructions?view=persona` with history replacement. Preload
+  the prompts route for an empty hash. The persona home has a horizontal
+  header with a workbench link, while a plain instructions URL keeps the
+  existing library. The home owns local search and its keyboard shortcut.
+  The other views retain the global command shortcut.
   Canonical matches normalize case and trailing slashes with replacement and
   retain the search string for feature-owned validation. `__dev/ui-lab` stays
   lazy and restricted to `import.meta.env.DEV`.
@@ -253,7 +257,7 @@ account validity, remote access or completion of optional background queries.
 
 | Condition | Required result |
 | --- | --- |
-| Empty or root hash | Replace with `/workbench` without a notice. |
+| Empty or root hash | Replace with `/knowledge/instructions?view=persona` without a notice. |
 | `#/projects`, `#/health?agent=codex` or an unknown route | Replace with `/workbench?fallback=unknown-route` and drop the old query. |
 | `#/models?target=unknown` or `#/connections/sources?target=codex` | Replace with `/workbench?fallback=unknown-target`. |
 | `#/agents?target=codex&intent=other` | Replace with `/connections/software?target=codex`. |

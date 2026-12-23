@@ -685,6 +685,7 @@ pub(crate) async fn persona_preview(
             None
         };
         let (plan, report) = ctx.persona_preview(request, root)?;
+        host.persona_control.arm(report.token);
         *slot = plan;
         Ok(report)
     })
@@ -694,8 +695,11 @@ pub(crate) async fn persona_preview(
 #[tauri::command]
 pub(crate) async fn persona_apply(
     window: Window,
+    webview: tauri::Webview,
     request: persona::Apply,
+    on_progress: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<persona::Report> {
+    let channel = on_progress.map(|id| id.channel_on(webview));
     run_local(window, move |window, host, ctx| {
         let _gate = host
             .review_gate
@@ -709,9 +713,27 @@ pub(crate) async fn persona_apply(
         slot.as_ref()
             .ok_or(RewriteError::Stale)?
             .verify(request.token)?;
-        ctx.persona_apply(slot.take().ok_or(RewriteError::Stale)?)
+        ctx.persona_apply(
+            slot.take().ok_or(RewriteError::Stale)?,
+            &host.persona_control,
+            |event| {
+                if let Some(channel) = &channel {
+                    let _ = channel.send(event);
+                }
+            },
+        )
     })
     .await
+}
+
+// Cancellation must not queue behind the transaction or the preview lock.
+#[tauri::command]
+pub(crate) fn persona_cancel(window: Window, request: persona::Apply) -> Result<bool> {
+    if window.label() != "main" {
+        return Err(UnsafeInput);
+    }
+    let host = window.try_state::<Host>().ok_or(Unavailable)?;
+    Ok(host.persona_control.cancel(request.token))
 }
 
 #[tauri::command]

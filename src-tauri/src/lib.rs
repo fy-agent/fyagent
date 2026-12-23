@@ -2436,6 +2436,7 @@ pub fn run() {
             commands::persona_save,
             commands::persona_preview,
             commands::persona_apply,
+            commands::persona_cancel,
             commands::persona_undo,
             commands::preview_workbench_rules,
             commands::confirm_workbench_rules,

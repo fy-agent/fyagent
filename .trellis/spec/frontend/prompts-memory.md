@@ -43,6 +43,22 @@ must pass the same discard blocker before switching. Cover selected-library
 writes, invalid targets and dirty cancel/proceed in renderer tests, then repeat
 the Agent-to-Prompts route in the final native build.
 
+### Digital persona
+
+The `view=persona` surface shares the prompts route. Read persona documents
+by active workspace and scope, and project the existing prompt, installed
+skill, MCP and workbench memory sources into a local catalogue. Preserve
+each source's authorization, readback and recovery mechanisms. Never expose
+MCP secrets or serialize a skill, tool or project memory as a persona document.
+Only selected, saved text in the same scope can be assigned as a group.
+
+The `PersonaPort` uses the [native contract](../backend/persona.md). A save
+changes the source only. A recorded publication applies to that version and
+cannot establish current file contents or model adoption. Preview before
+confirming any retry. Group progress by document across resolved files.
+Completion requires all of its files to be verified. A missing terminal
+report leaves results uncertain. Replay uses recorded events without writes.
+
 ## 2. Signatures
 
 Prompts support exactly the native applications whose prompt backends already

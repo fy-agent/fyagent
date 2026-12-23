@@ -94,7 +94,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(284);
+    expect(renderer.commands.size).toBe(285);
     for (const retiredCommand of [
       "get_curated_skill_scenes",
       "preview_discoverable_skill",
@@ -188,6 +188,7 @@ describe("Native ACL contract", () => {
       "persona_save",
       "persona_preview",
       "persona_apply",
+      "persona_cancel",
       "persona_undo",
       "preview_workbench_rules",
       "confirm_workbench_rules",
@@ -351,6 +352,7 @@ describe("Native ACL contract", () => {
         "persona_save",
         "persona_preview",
         "persona_apply",
+        "persona_cancel",
         "persona_undo",
         "preview_workbench_rules",
         "confirm_workbench_rules",

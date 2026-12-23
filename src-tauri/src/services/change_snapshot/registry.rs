@@ -532,6 +532,7 @@ pub(crate) const COMMAND_REGISTRY: &[CommandRegistryEntry] = &[
     write("persona_save", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
     read_only("persona_preview"),
     write("persona_apply", WriteDomain::ProjectAndClientRules, UndoTier::Guarded),
+    write("persona_cancel", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
     write("persona_undo", WriteDomain::ProjectAndClientRules, UndoTier::Guarded),
     read_only("preview_workbench_rules"),
     write("confirm_workbench_rules", WriteDomain::ProjectAndClientRules, UndoTier::Guarded),

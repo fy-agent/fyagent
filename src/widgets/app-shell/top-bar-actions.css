@@ -127,3 +127,26 @@
     padding: 2px 8px;
   }
 }
+
+.fy-persona-return {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding-inline: 6px;
+  color: var(--fy-text-secondary);
+  text-decoration: none;
+  font-weight: var(--fy-weight-medium);
+  font-size: 13px;
+  white-space: nowrap;
+
+  min-height: 32px;
+}
+.fy-persona-return:hover {
+  color: var(--fy-accent);
+}
+@media (max-width: 1000px) {
+  .fy-persona-return span {
+    display: none;
+  }
+}

@@ -21,7 +21,10 @@ use uuid::Uuid;
 mod codex;
 mod omp;
 mod opencode;
+mod progress;
 mod projection;
+pub(crate) use progress::Control;
+use progress::{Run, Stage};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -38,6 +41,24 @@ pub(crate) enum Scope {
     Project,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Usage {
+    Always,
+    Conditional,
+    Manual,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Category {
+    Instruction,
+    Role,
+    Method,
+    Rule,
+    Memory,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Document {
@@ -45,6 +66,12 @@ struct Document {
     title: String,
     body: String,
     source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    condition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    category: Option<Category>,
     version: u64,
     targets: Vec<App>,
 }
@@ -62,6 +89,13 @@ pub(crate) struct State {
     revision: Uuid,
     documents: Vec<Document>,
     last_receipt: Option<Uuid>,
+    last_published: Vec<Publication>,
+}
+
+#[derive(Debug, Serialize)]
+struct Publication {
+    id: Uuid,
+    targets: Vec<App>,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +143,9 @@ enum Status {
     Written,
     Undone,
     Failed,
+    Stopped,
+    Restored,
+    Unverified,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -123,6 +160,10 @@ struct FileResult {
     document_ids: Vec<Uuid>,
     missing: Vec<String>,
     install_prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed_ms: Option<u64>,
 }
 
 #[derive(Serialize, Debug)]
@@ -130,7 +171,7 @@ struct FileResult {
 pub(crate) struct Report {
     scope: Scope,
     revision: Uuid,
-    token: Option<Uuid>,
+    pub(crate) token: Option<Uuid>,
     receipt: Option<Uuid>,
     files: Vec<FileResult>,
 }
@@ -160,8 +201,31 @@ fn validate_targets(targets: &[App]) -> Result<()> {
 }
 
 impl Document {
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        match self.condition.as_deref() {
+            Some(when) => format!(
+                "仅在以下条件下使用这条要求：{when}。其他任务跳过此条。\n{}",
+                self.body
+            )
+            .into(),
+            None => self.body.as_str().into(),
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         validate_targets(&self.targets)?;
+        match (self.usage, self.condition.as_deref()) {
+            (Some(Usage::Conditional), Some(condition))
+                if !condition.trim().is_empty()
+                    && condition.len() <= 1024
+                    && !condition
+                        .chars()
+                        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                    && !privacy::sensitive(condition) => {}
+            (Some(Usage::Manual), None) if self.targets.is_empty() => {}
+            (None | Some(Usage::Always), None) => {}
+            _ => return Err(UnsafeInput),
+        }
         if self.id.is_nil()
             || self.title.trim().is_empty()
             || self.title.len() > 512
@@ -184,7 +248,7 @@ impl Document {
         block::preview_persona(
             None,
             Request::Bind {
-                proposed: self.body.as_bytes(),
+                proposed: self.text().as_bytes(),
             },
         )
         .map_err(|_| UnsafeInput)?;
@@ -219,11 +283,13 @@ impl Workspace {
             return Err(Stale);
         }
         let doc = store::read::<Library>(&self.persona_key(scope)).map_err(storage)?;
+        let (last_receipt, last_published) = self.publications(scope, &doc.value.documents)?;
         Ok(State {
             scope,
             revision: self.persona_revision(scope, doc.stamp),
             documents: doc.value.documents,
-            last_receipt: self.latest_receipt(scope)?,
+            last_receipt,
+            last_published,
         })
     }
 

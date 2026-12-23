@@ -25,8 +25,43 @@ export const PERSONA_FILE_STATUSES = [
   "written",
   "undone",
   "failed",
+  "stopped",
+  "restored",
+  "unverified",
 ] as const;
 export type PersonaFileStatus = (typeof PERSONA_FILE_STATUSES)[number];
+
+export const PERSONA_DOC_USAGES = ["always", "conditional", "manual"] as const;
+export type PersonaDocUsage = (typeof PERSONA_DOC_USAGES)[number];
+
+export const PERSONA_DOC_CATEGORIES = [
+  "instruction",
+  "role",
+  "method",
+  "rule",
+  "memory",
+] as const;
+export type PersonaDocCategory = (typeof PERSONA_DOC_CATEGORIES)[number];
+
+export const PERSONA_CONDITION_MAX_BYTES = 1024 as const;
+
+export const PERSONA_PROGRESS_STAGES = [
+  "reading",
+  "writing",
+  "checking",
+  "verified",
+  "failed",
+  "restoring",
+  "restored",
+  "finalizing",
+] as const;
+export type PersonaProgressStage = (typeof PERSONA_PROGRESS_STAGES)[number];
+
+export interface PersonaProgress {
+  fileIndex: number;
+  stage: PersonaProgressStage;
+  atMs: number;
+}
 
 export const PERSONA_NATIVE_ONLY_MESSAGE =
   "此操作仅在 FyAgent 桌面应用中可用" as const;
@@ -71,10 +106,19 @@ export interface PersonaDoc {
   source: string;
   version: number;
   targets: PersonaApp[];
+  usage?: PersonaDocUsage;
+  condition?: string;
+  category?: PersonaDocCategory;
+}
+
+export interface PersonaPublishedEntry {
+  id: PersonaId;
+  targets: PersonaApp[];
 }
 
 export interface PersonaState {
   lastReceipt?: PersonaId | null;
+  lastPublished?: PersonaPublishedEntry[];
   scope: PersonaScope;
   revision: PersonaId;
   documents: PersonaDoc[];
@@ -90,6 +134,8 @@ export interface PersonaFileResult {
   documentIds: PersonaId[];
   missing: string[];
   installPrompt: string | null;
+  startedMs?: number;
+  elapsedMs?: number;
 }
 
 export interface PersonaReport {
@@ -129,7 +175,11 @@ export interface PersonaPort {
   read(request: PersonaReadRequest): Promise<PersonaState>;
   save(request: PersonaSaveRequest): Promise<PersonaState>;
   preview(request: PersonaPreviewRequest): Promise<PersonaReport>;
-  apply(request: PersonaApplyRequest): Promise<PersonaReport>;
+  apply(
+    request: PersonaApplyRequest,
+    onProgress?: (event: PersonaProgress) => void,
+  ): Promise<PersonaReport>;
+  cancel(request: PersonaApplyRequest): Promise<boolean>;
   undo(request: PersonaUndoRequest): Promise<PersonaReport>;
 }
 
@@ -174,7 +224,10 @@ const DOC_KEYS = [
   "version",
   "targets",
 ] as const;
+const DOC_OPTIONAL_KEYS = ["usage", "condition", "category"] as const;
 const STATE_KEYS = ["scope", "revision", "documents"] as const;
+const STATE_OPTIONAL_KEYS = ["lastReceipt", "lastPublished"] as const;
+const PUBLISHED_ENTRY_KEYS = ["id", "targets"] as const;
 const REPORT_KEYS = ["scope", "revision", "token", "receipt", "files"] as const;
 const FILE_RESULT_KEYS = [
   "targets",
@@ -187,6 +240,8 @@ const FILE_RESULT_KEYS = [
   "missing",
   "installPrompt",
 ] as const;
+const FILE_RESULT_TIMING_KEYS = ["startedMs", "elapsedMs"] as const;
+const PROGRESS_KEYS = ["fileIndex", "stage", "atMs"] as const;
 
 const PREVIEW_ALLOWED_STATUSES: readonly PersonaFileStatus[] = [
   "ready",
@@ -201,6 +256,9 @@ const APPLY_ALLOWED_STATUSES: readonly PersonaFileStatus[] = [
   "conflict",
   "incomplete",
   "failed",
+  "stopped",
+  "restored",
+  "unverified",
 ];
 const UNDO_ALLOWED_STATUSES: readonly PersonaFileStatus[] = [
   "undone",
@@ -215,12 +273,18 @@ const PATH_REQUIRED_STATUSES: readonly PersonaFileStatus[] = [
   "unchanged",
   "written",
   "undone",
+  "restored",
+  "unverified",
 ];
 const MISSING_FORBIDDEN_STATUSES: readonly PersonaFileStatus[] = [
   "ready",
   "written",
   "undone",
+  "restored",
+  "unverified",
 ];
+
+const UTF8_ENCODER = new TextEncoder();
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -239,6 +303,30 @@ function hasExactOwnKeys(
   return expectedKeys.every((key) =>
     Object.prototype.hasOwnProperty.call(record, key),
   );
+}
+
+function hasRequiredAndOptionalOwnKeys(
+  record: Record<string, unknown>,
+  requiredKeys: readonly string[],
+  optionalKeys: readonly string[],
+): boolean {
+  for (const key of requiredKeys) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) return false;
+  }
+  for (const key of Object.keys(record)) {
+    if (!requiredKeys.includes(key) && !optionalKeys.includes(key)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function utf8ByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).byteLength;
+}
+
+function hasLineSeparator(text: string): boolean {
+  return /[\r\n\u2028\u2029]/.test(text);
 }
 
 function isOneOf<T extends string>(
@@ -300,6 +388,28 @@ export function isPersonaFileStatus(
   value: unknown,
 ): value is PersonaFileStatus {
   return isOneOf(value, PERSONA_FILE_STATUSES);
+}
+
+export function isPersonaDocUsage(value: unknown): value is PersonaDocUsage {
+  return isOneOf(value, PERSONA_DOC_USAGES);
+}
+
+export function isPersonaDocCategory(
+  value: unknown,
+): value is PersonaDocCategory {
+  return isOneOf(value, PERSONA_DOC_CATEGORIES);
+}
+
+export function isPersonaProgressStage(
+  value: unknown,
+): value is PersonaProgressStage {
+  return isOneOf(value, PERSONA_PROGRESS_STAGES);
+}
+
+export function effectivePersonaDocUsage(
+  doc: Pick<PersonaDoc, "usage">,
+): PersonaDocUsage {
+  return doc.usage ?? "always";
 }
 
 export function createPersonaDocId(): PersonaId {
@@ -365,9 +475,15 @@ function parseUniqueMissingNames(value: unknown): string[] | null {
 
 function parsePersonaDoc(
   value: unknown,
-  options: { readonly allowZeroVersion: boolean },
+  options: {
+    readonly allowZeroVersion: boolean;
+    readonly allowUndefinedOptional: boolean;
+  },
 ): PersonaDoc | null {
-  if (!isPlainRecord(value) || !hasExactOwnKeys(value, DOC_KEYS)) {
+  if (
+    !isPlainRecord(value) ||
+    !hasRequiredAndOptionalOwnKeys(value, DOC_KEYS, DOC_OPTIONAL_KEYS)
+  ) {
     return null;
   }
   if (
@@ -397,7 +513,62 @@ function parsePersonaDoc(
   if (!targets) {
     return null;
   }
-  return {
+
+  let parsedUsage: PersonaDocUsage | undefined;
+  const hasUsage = Object.prototype.hasOwnProperty.call(value, "usage");
+  if (hasUsage) {
+    if (value.usage === undefined) {
+      if (!options.allowUndefinedOptional) return null;
+    } else if (isPersonaDocUsage(value.usage)) {
+      parsedUsage = value.usage;
+    } else {
+      return null;
+    }
+  }
+
+  const effectiveUsage: PersonaDocUsage = parsedUsage ?? "always";
+  if (effectiveUsage === "manual" && targets.length > 0) {
+    return null;
+  }
+
+  let parsedCondition: string | undefined;
+  const hasCondition = Object.prototype.hasOwnProperty.call(value, "condition");
+  if (hasCondition) {
+    if (value.condition === undefined) {
+      if (!options.allowUndefinedOptional) return null;
+    } else if (
+      typeof value.condition === "string" &&
+      !hasUnsafeStringScalar(value.condition) &&
+      !hasControlChar(value.condition) &&
+      !hasLineSeparator(value.condition) &&
+      value.condition.trim().length > 0 &&
+      utf8ByteLength(value.condition) <= PERSONA_CONDITION_MAX_BYTES
+    ) {
+      parsedCondition = value.condition;
+    } else {
+      return null;
+    }
+  }
+
+  if (effectiveUsage === "conditional") {
+    if (parsedCondition === undefined) return null;
+  } else if (parsedCondition !== undefined) {
+    return null;
+  }
+
+  let parsedCategory: PersonaDocCategory | undefined;
+  const hasCategory = Object.prototype.hasOwnProperty.call(value, "category");
+  if (hasCategory) {
+    if (value.category === undefined) {
+      if (!options.allowUndefinedOptional) return null;
+    } else if (isPersonaDocCategory(value.category)) {
+      parsedCategory = value.category;
+    } else {
+      return null;
+    }
+  }
+
+  const doc: PersonaDoc = {
     id: value.id,
     title: value.title,
     body: value.body,
@@ -405,11 +576,18 @@ function parsePersonaDoc(
     version: value.version as number,
     targets,
   };
+  if (parsedUsage !== undefined) doc.usage = parsedUsage;
+  if (parsedCondition !== undefined) doc.condition = parsedCondition;
+  if (parsedCategory !== undefined) doc.category = parsedCategory;
+  return doc;
 }
 
 function parseUniqueDocList(
   value: unknown,
-  options: { readonly allowZeroVersion: boolean },
+  options: {
+    readonly allowZeroVersion: boolean;
+    readonly allowUndefinedOptional: boolean;
+  },
 ): PersonaDoc[] | null {
   if (!Array.isArray(value)) return null;
   const seenIds = new Set<string>();
@@ -451,6 +629,7 @@ export function sanitizePersonaSaveRequest(
   }
   const documents = parseUniqueDocList(request.documents, {
     allowZeroVersion: true,
+    allowUndefinedOptional: true,
   });
   if (!documents) {
     return { ok: false, error: "unsafe_input" };
@@ -523,44 +702,143 @@ export function sanitizePersonaUndoRequest(
   };
 }
 
+function parseLastPublished(
+  value: unknown,
+  documents: readonly PersonaDoc[],
+): PersonaPublishedEntry[] | null {
+  if (!Array.isArray(value)) return null;
+  const docsById = new Map<string, PersonaDoc>();
+  for (const doc of documents) {
+    docsById.set(doc.id, doc);
+  }
+  const seenIds = new Set<string>();
+  const entries: PersonaPublishedEntry[] = [];
+  for (const entry of value) {
+    if (
+      !isPlainRecord(entry) ||
+      !hasExactOwnKeys(entry, PUBLISHED_ENTRY_KEYS)
+    ) {
+      return null;
+    }
+    if (!isPersonaUuid(entry.id)) return null;
+    const doc = docsById.get(entry.id);
+    if (!doc) return null;
+    const idKey = entry.id.toLowerCase();
+    if (seenIds.has(idKey)) return null;
+    seenIds.add(idKey);
+
+    const targets = parseUniqueApps(entry.targets, { allowEmpty: false });
+    if (!targets) return null;
+    const docTargets = new Set(doc.targets);
+    if (!targets.every((app) => docTargets.has(app))) {
+      return null;
+    }
+    entries.push({ id: entry.id, targets });
+  }
+  return entries;
+}
+
 export function parsePersonaState(
   value: unknown,
   expectedScope: PersonaScope,
 ): PersonaParseOutcome<PersonaState, "invalid_result"> {
   if (
     !isPlainRecord(value) ||
-    !(
-      hasExactOwnKeys(value, STATE_KEYS) ||
-      (hasExactOwnKeys(value, [...STATE_KEYS, "lastReceipt"]) &&
-        (value.lastReceipt === null || isPersonaUuid(value.lastReceipt)))
-    ) ||
+    !hasRequiredAndOptionalOwnKeys(value, STATE_KEYS, STATE_OPTIONAL_KEYS) ||
     !isPersonaScope(value.scope) ||
     value.scope !== expectedScope ||
     !isPersonaUuid(value.revision)
   ) {
     return { ok: false, error: "invalid_result" };
   }
+
+  let hasLastReceipt = false;
+  let lastReceipt: PersonaId | null | undefined;
+  if (Object.prototype.hasOwnProperty.call(value, "lastReceipt")) {
+    if (value.lastReceipt !== null && !isPersonaUuid(value.lastReceipt)) {
+      return { ok: false, error: "invalid_result" };
+    }
+    hasLastReceipt = true;
+    lastReceipt = value.lastReceipt;
+  }
+
   const documents = parseUniqueDocList(value.documents, {
     allowZeroVersion: false,
+    allowUndefinedOptional: false,
   });
   if (!documents) {
+    return { ok: false, error: "invalid_result" };
+  }
+
+  let hasLastPublished = false;
+  let lastPublished: PersonaPublishedEntry[] | undefined;
+  if (Object.prototype.hasOwnProperty.call(value, "lastPublished")) {
+    const parsedPublished = parseLastPublished(value.lastPublished, documents);
+    if (!parsedPublished) {
+      return { ok: false, error: "invalid_result" };
+    }
+    hasLastPublished = true;
+    lastPublished = parsedPublished;
+  }
+
+  const state: PersonaState = {
+    scope: value.scope,
+    revision: value.revision,
+    documents,
+  };
+  if (hasLastReceipt) state.lastReceipt = lastReceipt;
+  if (hasLastPublished) state.lastPublished = lastPublished;
+  return {
+    ok: true,
+    value: state,
+  };
+}
+
+export function parsePersonaCancelResult(
+  value: unknown,
+): PersonaParseOutcome<boolean, "invalid_result"> {
+  if (typeof value !== "boolean") {
+    return { ok: false, error: "invalid_result" };
+  }
+  return { ok: true, value };
+}
+
+export function parsePersonaProgress(
+  value: unknown,
+): PersonaParseOutcome<PersonaProgress, "invalid_result"> {
+  if (
+    !isPlainRecord(value) ||
+    !hasExactOwnKeys(value, PROGRESS_KEYS) ||
+    !isNonNegativeSafeInt(value.fileIndex) ||
+    !isPersonaProgressStage(value.stage) ||
+    !isNonNegativeSafeInt(value.atMs)
+  ) {
     return { ok: false, error: "invalid_result" };
   }
   return {
     ok: true,
     value: {
-      scope: value.scope,
-      revision: value.revision,
-      ...(value.lastReceipt === null || isPersonaUuid(value.lastReceipt)
-        ? { lastReceipt: value.lastReceipt }
-        : {}),
-      documents,
+      fileIndex: value.fileIndex,
+      stage: value.stage,
+      atMs: value.atMs,
     },
   };
 }
 
-function parsePersonaFileResult(value: unknown): PersonaFileResult | null {
-  if (!isPlainRecord(value) || !hasExactOwnKeys(value, FILE_RESULT_KEYS)) {
+function parsePersonaFileResult(
+  value: unknown,
+  options: { readonly allowTiming: boolean },
+): PersonaFileResult | null {
+  if (
+    !isPlainRecord(value) ||
+    !(options.allowTiming
+      ? hasRequiredAndOptionalOwnKeys(
+          value,
+          FILE_RESULT_KEYS,
+          FILE_RESULT_TIMING_KEYS,
+        )
+      : hasExactOwnKeys(value, FILE_RESULT_KEYS))
+  ) {
     return null;
   }
   const targets = parseUniqueApps(value.targets, { allowEmpty: false });
@@ -615,7 +893,19 @@ function parsePersonaFileResult(value: unknown): PersonaFileResult | null {
   } else {
     return null;
   }
-  return {
+
+  let startedMs: number | undefined;
+  if (Object.prototype.hasOwnProperty.call(value, "startedMs")) {
+    if (!isNonNegativeSafeInt(value.startedMs)) return null;
+    startedMs = value.startedMs;
+  }
+  let elapsedMs: number | undefined;
+  if (Object.prototype.hasOwnProperty.call(value, "elapsedMs")) {
+    if (!isNonNegativeSafeInt(value.elapsedMs)) return null;
+    elapsedMs = value.elapsedMs;
+  }
+
+  const fileResult: PersonaFileResult = {
     targets,
     instance: value.instance,
     path: value.path,
@@ -626,6 +916,9 @@ function parsePersonaFileResult(value: unknown): PersonaFileResult | null {
     missing,
     installPrompt,
   };
+  if (startedMs !== undefined) fileResult.startedMs = startedMs;
+  if (elapsedMs !== undefined) fileResult.elapsedMs = elapsedMs;
+  return fileResult;
 }
 
 export function parsePersonaReport(
@@ -661,8 +954,9 @@ export function parsePersonaReport(
   }
 
   const files: PersonaFileResult[] = [];
+  const allowTiming = expected.kind === "apply";
   for (const rawFile of value.files) {
-    const parsedFile = parsePersonaFileResult(rawFile);
+    const parsedFile = parsePersonaFileResult(rawFile, { allowTiming });
     if (!parsedFile) {
       return { ok: false, error: "invalid_result" };
     }
@@ -699,7 +993,11 @@ export function parsePersonaReport(
       return { ok: false, error: "invalid_result" };
     }
     const hasWritten = files.some((file) => file.status === "written");
-    if ((receipt !== null) !== hasWritten) {
+    const hasUnverified = files.some((file) => file.status === "unverified");
+    if (hasWritten && receipt === null) {
+      return { ok: false, error: "invalid_result" };
+    }
+    if (receipt !== null && !hasWritten && !hasUnverified) {
       return { ok: false, error: "invalid_result" };
     }
   } else {

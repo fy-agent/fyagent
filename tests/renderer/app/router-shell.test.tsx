@@ -117,16 +117,23 @@ function expectSystemOwnedChrome(): void {
 }
 
 describe("FyAgent #509 3-nav routing", () => {
-  it("lands root index on /workbench with Workbench active", async () => {
+  it("opens the digital persona library while keeping the workbench and connections accessible", async () => {
     const router = renderRoute("/");
-
-    await expectPath(router, "/workbench");
+    await expectPath(router, "/knowledge/instructions");
+    expect(router.state.location.search).toBe("?view=persona");
     const navigation = screen.getByRole("navigation", { name: "主导航" });
     expect(
-      within(navigation).getByRole("link", { name: "工作台", current: "page" }),
+      within(navigation).getByRole("link", {
+        name: "数字人格",
+        current: "page",
+      }),
+    ).toBeVisible();
+    expect(
+      within(navigation).getByRole("link", { name: "工作台" }),
     ).toHaveAttribute("href", "/workbench");
-    expect(screen.queryByTestId("liquid-glass-lens")).not.toBeInTheDocument();
-    expect(within(navigation).getAllByTestId("selection-lens")).toHaveLength(1);
+    expect(
+      within(navigation).getByRole("link", { name: "软件与连接" }),
+    ).toHaveAttribute("href", "/connections/software");
     expect(
       screen.queryByTestId("route-fallback-notice"),
     ).not.toBeInTheDocument();

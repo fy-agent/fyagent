@@ -123,7 +123,8 @@ describe("frontend presentation readiness", () => {
   });
 
   it.each([
-    ["", "sessions"],
+    ["", "prompts"],
+    ["#/", "prompts"],
     ["#/workbench", "sessions"],
     ["#/auth?consumer=codex", "auth"],
     ["#/models?target=codex", "models"],

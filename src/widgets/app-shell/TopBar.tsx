@@ -1,3 +1,6 @@
+import { Link } from "react-router-dom";
+import { PERSONA_HOME } from "../../shared/config/navigation";
+import { ThemeToggle } from "./ThemeToggle";
 import { formatPrimaryShortcut } from "../../shared/platform/shortcuts";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
@@ -9,7 +12,16 @@ import { shouldShowMacOverlayDragStrip } from "../../shared/platform";
 import { Button } from "../../shared/ui/Button";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
 import { Brand } from "./Brand";
-import { AlertIcon, ChevronDownIcon, MenuIcon, SearchIcon } from "./ShellIcons";
+import {
+  FingerprintIcon,
+  HistoryIcon,
+  ConnectionsIcon,
+  SettingsIcon,
+  AlertIcon,
+  ChevronDownIcon,
+  MenuIcon,
+  SearchIcon,
+} from "./ShellIcons";
 import {
   useOptionalShellContext,
   useShellController,
@@ -84,9 +96,11 @@ const DEFAULT_PROJECT_CONTEXT: ProjectContextOption = {
 };
 
 export function TopBar({
+  personaHome,
   projects = [DEFAULT_PROJECT_CONTEXT],
   anomalySignal,
 }: {
+  personaHome?: boolean;
   projects?: readonly ProjectContextOption[];
   anomalySignal?: ShellAnomalySignal | null;
 }) {
@@ -121,7 +135,13 @@ export function TopBar({
   // Global ⌘K / Ctrl+K safe local command palette shortcut (#515 entry)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.repeat) return;
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.repeat ||
+        (personaHome && !activeDialog)
+      )
+        return;
       if (
         (event.metaKey || event.ctrlKey) &&
         !event.altKey &&
@@ -144,7 +164,7 @@ export function TopBar({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeDialog, closeDialog, openDialog]);
+  }, [activeDialog, closeDialog, openDialog, personaHome]);
 
   const activeProject =
     projects.find((item) => item.active) ?? DEFAULT_PROJECT_CONTEXT;
@@ -210,15 +230,70 @@ export function TopBar({
           </Button>
         </div>
 
+        {personaHome && shellMode !== "compact-menu" && (
+          <nav className="fy-persona-nav" aria-label="主导航">
+            <Link to={PERSONA_HOME} aria-current="page">
+              <FingerprintIcon size={18} />
+              数字人格
+            </Link>
+            <Link to="/connections/software">
+              <ConnectionsIcon size={18} />
+              软件与连接
+            </Link>
+            <Link to="/workbench">工作台</Link>
+          </nav>
+        )}
         <div className="fy-top-bar-actions">
+          {personaHome === false && (
+            <Link
+              className="fy-persona-return"
+              to={PERSONA_HOME}
+              aria-label="数字人格"
+              title="数字人格"
+            >
+              <FingerprintIcon size={18} />
+              <span>数字人格</span>
+            </Link>
+          )}
+          {personaHome && shellMode !== "compact-menu" && (
+            <>
+              <Button
+                type="button"
+                aria-label="变更记录"
+                title="变更记录"
+                dialogOriginRef={originRefs["change-history"]}
+                onClick={(event) =>
+                  openDialog("change-history", event.currentTarget)
+                }
+              >
+                <HistoryIcon size={18} />
+              </Button>
+              <ThemeToggle />
+              <Button
+                type="button"
+                aria-label="系统与安全"
+                title="系统与安全"
+                dialogOriginRef={originRefs["system-safety"]}
+                onClick={(event) =>
+                  openDialog("system-safety", event.currentTarget)
+                }
+              >
+                <SettingsIcon size={18} />
+              </Button>
+            </>
+          )}
           <Button
             ref={commandTriggerRef}
             className="fy-command-bar-trigger"
             data-testid="command-palette-trigger"
-            aria-label={`全局导航与命令（快捷键 ${formatPrimaryShortcut("K")}）`}
+            aria-label={
+              personaHome
+                ? "全局导航与命令"
+                : `全局导航与命令（快捷键 ${formatPrimaryShortcut("K")}）`
+            }
             aria-haspopup="dialog"
             aria-expanded={activeDialog === "command-palette"}
-            aria-keyshortcuts="Meta+K Control+K"
+            aria-keyshortcuts={personaHome ? undefined : "Meta+K Control+K"}
             dialogOriginRef={originRefs["command-palette"]}
             onClick={(event) =>
               openDialog("command-palette", event.currentTarget)

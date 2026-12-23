@@ -2,15 +2,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   PERSONA_APPS,
+  PERSONA_CONDITION_MAX_BYTES,
+  PERSONA_DOC_CATEGORIES,
+  PERSONA_DOC_USAGES,
   PERSONA_ERROR_CODES,
   PERSONA_NATIVE_ONLY_MESSAGE,
+  PERSONA_PROGRESS_STAGES,
   PersonaPortError,
   computePersonaLineDiff,
+  effectivePersonaDocUsage,
   extractPersonaErrorCode,
+  parsePersonaProgress,
+  parsePersonaState,
   personaErrorMessage,
   type PersonaDoc,
   type PersonaFileResult,
   type PersonaPort,
+  type PersonaProgress,
   type PersonaReport,
   type PersonaState,
 } from "@/shared/features/persona";
@@ -22,8 +30,20 @@ import {
 import { createPersonaPort } from "@/shared/platform/tauri/feature-ports/persona";
 import { createTauriFeaturePorts } from "@/shared/platform/tauri/features";
 
-const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+const { invoke, MockChannel } = vi.hoisted(() => {
+  const invoke = vi.fn();
+  class MockChannel<T = unknown> {
+    onmessage: (message: T) => void;
+    constructor(onmessage?: (message: T) => void) {
+      this.onmessage = onmessage ?? (() => {});
+    }
+    emit(message: T) {
+      this.onmessage(message);
+    }
+  }
+  return { invoke, MockChannel };
+});
+vi.mock("@tauri-apps/api/core", () => ({ invoke, Channel: MockChannel }));
 
 const REV_1 = "11111111-1111-4111-8111-111111111111";
 const REV_2 = "22222222-2222-4222-8222-222222222222";
@@ -351,8 +371,129 @@ describe("createPersonaPort Tauri contract", () => {
         () => port.apply({ token: TOKEN_1, force: true } as never),
       ],
       [
+        "apply non-function progress listener",
+        () => port.apply({ token: TOKEN_1 }, "bad-listener" as never),
+      ],
+      ["cancel invalid token", () => port.cancel({ token: "bad-token" })],
+      [
+        "cancel extra field",
+        () => port.cancel({ token: TOKEN_1, extra: 1 } as never),
+      ],
+      [
         "undo invalid receipt",
         () => port.undo({ scope: "personal", receipt: "not-uuid" }),
+      ],
+      [
+        "save invalid usage",
+        () =>
+          port.save({
+            scope: "personal",
+            revision: REV_1,
+            documents: [makeDoc({ usage: "auto" as never })],
+          }),
+      ],
+      [
+        "save null usage",
+        () =>
+          port.save({
+            scope: "personal",
+            revision: REV_1,
+            documents: [makeDoc({ usage: null as never })],
+          }),
+      ],
+      [
+        "save conditional without condition",
+        () =>
+          port.save({
+            scope: "personal",
+            revision: REV_1,
+            documents: [makeDoc({ usage: "conditional" })],
+          }),
+      ],
+      [
+        "save conditional with blank condition",
+        () =>
+          port.save({
+            scope: "personal",
+            revision: REV_1,
+            documents: [makeDoc({ usage: "conditional", condition: "   " })],
+          }),
+      ],
+      [
+        "save conditional with multiline condition",
+        () =>
+          port.save({
+            scope: "personal",
+            revision: REV_1,
+            documents: [
+              makeDoc({ usage: "conditional", condition: "第一行\n第二行" }),
+            ],
+          }),
+      ],
+      [
+        "save conditional with condition exceeding 1024 UTF-8 bytes",
+        () =>
+          port.save({
+            scope: "personal",
+            revision: REV_1,
+            documents: [
+              makeDoc({
+                usage: "conditional",
+                condition: "中".repeat(342),
+              }),
+            ],
+          }),
+      ],
+      [
+        "save always with stray condition",
+        () =>
+          port.save({
+            scope: "personal",
+            revision: REV_1,
+            documents: [makeDoc({ usage: "always", condition: "写 SQL 时" })],
+          }),
+      ],
+      [
+        "save legacy doc (default always) with stray condition",
+        () =>
+          port.save({
+            scope: "personal",
+            revision: REV_1,
+            documents: [makeDoc({ condition: "写 SQL 时" })],
+          }),
+      ],
+      [
+        "save manual with non-empty targets",
+        () =>
+          port.save({
+            scope: "personal",
+            revision: REV_1,
+            documents: [makeDoc({ usage: "manual", targets: ["codex"] })],
+          }),
+      ],
+      [
+        "save manual with condition",
+        () =>
+          port.save({
+            scope: "personal",
+            revision: REV_1,
+            documents: [
+              makeDoc({
+                usage: "manual",
+                condition: "手动触发",
+                targets: [],
+              }),
+            ],
+          }),
+      ],
+      [
+        "save invalid category",
+        () =>
+          port.save({
+            scope: "personal",
+            revision: REV_1,
+            documents: [makeDoc({ category: "skill" as never })],
+          }),
       ],
     ])(
       "rejects %s with unsafe_input without calling invoke",
@@ -365,25 +506,116 @@ describe("createPersonaPort Tauri contract", () => {
       },
     );
 
-    it("accepts save with empty targets and new doc version 0", async () => {
+    it("accepts save with empty targets, new doc version 0, and preserves optional doc fields exactly", async () => {
+      const exact1024BytesCondition = `${"中".repeat(341)}a`;
+      expect(new TextEncoder().encode(exact1024BytesCondition).byteLength).toBe(
+        PERSONA_CONDITION_MAX_BYTES,
+      );
+
+      const legacyDoc = makeDoc({
+        id: DOC_1,
+        version: 1,
+        targets: ["codex"],
+      });
+      const conditionalDoc = makeDoc({
+        id: DOC_2,
+        version: 0,
+        source: "manual",
+        targets: ["codex", "omp"],
+        usage: "conditional",
+        condition: exact1024BytesCondition,
+        category: "rule",
+      });
+      const manualDoc = makeDoc({
+        id: "88888888-8888-4888-8888-888888888888",
+        version: 0,
+        source: "manual",
+        targets: [],
+        usage: "manual",
+        category: "memory",
+      });
+      const request = {
+        scope: "personal" as const,
+        revision: REV_1,
+        documents: [legacyDoc, conditionalDoc, manualDoc],
+      };
+      const expectedState = makeState({
+        revision: REV_2,
+        documents: [
+          legacyDoc,
+          { ...conditionalDoc, version: 1 },
+          { ...manualDoc, version: 1 },
+        ],
+      });
+      invoke.mockResolvedValueOnce(expectedState);
+
+      const saved = await port.save(request);
+      expect(saved).toEqual(expectedState);
+      expect(effectivePersonaDocUsage(saved.documents[0])).toBe("always");
+      expect("usage" in saved.documents[0]).toBe(false);
+      expect("condition" in saved.documents[0]).toBe(false);
+      expect("category" in saved.documents[0]).toBe(false);
+      expect(saved.documents[1].usage).toBe("conditional");
+      expect(saved.documents[1].condition).toBe(exact1024BytesCondition);
+      expect(saved.documents[1].category).toBe("rule");
+      expect(saved.documents[2].usage).toBe("manual");
+      expect(saved.documents[2].targets).toEqual([]);
+      expect("condition" in saved.documents[2]).toBe(false);
+
+      const sentDocs = (
+        invoke.mock.calls[0][1] as { request: { documents: PersonaDoc[] } }
+      ).request.documents;
+      expect("usage" in sentDocs[0]).toBe(false);
+      expect("condition" in sentDocs[0]).toBe(false);
+      expect("category" in sentDocs[0]).toBe(false);
+    });
+
+    it("omits undefined optional fields on save requests without mutating absent keys", async () => {
       const request = {
         scope: "personal" as const,
         revision: REV_1,
         documents: [
           makeDoc({
-            id: DOC_2,
-            version: 0,
-            source: "manual",
-            targets: [],
+            usage: undefined,
+            condition: undefined,
+            category: undefined,
           }),
         ],
       };
-      const expectedState = makeState({
+      const wireState = makeState({
         revision: REV_2,
-        documents: [{ ...request.documents[0], version: 1 }],
+        documents: [makeDoc()],
       });
-      invoke.mockResolvedValueOnce(expectedState);
-      expect(await port.save(request)).toEqual(expectedState);
+      invoke.mockResolvedValueOnce(wireState);
+
+      await port.save(request);
+      const sentDoc = (
+        invoke.mock.calls[0][1] as { request: { documents: PersonaDoc[] } }
+      ).request.documents[0];
+      expect(Object.keys(sentDoc).sort()).toEqual([
+        "body",
+        "id",
+        "source",
+        "targets",
+        "title",
+        "version",
+      ]);
+    });
+
+    it("supports all declared doc usages and categories", async () => {
+      for (const category of PERSONA_DOC_CATEGORIES) {
+        for (const usage of PERSONA_DOC_USAGES) {
+          const doc: PersonaDoc =
+            usage === "conditional"
+              ? makeDoc({ usage, condition: "编写测试时", category })
+              : usage === "manual"
+                ? makeDoc({ usage, targets: [], category })
+                : makeDoc({ usage, category });
+          const state = makeState({ documents: [doc] });
+          invoke.mockResolvedValueOnce(state);
+          expect(await port.read({ scope: "personal" })).toEqual(state);
+        }
+      }
     });
   });
 
@@ -408,6 +640,40 @@ describe("createPersonaPort Tauri contract", () => {
         "duplicate document ids returned by backend",
         makeState({ documents: [makeDoc(), makeDoc()] }),
       ],
+      [
+        "response doc with undefined optional usage",
+        makeState({ documents: [makeDoc({ usage: undefined })] }),
+      ],
+      [
+        "response doc with manual usage and non-empty targets",
+        makeState({
+          documents: [makeDoc({ usage: "manual", targets: ["codex"] })],
+        }),
+      ],
+      [
+        "response doc with conditional usage missing condition",
+        makeState({ documents: [makeDoc({ usage: "conditional" })] }),
+      ],
+      [
+        "response doc with always usage carrying condition",
+        makeState({
+          documents: [makeDoc({ usage: "always", condition: "unexpected" })],
+        }),
+      ],
+      [
+        "response doc with condition > 1024 bytes",
+        makeState({
+          documents: [
+            makeDoc({ usage: "conditional", condition: "a".repeat(1025) }),
+          ],
+        }),
+      ],
+      [
+        "response doc with unknown category",
+        makeState({
+          documents: [makeDoc({ category: "tool" as never })],
+        }),
+      ],
     ])("rejects malformed read state: %s", async (_label, raw) => {
       invoke.mockResolvedValueOnce(raw);
       await expect(port.read({ scope: "personal" })).rejects.toMatchObject({
@@ -427,6 +693,39 @@ describe("createPersonaPort Tauri contract", () => {
       [
         "undone status on preview",
         makeReport({ files: [makeFileResult({ status: "undone" })] }),
+      ],
+      [
+        "stopped status on preview",
+        makeReport({
+          token: null,
+          files: [makeFileResult({ status: "stopped" })],
+        }),
+      ],
+      [
+        "restored status on preview",
+        makeReport({
+          token: null,
+          files: [makeFileResult({ status: "restored" })],
+        }),
+      ],
+      [
+        "unverified status on preview",
+        makeReport({
+          token: null,
+          files: [makeFileResult({ status: "unverified" })],
+        }),
+      ],
+      [
+        "startedMs present on preview",
+        makeReport({
+          files: [makeFileResult({ status: "ready", startedMs: 100 })],
+        }),
+      ],
+      [
+        "elapsedMs present on preview",
+        makeReport({
+          files: [makeFileResult({ status: "ready", elapsedMs: 10 })],
+        }),
       ],
       [
         "token granted when only unchanged files exist",
@@ -613,12 +912,143 @@ describe("createPersonaPort Tauri contract", () => {
           files: [makeFileResult({ status: "written" })],
         }),
       ],
+      [
+        "apply returns receipt when only stopped and restored files exist",
+        makeReport({
+          token: null,
+          receipt: RECEIPT_1,
+          files: [
+            makeFileResult({ status: "stopped" }),
+            makeFileResult({ status: "restored" }),
+          ],
+        }),
+      ],
+      [
+        "apply negative startedMs",
+        makeReport({
+          token: null,
+          receipt: RECEIPT_1,
+          files: [makeFileResult({ status: "written", startedMs: -1 })],
+        }),
+      ],
+      [
+        "apply float elapsedMs",
+        makeReport({
+          token: null,
+          receipt: RECEIPT_1,
+          files: [makeFileResult({ status: "written", elapsedMs: 12.5 })],
+        }),
+      ],
+      [
+        "apply NaN startedMs",
+        makeReport({
+          token: null,
+          receipt: RECEIPT_1,
+          files: [makeFileResult({ status: "written", startedMs: Number.NaN })],
+        }),
+      ],
+      [
+        "apply unsafe integer elapsedMs",
+        makeReport({
+          token: null,
+          receipt: RECEIPT_1,
+          files: [
+            makeFileResult({
+              status: "written",
+              elapsedMs: Number.MAX_SAFE_INTEGER + 1,
+            }),
+          ],
+        }),
+      ],
+      [
+        "apply null startedMs",
+        makeReport({
+          token: null,
+          receipt: RECEIPT_1,
+          files: [
+            makeFileResult({ status: "written", startedMs: null as never }),
+          ],
+        }),
+      ],
+      [
+        "apply unverified with non-empty missing",
+        makeReport({
+          token: null,
+          receipt: RECEIPT_1,
+          files: [
+            makeFileResult({
+              status: "unverified",
+              missing: ["Codex CLI"],
+            }),
+          ],
+        }),
+      ],
     ])("rejects malformed apply report: %s", async (_label, raw) => {
       invoke.mockResolvedValueOnce(raw);
       await expect(port.apply({ token: TOKEN_1 })).rejects.toMatchObject({
         name: "PersonaPortError",
         code: "invalid_result",
       });
+    });
+
+    it("accepts apply reports with stopped/restored/unverified statuses, timing fields, and receipt rules", async () => {
+      const partialWrittenWithFailure = makeReport({
+        token: null,
+        receipt: RECEIPT_1,
+        files: [
+          makeFileResult({
+            status: "written",
+            startedMs: 1_700_000_000_000,
+            elapsedMs: 45,
+          }),
+          makeFileResult({
+            targets: ["opencode"],
+            instance: "opencode:default",
+            path: "~/.config/opencode/AGENTS.md",
+            status: "failed",
+            startedMs: 1_700_000_000_045,
+            elapsedMs: 0,
+          }),
+        ],
+      });
+      invoke.mockResolvedValueOnce(partialWrittenWithFailure);
+      const parsedPartial = await port.apply({ token: TOKEN_1 });
+      expect(parsedPartial).toEqual(partialWrittenWithFailure);
+      expect(parsedPartial.files[0].startedMs).toBe(1_700_000_000_000);
+      expect(parsedPartial.files[0].elapsedMs).toBe(45);
+
+      const unverifiedWithReceipt = makeReport({
+        token: null,
+        receipt: RECEIPT_1,
+        files: [makeFileResult({ status: "unverified" })],
+      });
+      invoke.mockResolvedValueOnce(unverifiedWithReceipt);
+      const parsedUnverifiedWithReceipt = await port.apply({ token: TOKEN_1 });
+      expect(parsedUnverifiedWithReceipt).toEqual(unverifiedWithReceipt);
+      expect("startedMs" in parsedUnverifiedWithReceipt.files[0]).toBe(false);
+      expect("elapsedMs" in parsedUnverifiedWithReceipt.files[0]).toBe(false);
+
+      const unverifiedWithoutReceipt = makeReport({
+        token: null,
+        receipt: null,
+        files: [makeFileResult({ status: "unverified", elapsedMs: 12 })],
+      });
+      invoke.mockResolvedValueOnce(unverifiedWithoutReceipt);
+      const parsedUnverifiedNoReceipt = await port.apply({ token: TOKEN_1 });
+      expect(parsedUnverifiedNoReceipt).toEqual(unverifiedWithoutReceipt);
+      expect("startedMs" in parsedUnverifiedNoReceipt.files[0]).toBe(false);
+      expect(parsedUnverifiedNoReceipt.files[0].elapsedMs).toBe(12);
+
+      const stoppedAndRestored = makeReport({
+        token: null,
+        receipt: null,
+        files: [
+          makeFileResult({ status: "restored", startedMs: 100, elapsedMs: 25 }),
+          makeFileResult({ status: "stopped" }),
+        ],
+      });
+      invoke.mockResolvedValueOnce(stoppedAndRestored);
+      expect(await port.apply({ token: TOKEN_1 })).toEqual(stoppedAndRestored);
     });
 
     it.each<[string, unknown]>([
@@ -653,6 +1083,46 @@ describe("createPersonaPort Tauri contract", () => {
           token: null,
           receipt: null,
           files: [makeFileResult({ status: "written" })],
+        }),
+      ],
+      [
+        "undo returns stopped status",
+        makeReport({
+          token: null,
+          receipt: null,
+          files: [makeFileResult({ status: "stopped" })],
+        }),
+      ],
+      [
+        "undo returns restored status",
+        makeReport({
+          token: null,
+          receipt: null,
+          files: [makeFileResult({ status: "restored" })],
+        }),
+      ],
+      [
+        "undo returns unverified status",
+        makeReport({
+          token: null,
+          receipt: null,
+          files: [makeFileResult({ status: "unverified" })],
+        }),
+      ],
+      [
+        "undo returns startedMs",
+        makeReport({
+          token: null,
+          receipt: null,
+          files: [makeFileResult({ status: "undone", startedMs: 0 })],
+        }),
+      ],
+      [
+        "undo returns elapsedMs",
+        makeReport({
+          token: null,
+          receipt: null,
+          files: [makeFileResult({ status: "undone", elapsedMs: 5 })],
         }),
       ],
     ])("rejects malformed undo report: %s", async (_label, raw) => {
@@ -709,12 +1179,179 @@ describe("createPersonaPort Tauri contract", () => {
         name: "PersonaPortError",
         code: "pending_verification",
       });
+
+      invoke.mockRejectedValueOnce("busy");
+      await expect(port.cancel({ token: TOKEN_1 })).rejects.toMatchObject({
+        name: "PersonaPortError",
+        code: "busy",
+      });
+
+      invoke.mockRejectedValueOnce(new Error("cancel failed /private/path"));
+      await expect(port.cancel({ token: TOKEN_1 })).rejects.toMatchObject({
+        name: "PersonaPortError",
+        code: "failed",
+      });
+    });
+  });
+
+  describe("apply progress channel & cancel command", () => {
+    it("passes Channel<unknown> as top-level onProgress only when listener is provided and filters invalid events", async () => {
+      const report = makeReport({
+        token: null,
+        receipt: RECEIPT_1,
+        files: [
+          makeFileResult({ status: "written", startedMs: 10, elapsedMs: 50 }),
+        ],
+      });
+
+      // Without listener: exact legacy { request } envelope
+      invoke.mockResolvedValueOnce(report);
+      expect(await port.apply({ token: TOKEN_1 })).toEqual(report);
+      expect(invoke).toHaveBeenLastCalledWith("persona_apply", {
+        request: { token: TOKEN_1 },
+      });
+      const legacyArgs = invoke.mock.calls[0][1] as Record<string, unknown>;
+      expect(Object.keys(legacyArgs)).toEqual(["request"]);
+
+      // With listener: passes Channel instance as top-level onProgress and forwards only valid events
+      const received: PersonaProgress[] = [];
+      let capturedChannel: InstanceType<typeof MockChannel> | null = null;
+      invoke.mockImplementationOnce(
+        async (
+          cmd: string,
+          args: {
+            request: unknown;
+            onProgress?: InstanceType<typeof MockChannel>;
+          },
+        ) => {
+          expect(cmd).toBe("persona_apply");
+          expect(args.request).toEqual({ token: TOKEN_1 });
+          expect(args.onProgress).toBeInstanceOf(MockChannel);
+          capturedChannel = args.onProgress!;
+
+          // Emit all valid stages interspersed with invalid payloads
+          capturedChannel.emit(null);
+          capturedChannel.emit("bad");
+          capturedChannel.emit({ fileIndex: -1, stage: "reading", atMs: 10 });
+          capturedChannel.emit({ fileIndex: 0.5, stage: "reading", atMs: 10 });
+          capturedChannel.emit({
+            fileIndex: 0,
+            stage: "unknown_stage",
+            atMs: 10,
+          });
+          capturedChannel.emit({
+            fileIndex: 0,
+            stage: "reading",
+            atMs: Number.NaN,
+          });
+          capturedChannel.emit({
+            fileIndex: 0,
+            stage: "reading",
+            atMs: Number.POSITIVE_INFINITY,
+          });
+          capturedChannel.emit({
+            fileIndex: 0,
+            stage: "reading",
+            atMs: Number.MAX_SAFE_INTEGER + 1,
+          });
+          capturedChannel.emit({
+            fileIndex: 0,
+            stage: "reading",
+            atMs: 10,
+            extra: true,
+          });
+          capturedChannel.emit({ fileIndex: 0, stage: "reading" });
+
+          for (const [index, stage] of PERSONA_PROGRESS_STAGES.entries()) {
+            capturedChannel.emit({
+              fileIndex: index,
+              stage,
+              atMs: index * 10,
+            });
+          }
+
+          return report;
+        },
+      );
+
+      const applied = await port.apply({ token: TOKEN_1 }, (event) => {
+        received.push(event);
+      });
+      expect(applied).toEqual(report);
+      expect(received).toEqual(
+        PERSONA_PROGRESS_STAGES.map((stage, index) => ({
+          fileIndex: index,
+          stage,
+          atMs: index * 10,
+        })),
+      );
+
+      // Late events after apply settles must not reach the UI callback
+      capturedChannel!.emit({ fileIndex: 0, stage: "finalizing", atMs: 999 });
+      expect(received).toHaveLength(PERSONA_PROGRESS_STAGES.length);
+    });
+
+    it("keeps apply resolving even if UI progress listener throws", async () => {
+      const report = makeReport({
+        token: null,
+        receipt: RECEIPT_1,
+        files: [makeFileResult({ status: "written" })],
+      });
+      invoke.mockImplementationOnce(
+        async (
+          _cmd: string,
+          args: { onProgress: InstanceType<typeof MockChannel> },
+        ) => {
+          args.onProgress.emit({ fileIndex: 0, stage: "writing", atMs: 12 });
+          return report;
+        },
+      );
+
+      const result = await port.apply({ token: TOKEN_1 }, () => {
+        throw new Error("ui callback error");
+      });
+      expect(result).toEqual(report);
+    });
+
+    it("parses valid PersonaProgress strictly via parsePersonaProgress", () => {
+      expect(
+        parsePersonaProgress({ fileIndex: 0, stage: "finalizing", atMs: 0 }),
+      ).toEqual({
+        ok: true,
+        value: { fileIndex: 0, stage: "finalizing", atMs: 0 },
+      });
+      expect(
+        parsePersonaProgress({ fileIndex: -1, stage: "reading", atMs: 1 }),
+      ).toEqual({ ok: false, error: "invalid_result" });
+      expect(
+        parsePersonaProgress({ fileIndex: 0, stage: "written", atMs: 1 }),
+      ).toEqual({ ok: false, error: "invalid_result" });
+    });
+
+    it("invokes persona_cancel with { request } and parses strict boolean response", async () => {
+      invoke.mockResolvedValueOnce(true);
+      expect(await port.cancel({ token: TOKEN_1 })).toBe(true);
+      expect(invoke).toHaveBeenLastCalledWith("persona_cancel", {
+        request: { token: TOKEN_1 },
+      });
+
+      invoke.mockResolvedValueOnce(false);
+      expect(await port.cancel({ token: TOKEN_1 })).toBe(false);
+
+      for (const malformed of [null, undefined, 1, 0, "true", { ok: true }]) {
+        invoke.mockResolvedValueOnce(malformed);
+        await expect(port.cancel({ token: TOKEN_1 })).rejects.toMatchObject({
+          name: "PersonaPortError",
+          code: "invalid_result",
+        });
+      }
     });
   });
 });
 
 describe("browser persona port", () => {
   it("explicitly rejects every operation with native-only error and never simulates success", async () => {
+    const onProgress = vi.fn();
     for (const persona of [
       createBrowserPersonaPort(),
       createBrowserFeaturePorts().persona,
@@ -727,7 +1364,8 @@ describe("browser persona port", () => {
           revision: REV_1,
           targets: ["codex"],
         }),
-        persona.apply({ token: TOKEN_1 }),
+        persona.apply({ token: TOKEN_1 }, onProgress),
+        persona.cancel({ token: TOKEN_1 }),
         persona.undo({ scope: "personal", receipt: RECEIPT_1 }),
       ]) {
         await expect(promise).rejects.toThrow(NATIVE_ONLY_ERROR);
@@ -738,5 +1376,162 @@ describe("browser persona port", () => {
         });
       }
     }
+    expect(onProgress).not.toHaveBeenCalled();
   });
+});
+
+describe("parsePersonaState lastPublished", () => {
+  it("preserves backward compatibility when lastPublished is absent", () => {
+    const legacy = makeState();
+    const parsed = parsePersonaState(legacy, "personal");
+    expect(parsed).toEqual({ ok: true, value: legacy });
+    if (parsed.ok) {
+      expect("lastPublished" in parsed.value).toBe(false);
+      expect("lastReceipt" in parsed.value).toBe(false);
+    }
+
+    const withReceiptOnly = makeState({ lastReceipt: RECEIPT_1 });
+    const parsedWithReceipt = parsePersonaState(withReceiptOnly, "personal");
+    expect(parsedWithReceipt).toEqual({ ok: true, value: withReceiptOnly });
+    if (parsedWithReceipt.ok) {
+      expect("lastPublished" in parsedWithReceipt.value).toBe(false);
+      expect(parsedWithReceipt.value.lastReceipt).toBe(RECEIPT_1);
+    }
+  });
+
+  it("accepts strict lastPublished array with unique existing docs and non-empty target subsets", () => {
+    const doc1 = makeDoc({ id: DOC_1, targets: ["codex", "opencode"] });
+    const doc2 = makeDoc({ id: DOC_2, targets: ["omp"] });
+    const raw = makeState({
+      lastReceipt: RECEIPT_1,
+      documents: [doc1, doc2],
+      lastPublished: [
+        { id: DOC_1, targets: ["codex"] },
+        { id: DOC_2, targets: ["omp"] },
+      ],
+    });
+    const parsed = parsePersonaState(raw, "personal");
+    expect(parsed).toEqual({ ok: true, value: raw });
+    if (parsed.ok) {
+      expect(parsed.value.lastPublished).not.toBe(raw.lastPublished);
+      expect(parsed.value.lastPublished?.[0].targets).not.toBe(
+        raw.lastPublished?.[0].targets,
+      );
+    }
+
+    const emptyPublished = makeState({ documents: [], lastPublished: [] });
+    const parsedEmpty = parsePersonaState(emptyPublished, "personal");
+    expect(parsedEmpty).toEqual({ ok: true, value: emptyPublished });
+    if (parsedEmpty.ok) {
+      expect(parsedEmpty.value.lastPublished).toEqual([]);
+      expect("lastReceipt" in parsedEmpty.value).toBe(false);
+    }
+  });
+
+  it.each<[string, unknown]>([
+    ["lastPublished null", { ...makeState(), lastPublished: null }],
+    ["lastPublished undefined", { ...makeState(), lastPublished: undefined }],
+    ["lastPublished non-array object", { ...makeState(), lastPublished: {} }],
+    ["lastPublished string", { ...makeState(), lastPublished: "[]" }],
+    ["entry null", { ...makeState(), lastPublished: [null] }],
+    [
+      "entry missing targets",
+      { ...makeState(), lastPublished: [{ id: DOC_1 }] },
+    ],
+    [
+      "entry missing id",
+      { ...makeState(), lastPublished: [{ targets: ["codex"] }] },
+    ],
+    [
+      "entry extra field",
+      {
+        ...makeState(),
+        lastPublished: [{ id: DOC_1, targets: ["codex"], version: 1 }],
+      },
+    ],
+    [
+      "entry non-uuid id",
+      {
+        ...makeState(),
+        lastPublished: [{ id: "not-uuid", targets: ["codex"] }],
+      },
+    ],
+    [
+      "entry referencing missing document",
+      { ...makeState(), lastPublished: [{ id: DOC_2, targets: ["codex"] }] },
+    ],
+    [
+      "entry case-mismatched id",
+      {
+        ...makeState({
+          documents: [makeDoc({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" })],
+        }),
+        lastPublished: [
+          {
+            id: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
+            targets: ["codex"],
+          },
+        ],
+      },
+    ],
+    [
+      "duplicate document ids in lastPublished",
+      {
+        ...makeState(),
+        lastPublished: [
+          { id: DOC_1, targets: ["codex"] },
+          { id: DOC_1, targets: ["opencode"] },
+        ],
+      },
+    ],
+    [
+      "entry with empty targets",
+      { ...makeState(), lastPublished: [{ id: DOC_1, targets: [] }] },
+    ],
+    [
+      "entry with duplicate targets",
+      {
+        ...makeState(),
+        lastPublished: [{ id: DOC_1, targets: ["codex", "codex"] }],
+      },
+    ],
+    [
+      "entry with unknown app target",
+      { ...makeState(), lastPublished: [{ id: DOC_1, targets: ["claude"] }] },
+    ],
+    [
+      "entry targets not subset of document targets",
+      {
+        ...makeState({
+          documents: [makeDoc({ id: DOC_1, targets: ["codex"] })],
+        }),
+        lastPublished: [{ id: DOC_1, targets: ["codex", "omp"] }],
+      },
+    ],
+    [
+      "entry targeting manual doc with empty targets",
+      {
+        ...makeState({
+          documents: [makeDoc({ id: DOC_1, usage: "manual", targets: [] })],
+        }),
+        lastPublished: [{ id: DOC_1, targets: ["codex"] }],
+      },
+    ],
+    [
+      "invalid lastReceipt alongside valid lastPublished",
+      {
+        ...makeState(),
+        lastReceipt: "bad-receipt",
+        lastPublished: [{ id: DOC_1, targets: ["codex"] }],
+      },
+    ],
+  ])(
+    "rejects malformed lastPublished (%s) with invalid_result",
+    (_label, raw) => {
+      expect(parsePersonaState(raw, "personal")).toEqual({
+        ok: false,
+        error: "invalid_result",
+      });
+    },
+  );
 });

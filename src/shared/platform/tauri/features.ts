@@ -527,6 +527,7 @@ export function createTauriFeaturePorts(): FeaturePorts {
       save: async (...args) => (await persona()).save(...args),
       preview: async (...args) => (await persona()).preview(...args),
       apply: async (...args) => (await persona()).apply(...args),
+      cancel: async (...args) => (await persona()).cancel(...args),
       undo: async (...args) => (await persona()).undo(...args),
     },
     memory: {

@@ -2,6 +2,7 @@ import { Link, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { lazy, memo, Suspense, useState, type ReactNode } from "react";
 
 import {
+  isPersonaHome,
   navigationItems,
   parseRouteFallbackReason,
   resolveCanonicalPageId,
@@ -134,6 +135,7 @@ function WorkspaceSubNav({
     );
   }
 
+  if (isPersonaHome(pathname, search)) return null;
   if (primaryNavId === "knowledge") {
     return (
       <nav

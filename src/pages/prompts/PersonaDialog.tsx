@@ -12,6 +12,9 @@ import {
   personaErrorMessage,
   type PersonaApp,
   type PersonaDoc,
+  type PersonaDocUsage,
+  type PersonaDocCategory,
+  PERSONA_CONDITION_MAX_BYTES,
   type PersonaFileResult,
   type PersonaFileStatus,
   type PersonaId,
@@ -35,6 +38,22 @@ import {
   Spinner,
 } from "../../shared/ui/primitives";
 
+import {
+  usePersonaWrite,
+  writeBranches,
+  recordedFrames,
+} from "./persona-progress";
+import { PersonaWriteTree } from "./PersonaWriteTree";
+
+export type PersonaIntent = { scope: PersonaScope } & (
+  | { kind: "manage" }
+  | { kind: "new" }
+  | { kind: "edit"; id: string }
+  | { kind: "import"; candidate: PersonaPromptCandidate }
+  | { kind: "assign"; ids: string[] }
+  | { kind: "preview"; targets: PersonaApp[] }
+);
+
 export interface PersonaPromptCandidate {
   readonly app: PromptAppId;
   readonly appLabel: string;
@@ -43,6 +62,7 @@ export interface PersonaPromptCandidate {
 
 export interface PersonaDialogProps {
   open: boolean;
+  initial?: PersonaIntent;
   originRef: DialogOriginRef;
   promptCandidates: readonly PersonaPromptCandidate[];
   lastReceipts: Readonly<Partial<Record<PersonaScope, PersonaId>>>;
@@ -50,7 +70,11 @@ export interface PersonaDialogProps {
   onClose: () => void;
 }
 
-type DocEditorState =
+type DocEditorState = {
+  usage?: PersonaDocUsage;
+  condition?: string;
+  category?: PersonaDocCategory;
+} & (
   | {
       readonly mode: "new";
       readonly title: string;
@@ -70,7 +94,8 @@ type DocEditorState =
       readonly title: string;
       readonly body: string;
       readonly targets: PersonaApp[];
-    };
+    }
+);
 
 type NoticeState = {
   readonly tone: "info" | "warning" | "error";
@@ -99,6 +124,9 @@ const FILE_STATUS_META: Readonly<
   written: { label: "已写入", tone: "ok" },
   undone: { label: "已撤回", tone: "ok" },
   failed: { label: "执行失败", tone: "danger" },
+  stopped: { label: "已停止", tone: "neutral" },
+  restored: { label: "已恢复原状", tone: "neutral" },
+  unverified: { label: "结果待核对", tone: "danger" },
 };
 
 function toggleAppSelection(
@@ -151,6 +179,22 @@ function summarizeReport(
   }
 
   if (kind === "apply") {
+    if (report.files.some((file) => file.status === "unverified"))
+      return {
+        tone: "warning",
+        text: "部分文件的结果还无法确认。请检查文件内容，再重新预览。",
+      };
+    if (
+      report.files.some(
+        (file) => file.status === "stopped" || file.status === "restored",
+      )
+    )
+      return {
+        tone: "info",
+        text: report.files.some((file) => file.status === "restored")
+          ? "已停止，已恢复本次写入的内容。"
+          : "已停止，没有继续写入。",
+      };
     const writtenCount = report.files.filter(
       (f) => f.status === "written",
     ).length;
@@ -203,8 +247,22 @@ function summarizeReport(
   return { tone: "info", text: "目标文件无需撤回。" };
 }
 
+function editDocument(doc: PersonaDoc): DocEditorState {
+  return {
+    mode: "edit",
+    doc,
+    title: doc.title,
+    body: doc.body,
+    targets: [...doc.targets],
+    usage: doc.usage,
+    category: doc.category,
+    condition: doc.condition,
+  };
+}
+
 export function PersonaDialog({
   open,
+  initial,
   originRef,
   promptCandidates,
   lastReceipts,
@@ -212,7 +270,17 @@ export function PersonaDialog({
   onClose,
 }: PersonaDialogProps) {
   const { ports } = useFeatures();
-  const [scope, setScope] = useState<PersonaScope>("personal");
+  const [scope, setScope] = useState<PersonaScope>(
+    initial?.scope ?? "personal",
+  );
+  const seed = useRef(initial);
+  const write = usePersonaWrite(ports.persona);
+  const [assignIds, setAssignIds] = useState<string[]>(
+    initial?.kind === "assign" ? initial.ids : [],
+  );
+  const [assignApps, setAssignApps] = useState<PersonaApp[]>([]);
+  const [focusedWrite, setFocusedWrite] = useState(initial?.kind === "preview");
+
   const [state, setState] = useState<PersonaState | null>(null);
   const [loading, setLoading] = useState(true);
   const [nativeUnavailable, setNativeUnavailable] = useState(false);
@@ -226,7 +294,7 @@ export function PersonaDialog({
 
   const [selectedPreviewTargets, setSelectedPreviewTargets] = useState<
     PersonaApp[]
-  >([]);
+  >(initial?.kind === "preview" ? initial.targets : []);
   const [report, setReport] = useState<PersonaReport | null>(null);
   const [reportKind, setReportKind] = useState<
     "preview" | "apply" | "undo" | null
@@ -254,6 +322,31 @@ export function PersonaDialog({
         const next = await ports.persona.read({ scope: targetScope });
         if (!mountedRef.current || loadSeqRef.current !== seq) return;
         setState(next);
+        const intent = seed.current;
+        seed.current = undefined;
+        if (intent && intent.scope === targetScope) {
+          if (intent.kind === "new")
+            setEditor({ mode: "new", title: "", body: "", targets: [] });
+          if (intent.kind === "edit") {
+            const doc = next.documents.find((d) => d.id === intent.id);
+            if (doc) setEditor(editDocument(doc));
+            else
+              setNotice({
+                tone: "warning",
+                text: "这条内容已变化，请刷新列表。",
+              });
+          }
+          if (intent.kind === "import") {
+            const { candidate } = intent;
+            setEditor({
+              mode: "import",
+              candidate,
+              title: candidate.prompt.name.replace(/[\r\n]+/g, " ").trim(),
+              body: candidate.prompt.content,
+              targets: [],
+            });
+          }
+        }
         if (next.lastReceipt !== undefined) {
           onReceiptChange(targetScope, next.lastReceipt);
         }
@@ -328,6 +421,10 @@ export function PersonaDialog({
 
   const handleScopeChange = (nextScope: PersonaScope) => {
     if (busy || nextScope === scope) return;
+    seed.current = undefined;
+    write.clear();
+    setAssignIds([]);
+    setFocusedWrite(false);
     setEditor(null);
     setShowImportPicker(false);
     setImportFilter("");
@@ -413,6 +510,22 @@ export function PersonaDialog({
       return;
     }
 
+    const condition =
+      editor.usage === "conditional" ? editor.condition?.trim() : undefined;
+    if (
+      editor.usage === "conditional" &&
+      (!condition ||
+        new TextEncoder().encode(condition).length >
+          PERSONA_CONDITION_MAX_BYTES)
+    ) {
+      setNotice({ tone: "error", text: "请用一句简短的话说明什么时候使用。" });
+      return;
+    }
+    const policy = {
+      ...(editor.usage ? { usage: editor.usage } : {}),
+      ...(editor.category ? { category: editor.category } : {}),
+      ...(condition ? { condition } : {}),
+    };
     let nextDocs: PersonaDoc[];
     let successText: string;
 
@@ -424,6 +537,7 @@ export function PersonaDialog({
         source: "manual",
         version: 0,
         targets: [...editor.targets],
+        ...policy,
       };
       nextDocs = [...state.documents, created];
       successText = "文档已保存。点击“预览变更”可检查并写入目标软件。";
@@ -432,9 +546,11 @@ export function PersonaDialog({
         doc.id === editor.doc.id
           ? {
               ...doc,
+              condition: undefined,
               title: trimmedTitle,
               body: trimmedBody,
               targets: [...editor.targets],
+              ...policy,
             }
           : doc,
       );
@@ -448,16 +564,67 @@ export function PersonaDialog({
         source: sourceRef,
         version: 0,
         targets: [...editor.targets],
+        ...policy,
       };
       nextDocs = [...state.documents, imported];
       successText =
         "候选提示词已确认导入。点击“预览变更”可检查并写入目标软件。";
     }
 
+    if (editor.usage === "manual")
+      successText =
+        "已保存为主动选择。需要时可复制正文。已写入的旧内容需另行预览并收回。";
     await runLocked(() =>
       saveDocumentsAndReload(nextDocs, successText, () => {
+        const targets = PERSONA_APPS.filter(
+          (app) =>
+            editor.targets.includes(app) ||
+            (editor.mode === "edit" && editor.doc.targets.includes(app)),
+        );
+        if (targets.length > 0) {
+          setSelectedPreviewTargets([...targets]);
+          if (initial) setFocusedWrite(true);
+        }
         setEditor(null);
       }),
+    );
+  };
+
+  const handleAssign = async () => {
+    if (!state || !assignIds.length || !assignApps.length) return;
+    const selected = state.documents.filter((doc) =>
+      assignIds.includes(doc.id),
+    );
+    if (
+      selected.length !== assignIds.length ||
+      selected.some((doc) => doc.usage === "manual")
+    ) {
+      setNotice({
+        tone: "error",
+        text: "所选内容已变化，请返回列表重新选择。",
+      });
+      return;
+    }
+    const next = state.documents.map((doc) =>
+      assignIds.includes(doc.id)
+        ? {
+            ...doc,
+            targets: PERSONA_APPS.filter(
+              (app) => doc.targets.includes(app) || assignApps.includes(app),
+            ),
+          }
+        : doc,
+    );
+    await runLocked(() =>
+      saveDocumentsAndReload(
+        next,
+        "已保留分配选择。请预览目标文件中的全部改动，再确认写入。",
+        () => {
+          setSelectedPreviewTargets(assignApps);
+          setAssignIds([]);
+          setFocusedWrite(true);
+        },
+      ),
     );
   };
 
@@ -482,6 +649,8 @@ export function PersonaDialog({
   const handlePreview = async (rescan = false) => {
     if (!state || selectedPreviewTargets.length === 0) return;
     const currentScope = scope;
+    write.clear();
+    setFocusedWrite(true);
     const targets = [...selectedPreviewTargets];
 
     await runLocked(async () => {
@@ -527,12 +696,11 @@ export function PersonaDialog({
 
   const handleApply = async () => {
     if (!canApply || !report?.token) return;
-    const token = report.token;
     const currentScope = scope;
     await runLocked(async () => {
       setNotice(null);
       try {
-        const applied = await ports.persona.apply({ token });
+        const applied = await write.apply(report);
         if (!mountedRef.current) return;
         setReport(applied);
         setReportKind("apply");
@@ -542,6 +710,8 @@ export function PersonaDialog({
         setNotice(summarizeReport("apply", applied));
       } catch (error) {
         if (!mountedRef.current) return;
+        setReport(null);
+        setReportKind(null);
         setNotice({ tone: "error", text: personaErrorMessage(error) });
       }
     });
@@ -550,6 +720,7 @@ export function PersonaDialog({
   const handleConfirmUndo = async () => {
     if (!activeReceipt) return;
     const currentScope = scope;
+    write.clear();
     const receipt = activeReceipt;
     await runLocked(async () => {
       setNotice(null);
@@ -579,7 +750,7 @@ export function PersonaDialog({
 
   const handleCopyInstallPrompt = async (key: string, text: string) => {
     try {
-      await navigator.clipboard?.writeText(text);
+      await navigator.clipboard.writeText(text);
       if (mountedRef.current) setCopiedKey(key);
     } catch {
       if (mountedRef.current) {
@@ -592,6 +763,7 @@ export function PersonaDialog({
   };
 
   const togglePreviewTarget = (app: PersonaApp, checked: boolean) => {
+    write.clear();
     setSelectedPreviewTargets((current) =>
       toggleAppSelection(current, app, checked),
     );
@@ -600,6 +772,16 @@ export function PersonaDialog({
     setNotice(null);
   };
 
+  const branches = write.run
+    ? writeBranches(write.run, docTitleById, write.time)
+    : [];
+  const intentTargets = Array.from(
+    new Set(
+      write.run?.preview.files.flatMap((f) =>
+        f.targets.map((app) => PERSONA_APP_LABELS[app]),
+      ) ?? [],
+    ),
+  );
   const hasIncompleteFiles =
     report?.files.some((file) => file.status === "incomplete") ?? false;
 
@@ -608,13 +790,17 @@ export function PersonaDialog({
       <Dialog
         open={open}
         originRef={originRef}
-        size="wide"
+        size={write.run ? "comfortable" : "wide"}
         dismissible={!busy}
         onOpenChange={(next) => {
           if (!next && !busy) onClose();
         }}
         title="数字人格"
-        description="管理独立人格文档，按需预览差异后写入 Codex、OpenCode 或 Oh My Pi (omp)。"
+        description={
+          write.run
+            ? "写入文件后，可在对应软件的新会话中检查实际效果。"
+            : "保存只更新芙柚中的内容。先预览差异，再决定是否写入软件。"
+        }
         actions={
           <div className="fy-prompts-dialog-footer">
             <div className="fy-prompts-dialog-footer-buttons">
@@ -628,6 +814,20 @@ export function PersonaDialog({
                   撤回上次写入
                 </Button>
               )}
+              {(focusedWrite || write.run) && (
+                <Button
+                  disabled={busy}
+                  onClick={() => {
+                    write.clear();
+                    setFocusedWrite(false);
+                    setReport(null);
+                    setReportKind(null);
+                    setNotice(null);
+                  }}
+                >
+                  返回文档
+                </Button>
+              )}
               <Button disabled={busy} onClick={onClose} type="button">
                 关闭
               </Button>
@@ -636,32 +836,53 @@ export function PersonaDialog({
         }
       >
         <div className="fy-persona-dialog-body">
-          <div className="fy-persona-topbar">
-            <FeatureTabs<PersonaScope>
-              id={PERSONA_SCOPE_TABS_ID}
-              label="人格作用范围"
-              value={scope}
-              options={SCOPE_OPTIONS}
-              onChange={handleScopeChange}
-            />
-            {!nativeUnavailable && (
-              <div className="fy-persona-topbar-actions">
-                <Button
-                  disabled={busy || loading}
-                  onClick={() => {
-                    setReport(null);
-                    setReportKind(null);
-                    setNotice(null);
-                    reloadScope(scope);
-                  }}
-                  type="button"
-                >
-                  重新加载
-                </Button>
-              </div>
-            )}
-          </div>
-
+          {!write.run && (
+            <div className="fy-persona-topbar">
+              <FeatureTabs<PersonaScope>
+                id={PERSONA_SCOPE_TABS_ID}
+                label="人格作用范围"
+                value={scope}
+                options={SCOPE_OPTIONS}
+                onChange={handleScopeChange}
+              />
+              {!nativeUnavailable && (
+                <div className="fy-persona-topbar-actions">
+                  <Button
+                    disabled={busy || loading}
+                    onClick={() => {
+                      setReport(null);
+                      setReportKind(null);
+                      setNotice(null);
+                      reloadScope(scope);
+                    }}
+                    type="button"
+                  >
+                    重新加载
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+          {write.run && (
+            <>
+              <PersonaWriteTree
+                branches={branches}
+                totalElapsedMs={write.run.duration ?? write.time}
+                replayFrames={() =>
+                  write.run ? recordedFrames(write.run, docTitleById) : []
+                }
+                intent={`把 ${branches.length} 项配置更新到 ${intentTargets.join("、")}`}
+                phase={write.run.phase}
+                onStop={() => void write.stop()}
+                onRetry={() => void handlePreview(true)}
+              />
+              {write.stopError && busy && (
+                <InlineNotice tone="warning">
+                  停止请求未送达，可再次点击停止。
+                </InlineNotice>
+              )}
+            </>
+          )}
           {notice && (
             <InlineNotice tone={notice.tone}>{notice.text}</InlineNotice>
           )}
@@ -689,374 +910,509 @@ export function PersonaDialog({
             />
           ) : state !== null ? (
             <>
-              <section className="fy-persona-section" aria-label="数字人格文档">
-                <div className="fy-persona-section-head">
-                  <h3>
-                    {PERSONA_SCOPE_LABELS[scope]}文档 · {state.documents.length}
-                  </h3>
-                  <div className="fy-persona-section-actions">
-                    <Button
-                      disabled={busy}
-                      onClick={() => {
-                        setEditor(null);
-                        setShowImportPicker((current) => !current);
-                      }}
-                      type="button"
-                    >
-                      从提示词导入
+              {assignIds.length > 0 && (
+                <section className="fy-persona-section" aria-label="分配内容">
+                  <h3>把这 {assignIds.length} 条内容分配给哪些软件？</h3>
+                  <ul className="fy-persona-assign-list">
+                    {assignIds.map((id) => (
+                      <li key={id}>{docTitleById.get(id) ?? "内容已变化"}</li>
+                    ))}
+                  </ul>
+                  <div className="fy-persona-target-row">
+                    {PERSONA_APPS.map((app) => (
+                      <label
+                        key={app}
+                        className="fy-prompts-target-chip"
+                        data-selected={assignApps.includes(app) || undefined}
+                      >
+                        <Checkbox
+                          checked={assignApps.includes(app)}
+                          disabled={busy}
+                          label={PERSONA_APP_LABELS[app]}
+                          onCheckedChange={(checked) =>
+                            setAssignApps((prev) =>
+                              toggleAppSelection(prev, app, checked),
+                            )
+                          }
+                        />
+                        {PERSONA_APP_LABELS[app]}
+                      </label>
+                    ))}
+                  </div>
+                  <p className="fy-prompts-dialog-hint">
+                    保留已选的其他软件。这里只保存分配选择，不会立即写入文件。
+                  </p>
+                  <div className="fy-persona-editor-actions">
+                    <Button disabled={busy} onClick={() => setAssignIds([])}>
+                      取消
                     </Button>
                     <Button
                       className="fy-control-button-primary"
-                      disabled={busy}
-                      onClick={() => {
-                        setShowImportPicker(false);
-                        setNotice(null);
-                        setEditor({
-                          mode: "new",
-                          title: "",
-                          body: "",
-                          targets: [],
-                        });
-                      }}
-                      type="button"
+                      disabled={busy || !assignApps.length}
+                      onClick={() => void handleAssign()}
                     >
-                      新增文档
+                      保存分配选择
                     </Button>
                   </div>
-                </div>
-
-                {showImportPicker && (
-                  <div
-                    className="fy-persona-subpanel"
-                    aria-label="已有提示词候选"
-                  >
-                    <div className="fy-persona-subpanel-head">
-                      <span>选择已有提示词作为候选，确认后才会保存</span>
-                      <Input
-                        aria-label="筛选已有提示词"
-                        placeholder="按名称或应用筛选…"
-                        value={importFilter}
+                </section>
+              )}
+              {!assignIds.length && !focusedWrite && !write.run && (
+                <section
+                  className="fy-persona-section"
+                  aria-label="数字人格文档"
+                >
+                  <div className="fy-persona-section-head">
+                    <h3>
+                      {PERSONA_SCOPE_LABELS[scope]}文档 ·{" "}
+                      {state.documents.length}
+                    </h3>
+                    <div className="fy-persona-section-actions">
+                      <Button
                         disabled={busy}
-                        onChange={(event) =>
-                          setImportFilter(event.target.value)
-                        }
-                      />
+                        onClick={() => {
+                          setEditor(null);
+                          setShowImportPicker((current) => !current);
+                        }}
+                        type="button"
+                      >
+                        从提示词导入
+                      </Button>
+                      <Button
+                        className="fy-control-button-primary"
+                        disabled={busy}
+                        onClick={() => {
+                          setShowImportPicker(false);
+                          setNotice(null);
+                          setEditor({
+                            mode: "new",
+                            title: "",
+                            body: "",
+                            targets: [],
+                          });
+                        }}
+                        type="button"
+                      >
+                        新增文档
+                      </Button>
                     </div>
-                    {filteredCandidates.length === 0 ? (
-                      <p className="fy-prompts-dialog-hint">
-                        当前没有可导入的已有提示词。
-                      </p>
-                    ) : (
-                      <ul className="fy-persona-candidate-list">
-                        {filteredCandidates.map((candidate) => (
-                          <li
-                            key={`${candidate.app}:${candidate.prompt.id}`}
-                            className="fy-persona-candidate-row"
-                          >
-                            <div className="fy-persona-candidate-info">
-                              <div className="fy-persona-row-title">
-                                <strong>{candidate.prompt.name}</strong>
-                                <Badge tone="neutral">
-                                  {candidate.appLabel}
-                                </Badge>
+                  </div>
+
+                  {showImportPicker && (
+                    <div
+                      className="fy-persona-subpanel"
+                      aria-label="已有提示词候选"
+                    >
+                      <div className="fy-persona-subpanel-head">
+                        <span>选择已有提示词作为候选，确认后才会保存</span>
+                        <Input
+                          aria-label="筛选已有提示词"
+                          placeholder="按名称或应用筛选…"
+                          value={importFilter}
+                          disabled={busy}
+                          onChange={(event) =>
+                            setImportFilter(event.target.value)
+                          }
+                        />
+                      </div>
+                      {filteredCandidates.length === 0 ? (
+                        <p className="fy-prompts-dialog-hint">
+                          当前没有可导入的已有提示词。
+                        </p>
+                      ) : (
+                        <ul className="fy-persona-candidate-list">
+                          {filteredCandidates.map((candidate) => (
+                            <li
+                              key={`${candidate.app}:${candidate.prompt.id}`}
+                              className="fy-persona-candidate-row"
+                            >
+                              <div className="fy-persona-candidate-info">
+                                <div className="fy-persona-row-title">
+                                  <strong>{candidate.prompt.name}</strong>
+                                  <Badge tone="neutral">
+                                    {candidate.appLabel}
+                                  </Badge>
+                                </div>
+                                <p className="fy-persona-doc-excerpt">
+                                  {candidate.prompt.content}
+                                </p>
                               </div>
-                              <p className="fy-persona-doc-excerpt">
-                                {candidate.prompt.content}
-                              </p>
+                              <Button
+                                disabled={busy}
+                                onClick={() => {
+                                  setShowImportPicker(false);
+                                  setNotice(null);
+                                  setEditor({
+                                    mode: "import",
+                                    candidate,
+                                    title: candidate.prompt.name
+                                      .replace(/\r\n?|\n/g, " ")
+                                      .trim(),
+                                    body: candidate.prompt.content,
+                                    targets: [],
+                                  });
+                                }}
+                                type="button"
+                              >
+                                选为候选
+                              </Button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+
+                  {editor && (
+                    <div
+                      className="fy-persona-subpanel"
+                      aria-label="文档编辑区"
+                    >
+                      <div className="fy-persona-subpanel-head">
+                        <strong>
+                          {editor.mode === "new"
+                            ? "新增数字人格文档"
+                            : editor.mode === "edit"
+                              ? `编辑文档：${editor.doc.title}`
+                              : `确认导入候选：${editor.candidate.appLabel} · ${editor.candidate.prompt.name}`}
+                        </strong>
+                      </div>
+                      <label className="fy-control-field">
+                        标题
+                        <Input
+                          aria-label="文档标题"
+                          placeholder="例如：代码审查风格"
+                          value={editor.title}
+                          disabled={busy}
+                          onChange={(event) =>
+                            setEditor((current) =>
+                              current
+                                ? { ...current, title: event.target.value }
+                                : null,
+                            )
+                          }
+                        />
+                      </label>
+                      <label className="fy-control-field">
+                        正文
+                        <textarea
+                          className="fy-control-textarea fy-persona-doc-textarea"
+                          aria-label="文档正文"
+                          placeholder="输入此人格文档的正文内容…"
+                          value={editor.body}
+                          disabled={busy}
+                          spellCheck={false}
+                          onChange={(event) =>
+                            setEditor((current) =>
+                              current
+                                ? { ...current, body: event.target.value }
+                                : null,
+                            )
+                          }
+                        />
+                      </label>
+                      <div className="fy-persona-policy">
+                        <label>
+                          分类
+                          <select
+                            value={
+                              editor.category ??
+                              (scope === "project" ? "rule" : "instruction")
+                            }
+                            disabled={busy}
+                            onChange={(e) => {
+                              const category = e.target
+                                .value as PersonaDocCategory;
+                              setEditor({ ...editor, category });
+                            }}
+                          >
+                            <option value="instruction">指令</option>
+                            <option value="role">角色设定</option>
+                            <option value="method">工作方式</option>
+                            <option value="memory">长期记忆</option>
+                            {scope === "project" && (
+                              <option value="rule">项目规则</option>
+                            )}
+                          </select>
+                        </label>
+                        <label>
+                          使用方式
+                          <select
+                            value={editor.usage ?? "always"}
+                            disabled={busy}
+                            onChange={(e) => {
+                              const usage = e.target.value as PersonaDocUsage;
+                              setEditor({
+                                ...editor,
+                                usage,
+                                targets:
+                                  usage === "manual" ? [] : editor.targets,
+                              });
+                            }}
+                          >
+                            <option value="always">始终使用</option>
+                            <option value="conditional">按需使用</option>
+                            <option value="manual">主动选择</option>
+                          </select>
+                        </label>
+                      </div>
+                      {editor.usage === "conditional" && (
+                        <label className="fy-control-field">
+                          什么时候用
+                          <Input
+                            value={editor.condition ?? ""}
+                            disabled={busy}
+                            placeholder="例如，整理调研报告时"
+                            onChange={(event) =>
+                              setEditor({
+                                ...editor,
+                                condition: event.target.value,
+                              })
+                            }
+                          />
+                          <span className="fy-prompts-dialog-hint">
+                            使用条件会和正文一起写入，由接收软件判断当前任务是否符合。
+                          </span>
+                        </label>
+                      )}
+                      {editor.usage === "manual" ? (
+                        <p className="fy-prompts-dialog-hint">
+                          留在芙柚里，需要时复制给助手。不会写入常驻配置。
+                        </p>
+                      ) : (
+                        <div
+                          className="fy-persona-target-row"
+                          role="group"
+                          aria-label="文档适用目标"
+                        >
+                          <span className="fy-prompts-dialog-targets-label">
+                            适用目标：
+                          </span>
+                          {PERSONA_APPS.map((targetApp) => {
+                            const checked = editor.targets.includes(targetApp);
+                            return (
+                              <label
+                                key={targetApp}
+                                className="fy-prompts-target-chip"
+                                data-selected={checked ? "true" : undefined}
+                              >
+                                <Checkbox
+                                  checked={checked}
+                                  disabled={busy}
+                                  label={`适用 ${PERSONA_APP_LABELS[targetApp]}`}
+                                  onCheckedChange={(nextChecked) =>
+                                    setEditor((current) =>
+                                      current
+                                        ? {
+                                            ...current,
+                                            targets: toggleAppSelection(
+                                              current.targets,
+                                              targetApp,
+                                              nextChecked,
+                                            ),
+                                          }
+                                        : null,
+                                    )
+                                  }
+                                />
+                                <span>{PERSONA_APP_LABELS[targetApp]}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <div className="fy-persona-editor-actions">
+                        <Button
+                          disabled={busy}
+                          onClick={() => setEditor(null)}
+                          type="button"
+                        >
+                          取消
+                        </Button>
+                        <Button
+                          className="fy-control-button-primary"
+                          disabled={
+                            busy || !editor.title.trim() || !editor.body.trim()
+                          }
+                          onClick={() => void handleEditorSubmit()}
+                          type="button"
+                        >
+                          {busy
+                            ? "保存中…"
+                            : editor.mode === "import"
+                              ? "确认导入"
+                              : "保存文档"}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {state.documents.length === 0 ? (
+                    <p className="fy-prompts-dialog-hint">
+                      当前{PERSONA_SCOPE_LABELS[scope]}
+                      范围还没有数字人格文档。可新增独立文档，或从已有提示词导入候选后确认。
+                    </p>
+                  ) : (
+                    <ul className="fy-persona-doc-list">
+                      {state.documents.map((doc) => (
+                        <li key={doc.id} className="fy-persona-doc-card">
+                          <div className="fy-persona-doc-main">
+                            <div className="fy-persona-row-title">
+                              <strong>{doc.title}</strong>
+                              <Badge tone="neutral">
+                                {formatPersonaSource(doc.source)}
+                              </Badge>
+                              {doc.targets.length > 0 ? (
+                                doc.targets.map((targetApp) => (
+                                  <Badge key={targetApp} tone="accent">
+                                    {PERSONA_APP_LABELS[targetApp]}
+                                  </Badge>
+                                ))
+                              ) : (
+                                <Badge tone="neutral">未选目标</Badge>
+                              )}
                             </div>
+                            <p className="fy-persona-doc-excerpt">{doc.body}</p>
+                          </div>
+                          <div className="fy-persona-doc-actions">
                             <Button
                               disabled={busy}
                               onClick={() => {
                                 setShowImportPicker(false);
                                 setNotice(null);
-                                setEditor({
-                                  mode: "import",
-                                  candidate,
-                                  title: candidate.prompt.name
-                                    .replace(/\r\n?|\n/g, " ")
-                                    .trim(),
-                                  body: candidate.prompt.content,
-                                  targets: [],
-                                });
+                                setEditor(editDocument(doc));
                               }}
                               type="button"
                             >
-                              选为候选
+                              编辑
                             </Button>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                )}
-
-                {editor && (
-                  <div className="fy-persona-subpanel" aria-label="文档编辑区">
-                    <div className="fy-persona-subpanel-head">
-                      <strong>
-                        {editor.mode === "new"
-                          ? "新增数字人格文档"
-                          : editor.mode === "edit"
-                            ? `编辑文档：${editor.doc.title}`
-                            : `确认导入候选：${editor.candidate.appLabel} · ${editor.candidate.prompt.name}`}
-                      </strong>
-                    </div>
-                    <label className="fy-control-field">
-                      标题
-                      <Input
-                        aria-label="文档标题"
-                        placeholder="例如：代码审查风格"
-                        value={editor.title}
-                        disabled={busy}
-                        onChange={(event) =>
-                          setEditor((current) =>
-                            current
-                              ? { ...current, title: event.target.value }
-                              : null,
-                          )
-                        }
-                      />
-                    </label>
-                    <label className="fy-control-field">
-                      正文
-                      <textarea
-                        className="fy-control-textarea fy-persona-doc-textarea"
-                        aria-label="文档正文"
-                        placeholder="输入此人格文档的正文内容…"
-                        value={editor.body}
-                        disabled={busy}
-                        spellCheck={false}
-                        onChange={(event) =>
-                          setEditor((current) =>
-                            current
-                              ? { ...current, body: event.target.value }
-                              : null,
-                          )
-                        }
-                      />
-                    </label>
-                    <div
-                      className="fy-persona-target-row"
-                      role="group"
-                      aria-label="文档适用目标"
-                    >
-                      <span className="fy-prompts-dialog-targets-label">
-                        适用目标：
-                      </span>
-                      {PERSONA_APPS.map((targetApp) => {
-                        const checked = editor.targets.includes(targetApp);
-                        return (
-                          <label
-                            key={targetApp}
-                            className="fy-prompts-target-chip"
-                            data-selected={checked ? "true" : undefined}
-                          >
-                            <Checkbox
-                              checked={checked}
+                            <Button
+                              className="fy-control-button-danger"
                               disabled={busy}
-                              label={`适用 ${PERSONA_APP_LABELS[targetApp]}`}
-                              onCheckedChange={(nextChecked) =>
-                                setEditor((current) =>
-                                  current
-                                    ? {
-                                        ...current,
-                                        targets: toggleAppSelection(
-                                          current.targets,
-                                          targetApp,
-                                          nextChecked,
-                                        ),
-                                      }
-                                    : null,
-                                )
-                              }
-                            />
-                            <span>{PERSONA_APP_LABELS[targetApp]}</span>
-                          </label>
-                        );
-                      })}
-                    </div>
-                    <div className="fy-persona-editor-actions">
-                      <Button
-                        disabled={busy}
-                        onClick={() => setEditor(null)}
-                        type="button"
-                      >
-                        取消
-                      </Button>
-                      <Button
-                        className="fy-control-button-primary"
-                        disabled={
-                          busy || !editor.title.trim() || !editor.body.trim()
-                        }
-                        onClick={() => void handleEditorSubmit()}
-                        type="button"
-                      >
-                        {busy
-                          ? "保存中…"
-                          : editor.mode === "import"
-                            ? "确认导入"
-                            : "保存文档"}
-                      </Button>
-                    </div>
-                  </div>
-                )}
+                              dialogOriginRef={deleteOriginRef}
+                              onClick={() => setDeleteTarget(doc)}
+                              type="button"
+                            >
+                              删除
+                            </Button>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              )}
 
-                {state.documents.length === 0 ? (
-                  <p className="fy-prompts-dialog-hint">
-                    当前{PERSONA_SCOPE_LABELS[scope]}
-                    范围还没有数字人格文档。可新增独立文档，或从已有提示词导入候选后确认。
-                  </p>
-                ) : (
-                  <ul className="fy-persona-doc-list">
-                    {state.documents.map((doc) => (
-                      <li key={doc.id} className="fy-persona-doc-card">
-                        <div className="fy-persona-doc-main">
-                          <div className="fy-persona-row-title">
-                            <strong>{doc.title}</strong>
-                            <Badge tone="neutral">
-                              {formatPersonaSource(doc.source)}
-                            </Badge>
-                            {doc.targets.length > 0 ? (
-                              doc.targets.map((targetApp) => (
-                                <Badge key={targetApp} tone="accent">
-                                  {PERSONA_APP_LABELS[targetApp]}
-                                </Badge>
-                              ))
-                            ) : (
-                              <Badge tone="neutral">未选目标</Badge>
+              {!assignIds.length &&
+                !editor &&
+                (!write.run || write.run.phase === "finished") && (
+                  <section
+                    className="fy-persona-section"
+                    aria-label="目标预览与写入"
+                  >
+                    {!write.run && (
+                      <>
+                        {" "}
+                        <div className="fy-persona-section-head">
+                          <h3>预览与写入目标</h3>
+                        </div>
+                        <div className="fy-persona-preview-controls">
+                          <div
+                            className="fy-persona-target-row"
+                            role="group"
+                            aria-label="选择目标软件"
+                          >
+                            {PERSONA_APPS.map((targetApp) => {
+                              const checked =
+                                selectedPreviewTargets.includes(targetApp);
+                              return (
+                                <label
+                                  key={targetApp}
+                                  className="fy-prompts-target-chip"
+                                  data-selected={checked ? "true" : undefined}
+                                >
+                                  <Checkbox
+                                    checked={checked}
+                                    disabled={busy}
+                                    label={PERSONA_APP_LABELS[targetApp]}
+                                    onCheckedChange={(nextChecked) =>
+                                      togglePreviewTarget(
+                                        targetApp,
+                                        nextChecked,
+                                      )
+                                    }
+                                  />
+                                  <span>{PERSONA_APP_LABELS[targetApp]}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                          <div className="fy-persona-preview-actions">
+                            <Button
+                              disabled={
+                                busy || selectedPreviewTargets.length === 0
+                              }
+                              onClick={() => void handlePreview(false)}
+                              type="button"
+                            >
+                              {busy
+                                ? "处理中…"
+                                : scope === "project"
+                                  ? "选择项目目录并预览"
+                                  : "预览变更"}
+                            </Button>
+                            {hasIncompleteFiles && (
+                              <Button
+                                disabled={
+                                  busy || selectedPreviewTargets.length === 0
+                                }
+                                onClick={() => void handlePreview(true)}
+                                type="button"
+                              >
+                                复扫并重新预览
+                              </Button>
+                            )}
+                            {canApply && (
+                              <Button
+                                className="fy-control-button-primary"
+                                disabled={busy}
+                                onClick={() => void handleApply()}
+                                type="button"
+                              >
+                                {busy ? "写入中…" : "确认写入"}
+                              </Button>
                             )}
                           </div>
-                          <p className="fy-persona-doc-excerpt">{doc.body}</p>
                         </div>
-                        <div className="fy-persona-doc-actions">
-                          <Button
-                            disabled={busy}
-                            onClick={() => {
-                              setShowImportPicker(false);
-                              setNotice(null);
-                              setEditor({
-                                mode: "edit",
-                                doc,
-                                title: doc.title,
-                                body: doc.body,
-                                targets: [...doc.targets],
-                              });
-                            }}
-                            type="button"
-                          >
-                            编辑
-                          </Button>
-                          <Button
-                            className="fy-control-button-danger"
-                            disabled={busy}
-                            dialogOriginRef={deleteOriginRef}
-                            onClick={() => setDeleteTarget(doc)}
-                            type="button"
-                          >
-                            删除
-                          </Button>
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-
-              <section
-                className="fy-persona-section"
-                aria-label="目标预览与写入"
-              >
-                <div className="fy-persona-section-head">
-                  <h3>预览与写入目标</h3>
-                </div>
-                <div className="fy-persona-preview-controls">
-                  <div
-                    className="fy-persona-target-row"
-                    role="group"
-                    aria-label="选择目标软件"
-                  >
-                    {PERSONA_APPS.map((targetApp) => {
-                      const checked =
-                        selectedPreviewTargets.includes(targetApp);
-                      return (
-                        <label
-                          key={targetApp}
-                          className="fy-prompts-target-chip"
-                          data-selected={checked ? "true" : undefined}
-                        >
-                          <Checkbox
-                            checked={checked}
-                            disabled={busy}
-                            label={PERSONA_APP_LABELS[targetApp]}
-                            onCheckedChange={(nextChecked) =>
-                              togglePreviewTarget(targetApp, nextChecked)
+                      </>
+                    )}
+                    {report && report.files.length > 0 && (
+                      <div
+                        className="fy-persona-report-list"
+                        aria-label="目标文件预览结果"
+                      >
+                        {report.files.map((file, index) => (
+                          <PersonaFileCard
+                            key={`${file.instance}:${file.path}:${index}`}
+                            file={file}
+                            docTitleById={docTitleById}
+                            busy={busy}
+                            copied={
+                              copiedKey ===
+                              `${file.instance}:${file.path}:${index}`
                             }
+                            onCopyInstallPrompt={(promptText) =>
+                              void handleCopyInstallPrompt(
+                                `${file.instance}:${file.path}:${index}`,
+                                promptText,
+                              )
+                            }
+                            onRescan={() => void handlePreview(true)}
                           />
-                          <span>{PERSONA_APP_LABELS[targetApp]}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                  <div className="fy-persona-preview-actions">
-                    <Button
-                      disabled={busy || selectedPreviewTargets.length === 0}
-                      onClick={() => void handlePreview(false)}
-                      type="button"
-                    >
-                      {busy
-                        ? "处理中…"
-                        : scope === "project"
-                          ? "选择项目目录并预览"
-                          : "预览变更"}
-                    </Button>
-                    {hasIncompleteFiles && (
-                      <Button
-                        disabled={busy || selectedPreviewTargets.length === 0}
-                        onClick={() => void handlePreview(true)}
-                        type="button"
-                      >
-                        复扫并重新预览
-                      </Button>
+                        ))}
+                      </div>
                     )}
-                    {canApply && (
-                      <Button
-                        className="fy-control-button-primary"
-                        disabled={busy}
-                        onClick={() => void handleApply()}
-                        type="button"
-                      >
-                        {busy ? "写入中…" : "确认写入"}
-                      </Button>
-                    )}
-                  </div>
-                </div>
-
-                {report && report.files.length > 0 && (
-                  <div
-                    className="fy-persona-report-list"
-                    aria-label="目标文件预览结果"
-                  >
-                    {report.files.map((file, index) => (
-                      <PersonaFileCard
-                        key={`${file.instance}:${file.path}:${index}`}
-                        file={file}
-                        docTitleById={docTitleById}
-                        busy={busy}
-                        copied={
-                          copiedKey === `${file.instance}:${file.path}:${index}`
-                        }
-                        onCopyInstallPrompt={(promptText) =>
-                          void handleCopyInstallPrompt(
-                            `${file.instance}:${file.path}:${index}`,
-                            promptText,
-                          )
-                        }
-                        onRescan={() => void handlePreview(true)}
-                      />
-                    ))}
-                  </div>
+                  </section>
                 )}
-              </section>
             </>
           ) : null}
         </div>
@@ -1113,7 +1469,7 @@ function PersonaFileCard({
   const defaultOpenDiff =
     file.status === "ready" ||
     file.status === "conflict" ||
-    file.status === "written" ||
+    file.status === "unverified" ||
     file.status === "undone";
 
   return (
@@ -1126,9 +1482,6 @@ function PersonaFileCard({
             </Badge>
           ))}
           <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
-          {file.instance && (
-            <span className="fy-persona-file-instance">{file.instance}</span>
-          )}
         </div>
         {file.path && <code className="fy-persona-file-path">{file.path}</code>}
         {matchedTitles.length > 0 && (
@@ -1182,7 +1535,13 @@ function PersonaFileCard({
       )}
 
       <details className="fy-persona-diff" open={defaultOpenDiff}>
-        <summary>查看差异对比</summary>
+        <summary>
+          {file.status === "restored" ||
+          file.status === "stopped" ||
+          file.status === "unverified"
+            ? "查看原计划差异"
+            : "查看差异对比"}
+        </summary>
         <div className="fy-persona-diff-body">
           {diffLines.length === 0 ? (
             <p className="fy-prompts-dialog-hint">当前与拟写入内容均为空。</p>

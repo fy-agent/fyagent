@@ -1,0 +1,53 @@
+.fy-persona-cap-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.fy-persona-cap-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fy-space-md);
+  padding: var(--fy-space-sm) 0 var(--fy-space-md);
+  min-width: 0;
+}
+
+.fy-persona-cap-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fy-space-sm);
+}
+
+.fy-persona-cap-summary {
+  margin: 0;
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-control);
+  line-height: var(--fy-line-body);
+}
+
+.fy-persona-cap-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fy-space-sm);
+  padding: var(--fy-space-md);
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-item);
+  background: var(--fy-surface-soft);
+  min-width: 0;
+}
+
+.fy-persona-cap-overlay-notices {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fy-space-sm);
+}
+
+.fy-persona-cap-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fy-space-md);
+  min-width: 0;
+}

@@ -14,6 +14,14 @@ import {
 } from "../features/directory";
 import type { ManagedAuthConsumer } from "../features/managed-auth";
 
+export const PERSONA_HOME = "/knowledge/instructions?view=persona";
+export function isPersonaHome(pathname: string, search: string) {
+  return (
+    pathname === "/knowledge/instructions" &&
+    new URLSearchParams(search).get("view") === "persona"
+  );
+}
+
 export type PrimaryNavId = "workbench" | "knowledge" | "connections";
 
 export type PageId =

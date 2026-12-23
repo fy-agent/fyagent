@@ -116,3 +116,19 @@ export function SunGlyph({ size = 20, ...props }: IconProps) {
     </SvgIcon>
   );
 }
+
+export function FingerprintIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <path d="M3 11a9 9 0 0 1 18 0v2m-18 1v1m3.2 3c.8-1.8.8-4.5.8-7a5 5 0 0 1 10 0c0 3.7.3 6 1.5 8M12 10.5c0 4.5-.7 8-2.2 10.5m4.4-4c0 1.6.3 3.2.9 4" />
+    </SvgIcon>
+  );
+}
+
+export function HistoryIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <path d="M3 5v5h5M3.5 10a9 9 0 1 1 1.8 8M12 7v5l3.5 2.5" />
+    </SvgIcon>
+  );
+}

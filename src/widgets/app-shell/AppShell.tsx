@@ -1,3 +1,5 @@
+import { useLocation } from "react-router-dom";
+import { isPersonaHome } from "../../shared/config/navigation";
 import { lazy, Suspense } from "react";
 
 import { useActiveProject } from "../../shared/features/active-project";
@@ -15,6 +17,8 @@ import { TopBar } from "./TopBar";
 const CodexReloadBanner = lazy(() => import("./CodexReloadBanner"));
 
 function AppShellFrame() {
+  const { pathname, search } = useLocation();
+  const personaHome = isPersonaHome(pathname, search);
   const macosOverlay = shouldShowMacOverlayDragStrip();
   const { data: project } = useActiveProject(false);
   const shell = useOptionalShellContext();
@@ -24,6 +28,7 @@ function AppShellFrame() {
     <div
       className={classNames(
         "fy-app-shell",
+        personaHome && "fy-app-shell-persona",
         macosOverlay && "fy-app-shell-macos-overlay",
         `fy-app-shell-${shellMode}`,
       )}
@@ -31,6 +36,7 @@ function AppShellFrame() {
       data-shell-mode={shellMode}
     >
       <TopBar
+        personaHome={personaHome}
         projects={
           project
             ? [
@@ -50,7 +56,7 @@ function AppShellFrame() {
       </Suspense>
       <PrimaryBlockerProvider>
         <div className="fy-shell-body">
-          <SideNavigation />
+          {!personaHome && <SideNavigation />}
           <ContentViewport />
         </div>
       </PrimaryBlockerProvider>

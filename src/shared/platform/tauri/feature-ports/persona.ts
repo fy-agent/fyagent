@@ -1,8 +1,10 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 import {
   PersonaPortError,
   extractPersonaErrorCode,
+  parsePersonaCancelResult,
+  parsePersonaProgress,
   parsePersonaReport,
   parsePersonaState,
   sanitizePersonaApplyRequest,
@@ -14,6 +16,7 @@ import {
   type PersonaErrorCode,
   type PersonaPort,
   type PersonaPreviewRequest,
+  type PersonaProgress,
   type PersonaReadRequest,
   type PersonaSaveRequest,
   type PersonaUndoRequest,
@@ -89,20 +92,64 @@ export function createPersonaPort(): PersonaPort {
       return parsed.value;
     },
 
-    apply: async (request: PersonaApplyRequest) => {
+    apply: async (
+      request: PersonaApplyRequest,
+      onProgress?: (event: PersonaProgress) => void,
+    ) => {
+      const sanitized = sanitizePersonaApplyRequest(request);
+      if (!sanitized.ok) fail(sanitized.error);
+      if (onProgress !== undefined && typeof onProgress !== "function") {
+        fail("unsafe_input");
+      }
+
+      let raw: unknown;
+      let active = true;
+      try {
+        if (onProgress) {
+          const channel = new Channel<unknown>((message: unknown) => {
+            if (!active) return;
+            const parsedEvent = parsePersonaProgress(message);
+            if (!parsedEvent.ok) return;
+            try {
+              onProgress(parsedEvent.value);
+            } catch {
+              // Ignore listener errors so the native apply report still resolves.
+            }
+          });
+          raw = await invoke<unknown>("persona_apply", {
+            request: sanitized.value,
+            onProgress: channel,
+          });
+        } else {
+          raw = await invoke<unknown>("persona_apply", {
+            request: sanitized.value,
+          });
+        }
+      } catch (error) {
+        failNative(error, "pending_verification");
+      } finally {
+        active = false;
+      }
+
+      const parsed = parsePersonaReport(raw, { kind: "apply" });
+      if (!parsed.ok) fail(parsed.error);
+      return parsed.value;
+    },
+
+    cancel: async (request: PersonaApplyRequest) => {
       const sanitized = sanitizePersonaApplyRequest(request);
       if (!sanitized.ok) fail(sanitized.error);
 
       let raw: unknown;
       try {
-        raw = await invoke<unknown>("persona_apply", {
+        raw = await invoke<unknown>("persona_cancel", {
           request: sanitized.value,
         });
       } catch (error) {
-        failNative(error, "pending_verification");
+        failNative(error, "failed");
       }
 
-      const parsed = parsePersonaReport(raw, { kind: "apply" });
+      const parsed = parsePersonaCancelResult(raw);
       if (!parsed.ok) fail(parsed.error);
       return parsed.value;
     },

@@ -225,6 +225,7 @@ pub(crate) struct Host {
     team_preview: Mutex<Option<team::Ticket>>,
     method_tickets: Mutex<methods::host::Tickets>,
     pub(crate) catalog_tickets: Mutex<catalog::Tickets>,
+    pub(crate) persona_control: persona::Control,
     pub(crate) persona_preview: Mutex<Option<persona::Plan>>,
     pub(crate) rules_preview: Mutex<Option<memory::rules::Plan>>,
 }

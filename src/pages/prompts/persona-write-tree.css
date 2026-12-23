@@ -1,0 +1,919 @@
+/* Scoped to PersonaWriteTree embedded inside an existing dialog.
+ * 524px logical width and 30px/17px nested card geometry follow the confirmed write-run spec. */
+.fyw {
+  --fy-write-frame-radius: 30px;
+  --fy-write-paper-radius: 17px;
+  --fy-write-line: 220ms;
+  --fy-write-fade: 290ms;
+  --fy-write-fold: 370ms;
+  --fy-write-shimmer: 1.7s;
+  --fy-write-shine: 1.3s;
+  --paper: #ffffff;
+  --shell: #f3f3f4;
+  --ink: #151517;
+  --muted: #606067;
+  --faint: #87878e;
+  --rule: #dedee1;
+  --blue: #515cff;
+  --blue-text: #353ed6;
+  --green: #218938;
+  --green-text: #1c7731;
+  --red: #cb353b;
+  --button: linear-gradient(#1c1c1f, #0f0f11);
+  --button-fg: #ffffff;
+  --line: 1.5px;
+  --pitch: 28px;
+  --elbow: 18px;
+  --row: 29px;
+  --side: 17px;
+  --reading:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+    "Microsoft YaHei", sans-serif;
+  --numbers: "SF Mono", "Menlo", ui-monospace, monospace;
+  display: flex;
+  flex-direction: column;
+  width: min(524px, 100%);
+  max-width: 100%;
+  min-height: 0;
+  margin: 0 auto;
+  text-align: left;
+  color: var(--ink);
+  background: var(--shell);
+  border-radius: var(--fy-write-frame-radius);
+  border: 1px solid color-mix(in srgb, var(--ink) 6%, var(--shell));
+  padding: 12px;
+  font: 13px/1.48 var(--reading);
+  letter-spacing: 0;
+  box-shadow:
+    0 1px 1px #0000000b,
+    0 2px 5px #00000004;
+  -webkit-font-smoothing: antialiased;
+  overflow-wrap: anywhere;
+  isolation: isolate;
+}
+
+.fyw,
+.fyw * {
+  box-sizing: border-box;
+}
+
+.fyw [hidden] {
+  display: none !important;
+}
+
+.fyw svg {
+  display: block;
+  flex: none;
+  stroke-width: 2;
+  overflow: visible;
+}
+
+.fyw button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  white-space: normal;
+  color: inherit;
+  background: none;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  border-radius: var(--fy-radius-control);
+  font: inherit;
+  text-align: inherit;
+  cursor: pointer;
+  transition:
+    background-color var(--fy-motion-control) ease,
+    border-color var(--fy-motion-control) ease,
+    color var(--fy-motion-control) ease,
+    opacity var(--fy-motion-control) ease;
+}
+
+.fyw button:disabled {
+  cursor: default;
+  opacity: 1;
+  transform: none;
+}
+
+.fyw button:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.fyw button:active:not(:disabled) {
+  transform: scale(0.987);
+}
+
+.fyw .fw-top {
+  flex: 0 0 auto;
+  padding: 5px 5px 15px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.fyw .fw-glyph {
+  background: var(--button);
+  color: var(--button-fg);
+  border-radius: var(--fy-radius-panel);
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-content: center;
+  flex: none;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 14%, transparent);
+}
+
+.fyw .fw-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.fyw .fw-name strong {
+  font-weight: 590;
+  display: block;
+  font-size: 15px;
+  line-height: 21px;
+}
+
+.fyw .fw-name div {
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 19px;
+  margin-top: 1px;
+}
+
+.fyw .fw-badge {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  font-weight: 520;
+  font-size: 12px;
+  color: var(--blue-text);
+  background: color-mix(in srgb, currentColor 8%, var(--paper));
+  border: 1px solid color-mix(in srgb, currentColor 23%, var(--paper));
+  padding: 4px 10px;
+  border-radius: var(--fy-radius-pill);
+  min-height: 26px;
+  line-height: 1.3;
+  flex: none;
+}
+
+.fyw .fw-badge[data-tone="done"] {
+  color: var(--green-text);
+}
+
+.fyw .fw-badge[data-tone="bad"] {
+  color: var(--red);
+}
+
+.fyw .fw-badge[data-tone="quiet"] {
+  color: var(--muted);
+}
+
+.fyw .fw-paper {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: min(460px, calc(100dvh - 220px));
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--rule);
+  border-radius: var(--fy-write-paper-radius);
+  background: var(--paper);
+  box-shadow:
+    0 1px 2px #0000000a,
+    0 2px 4px #00000004;
+  padding: 14px var(--side) 15px;
+  position: relative;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rule) transparent;
+}
+
+.fyw .fw-root {
+  position: relative;
+}
+
+.fyw .fw-root::before {
+  content: "";
+  position: absolute;
+  width: var(--line);
+  background: var(--rule);
+  left: calc(8px - var(--line) / 2);
+  top: 15px;
+  bottom: 15px;
+  border-radius: var(--fy-radius-compact);
+  z-index: 0;
+}
+
+.fyw .fw-row {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  min-height: var(--row);
+  padding: 4.5px 0;
+  line-height: 20px;
+  gap: 12px;
+  min-width: 0;
+}
+
+.fyw .fw-row-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.fyw .fw-aim {
+  font-size: 13.5px;
+  font-weight: 440;
+}
+
+.fyw .fw-plan {
+  font-size: 12.6px;
+  color: var(--muted);
+}
+
+.fyw .fw-mark {
+  display: grid;
+  place-items: center;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 20px;
+  position: relative;
+  background: var(--paper);
+  box-shadow: 0 0 0 2.5px var(--paper);
+  color: inherit;
+}
+
+.fyw .fw-dot {
+  background: currentColor;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--fy-radius-circle);
+  display: inline-block;
+  flex: none;
+}
+
+.fyw .fw-badge .fw-dot {
+  width: 6px;
+  height: 6px;
+}
+
+.fyw .fw-spin {
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid var(--rule);
+  border-top-color: var(--blue);
+  border-radius: var(--fy-radius-circle);
+  animation: fwspin var(--fy-motion-spinner) linear infinite;
+  transform: rotate(-35deg);
+}
+
+.fyw .fw-in {
+  animation: fwin var(--fy-write-fade) cubic-bezier(0.2, 0.7, 0.25, 1) both;
+}
+
+.fyw .fw-reveal {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--fy-write-fold) cubic-bezier(0.18, 0.78, 0.26, 1),
+    opacity var(--fy-write-line) ease;
+}
+
+.fyw .fw-reveal > div {
+  overflow: hidden;
+  min-height: 0;
+  padding: 0 3px;
+  margin: 0 -3px;
+}
+
+.fyw .fw-reveal.on {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.fyw .fw-tree {
+  margin-left: var(--pitch);
+  position: relative;
+  --branch: var(--blue);
+  padding: 11px 0 4px;
+}
+
+.fyw .fw-tree[data-state="done"] {
+  --branch: var(--green);
+}
+
+.fyw .fw-tree[data-state="bad"] {
+  --branch: var(--red);
+}
+
+.fyw .fw-tree[data-state="quiet"] {
+  --branch: var(--faint);
+}
+
+.fyw .fw-tree::before,
+.fyw .fw-step::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: calc(8px - var(--pitch) - var(--line) / 2);
+  height: calc(var(--row) / 2);
+  width: var(--elbow);
+  box-sizing: content-box;
+  border-left: var(--line) solid var(--branch);
+  border-bottom: var(--line) solid var(--branch);
+  border-bottom-left-radius: 9px;
+  transition: border-color var(--fy-motion-content) ease;
+  transform-origin: 0 0;
+  animation: fwline var(--fy-write-line) ease-out both;
+}
+
+.fyw .fw-tree::before {
+  top: 11px;
+  animation-delay: var(--fy-branch-offset);
+}
+
+.fyw button.fw-title {
+  display: flex;
+  width: 100%;
+  align-items: flex-start;
+  justify-content: flex-start;
+  min-height: var(--row);
+  line-height: 20px;
+  gap: 12px;
+  padding: 4.5px 0;
+  font-weight: 550;
+  font-size: 13.5px;
+  position: relative;
+}
+
+.fyw button.fw-title:hover:not(:disabled) .fw-headline {
+  color: var(--blue-text);
+}
+
+.fyw .fw-headline {
+  flex: 1;
+  min-width: 0;
+}
+
+.fyw .fw-clock {
+  margin: 1px 0 0 auto;
+  font: 12px/18px var(--numbers);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  flex: none;
+}
+
+.fyw .fw-chev {
+  color: var(--faint);
+  width: 16px;
+  display: grid;
+  place-content: center;
+  height: 20px;
+  flex: none;
+  transform: rotate(0deg);
+  transition: transform var(--fy-motion-content) ease;
+}
+
+.fyw button[aria-expanded="true"] .fw-chev {
+  transform: rotate(90deg);
+}
+
+.fyw button:disabled .fw-chev {
+  visibility: hidden;
+}
+
+.fyw .fw-sheet {
+  position: relative;
+}
+
+.fyw .fw-sheet::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: calc(8px - var(--line) / 2);
+  bottom: 0;
+  width: var(--line);
+  background: var(--branch);
+  transition: background-color var(--fy-motion-content) ease;
+}
+
+.fyw .fw-step {
+  margin-left: var(--pitch);
+  position: relative;
+  color: var(--muted);
+  font-size: 12.6px;
+}
+
+.fyw .fw-step.fw-last::after {
+  content: "";
+  position: absolute;
+  top: calc(var(--row) / 2 + 1.5px);
+  bottom: 0;
+  width: 4px;
+  background: var(--paper);
+  left: calc(6px - var(--pitch));
+}
+
+.fyw .fw-step[data-current="true"] .fw-mark {
+  color: var(--blue);
+}
+
+.fyw .fw-step[data-pending="true"] {
+  color: var(--faint);
+}
+
+.fyw .fw-step[data-current="true"] .fw-verb,
+.fyw .fw-shine {
+  background: linear-gradient(
+    100deg,
+    currentColor 28%,
+    color-mix(in srgb, currentColor 48%, var(--paper)) 48%,
+    currentColor 68%
+  );
+  background-clip: text;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-size: 225% 100%;
+  animation: fwshine var(--fy-write-shimmer) ease-in-out infinite;
+}
+
+.fyw .fw-step[data-error="true"],
+.fyw .fw-answer[data-tone="bad"] .fw-answer-name {
+  color: var(--red);
+}
+
+.fyw .fw-step[data-error="true"] .fw-mark {
+  color: var(--red);
+}
+
+.fyw .fw-paths-label {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.fyw .fw-paths-list {
+  list-style: none;
+  margin: 2px 0 2px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.fyw .fw-file {
+  display: block;
+  color: var(--muted);
+  font: 11.5px/1.6 var(--numbers);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.fyw .fw-result {
+  font-size: 12.6px;
+  font-weight: 500;
+  color: var(--green-text);
+  position: relative;
+  align-items: center;
+}
+
+.fyw .fw-result[data-tone="bad"] {
+  color: var(--red);
+}
+
+.fyw .fw-result[data-tone="quiet"] {
+  color: var(--muted);
+}
+
+.fyw .fw-result .fw-mark,
+.fyw .fw-title .fw-mark {
+  color: var(--branch);
+}
+
+.fyw .fw-result-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.fyw .fw-result-text {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.fyw .fw-inline-retry {
+  flex: 0 0 auto;
+  min-height: 24px;
+  padding: 2px 10px;
+  border-radius: var(--fy-radius-pill);
+  border: 1px solid color-mix(in srgb, var(--red) 38%, var(--paper));
+  background: color-mix(in srgb, var(--red) 8%, var(--paper));
+  color: var(--red);
+  font-size: 12px;
+  font-weight: 520;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.fyw .fw-inline-retry:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--red) 14%, var(--paper));
+  border-color: color-mix(in srgb, var(--red) 55%, var(--paper));
+}
+
+.fyw .fw-inline-retry:disabled {
+  color: var(--faint);
+  border-color: var(--rule);
+  background: var(--shell);
+  cursor: not-allowed;
+}
+
+.fyw .fw-skeleton {
+  height: 8px;
+  border-radius: var(--fy-radius-compact);
+  width: 36%;
+  min-width: 65px;
+  max-width: 145px;
+  background: linear-gradient(100deg, var(--rule), var(--shell), var(--rule));
+  background-size: 220% 100%;
+  opacity: 0.65;
+  animation: fwshine var(--fy-write-shine) linear infinite;
+  margin-top: 6px;
+}
+
+.fyw .fw-answer {
+  padding-top: 13px;
+  position: relative;
+  background: var(--paper);
+}
+
+.fyw .fw-answer::before {
+  content: "";
+  position: absolute;
+  left: calc(8px - var(--line) / 2);
+  width: var(--line);
+  height: 26px;
+  top: 0;
+  background: var(--rule);
+}
+
+.fyw .fw-answer-name {
+  font-size: 13.5px;
+  font-weight: 550;
+}
+
+.fyw .fw-answer[data-tone="done"] .fw-mark {
+  color: var(--green);
+}
+
+.fyw .fw-answer[data-tone="bad"] .fw-mark {
+  color: var(--red);
+}
+
+.fyw .fw-answer[data-tone="quiet"] .fw-mark {
+  color: var(--muted);
+}
+
+.fyw .fw-answer-text {
+  padding-left: 28px;
+  line-height: 1.65;
+  margin-top: 1px;
+}
+
+.fyw .fw-point {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 3px 0;
+  font-size: 12.8px;
+}
+
+.fyw .fw-num {
+  color: var(--muted);
+  font: 500 10.5px/17px var(--numbers);
+  border-radius: var(--fy-radius-compact);
+  background: var(--shell);
+  width: 17px;
+  flex: 0 0 17px;
+  margin-top: 2px;
+  text-align: center;
+}
+
+.fyw .fw-foot {
+  flex: 0 0 auto;
+  padding: 11px 1px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 0;
+  min-height: 51px;
+}
+
+.fyw:not([data-phase="finished"]) .fw-foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  background: var(--shell);
+  padding-block: 8px;
+}
+
+.fyw .fw-stat {
+  padding: 0 15px;
+  min-width: 71px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: none;
+}
+
+.fyw .fw-stat:first-child {
+  padding-left: 13px;
+  min-width: 69px;
+}
+
+.fyw .fw-stat + .fw-stat {
+  border-left: 1px solid var(--rule);
+}
+
+.fyw .fw-stat span {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--muted);
+}
+
+.fyw .fw-stat b {
+  font: 500 13px/19px var(--numbers);
+  font-variant-numeric: tabular-nums;
+}
+
+.fyw .fw-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 14px;
+  flex-wrap: nowrap;
+}
+
+.fyw .fw-actions .fw-action {
+  border-radius: var(--fy-radius-pill);
+  background: var(--button);
+  color: var(--button-fg);
+  height: 40px;
+  min-width: 148px;
+  font-size: 13.5px;
+  font-weight: 500;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 14%, transparent);
+  padding: 0 18px;
+  white-space: nowrap;
+  transition: none;
+}
+
+.fyw .fw-action:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.fyw .fw-actions .fw-action:disabled {
+  opacity: 0.66;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.fyw .fw-actions .fw-extra {
+  font-size: 12.5px;
+  color: var(--muted);
+  height: 35px;
+  padding: 0 6px;
+  white-space: nowrap;
+  transition: color var(--fy-motion-control) ease;
+}
+
+.fyw .fw-extra:hover:not(:disabled) {
+  color: var(--ink);
+}
+
+.fyw .fw-actions .fw-extra + .fw-action {
+  min-width: 116px;
+}
+
+:root[data-theme="dark"] .fyw,
+[data-theme="dark"] .fyw,
+#app.dark .fyw,
+.fyw.night {
+  --paper: #202023;
+  --shell: #2b2b30;
+  --ink: #f6f6f8;
+  --muted: #b6b6bf;
+  --faint: #9797a1;
+  --rule: #424247;
+  --blue: #8890ff;
+  --blue-text: #a6adff;
+  --green: #61c181;
+  --green-text: #77d894;
+  --red: #ff8188;
+  --button: linear-gradient(#f8f8fa, #e3e3e8);
+  --button-fg: #19191b;
+  border-color: color-mix(in srgb, var(--ink) 12%, var(--shell));
+  box-shadow:
+    0 1px 2px #00000033,
+    0 4px 12px #00000024;
+}
+
+@media (prefers-contrast: more) {
+  .fyw {
+    --rule: var(--muted);
+    border-color: var(--muted);
+  }
+}
+
+@keyframes fwin {
+  from {
+    opacity: 0;
+    filter: blur(3px);
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+    transform: none;
+  }
+}
+
+@keyframes fwline {
+  from {
+    transform: scaleY(0);
+  }
+  to {
+    transform: scaleY(1);
+  }
+}
+
+@keyframes fwspin {
+  to {
+    transform: rotate(325deg);
+  }
+}
+
+@keyframes fwshine {
+  from {
+    background-position: 115% 50%;
+  }
+  to {
+    background-position: -105% 50%;
+  }
+}
+
+@media (max-width: 540px) {
+  .fyw {
+    --pitch: 23px;
+    --elbow: 14px;
+    --side: 13px;
+    padding: 10px;
+    border-radius: var(--fy-write-frame-radius);
+  }
+
+  .fyw .fw-row,
+  .fyw button.fw-title {
+    gap: 8px;
+  }
+
+  .fyw .fw-stat,
+  .fyw .fw-stat:first-child {
+    min-width: 0;
+    padding: 0 11px;
+  }
+
+  .fyw .fw-actions {
+    gap: 8px;
+  }
+
+  .fyw .fw-actions .fw-action {
+    min-width: 108px;
+  }
+
+  .fyw .fw-actions .fw-extra + .fw-action {
+    min-width: 85px;
+    padding: 0 14px;
+  }
+
+  .fyw .fw-answer-text {
+    padding-left: 24px;
+  }
+
+  .fyw .fw-top {
+    padding: 4px 4px 12px;
+    gap: 10px;
+  }
+}
+
+@media (max-width: 420px) {
+  .fyw {
+    --pitch: 20px;
+    --elbow: 11px;
+    --side: 11px;
+    border-radius: var(--fy-write-frame-radius);
+  }
+
+  .fyw .fw-paper {
+    max-height: min(420px, calc(100dvh - 256px));
+  }
+
+  .fyw .fw-stat,
+  .fyw .fw-stat:first-child {
+    padding: 0 8px;
+  }
+
+  .fyw .fw-stat span {
+    font-size: 11px;
+  }
+
+  .fyw .fw-stat b {
+    font-size: 12px;
+  }
+
+  .fyw .fw-clock {
+    font-size: 11px;
+  }
+
+  .fyw .fw-row,
+  .fyw button.fw-title {
+    gap: 6px;
+  }
+
+  .fyw .fw-answer-text {
+    padding-left: 22px;
+  }
+
+  .fyw .fw-glyph {
+    width: 34px;
+    height: 34px;
+    border-radius: var(--fy-radius-panel);
+  }
+
+  .fyw .fw-badge {
+    font-size: 11.5px;
+    padding: 4px 7px;
+  }
+
+  .fyw .fw-foot {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .fyw .fw-actions .fw-action {
+    min-width: 86px;
+    padding: 0 15px;
+  }
+
+  .fyw .fw-name div {
+    font-size: 11.5px;
+  }
+
+  .fyw .fw-foot:has(.fw-extra) .fw-actions {
+    width: 100%;
+    gap: 20px;
+    justify-content: space-between;
+    padding-left: 9px;
+  }
+
+  .fyw .fw-foot:has(.fw-extra) .fw-stat {
+    flex: 1;
+    text-align: center;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fyw *,
+  .fyw *::before,
+  .fyw *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .fyw button:active:not(:disabled) {
+    transform: none;
+  }
+
+  .fyw .fw-step[data-current="true"] .fw-verb,
+  .fyw .fw-shine {
+    background: none;
+    -webkit-text-fill-color: currentColor;
+  }
+}
+
+.fyw .fw-tree:nth-of-type(3) {
+  --fy-branch-offset: 85ms;
+}
+.fyw .fw-tree:nth-of-type(4) {
+  --fy-branch-offset: 170ms;
+}
+.fyw .fw-tree:nth-of-type(n + 5) {
+  --fy-branch-offset: 235ms;
+}
+.fyw .fw-tree .fw-headline {
+  animation-delay: var(--fy-branch-offset);
+}

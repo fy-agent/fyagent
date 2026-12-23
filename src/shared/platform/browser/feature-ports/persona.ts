@@ -15,6 +15,7 @@ export function createBrowserPersonaPort(): PersonaPort {
     save: rejectNativeOnly,
     preview: rejectNativeOnly,
     apply: rejectNativeOnly,
+    cancel: rejectNativeOnly,
     undo: rejectNativeOnly,
   };
 }

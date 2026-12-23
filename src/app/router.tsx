@@ -7,6 +7,7 @@ import {
 
 import {
   CANONICAL_PRIMARY_PATHS,
+  PERSONA_HOME,
   navigationItems,
   resolveLegacyRoute,
   type CanonicalRoutePath,
@@ -104,7 +105,7 @@ export const appRoutes: RouteObject[] = [
       {
         errorElement: <RootError />,
         children: [
-          { index: true, element: <Navigate to="/workbench" replace /> },
+          { index: true, element: <Navigate to={PERSONA_HOME} replace /> },
           ...legacyRoutes,
           ...sectionPrefixRedirects,
           {

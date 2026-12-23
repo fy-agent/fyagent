@@ -26,6 +26,8 @@ const dailyMemorySearchKey = [scope, "memory", "daily", "search"] as const;
 
 export const featureKeys = {
   ...queryReadKeys,
+  persona: (project: string, level: "personal" | "project") =>
+    [scope, "persona", project, level] as const,
   sessionRestoreAttempts: [scope, "sessions", "restore-attempts"] as const,
   providerMode: (app: "claude" | "codex") =>
     ["fyagent", "provider-mode", app] as const,

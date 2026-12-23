@@ -30,6 +30,7 @@ commands.allow = [
   "persona_save",
   "persona_preview",
   "persona_apply",
+  "persona_cancel",
   "persona_undo",
   "preview_workbench_rules",
   "confirm_workbench_rules",

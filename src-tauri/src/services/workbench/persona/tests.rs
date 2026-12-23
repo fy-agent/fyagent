@@ -31,6 +31,9 @@ fn doc(text: &str) -> Document {
         version: 0,
         targets: vec![App::Codex, App::Opencode, App::Omp],
         source: "manual".into(),
+        usage: None,
+        condition: None,
+        category: None,
     }
 }
 fn save(w: &Workspace, scope: Scope, documents: Vec<Document>) -> State {
@@ -463,5 +466,112 @@ fn persona_matching_external_edit_can_be_confirmed_without_rewriting_the_file() 
         let plan = codex_plan(w, &updated, resolve_test).0.unwrap();
         let report = w.apply_with(plan, resolve_test).unwrap();
         assert_eq!(report.files[0].status, Status::Written);
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn persona_usage_modes_and_legacy_documents_are_distinct() {
+    fixture(|w, _| {
+        let mut conditional = doc("先核对原文");
+        conditional.usage = Some(Usage::Conditional);
+        conditional.condition = Some("处理引用时".into());
+        let mut manual = doc("由我选择后再提供");
+        manual.usage = Some(Usage::Manual);
+        assert!(manual.validate().is_err());
+        manual.targets.clear();
+        let legacy = doc("短句");
+        let old = serde_json::to_value(&legacy).unwrap();
+        assert!(old.get("usage").is_none());
+        let state = save(w, Scope::Personal, vec![legacy, conditional, manual]);
+        assert!(state.last_published.is_empty());
+        let report = write(w, &state, None);
+        let published = w.persona_read(Scope::Personal).unwrap();
+        assert_eq!(published.last_published.len(), 2);
+        assert_eq!(published.last_published[0].targets.len(), 3);
+        for file in report.files {
+            assert!(file.after.starts_with("短句\n\n仅在"));
+            assert!(file.after.contains("处理引用时"));
+            assert!(file.after.ends_with("先核对原文"));
+            assert_eq!(file.document_ids.len(), 2);
+            assert_eq!(file.status, Status::Written);
+            assert!(file.elapsed_ms.is_some());
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn persona_stop_at_a_verified_file_restores_only_this_batch_in_reverse_order() {
+    fixture(|w, home| {
+        let scope = Scope::Personal;
+        let state = save(w, scope, vec![doc("原文")]);
+        let first = write(w, &state, None);
+        let mut docs = state.documents;
+        docs[0].body = "修改".into();
+        let state = save(w, scope, docs);
+        let plan = preview(w, &state, None).0.unwrap();
+        let token = plan.token;
+        let gate = Control::default();
+        gate.arm(Some(token));
+        assert!(!gate.cancel(Uuid::new_v4()));
+        let restored = std::cell::RefCell::new(Vec::new());
+        let observe = |event: progress::Progress| {
+            if event.stage == Stage::Verified && event.file_index == 1 {
+                assert!(gate.cancel(token));
+            }
+            if event.stage == Stage::Restored {
+                restored.borrow_mut().push(event.file_index);
+            }
+        };
+        let report = w
+            .apply_observed(plan, resolve_test, &Run::new(token, &gate, &observe))
+            .unwrap();
+        assert_eq!(*restored.borrow(), vec![1, 0]);
+        assert!(w.persona_read(scope).unwrap().last_published.is_empty());
+        assert_eq!(report.files[2].status, Status::Stopped);
+        assert!(report.receipt.is_none());
+        assert_eq!(w.persona_read(scope).unwrap().last_receipt, first.receipt);
+        for f in report.files {
+            let path = resolve_test(f.targets[0], None).unwrap().path;
+            assert!(path.starts_with(home));
+            assert!(fs::read_to_string(path).unwrap().contains("原文"));
+        }
+        assert!(!gate.cancel(token));
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn persona_stop_protects_external_changes_and_final_check_seals_stop() {
+    fixture(|w, _| {
+        for cancel in [true, false] {
+            let state = save(
+                w,
+                Scope::Personal,
+                vec![doc(if cancel { "首次" } else { "再次" })],
+            );
+            let plan = preview(w, &state, None).0.unwrap();
+            let token = plan.token;
+            let gate = Control::default();
+            gate.arm(Some(token));
+            let path = plan.files[0].path.clone();
+            let observe = |event: progress::Progress| {
+                if event.stage == Stage::Verified && event.file_index == 0 {
+                    fs::write(&path, "另一个程序的内容").unwrap();
+                    if cancel {
+                        assert!(gate.cancel(token));
+                    }
+                }
+                if event.stage == Stage::Finalizing {
+                    assert!(!gate.cancel(token));
+                }
+            };
+            let report = w
+                .apply_observed(plan, resolve_test, &Run::new(token, &gate, &observe))
+                .unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "另一个程序的内容");
+            assert_eq!(report.files[0].status, Status::Unverified);
+        }
     });
 }

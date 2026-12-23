@@ -89,6 +89,7 @@ export function initialPrimaryPageId(hash: string): PageId {
   const pathname = normalizePathname(rawPathname);
   const search = queryStart < 0 ? "" : cleaned.slice(queryStart);
 
+  if (!pathname || pathname === "/") return "prompts";
   const direct = resolveCanonicalPageId(pathname);
   if (direct) return direct;
 

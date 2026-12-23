@@ -608,6 +608,11 @@
   background: var(--fy-surface-soft);
 }
 
+.fy-persona-dialog-body .fy-control-field {
+  align-self: stretch;
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .fy-persona-doc-textarea {
   width: 100%;
   min-height: 120px;
@@ -797,4 +802,80 @@
   .fy-persona-before-after {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+.fy-persona-policy {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.fy-persona-policy label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--fy-text-secondary);
+  font-size: 13px;
+}
+.fy-persona-policy select {
+  min-height: 32px;
+  color: var(--fy-text-primary);
+  background: var(--fy-surface-input);
+  padding: 3px 10px;
+  border: 1px solid var(--fy-border-control);
+  border-radius: var(--fy-radius-control);
+  font: inherit;
+}
+.fy-persona-assign-list {
+  max-height: 180px;
+  overflow: auto;
+  margin: 0;
+  padding-left: 22px;
+  overflow-wrap: anywhere;
+}
+.fy-persona-catalog-tools {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.fy-persona-catalog-tools .fy-control-button {
+  font-size: 13px;
+  color: var(--fy-accent-text);
+  padding: 3px 9px;
+  min-height: 30px;
+  border: 1px solid var(--fy-border-subtle);
+  border-radius: var(--fy-radius-item);
+  box-shadow: none;
+}
+.fy-persona-links {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 174px;
+  padding: 6px;
+  z-index: 50;
+  background: var(--fy-surface-popup);
+  border: 1px solid var(--fy-border-subtle);
+  border-radius: var(--fy-radius-panel);
+  box-shadow: var(--fy-shadow-shell);
+}
+.fy-persona-links a,
+.fy-persona-links .fy-control-button {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: var(--fy-radius-item);
+  text-decoration: none;
+  font-size: 14px;
+  color: var(--fy-text-primary);
+}
+.fy-persona-links a:hover {
+  background: var(--fy-surface-hover);
+}
+.fy-persona-source-detail {
+  font-size: 13px;
+  color: var(--fy-text-secondary);
+  margin: 2px 0;
 }

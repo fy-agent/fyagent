@@ -169,7 +169,7 @@ impl Image {
             .filter(|d| d.targets.iter().any(|a| apps.contains(a)))
         {
             sources.push((d.id, d.version));
-            bodies.push(d.body.as_str());
+            bodies.push(d.text());
         }
         Self {
             body: (!bodies.is_empty()).then(|| bodies.join("\n\n")),
@@ -231,16 +231,52 @@ fn inspect(item: &mut Prepared, link: Option<&Link>, undo: Option<Uuid>) -> Resu
 }
 
 impl Workspace {
-    pub(super) fn latest_receipt(&self, scope: Scope) -> Result<Option<Uuid>> {
+    // Historical evidence only: do not scan, or silently rebind, files when
+    // opening the library. Preview remains the live check for each target.
+    pub(super) fn publications(
+        &self,
+        scope: Scope,
+        documents: &[Document],
+    ) -> Result<(Option<Uuid>, Vec<Publication>)> {
         let ledger = store::read::<Ledger>(&self.ledger_key(scope))
             .map_err(storage)?
             .value;
-        Ok(ledger.latest.filter(|id| {
+        let last = ledger.latest.filter(|id| {
             ledger
                 .links
                 .iter()
                 .any(|l| l.history.undo.as_ref().is_some_and(|u| u.receipt == *id))
-        }))
+        });
+        let mut recorded = BTreeMap::<(Uuid, u64), BTreeSet<App>>::new();
+        for link in ledger
+            .links
+            .iter()
+            .filter(|link| link.history.pending.is_none())
+        {
+            for source in &link.history.current.sources {
+                recorded
+                    .entry(*source)
+                    .or_default()
+                    .extend(link.instances.keys().copied());
+            }
+        }
+        let rows = documents
+            .iter()
+            .filter_map(|doc| {
+                let apps = recorded.get(&(doc.id, doc.version))?;
+                let targets: Vec<_> = doc
+                    .targets
+                    .iter()
+                    .copied()
+                    .filter(|a| apps.contains(a))
+                    .collect();
+                (!targets.is_empty()).then_some(Publication {
+                    id: doc.id,
+                    targets,
+                })
+            })
+            .collect();
+        Ok((last, rows))
     }
     fn ledger_key(&self, scope: Scope) -> String {
         format!("{}/projections", self.persona_key(scope))
@@ -280,9 +316,15 @@ impl Workspace {
                     status: Status::Failed,
                     before: String::new(),
                     after: String::new(),
-                    document_ids: vec![],
+                    document_ids: Image::compose(&state.documents, &[*app])
+                        .sources
+                        .into_iter()
+                        .map(|s| s.0)
+                        .collect(),
                     missing: vec![],
                     install_prompt: None,
+                    started_ms: None,
+                    elapsed_ms: None,
                 };
                 files.push(Prepared {
                     view,
@@ -372,6 +414,8 @@ impl Workspace {
                 document_ids: desired.sources.iter().map(|(id, _)| *id).collect(),
                 missing,
                 install_prompt,
+                started_ms: None,
+                elapsed_ms: None,
             };
             let mut item = Prepared {
                 view,
@@ -452,6 +496,7 @@ impl Workspace {
         file: &Prepared,
         root: Option<&Path>,
         receipt: Option<Uuid>,
+        mut emit: impl FnMut(Stage),
     ) -> Result<Status> {
         let path = &file.path;
         if path_of(path)? != *path || !self.active() {
@@ -558,6 +603,7 @@ impl Workspace {
             })?);
             Ok(())
         };
+        emit(Stage::Writing);
         if remove {
             persist(None).map_err(storage)?;
             native(|| dest.remove_owned_rules())?;
@@ -567,6 +613,7 @@ impl Workspace {
                 return Err(PendingVerification);
             }
         }
+        emit(Stage::Checking);
         let (directory, reread) = current(path)?;
         if directory != Some(parent)
             || reread.as_deref() != expected
@@ -588,39 +635,56 @@ impl Workspace {
         })
     }
 
-    fn write_prepared(
+    fn publish_one(
         &self,
         scope: Scope,
         root: Option<&Path>,
-        files: Vec<Prepared>,
+        file: &Prepared,
         receipt: Option<Uuid>,
-    ) -> Vec<FileResult> {
+        emit: impl Fn(Stage),
+    ) -> Status {
         let key = self.ledger_key(scope);
-        let mut results = Vec::new();
-        for mut file in files {
-            if file.view.status == Status::Ready {
-                // Reload for each target so a failure never commits a pending
-                // in-memory journal from the preceding target.
-                let action = store::read::<Ledger>(&key)
-                    .map_err(storage)
-                    .and_then(|mut book| {
-                        self.publish_persona(&key, &mut book, &file, root, receipt)
-                    });
-                file.view.status = match action {
-                    Ok(status) => status,
-                    Err(Stale) => Status::Conflict,
-                    Err(_) => Status::Failed,
-                };
+        let mut publishing = false;
+        let mut progress = |stage| {
+            if stage == Stage::Writing {
+                publishing = true;
             }
-            results.push(file.view);
+            emit(stage);
+        };
+        // Reload for each target. One failed journal must never be committed
+        // when processing the next independently confirmed destination.
+        let action = store::read::<Ledger>(&key)
+            .map_err(storage)
+            .and_then(|mut book| {
+                self.publish_persona(&key, &mut book, file, root, receipt, &mut progress)
+            });
+        match action {
+            Ok(status) => status,
+            Err(Stale) => Status::Conflict,
+            Err(_) if publishing && receipt.is_some() => Status::Unverified,
+            Err(_) => Status::Failed,
         }
-        results
     }
 
-    pub(crate) fn persona_apply(&self, plan: Plan) -> Result<Report> {
-        self.apply_with(plan, resolve)
+    pub(crate) fn persona_apply(
+        &self,
+        plan: Plan,
+        control: &Control,
+        notify: impl Fn(progress::Progress),
+    ) -> Result<Report> {
+        let run = Run::new(plan.token, control, &notify);
+        self.apply_observed(plan, resolve, &run)
     }
+
+    #[cfg(test)]
     fn apply_with(&self, plan: Plan, resolver: Resolver) -> Result<Report> {
+        let control = Control::default();
+        control.arm(Some(plan.token));
+        let run = Run::new(plan.token, &control, &|_| {});
+        self.apply_observed(plan, resolver, &run)
+    }
+
+    fn apply_observed(&self, plan: Plan, resolver: Resolver, run: &Run<'_>) -> Result<Report> {
         let _transaction = change_snapshot::transaction_lock().map_err(storage)?;
         let _prompts = crate::services::prompt::prompt_mutation_lock();
         let _restore = crate::services::database_restore::restore_mutex()
@@ -648,19 +712,199 @@ impl Workspace {
                 file.view.status = Status::Conflict;
             }
         }
+        // Each event indexes the exact preview. Never attach progress to a
+        // different document when a resolver splits or reorders destinations.
+        if files.len() != reviewed.len()
+            || files
+                .iter()
+                .zip(&reviewed)
+                .any(|(file, old)| file.view.targets != old.view.targets)
+        {
+            return Err(Stale);
+        }
         let id = Uuid::new_v4();
-        let files = self.write_prepared(scope, root.as_deref(), files, Some(id));
+        for (index, file) in files.iter_mut().enumerate() {
+            let start = run.now();
+            file.view.started_ms = Some(start);
+            if file.view.status == Status::Ready {
+                file.view.status = if run.stopped() {
+                    Status::Stopped
+                } else {
+                    run.emit(index, Stage::Reading);
+                    if run.stopped() {
+                        Status::Stopped
+                    } else {
+                        self.publish_one(scope, root.as_deref(), file, Some(id), |stage| {
+                            run.emit(index, stage)
+                        })
+                    }
+                };
+            }
+            file.view.elapsed_ms = Some(run.now() - start);
+            match file.view.status {
+                Status::Written | Status::Unchanged => run.emit(index, Stage::Verified),
+                Status::Stopped => (),
+                _ => run.emit(index, Stage::Failed),
+            }
+        }
+
+        if run.seal() {
+            // Keep the transaction locks. Roll back only our own verified
+            // postimages, in reverse order. A fresh external edit wins.
+            for (index, file) in files.iter_mut().enumerate().rev() {
+                if !matches!(file.view.status, Status::Written | Status::Unverified) {
+                    continue;
+                }
+                run.emit(index, Stage::Restoring);
+                let restored = self
+                    .restore_one(&state, &file.path, id, resolver, &book)
+                    .is_ok();
+                file.view.status = if restored {
+                    Status::Restored
+                } else {
+                    Status::Unverified
+                };
+                file.view.elapsed_ms = Some(
+                    run.now()
+                        .saturating_sub(file.view.started_ms.unwrap_or_default()),
+                );
+                run.emit(
+                    index,
+                    if restored {
+                        Stage::Restored
+                    } else {
+                        Stage::Failed
+                    },
+                );
+            }
+        } else {
+            run.emit(0, Stage::Finalizing);
+            // The first file may have changed while publishing a later one.
+            let final_book = store::read::<Ledger>(&self.ledger_key(scope)).ok();
+            for (index, file) in files.iter_mut().enumerate() {
+                if !matches!(file.view.status, Status::Written | Status::Unchanged) {
+                    continue;
+                }
+                let expected = &file.desired.body;
+                let link = final_book
+                    .as_ref()
+                    .and_then(|b| b.value.links.iter().find(|l| l.path == file.path));
+                let valid = current(&file.path).is_ok_and(|(parent, raw)| {
+                    let identity = if file.view.status == Status::Written {
+                        link.is_some_and(|l| {
+                            Some(l.parent) == parent
+                                && l.history.undo.as_ref().is_some_and(|p| p.receipt == id)
+                                && l.history.current.body == *expected
+                        })
+                    } else {
+                        file.parent == parent
+                    };
+                    identity && observe(raw.as_deref()).is_ok_and(|body| body == *expected)
+                });
+                if !valid {
+                    file.view.status = if file.view.status == Status::Written {
+                        Status::Unverified
+                    } else {
+                        Status::Conflict
+                    };
+                    run.emit(index, Stage::Failed);
+                }
+            }
+        }
         let receipt = files
             .iter()
-            .any(|f| f.status == Status::Written)
-            .then_some(id);
+            .any(|f| f.view.status == Status::Written)
+            .then_some(id)
+            .or_else(|| {
+                self.publications(scope, &[])
+                    .ok()
+                    .and_then(|(last, _)| last)
+                    .filter(|r| *r == id)
+            });
         Ok(Report {
             scope,
             revision,
-            files,
+            files: files.into_iter().map(|f| f.view).collect(),
             receipt,
             token: None,
         })
+    }
+
+    fn restore_one(
+        &self,
+        state: &State,
+        path: &Path,
+        id: Uuid,
+        resolver: Resolver,
+        before: &Book,
+    ) -> Result<()> {
+        let key = self.ledger_key(state.scope);
+        let book = store::read::<Ledger>(&key).map_err(storage)?;
+        let link = book
+            .value
+            .links
+            .iter()
+            .find(|l| l.path == path)
+            .ok_or(Stale)?;
+        let file = self.prepare_undo(state, link, id, resolver, &book)?;
+        if file.view.status != Status::Ready
+            || self.publish_one(state.scope, None, &file, None, |_| {}) != Status::Undone
+        {
+            return Err(PendingVerification);
+        }
+        // Cancelling a new batch must leave the preceding undo available.
+        let mut restored = store::read::<Ledger>(&key).map_err(storage)?;
+        let restored_link = restored
+            .value
+            .links
+            .iter_mut()
+            .find(|l| l.path == path)
+            .ok_or(Stale)?;
+        if let Some(old) = before.value.links.iter().find(|l| l.path == path) {
+            if old.parent == restored_link.parent
+                && old.instances == restored_link.instances
+                && old.history.current == restored_link.history.current
+                && old.history.pending.is_none()
+            {
+                restored_link.history.undo = old.history.undo.clone();
+            }
+        }
+        if !restored
+            .value
+            .links
+            .iter()
+            .any(|l| l.history.undo.as_ref().is_some_and(|p| p.receipt == id))
+        {
+            restored.value.latest = before.value.latest;
+        }
+        store::write(&key, restored.stamp, &restored.value, || self.active()).map_err(storage)?;
+        Ok(())
+    }
+
+    fn prepare_undo(
+        &self,
+        state: &State,
+        link: &Link,
+        receipt: Uuid,
+        resolver: Resolver,
+        book: &Book,
+    ) -> Result<Prepared> {
+        let apps = link.instances.keys().copied().collect::<Vec<_>>();
+        let mut prepared = self.prepare_files(
+            state,
+            link.root.as_deref(),
+            &apps,
+            resolver,
+            book,
+            Some((link, receipt)),
+        )?;
+        if prepared.len() != 1
+            || prepared[0].path != link.path
+            || prepared[0].instances != link.instances
+        {
+            return Err(Stale);
+        }
+        Ok(prepared.remove(0))
     }
 
     pub(crate) fn persona_undo(&self, request: Undo) -> Result<Report> {
@@ -687,27 +931,20 @@ impl Workspace {
             {
                 continue;
             }
-            let apps = link.instances.keys().copied().collect::<Vec<_>>();
-            let mut prepared = self.prepare_files(
-                &state,
-                link.root.as_deref(),
-                &apps,
-                resolver,
-                &book,
-                Some((link, receipt)),
-            )?;
-            if prepared.len() != 1
-                || prepared[0].path != link.path
-                || prepared[0].instances != link.instances
-            {
-                return Err(Stale);
-            }
-            files.push(prepared.remove(0));
+            files.push(self.prepare_undo(&state, link, receipt, resolver, &book)?);
         }
         if files.is_empty() {
             return Err(Stale);
         }
-        let files = self.write_prepared(scope, None, files, None);
+        let files = files
+            .into_iter()
+            .map(|mut file| {
+                if file.view.status == Status::Ready {
+                    file.view.status = self.publish_one(scope, None, &file, None, |_| {});
+                }
+                file.view
+            })
+            .collect::<Vec<_>>();
         let retry = files
             .iter()
             .any(|f| f.status != Status::Undone)

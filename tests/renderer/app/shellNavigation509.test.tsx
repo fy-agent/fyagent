@@ -146,7 +146,7 @@ describe("#509 3-navigation shell, zero-write legacy routes, and safe #515 comma
       "连接与能力",
     ]);
 
-    const { router } = renderApp(["/"]);
+    const { router } = renderApp(["/workbench"]);
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/workbench");
     });

@@ -471,6 +471,7 @@ describe("PromptsPage digital persona entry & dialog", () => {
     ).not.toBeInTheDocument();
 
     // Receipt stays available after switching scope and returning
+    await user.click(within(dialog).getByRole("button", { name: "返回文档" }));
     await user.click(within(dialog).getByRole("tab", { name: "项目" }));
     expect(await within(dialog).findByText("项目约束")).toBeVisible();
     expect(
@@ -488,6 +489,7 @@ describe("PromptsPage digital persona entry & dialog", () => {
     );
 
     // Switch back to personal -> undo button still present for personal scope
+    await user.click(within(dialog).getByRole("button", { name: "返回文档" }));
     await user.click(within(dialog).getByRole("tab", { name: "个人" }));
     const undoBtn = await within(dialog).findByRole("button", {
       name: "撤回上次写入",
@@ -649,7 +651,10 @@ describe("PromptsPage digital persona entry & dialog", () => {
 
     // Now user explicitly confirms write using the fresh token
     await user.click(within(dialog).getByRole("button", { name: "确认写入" }));
-    expect(ports.persona.apply).toHaveBeenCalledWith({ token: firstToken });
+    expect(ports.persona.apply).toHaveBeenCalledWith(
+      { token: firstToken },
+      expect.any(Function),
+    );
     expect(await within(dialog).findByText("已写入")).toBeVisible();
   });
 

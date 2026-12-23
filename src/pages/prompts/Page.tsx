@@ -1,5 +1,12 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo, useRef, useState, type MouseEvent } from "react";
+import {
+  lazy,
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+} from "react";
 import { type BlockerFunction } from "react-router-dom";
 
 import { getPromptAppBrand } from "../../shared/assets/apps";
@@ -68,6 +75,9 @@ import type { PromptPreset } from "./presets";
 
 import "./page.css";
 
+const PersonaWorkspace = lazy(async () => ({
+  default: (await import("./PersonaWorkspace")).PersonaWorkspace,
+}));
 const APP_LABELS = {
   ...Object.fromEntries(
     PRODUCT_DIRECTORY.flatMap((entry) =>
@@ -175,6 +185,15 @@ export function PromptsPage() {
   );
   const [view, setView] = useState<PromptView>("library");
 
+  if (searchParams.get("view") === "persona") {
+    return (
+      <PersonaWorkspace
+        visible={visible}
+        appLabels={APP_LABELS}
+        editor={PersonaDialog}
+      />
+    );
+  }
   return (
     <PromptsWorkspace
       key={app}
@@ -316,6 +335,7 @@ function PromptsWorkspace({
     ({ currentLocation, nextLocation }) =>
       editorDirty &&
       (currentLocation.pathname !== nextLocation.pathname ||
+        new URLSearchParams(nextLocation.search).get("view") === "persona" ||
         (explicitPromptTarget(new URLSearchParams(nextLocation.search)) ??
           app) !== app),
     [app, editorDirty],
