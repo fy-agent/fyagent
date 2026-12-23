@@ -64,24 +64,17 @@ const LEGACY_TYPED_TAURI_INVOKE_FIXED_KEYS = [
   "src/shared/platform/tauri/feature-ports/providerAggregation.ts::set_proxy_stack_member",
   "src/shared/platform/tauri/feature-ports/providerAggregation.ts::switch_provider_with_result",
   "src/shared/platform/tauri/feature-ports/providerAggregation.ts::update_provider_with_result",
-  "src/shared/platform/tauri/feature-ports/simple.ts::add_skill_repo",
   "src/shared/platform/tauri/feature-ports/simple.ts::check_skill_updates",
   "src/shared/platform/tauri/feature-ports/simple.ts::delete_skill_backup",
-  "src/shared/platform/tauri/feature-ports/simple.ts::discover_available_skills_page",
   "src/shared/platform/tauri/feature-ports/simple.ts::get_mcp_servers",
   "src/shared/platform/tauri/feature-ports/simple.ts::get_settings",
   "src/shared/platform/tauri/feature-ports/simple.ts::get_skill_backups",
-  "src/shared/platform/tauri/feature-ports/simple.ts::get_skill_repos",
   "src/shared/platform/tauri/feature-ports/simple.ts::import_skills_from_apps",
-  "src/shared/platform/tauri/feature-ports/simple.ts::install_skill_unified",
-  "src/shared/platform/tauri/feature-ports/simple.ts::install_skillhub",
   "src/shared/platform/tauri/feature-ports/simple.ts::install_skills_from_zip",
   "src/shared/platform/tauri/feature-ports/simple.ts::migrate_skill_storage",
   "src/shared/platform/tauri/feature-ports/simple.ts::open_zip_file_dialog",
-  "src/shared/platform/tauri/feature-ports/simple.ts::remove_skill_repo",
   "src/shared/platform/tauri/feature-ports/simple.ts::restore_skill_backup",
   "src/shared/platform/tauri/feature-ports/simple.ts::save_settings",
-  "src/shared/platform/tauri/feature-ports/simple.ts::search_skillhub",
   "src/shared/platform/tauri/feature-ports/simple.ts::toggle_skill_app",
   "src/shared/platform/tauri/feature-ports/simple.ts::uninstall_skill_unified",
   "src/shared/platform/tauri/feature-ports/simple.ts::update_skill",
@@ -163,24 +156,6 @@ const LEGACY_INLINE_QUERY_KEY_RATCHET: readonly RatchetEntry[] = [
     category: "legacy-shared-query",
     reason: "Pending migration into featureKeys",
     trackingIssue: "#440",
-  },
-  {
-    key: 'src/shared/features/queries.ts::useQuery::[ ...featureKeys.skillDiscovery, query, repo ?? "all", status, page, ]',
-    count: 1,
-    category: "factory-prefix-spread",
-    reason: "Composes featureKeys.skillDiscovery prefix inside query owner",
-  },
-  {
-    key: 'src/shared/features/queries.ts::useQuery::[ ...featureKeys.skillDiscovery, "skillhub", query, category, page, ]',
-    count: 1,
-    category: "factory-prefix-spread",
-    reason: "Composes featureKeys.skillDiscovery prefix inside query owner",
-  },
-  {
-    key: 'src/shared/features/queries.ts::useQuery::[...featureKeys.skillDiscovery, "skills-sh", query, page]',
-    count: 1,
-    category: "factory-prefix-spread",
-    reason: "Composes featureKeys.skillDiscovery prefix inside query owner",
   },
 ];
 
@@ -1013,7 +988,7 @@ describe("Portable frontend guardrails: ESLint matrix, UserFacingError safety, a
       "LEGACY_TYPED_TAURI_INVOKE_RATCHET",
     );
     expect(invokeRatchetResult.violations).toEqual([]);
-    expect(invokeRatchetResult.observedTotal).toBe(49);
+    expect(invokeRatchetResult.observedTotal).toBe(42);
 
     const queryKeyRatchetResult = auditExactCountRatchet(
       countOccurrences(cleanAudit.observedInlineQueryKeys),
@@ -1021,7 +996,7 @@ describe("Portable frontend guardrails: ESLint matrix, UserFacingError safety, a
       "LEGACY_INLINE_QUERY_KEY_RATCHET",
     );
     expect(queryKeyRatchetResult.violations).toEqual([]);
-    expect(queryKeyRatchetResult.observedTotal).toBe(12);
+    expect(queryKeyRatchetResult.observedTotal).toBe(9);
 
     // Single batched overlay Program testing all negative & positive TypeChecker probes
     const virtualSources = new Map<string, string>([

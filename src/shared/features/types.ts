@@ -32,29 +32,12 @@ export {
 } from "./assignments";
 export type { McpAssignments, SkillAssignments } from "./assignments";
 
-export {
-  SKILL_DISCOVERY_MAX_PAGE_SIZE,
-  SKILL_DISCOVERY_PAGE_SIZE,
-  SKILLHUB_CATEGORY_ALL,
-  SKILLHUB_CATEGORY_TABS,
-  SKILLHUB_MARKET_OWNER,
-  SKILLHUB_OFFICIAL_CATEGORIES,
-} from "./skills";
+export { SKILLHUB_MARKET_OWNER } from "./skills";
 export type {
-  DiscoverableSkill,
-  DiscoverableSkillsPage,
-  DiscoverSkillsPageRequest,
   ImportSkillSelection,
   InstalledSkill,
   SkillBackupEntry,
-  SkillDiscoveryStatus,
-  SkillHubCategory,
-  SkillHubCategoryFilter,
-  SkillHubCategoryKey,
-  SkillHubSearchResult,
-  SkillHubSkill,
   SkillMigrationResult,
-  SkillRepo,
   SkillUpdateInfo,
   UnmanagedSkill,
 } from "./skills";

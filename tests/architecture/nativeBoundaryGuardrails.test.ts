@@ -609,7 +609,7 @@ describe("Native boundary guardrails: Rust extractor, ACL closure, and bidirecti
         "fn inspect_codex_switch_environment",
       ],
       ["src-tauri/src/services/skill.rs", "impl Default for SkillService"],
-      ["src-tauri/src/services/skill.rs", "fn invalidate_discovery_cache"],
+      ["src-tauri/src/services/skill.rs", "fn install_from_zip"],
       ["src-tauri/src/updater/mod.rs", "struct UpdateState"],
       ["src-tauri/src/updater/mod.rs", "fn attach"],
       ["src-tauri/src/services/session_usage_codex.rs", "CODEX_REPLAY_CACHES"],

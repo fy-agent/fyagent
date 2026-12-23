@@ -164,4 +164,45 @@ describe("loginDraft state machine (#497)", () => {
     );
     expect(resolveSafeDraftPhase(corrupted, [])).toBe("providers_error");
   });
+
+  it("never silently substitutes OpenAI when an explicit initialProvider (e.g. xAI on OpenCode) is unavailable or incompatible", () => {
+    const overview = managedAuthOverviewFixture();
+    const xaiUnavailable = overview.providers.map((item) =>
+      item.provider === "xai"
+        ? { ...item, available: false, loginMethods: [] }
+        : item,
+    );
+    const unavailableDraft = createLoginDraft(
+      {
+        initialConsumer: "opencode",
+        initialProvider: "xai",
+        reauthenticateAccount: null,
+      },
+      { providers: xaiUnavailable, connections: overview.connections },
+    );
+    expect(unavailableDraft.phase).toBe("select_provider");
+    expect(unavailableDraft.consumer).toBeNull();
+    expect(unavailableDraft.saveOnly).toBe(true);
+    expect(unavailableDraft.incompatibilityNotice).toContain("xAI");
+
+    const xaiWithoutOpencode = overview.providers.map((item) =>
+      item.provider === "xai"
+        ? { ...item, consumers: ["fyagent_proxy" as const] }
+        : item,
+    );
+    const incompatibleDraft = createLoginDraft(
+      {
+        initialConsumer: "opencode",
+        initialProvider: "xai",
+        reauthenticateAccount: null,
+      },
+      { providers: xaiWithoutOpencode, connections: overview.connections },
+    );
+    expect(incompatibleDraft.phase).toBe("select_provider");
+    expect(incompatibleDraft.provider).toBe("xai");
+    expect(incompatibleDraft.consumer).toBeNull();
+    expect(incompatibleDraft.saveOnly).toBe(true);
+    expect(incompatibleDraft.incompatibilityNotice).toContain("xAI");
+    expect(incompatibleDraft.incompatibilityNotice).toContain("OpenCode");
+  });
 });

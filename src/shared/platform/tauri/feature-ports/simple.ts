@@ -199,32 +199,12 @@ export function createSimpleFeaturePorts(): Pick<
 > {
   return {
     skills: {
-      getCuratedScenes: async () =>
-        (
-          await import("../../../features/skill-discovery")
-        ).curatedSkillScenesSchema.parse(
-          await invoke<unknown>("get_curated_skill_scenes"),
-        ),
-      previewDiscoverableSkill: async (request) =>
-        (
-          await import("../../../features/skill-discovery")
-        ).skillPreviewSchema.parse(
-          await invoke<unknown>("preview_discoverable_skill", { request }),
-        ),
-      searchSkillsSh: async (query, limit, offset) =>
-        (
-          await import("../../../features/skill-discovery")
-        ).skillsShSearchSchema.parse(
-          await invoke<unknown>("search_skills_sh", { query, limit, offset }),
-        ),
       getInstalled: async () =>
         parseObservedInstalledSkills(
           await invoke<unknown>("get_installed_skills"),
         ),
       getBackups: () => invoke("get_skill_backups"),
       deleteBackup: (backupId) => invoke("delete_skill_backup", { backupId }),
-      install: (skill, currentApp) =>
-        invoke("install_skill_unified", { skill, currentApp }),
       uninstall: (id) => invoke("uninstall_skill_unified", { id }),
       restoreBackup: (backupId, currentApp) =>
         invoke("restore_skill_backup", { backupId, currentApp }),
@@ -236,42 +216,14 @@ export function createSimpleFeaturePorts(): Pick<
         ),
       importFromApps: (imports) =>
         invoke("import_skills_from_apps", { imports }),
-      discoverPage: (request) =>
-        invoke("discover_available_skills_page", {
-          query: request.query,
-          repo: request.repo ?? null,
-          status: request.status,
-          limit: request.limit,
-          offset: request.offset,
-        }),
       checkUpdates: () => invoke("check_skill_updates"),
       update: (id) => invoke("update_skill", { id }),
       migrateStorage: (target) => invoke("migrate_skill_storage", { target }),
-      searchSkillHub: (query, limit, offset, category = "") =>
-        invoke("search_skillhub", { query, limit, offset, category }),
-      installSkillHub: (slug, currentApp) =>
-        invoke("install_skillhub", { slug, currentApp }),
-      getRepos: () => invoke("get_skill_repos"),
-      addRepo: (repo) => invoke("add_skill_repo", { repo }),
-      removeRepo: (owner, name) => invoke("remove_skill_repo", { owner, name }),
       pickZip: () => invoke("open_zip_file_dialog"),
       installFromZip: (filePath, currentApp) =>
         invoke("install_skills_from_zip", { filePath, currentApp }),
     },
     mcp: {
-      probeRuntimes: async () => {
-        const raw = await invoke<unknown>("probe_mcp_runtimes");
-        if (
-          !raw ||
-          typeof raw !== "object" ||
-          !("node" in raw) ||
-          !("npx" in raw) ||
-          typeof raw.node !== "boolean" ||
-          typeof raw.npx !== "boolean"
-        )
-          throw new Error("暂时无法核对本机环境");
-        return { node: raw.node, npx: raw.npx };
-      },
       create: async (server) => {
         await writeConfig("mcp.upsert", { server, createOnly: true }, (write) =>
           invoke<unknown>("upsert_mcp_server", {

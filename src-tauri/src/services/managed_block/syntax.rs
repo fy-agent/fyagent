@@ -11,8 +11,9 @@ pub(super) fn reserved(line: &[u8]) -> bool {
         .collect();
     let has = |token: &[u8]| key.windows(token.len()).any(|part| part == token);
     let comment = line.contains(&b'<') || line.ends_with(b"-->");
-    (has(b"fyagentmanaged")
-        && (comment || line.contains(&b':') || has(b"managedstart") || has(b"managedend")))
+    (comment && has(b"fuyupersona"))
+        || (has(b"fyagentmanaged")
+            && (comment || line.contains(&b':') || has(b"managedstart") || has(b"managedend")))
         || (comment
             && (has(b"managedstart")
                 || has(b"managedend")

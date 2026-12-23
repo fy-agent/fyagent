@@ -115,6 +115,21 @@ pub(crate) fn mock_configuration_targets(
     Restore(CONFIGURATION_PROBE.replace(Some(Box::new(probe))))
 }
 
+/// Text instructions use the same configuration directory across app
+/// forms. This is a read-only inventory query, never an installation probe
+/// that launches a helper, updates a package or requests a network resource.
+pub(crate) fn persona_installed(agent: AgentCatalogId) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        configuration_macos::cli_installed(agent) || configuration_macos::desktop_installed(agent)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::configuration_desktop_installed(agent)
+            || crate::services::tooling::persona_cli_installed(agent)
+    }
+}
+
 /// Fresh, local evidence only. A config path, install destination or update
 /// check is not proof that this application is installed.
 pub(crate) fn configuration_target_installed(agent_id: AgentCatalogId, state: &AppState) -> bool {

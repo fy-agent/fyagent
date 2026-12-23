@@ -171,14 +171,31 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
             let rows = self
                 .credentials_for_account(request.account_id.as_deref().unwrap_or_default())
                 .map_err(|_| ManagedAuthErrorDto::from_reason(Reason::IdentityMismatch))?;
-            let mut selected = rows.iter().map(|row| &row.credential).filter(|c| {
-                c.provider == request.provider
-                    && request.consumer.is_none_or(|s| c.consumer == Some(s))
+            let provider_rows: Vec<&CredentialRecord> = rows
+                .iter()
+                .map(|row| &row.credential)
+                .filter(|c| c.provider == request.provider)
+                .collect();
+            if provider_rows.is_empty()
+                || request
+                    .consumer
+                    .is_some_and(|target| !provider_rows.iter().any(|c| c.consumer == Some(target)))
+            {
+                return Err(ManagedAuthErrorDto::from_reason(Reason::IdentityMismatch));
+            }
+            let mut eligible = provider_rows.into_iter().filter(|c| {
+                request
+                    .consumer
+                    .is_none_or(|target| c.consumer == Some(target))
+                    && c.consumer.is_some()
+                    && (c.refresh_owner == RefreshOwner::Fyagent
+                        || self.detached_opencode(c)
+                        || self.detached_codex(c))
             });
-            let row = selected
-                .next()
-                .ok_or_else(|| ManagedAuthErrorDto::from_reason(Reason::IdentityMismatch))?;
-            if selected.next().is_some() || row.consumer.is_none() {
+            let Some(row) = eligible.next() else {
+                return Err(ManagedAuthErrorDto::from_reason(Reason::OperationConflict));
+            };
+            if eligible.next().is_some() {
                 return Err(ManagedAuthErrorDto::from_reason(Reason::OperationConflict));
             }
             request.consumer = row.consumer;

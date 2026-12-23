@@ -2,7 +2,7 @@
 
 ## Install or import
 
-Search in 「发现」, review the Skill, choose a target and confirm. Check 「已安装」 afterward. 「更多 → 从 ZIP 安装」 selects a file before target confirmation.
+On the Skills page, use 「更多 → 从 ZIP 安装」, select a file and confirm the target. Check the installed list for the result.
 
 For 「更多 → 导入本地 Skill」, select unmanaged rows, adjust software switches, then use 「预览导入」 and 「确认导入」 after reviewing the rows and targets. The original source remains in place; linked sources can be read and copied to ordinary directories.
 

@@ -13,12 +13,18 @@ const pageSource = readFileSync(
 );
 
 describe("MCP management layout", () => {
-  it("keeps the title above tabs/actions and balances the desktop three panes", () => {
+  it("renders a single-row management header without market tabs, locks toolbar height, and balances the desktop three panes", () => {
     expect(pageSource).toMatch(
-      /<header className="fy-feature-header">\s*<h1 className="fy-mcp-page-title">MCP 管理<\/h1>\s*<FeatureTabs[\s\S]*?<div className="fy-feature-actions">/,
+      /<header className="fy-feature-header">\s*<h1 className="fy-mcp-page-title">MCP 管理<\/h1>\s*<div className="fy-feature-actions">/,
     );
+    expect(pageSource).not.toContain("<FeatureTabs");
+    expect(pageSource).not.toContain("<McpDiscovery");
+    expect(pageSource).not.toContain("浏览发现");
     expect(pageCss).toMatch(
       /\.fy-mcp-page\s*>\s*\.fy-feature-header\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s*auto;/s,
+    );
+    expect(pageCss).toMatch(
+      /\.fy-mcp-page\s+\.fy-feature-toolbar\.fy-installed-toolbar\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*min-height:\s*38px;/s,
     );
     expect(pageSource).toMatch(/<SplitPanes\s+\{\.\.\.DETAIL_PANE_SIZING\}/);
     expect(pageSource).toContain("<BulkAssignmentDialog");

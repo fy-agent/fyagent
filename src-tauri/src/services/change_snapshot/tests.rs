@@ -276,18 +276,14 @@ fn linked_source_and_linked_store_are_rejected_even_when_forced() {
     fs::write(&other, b"external").unwrap();
     fs::remove_file(&p).unwrap();
     symlink(&other, &p).unwrap();
-    assert_eq!(
-        undo::undo_at(&history, &snap.snapshot_id, false, None, &NoDomain)
-            .unwrap()
-            .conflict_paths,
-        vec![config::display_user_path(&p)]
-    );
-    assert_eq!(
-        undo::undo_at(&history, &snap.snapshot_id, true, None, &NoDomain)
-            .unwrap()
-            .status,
-        "conflict"
-    );
+    assert!(matches!(
+        undo::undo_at(&history, &snap.snapshot_id, false, None, &NoDomain),
+        Err(AppError::Config(code)) if code == "snapshot_target_unrestorable"
+    ));
+    assert!(matches!(
+        undo::undo_at(&history, &snap.snapshot_id, true, None, &NoDomain),
+        Err(AppError::Config(code)) if code == "snapshot_target_unrestorable"
+    ));
     assert!(SnapshotDraft::capture_at(history.clone(), "save", "s", vec![], vec![p]).is_err());
     assert_eq!(fs::read(&other).unwrap(), b"external");
     fs::remove_file(history.join("history.sqlite3")).unwrap();
@@ -892,4 +888,280 @@ fn diff508_metadata_follows_retention_and_old_readers_need_no_schema_write() {
     assert!(listed[0].file_changes.is_empty());
     let db = storage::reader(&history).unwrap().unwrap();
     assert!(file_changes::reader(&db).unwrap().is_none());
+}
+
+#[test]
+#[serial_test::parallel]
+fn non_regular_directory_and_live_rotating_target_terminate_undo_without_conflict_loop() {
+    let (_temp, root, history) = fixture();
+    let dir_target = root.join("replaced-with-dir");
+    fs::write(&dir_target, b"before").unwrap();
+    let dir_snap = save(&history, &[(dir_target.clone(), b"after")]);
+    fs::remove_file(&dir_target).unwrap();
+    fs::create_dir(&dir_target).unwrap();
+    for force in [false, true] {
+        assert!(matches!(
+            undo::undo_at(&history, &dir_snap.snapshot_id, force, None, &NoDomain),
+            Err(AppError::Config(code)) if code == "snapshot_target_unrestorable"
+        ));
+    }
+    assert!(dir_target.is_dir());
+
+    let rotating_target = root.join("live-rotating.json");
+    fs::write(&rotating_target, br#"{"mode":"plain"}"#).unwrap();
+    let rot_snap = save(&history, &[(rotating_target.clone(), br#"{"mode":"v2"}"#)]);
+    let live_auth = br#"{"refresh_token":"SYNTHETIC-LIVE-ROTATING-TOKEN"}"#;
+    fs::write(&rotating_target, live_auth).unwrap();
+    for force in [false, true] {
+        assert!(matches!(
+            undo::undo_at(&history, &rot_snap.snapshot_id, force, None, &NoDomain),
+            Err(AppError::Config(code)) if code == "snapshot_target_unrestorable"
+        ));
+    }
+    assert_eq!(fs::read(&rotating_target).unwrap(), live_auth);
+}
+
+#[test]
+#[serial_test::serial]
+fn undo_crash_mid_files_resumes_cleanly_without_false_conflict() {
+    for point in [
+        undo::UndoCrashPoint::AfterFileWriteBeforeCommit(0),
+        undo::UndoCrashPoint::AfterFileCommit(0),
+    ] {
+        let (_temp, root, history) = fixture();
+        let a = root.join("a.json");
+        let b = root.join("b.json");
+        fs::write(&a, b"orig-a").unwrap();
+        fs::write(&b, b"orig-b").unwrap();
+        let snap = save(
+            &history,
+            &[(a.clone(), b"after-a"), (b.clone(), b"after-b")],
+        );
+
+        undo::arm_undo_crash(Some(point));
+        let crashed = undo::undo_at(&history, &snap.snapshot_id, false, None, &NoDomain);
+        undo::arm_undo_crash(None);
+        assert!(matches!(
+            crashed,
+            Err(AppError::Config(code)) if code == "injected_undo_crash"
+        ));
+        assert_eq!(fs::read(&a).unwrap(), b"orig-a");
+        assert_eq!(fs::read(&b).unwrap(), b"after-b");
+        assert!(list_at(&history, None).unwrap()[0].can_undo);
+
+        // Retrying undo directly (or via startup recovery) finishes without a false conflict.
+        let report = undo::recover_interrupted_undos_at(&history, &NoDomain).unwrap();
+        assert_eq!(report.resumed_ids, vec![snap.snapshot_id.clone()]);
+        assert!(report.compensated_ids.is_empty());
+        assert!(report.incomplete_ids.is_empty());
+        assert_eq!(fs::read(&a).unwrap(), b"orig-a");
+        assert_eq!(fs::read(&b).unwrap(), b"orig-b");
+        assert!(!list_at(&history, None).unwrap()[0].can_undo);
+        assert_eq!(
+            undo::undo_at(&history, &snap.snapshot_id, false, None, &NoDomain)
+                .unwrap()
+                .status,
+            "already_undone"
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn undo_crash_during_forced_undo_compensates_to_encrypted_user_edits_without_plaintext_leak() {
+    let (_temp, root, history) = fixture();
+    let a = root.join("a.json");
+    let b = root.join("b.json");
+    fs::write(&a, b"orig-a").unwrap();
+    fs::write(&b, b"orig-b").unwrap();
+    let snap = save(
+        &history,
+        &[(a.clone(), b"after-a"), (b.clone(), b"after-b")],
+    );
+
+    let secret = "SYNTHETIC-FORCED-PREUNDO-SECRET";
+    let manual_a = format!(r#"{{"apiKey":"{secret}","note":"user-edit"}}"#);
+    fs::write(&a, &manual_a).unwrap();
+
+    // Crash after file 0 (`a`) was restored and checkpointed during a forced undo.
+    undo::arm_undo_crash(Some(undo::UndoCrashPoint::AfterFileCommit(0)));
+    let crashed = undo::undo_at(
+        &history,
+        &snap.snapshot_id,
+        true,
+        Some(&[config::display_user_path(&a)]),
+        &NoDomain,
+    );
+    undo::arm_undo_crash(None);
+    assert!(crashed.is_err());
+    assert_eq!(fs::read(&a).unwrap(), b"orig-a");
+
+    // Persisted undo_journal_files must never store raw user secrets in plaintext.
+    let raw_db = fs::read(history.join("history.sqlite3")).unwrap();
+    assert!(
+        !raw_db.windows(secret.len()).any(|w| w == secret.as_bytes()),
+        "raw pre-undo secret leaked into undo_journal_files"
+    );
+
+    // An external write lands on `b` before recovery resumes, forcing compensation.
+    fs::write(&b, b"third-state-on-b").unwrap();
+    let report = undo::recover_interrupted_undos_at(&history, &NoDomain).unwrap();
+    assert_eq!(report.compensated_ids, vec![snap.snapshot_id.clone()]);
+    assert!(report.resumed_ids.is_empty());
+    assert!(report.incomplete_ids.is_empty());
+    // File `a` is compensated back to the user's pre-undo forced edit; `b` is preserved.
+    assert_eq!(fs::read_to_string(&a).unwrap(), manual_a);
+    assert_eq!(fs::read(&b).unwrap(), b"third-state-on-b");
+    assert!(list_at(&history, None).unwrap()[0].can_undo);
+}
+
+struct TrackingDomain {
+    restored: Cell<bool>,
+    restore_calls: Cell<usize>,
+    compensate_calls: Cell<usize>,
+}
+
+impl SnapshotDomain for TrackingDomain {
+    fn already_restored(&self, _: &Value) -> Result<bool, AppError> {
+        Ok(self.restored.get())
+    }
+    fn preflight(&self, _: &Value, _: &[String]) -> Result<Value, AppError> {
+        Ok(serde_json::json!({"state": "after"}))
+    }
+    fn restore(&self, _: &Value, _: &Value) -> Result<(), AppError> {
+        self.restore_calls.set(self.restore_calls.get() + 1);
+        self.restored.set(true);
+        Ok(())
+    }
+    fn compensate(&self, _: &Value, _: &Value) -> Result<(), AppError> {
+        self.compensate_calls.set(self.compensate_calls.get() + 1);
+        self.restored.set(false);
+        Ok(())
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn undo_crash_after_domain_restore_before_commit_completes_via_already_restored() {
+    for point in [
+        undo::UndoCrashPoint::AfterDomainRestoreBeforeCommit,
+        undo::UndoCrashPoint::BeforeFinalCommit,
+    ] {
+        let (_temp, root, history) = fixture();
+        let file = root.join("config.json");
+        fs::write(&file, b"before").unwrap();
+        let pending = draft(&history, vec![file.clone()]);
+        fs::write(&file, b"after").unwrap();
+        let snap = pending
+            .commit_expected(
+                serde_json::json!({"kind": "synthetic", "version": 1}),
+                &[(file.clone(), digest(Some(b"after")))],
+            )
+            .unwrap()
+            .unwrap();
+
+        let domain = TrackingDomain {
+            restored: Cell::new(false),
+            restore_calls: Cell::new(0),
+            compensate_calls: Cell::new(0),
+        };
+        undo::arm_undo_crash(Some(point));
+        let crashed = undo::undo_at(&history, &snap.snapshot_id, false, None, &domain);
+        undo::arm_undo_crash(None);
+        assert!(crashed.is_err());
+        assert_eq!(domain.restore_calls.get(), 1);
+        assert!(domain.restored.get());
+        assert!(list_at(&history, None).unwrap()[0].can_undo);
+
+        // Resuming sees already_restored() == true (or domain_done == 1), does NOT
+        // call restore() a second time, and commits history.undone cleanly.
+        let resumed = undo::undo_at(&history, &snap.snapshot_id, false, None, &domain).unwrap();
+        assert_eq!(resumed.status, "undone");
+        assert_eq!(domain.restore_calls.get(), 1);
+        assert_eq!(domain.compensate_calls.get(), 0);
+        assert!(!list_at(&history, None).unwrap()[0].can_undo);
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn undo_crash_mid_compensation_and_incomplete_compensation_fail_closed_and_survive_trim() {
+    // Part 1: crash mid-compensation resumes cleanly on next recovery.
+    {
+        let (_temp, root, history) = fixture();
+        let a = root.join("a.json");
+        let b = root.join("b.json");
+        fs::write(&a, b"orig-a").unwrap();
+        fs::write(&b, b"orig-b").unwrap();
+        let snap = save(
+            &history,
+            &[(a.clone(), b"after-a"), (b.clone(), b"after-b")],
+        );
+
+        undo::arm_undo_crash(Some(undo::UndoCrashPoint::DuringCompensationAfterFile(1)));
+        let crashed = undo::undo_at(
+            &history,
+            &snap.snapshot_id,
+            false,
+            None,
+            &FailSecond(Cell::new(0)),
+        );
+        undo::arm_undo_crash(None);
+        assert!(crashed.is_err());
+        assert_eq!(fs::read(&a).unwrap(), b"orig-a");
+        assert_eq!(fs::read(&b).unwrap(), b"after-b");
+
+        let report = undo::recover_interrupted_undos_at(&history, &NoDomain).unwrap();
+        assert_eq!(report.compensated_ids, vec![snap.snapshot_id.clone()]);
+        assert_eq!(fs::read(&a).unwrap(), b"after-a");
+        assert_eq!(fs::read(&b).unwrap(), b"after-b");
+        assert!(list_at(&history, None).unwrap()[0].can_undo);
+    }
+
+    // Part 2: third-state conflict during compensation marks journal incomplete,
+    // disables can_undo, fails closed on retry, and survives trim_history retention.
+    {
+        let (_temp, root, history) = fixture();
+        let a = root.join("a.json");
+        let b = root.join("b.json");
+        fs::write(&a, b"orig-a").unwrap();
+        fs::write(&b, b"orig-b").unwrap();
+        let snap = save(
+            &history,
+            &[(a.clone(), b"after-a"), (b.clone(), b"after-b")],
+        );
+
+        undo::arm_undo_crash(Some(undo::UndoCrashPoint::AfterFileCommit(0)));
+        assert!(undo::undo_at(&history, &snap.snapshot_id, false, None, &NoDomain).is_err());
+        undo::arm_undo_crash(None);
+
+        // Both files receive independent external third-state edits during the crash window.
+        fs::write(&a, b"third-a").unwrap();
+        fs::write(&b, b"third-b").unwrap();
+        assert!(matches!(
+            undo::undo_at(&history, &snap.snapshot_id, false, None, &NoDomain),
+            Err(AppError::Config(code)) if code == "snapshot_compensation_incomplete"
+        ));
+        // Third-state user bytes are untouched.
+        assert_eq!(fs::read(&a).unwrap(), b"third-a");
+        assert_eq!(fs::read(&b).unwrap(), b"third-b");
+        // Retrying fails closed and list_at hides can_undo.
+        assert!(matches!(
+            undo::undo_at(&history, &snap.snapshot_id, true, None, &NoDomain),
+            Err(AppError::Config(code)) if code == "snapshot_compensation_incomplete"
+        ));
+        let listed = list_at(&history, None).unwrap();
+        assert_eq!(listed[0].snapshot_id, snap.snapshot_id);
+        assert!(!listed[0].can_undo);
+
+        // Saving >30 newer snapshots must NOT trim the incomplete undo journal entry.
+        let other = root.join("other.json");
+        for i in 0..33u8 {
+            save(&history, &[(other.clone(), &[i])]);
+        }
+        let retained = list_at(&history, None).unwrap();
+        assert!(retained
+            .iter()
+            .any(|entry| entry.snapshot_id == snap.snapshot_id && !entry.can_undo));
+    }
 }

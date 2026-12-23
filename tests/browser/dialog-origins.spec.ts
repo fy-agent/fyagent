@@ -9,56 +9,6 @@ import {
   openRendererPage,
 } from "./support";
 
-test("a chained MCP overwrite dialog opens from its confirmation and returns to catalog", async ({
-  page,
-}) => {
-  await installRichTauriFeatureFixture(page);
-  await page.addInitScript(() => {
-    const invoke = window.__TAURI_INTERNALS__.invoke;
-    window.__TAURI_INTERNALS__.invoke = async (command, payload) => {
-      const result = await invoke(command, payload);
-      if (command !== "get_mcp_servers") return result;
-      return {
-        ...(result as Record<string, unknown>),
-        time: {
-          id: "time",
-          name: "Custom time",
-          apps: { claude: true },
-          server: { type: "stdio", command: "python", args: ["time.py"] },
-        },
-      };
-    };
-  });
-  const health = monitorPageHealth(page);
-  await openRendererPage(page, "/mcp");
-  await page.getByRole("tab", { name: "发现", exact: true }).click();
-  const card = page
-    .locator("article")
-    .filter({ has: page.getByRole("heading", { name: "Time", exact: true }) });
-  const trigger = card.getByRole("button", { name: "重新配置", exact: true });
-  await trigger.click();
-  const confirm = page
-    .getByRole("dialog")
-    .getByRole("button", { name: "确认", exact: true });
-  await confirm.click();
-  const next = page
-    .getByRole("dialog")
-    .filter({ has: page.getByRole("button", { name: "下一步", exact: true }) });
-  await expect(next).toHaveAttribute("data-motion-origin", "trigger");
-  await expect(next).toHaveAttribute("data-motion-settled", "true");
-  await next.getByRole("button", { name: "取消", exact: true }).click();
-  await expect(page.getByRole("dialog")).toHaveCount(0);
-  await expect(trigger).toBeFocused();
-  expect(
-    await page.evaluate(() =>
-      window.__FYAGENT_FEATURE_FIXTURE__.calls.filter(
-        (call) => call.command === "upsert_mcp_server",
-      ),
-    ),
-  ).toEqual([]);
-  await expectHealthyPage(page, health);
-});
-
 declare global {
   interface Window {
     __dialogOriginTracks: Array<{ elapsed: number; outcome: string }>;

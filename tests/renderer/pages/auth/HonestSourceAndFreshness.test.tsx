@@ -175,4 +175,33 @@ describe("AuthPage honest source, freshness, and stale-result guards (#454)", ()
     );
     expect(within(connDetail).getByText("来源未知")).toBeVisible();
   });
+
+  it("does not show 刷新核验 or 模型来源待确认 header warning on disconnected gated Grok Build when accounts exist", async () => {
+    const overview = managedAuthOverviewFixture();
+    overview.connections = overview.connections.map((item) =>
+      item.consumer === "grokbuild"
+        ? {
+            ...item,
+            accountId: null,
+            authStatus: "disconnected",
+            requestMode: "unknown",
+            requestProviderLabel: null,
+            reasonCodes: ["native_projection_unavailable"],
+            allowedActions: [],
+          }
+        : item,
+    );
+
+    const ports = createPorts({ getOverview: vi.fn(async () => overview) });
+    renderAuth(ports, "/auth?consumer=grokbuild&view=connections");
+
+    const detail = await screen.findByRole("region", {
+      name: "Grok Build 连接详情",
+    });
+    expect(within(detail).getByText("未配置")).toBeVisible();
+    expect(
+      within(detail).queryByRole("button", { name: "刷新核验" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("模型来源待确认")).not.toBeInTheDocument();
+  });
 });

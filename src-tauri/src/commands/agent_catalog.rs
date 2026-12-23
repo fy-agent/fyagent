@@ -1678,7 +1678,6 @@ mod tests {
             "allow-change-plan",
             "allow-change-snapshots",
             "allow-batch-assignment",
-            "allow-mcp-runtime-check",
             "allow-experimental-subscriptions",
             "allow-agent-install-readiness",
             "allow-session-migration",
@@ -1686,7 +1685,6 @@ mod tests {
             "allow-workspace-transfer",
             "allow-usage-quota-dashboard",
             "allow-mcp-remote-probe",
-            "allow-skill-discovery-preview",
             "allow-app-updater",
         ] {
             assert_eq!(
@@ -1740,14 +1738,12 @@ mod tests {
         for manifest in [
             include_str!("../../permissions/change-snapshots.toml"),
             include_str!("../../permissions/batch-assignment.toml"),
-            include_str!("../../permissions/mcp-runtime-check.toml"),
             include_str!("../../permissions/experimental-subscriptions.toml"),
             include_str!("../../permissions/config-pack.toml"),
             include_str!("../../permissions/session-migration.toml"),
             include_str!("../../permissions/model-management-loop.toml"),
             include_str!("../../permissions/workspace-transfer.toml"),
             include_str!("../../permissions/usage-quota-dashboard.toml"),
-            include_str!("../../permissions/skill-discovery-preview.toml"),
             include_str!("../../permissions/allow-app-updater.toml"),
             include_str!("../../permissions/workbench-project.toml"),
             include_str!("../../permissions/workbench-task.toml"),
@@ -1835,8 +1831,6 @@ mod tests {
             "get_usage_day_breakdown",
             "list_usage_quota_channels",
             "get_usage_quota_channel",
-            "get_curated_skill_scenes",
-            "preview_discoverable_skill",
             "managed_auth_confirm_login",
             "read_change_plan_receipts",
             "preview_legacy_snapshot_cleanup",
@@ -1857,7 +1851,6 @@ mod tests {
             "apply_assignment_write",
             "list_pending_assignments",
             "acknowledge_assignment",
-            "probe_mcp_runtimes",
             "batch_toggle_skill_app",
             "batch_toggle_mcp_app",
             "get_provider_header_summary",
@@ -1871,7 +1864,7 @@ mod tests {
         ] {
             assert!(registered.contains(command));
         }
-        assert_eq!(registered.len(), 526, "review intentional handler changes");
+        assert_eq!(registered.len(), 515, "review intentional handler changes");
         assert_eq!(
             allowed, registered,
             "every registered application command must be granted exactly once while an app ACL manifest exists"

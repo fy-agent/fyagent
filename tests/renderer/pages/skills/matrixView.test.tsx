@@ -664,7 +664,7 @@ describe("SkillsPage assignment matrix view", () => {
     expect(getUndoToastsSnapshot()).toHaveLength(0);
   });
 
-  it("maps 512-item and 64 MiB batch limits to safe Chinese copy without leaking paths, marks drifted conflicts as drifted, and locks view/tab switching during apply", async () => {
+  it("maps 512-item and 64 MiB batch limits to safe Chinese copy without leaking paths, marks drifted conflicts as drifted, and locks view/header actions during apply", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
     mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
@@ -743,13 +743,14 @@ describe("SkillsPage assignment matrix view", () => {
       within(matrix).getByRole("button", { name: "确认应用 (1)" }),
     );
 
-    // While batch apply is in flight, view switcher, discovery tab, 更多 trigger, and row link are disabled
+    // While batch apply is in flight, view switcher, header actions, and row link are disabled
     await waitFor(() => {
       expect(
         within(viewSwitch).getByRole("button", { name: "列表详情" }),
       ).toBeDisabled();
-      expect(screen.getByRole("tab", { name: "发现" })).toBeDisabled();
+      expect(screen.queryByRole("tab", { name: "发现" })).toBeNull();
       expect(screen.getByRole("button", { name: "更多" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "批量分配" })).toBeDisabled();
       expect(
         within(matrix).getByRole("button", { name: "代码审查" }),
       ).toBeDisabled();
@@ -764,8 +765,8 @@ describe("SkillsPage assignment matrix view", () => {
     expect(
       within(viewSwitch).getByRole("button", { name: "列表详情" }),
     ).toBeEnabled();
-    expect(screen.getByRole("tab", { name: "发现" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "更多" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "批量分配" })).toBeEnabled();
 
     // 2. 64 MiB batch snapshot limit copy advises splitting the batch rather than blaming a single skill
     await user.click(

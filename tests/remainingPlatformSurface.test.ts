@@ -1302,25 +1302,9 @@ describe("durable supported-platform surface contract", () => {
     }
   });
 
-  it("keeps both runtime filename selectors inside the executable metadata test", () => {
-    const file = "src-tauri/src/services/tooling/mcp_runtime.rs";
-    const source = fs.readFileSync(path.join(ROOT, file), "utf8");
-    for (const changed of [
-      source.replace("#[cfg(test)]", ""),
-      source.replace('"npx.cmd"', '"other.cmd"'),
-      source + "\nfn extra() -> bool { cfg!(windows) }",
-    ]) {
-      expect(
-        checker.scanRustImplicitPredicates([{ path: file, source: changed }]),
-      ).toContainEqual(
-        expect.objectContaining({ path: file, rule: "rust:cfg-macro-drift" }),
-      );
-    }
-  });
-
   it("freezes every fail-closed Rust allowance by file, condition, and adjacent structure", async () => {
     const entries = await permittedRustEntries();
-    expect(checker.RUST_ALLOWANCE_CONTRACT).toHaveLength(57);
+    expect(checker.RUST_ALLOWANCE_CONTRACT).toHaveLength(56);
     expect(checker.scanRustImplicitPredicates(entries)).toEqual([]);
 
     const first = checker.RUST_ALLOWANCE_CONTRACT[0];

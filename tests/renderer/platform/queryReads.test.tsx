@@ -29,7 +29,7 @@ describe("scoped native query reads", () => {
   beforeEach(() => {
     invoke.mockReset();
   });
-  it("shares only the eight admitted reads while IPC is outstanding", async () => {
+  it("shares only the seven admitted reads while IPC is outstanding", async () => {
     const p = createTauriFeaturePorts();
     const held = deferred<void>();
     invoke.mockImplementation(async (command: string) => {
@@ -45,8 +45,6 @@ describe("scoped native query reads", () => {
           return [];
         case "probe_local_provider":
           return probe("codex");
-        case "search_skillhub":
-          return { items: [], totalCount: 0 };
         default:
           throw new Error("readiness unavailable");
       }
@@ -59,20 +57,19 @@ describe("scoped native query reads", () => {
       () => p.prompts.getCurrentFileContent("claude"),
       () => p.sessions.listSessions(),
       () => p.sessions.probeLocalProvider("codex"),
-      () => p.skills.searchSkillHub("graph", 10, 0),
     ];
     const requests = reads.flatMap((read) => [read(), read()]);
     const results = Promise.allSettled(requests);
     for (let i = 0; i < requests.length; i += 2)
       expect(requests[i]).toBe(requests[i + 1]);
     await waitFor(() =>
-      expect(new Set(invoke.mock.calls.map((call) => call[0])).size).toBe(8),
+      expect(new Set(invoke.mock.calls.map((call) => call[0])).size).toBe(7),
     );
     held.resolve();
     const statuses = (await results).map((result) => result.status);
     expect(statuses).toEqual([
       ...Array<string>(4).fill("rejected"),
-      ...Array<string>(12).fill("fulfilled"),
+      ...Array<string>(10).fill("fulfilled"),
     ]);
     expect(invoke.mock.calls.map((call) => call[0]).sort()).toEqual([
       "get_agent_install_readiness",
@@ -82,23 +79,16 @@ describe("scoped native query reads", () => {
       "get_prompts",
       "list_sessions",
       "probe_local_provider",
-      "search_skillhub",
     ]);
     await p.sessions.listSessions();
-    expect(invoke).toHaveBeenCalledTimes(9);
+    expect(invoke).toHaveBeenCalledTimes(8);
   });
-  it("isolates account/port owners, applications, provider IDs, inventory surfaces and all search arguments", async () => {
+  it("isolates account/port owners, applications, provider IDs, and inventory surfaces", async () => {
     const p = createTauriFeaturePorts();
     const other = createTauriFeaturePorts();
     const held = deferred<void>();
     invoke.mockImplementation(() => held.promise);
     const results = Promise.allSettled([
-      p.skills.searchSkillHub("q", 10, 0),
-      p.skills.searchSkillHub("q", 10, 0, ""),
-      p.skills.searchSkillHub("q", 10, 0, "tools"),
-      p.skills.searchSkillHub("q", 10, 1),
-      p.skills.searchSkillHub("q", 20, 0),
-      p.skills.searchSkillHub("q2", 10, 0),
       p.agentInstallReadiness.getInventory("codex", "desktop"),
       p.agentInstallReadiness.getInventory("codex", "cli"),
       p.prompts.getAll("claude"),
@@ -111,11 +101,11 @@ describe("scoped native query reads", () => {
       other.providers.getCodexReloadStatus(),
     ]);
     await waitFor(() =>
-      expect(invoke.mock.calls.length).toBeGreaterThanOrEqual(15),
+      expect(invoke.mock.calls.length).toBeGreaterThanOrEqual(10),
     );
     held.resolve();
     await results;
-    expect(invoke).toHaveBeenCalledTimes(15);
+    expect(invoke).toHaveBeenCalledTimes(10);
   });
   it("releases rejected native responses and invalid payloads before explicit retry", async () => {
     const p = createTauriFeaturePorts();
@@ -191,7 +181,6 @@ describe("scoped native query reads", () => {
       featureKeys.promptLiveFile("claude"),
       ["sessions-local-probes"],
       ["sessions-list"],
-      [...featureKeys.skillDiscovery, "skillhub", "search", "all", 1],
     ];
     const probes = keys.map(() => vi.fn(async () => "fresh"));
     const other = vi.fn(async () => "other");

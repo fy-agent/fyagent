@@ -45,4 +45,77 @@ describe("BulkAssignmentPanel", () => {
     await user.click(enable);
     expect(onToggle).toHaveBeenCalledTimes(2);
   });
+
+  it("places installed targets before unknown ones, disables unknown targets, and keeps uninstalled collapsed", async () => {
+    const user = userEvent.setup();
+    const onToggle = vi.fn();
+    const { container } = render(
+      <BulkAssignmentPanel
+        targets={[
+          { id: "qoderwork", label: "QoderWork" },
+          { id: "codex", label: "Codex", installed: true },
+          { id: "claude", label: "Claude Code", installed: false },
+        ]}
+        onToggle={onToggle}
+      />,
+    );
+
+    expect(
+      [...container.querySelectorAll(".fy-feature-bulk-label")].map(
+        (node) => node.textContent,
+      ),
+    ).toEqual(["Codex", "QoderWork"]);
+
+    const unknownRow = screen
+      .getByText("QoderWork")
+      .closest(".fy-feature-bulk-row") as HTMLElement;
+    expect(within(unknownRow).getByText("安装状态未知")).toBeVisible();
+    expect(
+      within(unknownRow).getByRole("button", { name: "全开" }),
+    ).toBeDisabled();
+    expect(
+      within(unknownRow).getByRole("button", { name: "全关" }),
+    ).toBeDisabled();
+
+    const installedRow = screen
+      .getByText("Codex")
+      .closest(".fy-feature-bulk-row") as HTMLElement;
+    await user.click(
+      within(installedRow).getByRole("button", { name: "全开" }),
+    );
+    expect(onToggle).toHaveBeenCalledExactlyOnceWith("codex", true);
+
+    expect(screen.queryByText("Claude Code")).not.toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: /展开未安装软件（1 个/ }),
+    );
+    expect(screen.getByText("Claude Code")).toBeVisible();
+    expect(screen.getByText("未安装（仅预配置）")).toBeVisible();
+  });
+
+  it("merges duplicate target entries conservatively without enabling conflicting install states", async () => {
+    const user = userEvent.setup();
+    const onToggle = vi.fn();
+    render(
+      <BulkAssignmentPanel
+        targets={[
+          { id: "codex", label: "Codex", installed: true },
+          { id: "codex", label: "Codex", installed: false, readOnly: true },
+          { id: "claude", label: "Claude Code", installed: true },
+        ]}
+        onToggle={onToggle}
+      />,
+    );
+
+    const codexRow = screen
+      .getByText("Codex")
+      .closest(".fy-feature-bulk-row") as HTMLElement;
+    expect(within(codexRow).getByText("只读（不可写）")).toBeVisible();
+    expect(within(codexRow).getByText("安装状态未知")).toBeVisible();
+    expect(
+      within(codexRow).getByRole("button", { name: "全开" }),
+    ).toBeDisabled();
+    await user.click(within(codexRow).getByRole("button", { name: "全开" }));
+    expect(onToggle).not.toHaveBeenCalled();
+  });
 });

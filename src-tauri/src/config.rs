@@ -651,6 +651,18 @@ impl ExportDestination {
         Ok(destination)
     }
 
+    /// Used only for a new rules file whose last owned section was withdrawn.
+    /// The directory, identity and all bytes must still match the capture.
+    pub(crate) fn remove_owned_rules(self) -> Result<(), AppError> {
+        if !self.allows_rule_write() || pinned_digest(&self.parent, &self.path)? != self.hash {
+            return Err(invalid_path());
+        }
+        self.parent
+            .verify(self.path.parent().ok_or_else(invalid_path)?)?;
+        self.parent
+            .remove_checked(&self.path, self.original.ok_or_else(invalid_path)?)
+    }
+
     pub(crate) fn file_identity(&self) -> Option<Identity> {
         self.original
     }

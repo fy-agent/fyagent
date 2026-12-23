@@ -1053,6 +1053,29 @@ impl SnapshotDomain for ConfigWriteDomain<'_> {
         lock(self.0, matches!(decode(record)?.before, Image::Mcp { .. }))
     }
 
+    fn verify_database_binding(
+        &self,
+        record: &Value,
+        _affected_paths: &[String],
+    ) -> Result<(), AppError> {
+        let change = decode(record)?;
+        let db = &self.0.db;
+        if business_database_identity(db)? != change.database
+            || db.get_setting(Database::ROUTE_INCARNATION)? != change.incarnation
+        {
+            return Err(AppError::Conflict(
+                "快照所属数据库与当前数据库不一致，已拒绝撤销".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn already_restored(&self, record: &Value) -> Result<bool, AppError> {
+        self.verify_database_binding(record, &[])?;
+        let change = decode(record)?;
+        Ok(json!(change.before.read(&self.0.db)?) == json!(change.before))
+    }
+
     fn preflight(&self, record: &Value, _confirmed: &[String]) -> Result<Value, AppError> {
         let change = decode(record)?;
         let db = &self.0.db;

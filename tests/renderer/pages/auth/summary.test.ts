@@ -337,4 +337,42 @@ describe("managed auth summaries", () => {
     expect(summary.connections.visibleConsumers).toContain("fyagent_proxy");
     expect(summary.connections.total).toBe(4);
   });
+
+  it("does not raise 模型来源待确认 warning for disconnected gated Grok Build once accounts exist", () => {
+    const overview = managedAuthOverviewFixture();
+    overview.accounts = [overview.accounts[0]];
+    overview.connections = overview.connections.map((item) => {
+      if (item.consumer === "codex") {
+        return {
+          ...item,
+          accountId: overview.accounts[0].accountId,
+          authStatus: "connected",
+          requestMode: "official_subscription",
+        };
+      }
+      if (item.consumer === "grokbuild") {
+        return {
+          ...item,
+          accountId: null,
+          authStatus: "disconnected",
+          requestMode: "unknown",
+          requestProviderLabel: null,
+          reasonCodes: ["native_projection_unavailable"],
+        };
+      }
+      return {
+        ...item,
+        accountId: null,
+        authStatus: "disconnected",
+        requestMode:
+          item.consumer === "opencode" ? "provider_connections" : "none",
+        requestProviderLabel: null,
+        reasonCodes: [],
+      };
+    });
+
+    const summary = summarizeAuthOverview(parsedFixtureOverview(overview));
+    expect(summary.label).toBe("部分连接 1/3");
+    expect(summary.needsAttention).toBe(false);
+  });
 });

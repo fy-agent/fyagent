@@ -62,33 +62,31 @@ impl Cipher {
                 row.get(0)
             })
             .optional()?;
-        let handle = if let Some(value) = handle {
-            serde_json::from_str(&value).map_err(|_| unavailable())?
-        } else {
-            let mut key = Zeroizing::new([0u8; 32]);
-            SystemRandom::new()
-                .fill(key.as_mut())
-                .map_err(|_| unavailable())?;
-            let encoded = Zeroizing::new(BASE64.encode(key.as_slice()));
-            let material = SecretMaterial::from_native_input(
-                [KEY_PREFIX, encoded.as_bytes()].concat(),
-                PURPOSE,
-            )
+        if let Some(value) = handle {
+            let handle: SecretHandle = serde_json::from_str(&value).map_err(|_| unavailable())?;
+            return Self::read(&handle);
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        SystemRandom::new()
+            .fill(key.as_mut())
             .map_err(|_| unavailable())?;
-            let handle = secrets().reserve();
-            secrets()
-                .create_reserved(&handle, material, PURPOSE)
+        let encoded = Zeroizing::new(BASE64.encode(key.as_slice()));
+        let material =
+            SecretMaterial::from_native_input([KEY_PREFIX, encoded.as_bytes()].concat(), PURPOSE)
                 .map_err(|_| unavailable())?;
-            if let Err(e) = db.execute(
-                "INSERT INTO image_key VALUES(1,?)",
-                [serde_json::to_string(&handle).map_err(|_| invalid())?],
-            ) {
-                let _ = secrets().delete(&handle);
-                return Err(e.into());
-            }
-            handle
-        };
-        Self::read(&handle)
+        let handle = secrets().reserve();
+        let serialized = serde_json::to_string(&handle).map_err(|_| invalid())?;
+        secrets()
+            .create_reserved(&handle, material, PURPOSE)
+            .map_err(|_| unavailable())?;
+        if let Err(e) = db.execute("INSERT INTO image_key VALUES(1,?)", [serialized]) {
+            let _ = secrets().delete(&handle);
+            return Err(e.into());
+        }
+        Self::read(&handle).inspect_err(|_| {
+            let _ = db.execute("DELETE FROM image_key WHERE slot=1", []);
+            let _ = secrets().delete(&handle);
+        })
     }
 
     pub(super) fn operation_binding(&self, digest: &[u8; 32]) -> Vec<u8> {

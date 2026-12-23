@@ -89,21 +89,145 @@ fn device(
             .db
             .read_global_proxy_config()?
             .ok_or_else(|| AppError::Conflict(db_path()))?;
-        // OpenCode materializes its per-app defaults in the activation writer.
-        // WorkBuddy uses the shared listener and has no per-app proxy row.
-        let proxy_app = kind.as_ref().unwrap_or(&AppType::Codex).as_str();
-        let app = match state.db.read_proxy_config_for_app(proxy_app)? {
-            Some(config) => config,
-            None if capture_baseline || app == "workbuddy" => {
-                crate::database::Database::uninitialized_app_proxy_config(proxy_app)
-            }
-            None => return Err(AppError::Conflict(db_path())),
-        };
-        json!({"global":global, "app":app, "was_running":futures::executor::block_on(state.proxy_service.is_running())})
+        let was_running = futures::executor::block_on(state.proxy_service.is_running());
+        // WorkBuddy uses the shared listener only and owns no per-app proxy_config row.
+        // Never fall back to Codex's proxy_config row.
+        if app == "workbuddy" {
+            json!({"global": global, "was_running": was_running})
+        } else {
+            // OpenCode materializes its per-app defaults in the activation writer.
+            let proxy_app = kind.as_ref().ok_or_else(invalid)?.as_str();
+            let app_config = match state.db.read_proxy_config_for_app(proxy_app)? {
+                Some(config) => config,
+                None if capture_baseline => {
+                    crate::database::Database::uninitialized_app_proxy_config(proxy_app)
+                }
+                None => return Err(AppError::Conflict(db_path())),
+            };
+            json!({"global": global, "app": app_config, "was_running": was_running})
+        }
     } else {
         Value::Null
     };
     Ok(Device { pointer, runtime })
+}
+
+#[derive(Deserialize)]
+struct WorkBuddyRuntimeSnapshot {
+    global: crate::proxy::types::GlobalProxyConfig,
+    was_running: bool,
+}
+
+fn normalize_runtime(app: &str, runtime: Value) -> Result<Value, AppError> {
+    if app != "workbuddy" || runtime.is_null() {
+        return Ok(runtime);
+    }
+    // Strip any legacy per-app field captured before WorkBuddy stopped falling
+    // back to Codex so old WorkBuddy snapshots never conflict with or overwrite Codex.
+    let global: crate::proxy::types::GlobalProxyConfig =
+        serde_json::from_value(runtime.get("global").cloned().ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+    let was_running = runtime
+        .get("was_running")
+        .and_then(Value::as_bool)
+        .ok_or_else(invalid)?;
+    Ok(json!({"global": global, "was_running": was_running}))
+}
+
+async fn restore_workbuddy_runtime(state: &AppState, target: &Value) -> Result<(), AppError> {
+    let snapshot: WorkBuddyRuntimeSnapshot =
+        serde_json::from_value(target.clone()).map_err(|_| invalid())?;
+    let prev_was_running = state.proxy_service.is_running().await;
+    let prev_global = state
+        .db
+        .read_global_proxy_config()?
+        .ok_or_else(|| AppError::Conflict(db_path()))?;
+
+    let mut global_written = false;
+    let mut started_listener = false;
+
+    let outcome: Result<(), AppError> = async {
+        if snapshot.was_running && !prev_was_running {
+            state
+                .db
+                .update_global_proxy_config(snapshot.global.clone())
+                .await?;
+            global_written = true;
+            state.proxy_service.start().await.map_err(|_| invalid())?;
+            started_listener = true;
+        }
+        let another_active = state.db.is_live_takeover_active().await?
+            || crate::services::workbuddy::subscription::needs_listener(&state.db);
+        if !snapshot.was_running && !another_active {
+            if state.proxy_service.is_running().await {
+                global_written = true;
+                state.proxy_service.stop().await.map_err(|_| invalid())?;
+            }
+            state
+                .db
+                .update_global_proxy_config(snapshot.global.clone())
+                .await?;
+            global_written = true;
+            let observed = state.db.get_global_proxy_config().await?;
+            if serde_json::to_value(observed).map_err(|_| invalid())?
+                != serde_json::to_value(&snapshot.global).map_err(|_| invalid())?
+                || state.proxy_service.is_running().await
+            {
+                return Err(invalid());
+            }
+        } else if snapshot.was_running && !state.proxy_service.is_running().await {
+            return Err(invalid());
+        } else if snapshot.was_running {
+            let current_global = state.db.read_global_proxy_config()?;
+            if current_global
+                .as_ref()
+                .and_then(|g| serde_json::to_value(g).ok())
+                != serde_json::to_value(&snapshot.global).ok()
+            {
+                state
+                    .db
+                    .update_global_proxy_config(snapshot.global.clone())
+                    .await?;
+                global_written = true;
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = outcome {
+        let mut failed = false;
+        if started_listener && state.proxy_service.stop().await.is_err() {
+            failed = true;
+        }
+        if global_written
+            && state
+                .db
+                .update_global_proxy_config(prev_global.clone())
+                .await
+                .is_err()
+        {
+            failed = true;
+        }
+        if prev_was_running && !state.proxy_service.is_running().await {
+            if state.proxy_service.start().await.is_err() {
+                failed = true;
+            } else if !prev_global.proxy_enabled
+                && state
+                    .db
+                    .update_global_proxy_config(prev_global)
+                    .await
+                    .is_err()
+            {
+                failed = true;
+            }
+        }
+        if failed {
+            return Err(AppError::Config("snapshot_compensation_incomplete".into()));
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,6 +239,8 @@ struct Payload {
     pointer_changed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     database_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    database_incarnation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     headers: Option<HeaderChange>,
 }
@@ -151,6 +277,7 @@ pub(crate) struct Capture {
     track_pointer: bool,
     before: Device,
     database_path: String,
+    database_incarnation: String,
     headers: Option<HeaderChange>,
 }
 
@@ -286,6 +413,7 @@ impl Capture {
         let mut draft = SnapshotDraft::capture(action, &summary, vec![app.into()], paths.clone())?;
         let database_path =
             crate::services::change_snapshot::business_database_identity(&state.db)?;
+        let database_incarnation = state.db.ensure_route_incarnation()?;
         let staged = Payload {
             app: app.into(),
             rows: RowChanges::unverified(rows.clone(), scope.clone()),
@@ -293,6 +421,7 @@ impl Capture {
             after: before.clone(),
             pointer_changed: !database_only && AppType::from_str(app).is_ok(),
             database_path: Some(database_path.clone()),
+            database_incarnation: Some(database_incarnation.clone()),
             headers: None,
         };
         let mut stage_paths = vec![crate::config::get_app_config_dir().join("fyagent.db")];
@@ -314,6 +443,7 @@ impl Capture {
             rows,
             before,
             database_path,
+            database_incarnation,
             headers: None,
         })
     }
@@ -333,6 +463,7 @@ impl Capture {
             after: self.before.clone(),
             pointer_changed: self.track_pointer,
             database_path: Some(self.database_path.clone()),
+            database_incarnation: Some(self.database_incarnation.clone()),
             headers: Some(change.clone()),
         };
         self.draft
@@ -384,7 +515,7 @@ impl Capture {
             }
             None => state.db.capture_provider_rows(&self.app, &self.scope),
         };
-        let rows = match observed_rows {
+        let mut rows = match observed_rows {
             Ok(after) => RowChanges::between(self.rows, after),
             Err(error) => {
                 self.draft.preserve_staged();
@@ -398,6 +529,28 @@ impl Capture {
                 };
             }
         };
+        // Concurrent proxy traffic can update operational provider_health rows
+        // while saving or switching an existing provider. Never capture those
+        // health rows as user config changes unless the parent provider was deleted.
+        let deleted_providers: std::collections::BTreeSet<String> = rows
+            .before
+            .get("providers")
+            .into_iter()
+            .flat_map(|map| map.keys())
+            .filter(|key| {
+                !rows
+                    .after
+                    .get("providers")
+                    .is_some_and(|map| map.contains_key(*key))
+            })
+            .cloned()
+            .collect();
+        for image in [&mut rows.before, &mut rows.after] {
+            if let Some(health) = image.get_mut("provider_health") {
+                health.retain(|key, _| deleted_providers.contains(key));
+            }
+            image.retain(|_, entries| !entries.is_empty());
+        }
         if let Some(change) = self.headers.as_mut() {
             if let Err(error) = change.finish() {
                 self.draft.preserve_staged();
@@ -458,6 +611,7 @@ impl Capture {
                 after,
                 pointer_changed,
                 database_path: Some(self.database_path),
+                database_incarnation: Some(self.database_incarnation),
                 headers: self.headers,
             };
             domain_document(&payload)
@@ -466,7 +620,7 @@ impl Capture {
             if !domain.is_null() {
                 let adapter = ProviderDomain(state);
                 let p = payload(&domain)?;
-                adapter.verify_database_path(&p)?;
+                adapter.verify_database_identity(&p)?;
                 adapter.apply(
                     &p,
                     &p.rows.after,
@@ -507,18 +661,66 @@ impl Capture {
 pub(crate) struct ProviderDomain<'a>(pub(crate) &'a AppState);
 
 impl ProviderDomain<'_> {
-    fn verify_database_path(&self, p: &Payload) -> Result<(), AppError> {
-        let Some(recorded) = p.database_path.as_deref() else {
+    fn touches_database(p: &Payload) -> bool {
+        p.headers.is_some()
+            || !p.rows.before.is_empty()
+            || !p.rows.after.is_empty()
+            || !p.after.runtime.is_null()
+    }
+
+    fn verify_database_identity(&self, p: &Payload) -> Result<(), AppError> {
+        if !Self::touches_database(p) {
             return Ok(());
+        }
+        let Some(recorded_path) = p.database_path.as_deref().filter(|path| !path.is_empty()) else {
+            return Err(AppError::Conflict(
+                "旧快照缺少可验证的数据库标识，已拒绝撤销".into(),
+            ));
         };
-        let active = crate::services::change_snapshot::business_database_identity(&self.0.db)?;
-        if active != recorded {
+        let active_path = crate::services::change_snapshot::business_database_identity(&self.0.db)?;
+        if active_path != recorded_path {
             return Err(AppError::Conflict(
                 "快照所属数据库与当前数据库不一致，已拒绝撤销".into(),
             ));
         }
+        let Some(recorded_incarnation) = p
+            .database_incarnation
+            .as_deref()
+            .filter(|incarnation| !incarnation.is_empty())
+        else {
+            return Err(AppError::Conflict(
+                "旧快照缺少数据库代次标识，已拒绝撤销".into(),
+            ));
+        };
+        let active_incarnation = self.0.db.route_incarnation().map_err(|_| {
+            AppError::Conflict("快照所属数据库与当前数据库不一致，已拒绝撤销".into())
+        })?;
+        if active_incarnation != recorded_incarnation {
+            return Err(AppError::Conflict(
+                "快照所属数据库已发生整库恢复或切换，已拒绝撤销".into(),
+            ));
+        }
         Ok(())
     }
+
+    fn runtime_matches(&self, p: &Payload, observed: &Value, expected: &Value) -> bool {
+        if observed == expected {
+            return true;
+        }
+        // When another agent still owns live takeover or an active WorkBuddy
+        // binding needs the shared listener, undoing WorkBuddy leaves the
+        // listener running rather than disrupting the other agent.
+        if p.app == "workbuddy"
+            && expected.get("was_running").and_then(Value::as_bool) == Some(false)
+            && observed.get("was_running").and_then(Value::as_bool) == Some(true)
+        {
+            return futures::executor::block_on(self.0.db.is_live_takeover_active())
+                .unwrap_or(true)
+                || crate::services::workbuddy::subscription::needs_listener(&self.0.db);
+        }
+        false
+    }
+
     fn read(&self, p: &Payload) -> Result<(Image, Device), AppError> {
         let rows = self.0.db.observed_provider_rows(&p.app, &p.rows)?;
         let mut dev = device(
@@ -543,7 +745,10 @@ impl ProviderDomain<'_> {
         direction: Direction,
     ) -> Result<(), AppError> {
         let (current, dev) = self.read(p)?;
-        if &current != expected || &dev != from {
+        if &current != expected
+            || dev.pointer != from.pointer
+            || !self.runtime_matches(p, &dev.runtime, &from.runtime)
+        {
             return Err(AppError::Conflict("供应商配置".into()));
         }
         self.0
@@ -558,6 +763,12 @@ impl ProviderDomain<'_> {
             )
         };
         let restore_runtime = |target: &Device| -> Result<(), AppError> {
+            if p.app == "workbuddy" {
+                return futures::executor::block_on(restore_workbuddy_runtime(
+                    self.0,
+                    &target.runtime,
+                ));
+            }
             let snapshot = serde_json::from_value(target.runtime.clone()).map_err(|_| invalid())?;
             futures::executor::block_on(
                 self.0
@@ -578,7 +789,10 @@ impl ProviderDomain<'_> {
                 runtime_written = true;
             }
             let (actual, dev) = self.read(p)?;
-            if actual != *rows || dev != *to {
+            if actual != *rows
+                || dev.pointer != to.pointer
+                || !self.runtime_matches(p, &dev.runtime, &to.runtime)
+            {
                 return Err(invalid());
             }
             // The ledger is last. Its own compare-and-swap either commits the
@@ -600,7 +814,7 @@ impl ProviderDomain<'_> {
             };
             let runtime_result = if runtime_written {
                 let observed = device(self.0, &p.app, false, true, false)?;
-                if observed.runtime != to.runtime {
+                if !self.runtime_matches(p, &observed.runtime, &to.runtime) {
                     Err(AppError::Conflict(db_path()))
                 } else {
                     restore_runtime(from)
@@ -622,16 +836,26 @@ fn domain_document(payload: &Payload) -> Value {
 }
 
 fn payload(domain: &Value) -> Result<Payload, AppError> {
-    serde_json::from_value(domain.get("payload").cloned().ok_or_else(invalid)?)
-        .map_err(|_| invalid())
+    let mut p: Payload =
+        serde_json::from_value(domain.get("payload").cloned().ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+    p.before.runtime = normalize_runtime(&p.app, p.before.runtime)?;
+    p.after.runtime = normalize_runtime(&p.app, p.after.runtime)?;
+    Ok(p)
 }
 impl SnapshotDomain for ProviderDomain<'_> {
     fn lock_for_undo(&self, domain: &Value) -> Result<Box<dyn std::any::Any>, AppError> {
         let p = payload(domain)?;
         if p.app == "workbuddy" {
-            return Ok(Box::new(
-                crate::services::workbuddy::write_lock().blocking_lock(),
-            ));
+            let write = crate::services::workbuddy::write_lock().blocking_lock();
+            let activation = (!p.after.runtime.is_null()).then(|| {
+                futures::executor::block_on(
+                    self.0
+                        .proxy_service
+                        .lock_managed_activation(&AppType::OpenCode),
+                )
+            });
+            return Ok(Box::new((write, activation)));
         }
         let app = AppType::from_str(&p.app).map_err(|_| invalid())?;
         let guard = super::ProviderService::lock_provider_mutation(self.0, &app);
@@ -644,28 +868,30 @@ impl SnapshotDomain for ProviderDomain<'_> {
     fn verify_database_binding(
         &self,
         domain: &Value,
-        affected_paths: &[String],
+        _affected_paths: &[String],
     ) -> Result<(), AppError> {
         let p = payload(domain)?;
-        let touches_database = p.headers.is_some()
-            || !p.rows.before.is_empty()
-            || !p.rows.after.is_empty()
-            || !p.after.runtime.is_null();
-        if !touches_database {
-            return Ok(());
+        self.verify_database_identity(&p)
+    }
+    fn already_restored(&self, domain: &Value) -> Result<bool, AppError> {
+        let p = payload(domain)?;
+        self.verify_database_identity(&p)?;
+        if p.headers.is_some() {
+            return Ok(false);
         }
-        if p.database_path.is_some() {
-            self.verify_database_path(&p)
+        let (rows, dev) = self.read(&p)?;
+        let expected_pointer = if p.pointer_changed {
+            p.before.pointer.as_deref()
         } else {
-            crate::services::change_snapshot::verify_legacy_database_identity(
-                &self.0.db,
-                affected_paths,
-            )
-        }
+            p.after.pointer.as_deref()
+        };
+        Ok(rows == p.rows.before
+            && dev.pointer.as_deref() == expected_pointer
+            && self.runtime_matches(&p, &dev.runtime, &p.before.runtime))
     }
     fn conflict_paths(&self, domain: &Value) -> Result<Vec<String>, AppError> {
         let p = payload(domain)?;
-        self.verify_database_path(&p)?;
+        self.verify_database_identity(&p)?;
         let rows = self.0.db.observed_provider_rows(&p.app, &p.rows)?;
         let mut conflicts = Vec::new();
         if rows != p.rows.after {
@@ -697,7 +923,7 @@ impl SnapshotDomain for ProviderDomain<'_> {
     }
     fn preflight(&self, domain: &Value, confirmed: &[String]) -> Result<Value, AppError> {
         let p = payload(domain)?;
-        self.verify_database_path(&p)?;
+        self.verify_database_identity(&p)?;
         if let Some(headers) = &p.headers {
             headers.check_undo(self.0)?;
         }
@@ -719,17 +945,20 @@ impl SnapshotDomain for ProviderDomain<'_> {
     }
     fn restore(&self, domain: &Value, current: &Value) -> Result<(), AppError> {
         let p = payload(domain)?;
-        self.verify_database_path(&p)?;
+        self.verify_database_identity(&p)?;
         let (rows, dev): (Image, Device) =
             serde_json::from_value(current.clone()).map_err(|_| invalid())?;
         self.apply(&p, &rows, &p.rows.before, &dev, &p.before, Direction::Undo)
     }
     fn compensate(&self, domain: &Value, current: &Value) -> Result<(), AppError> {
         let p = payload(domain)?;
-        self.verify_database_path(&p)?;
+        self.verify_database_identity(&p)?;
         let (rows, dev): (Image, Device) =
             serde_json::from_value(current.clone()).map_err(|_| invalid())?;
-        if self.read(&p)? == (rows.clone(), dev.clone())
+        let (observed_rows, observed_dev) = self.read(&p)?;
+        if observed_rows == rows
+            && observed_dev.pointer == dev.pointer
+            && self.runtime_matches(&p, &observed_dev.runtime, &dev.runtime)
             && p.headers
                 .as_ref()
                 .map(HeaderChange::unchanged)
@@ -757,3 +986,335 @@ thread_local! {
 #[cfg(test)]
 #[path = "snapshot_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod regression_tests {
+    use super::super::{tests::with_test_home, ProviderService};
+    use super::*;
+    use crate::database::Database;
+    use crate::provider::Provider;
+    use crate::services::change_snapshot::{list, undo, workbuddy};
+    use crate::services::snapshot_domains::ManagedSnapshotDomain;
+
+    fn test_provider(id: &str, name: &str) -> Provider {
+        Provider::with_id(
+            id.into(),
+            name.into(),
+            json!({"env": {"ANTHROPIC_BASE_URL": "https://example.test"}}),
+            None,
+        )
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn workbuddy_runtime_undo_does_not_conflict_with_or_overwrite_codex_proxy_config() {
+        with_test_home(|state, _home| {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let _enter = rt.enter();
+
+            // Customize Codex's per-app proxy_config before WorkBuddy captures.
+            let mut codex_before =
+                futures::executor::block_on(state.db.get_proxy_config_for_app("codex")).unwrap();
+            codex_before.max_retries = 9;
+            codex_before.streaming_first_byte_timeout = 77;
+            codex_before.streaming_idle_timeout = 88;
+            codex_before.non_streaming_timeout = 99;
+            futures::executor::block_on(state.db.update_proxy_config_for_app(codex_before.clone()))
+                .unwrap();
+
+            // Capture a WorkBuddy subscription activation (listener initially stopped).
+            assert!(!futures::executor::block_on(
+                state.proxy_service.is_running()
+            ));
+            let wb_paths = crate::services::workbuddy::current_paths();
+            std::fs::create_dir_all(&wb_paths.directory).unwrap();
+            std::fs::write(&wb_paths.models, br#"{"models":[]}"#).unwrap();
+
+            let _scope = crate::config::file_mutation_scope();
+            let capture =
+                Capture::start(state, "workbuddy", "model_save", true, None, &[], false).unwrap();
+
+            state
+                .db
+                .set_workbuddy_subscription_binding(r#"{"schemaVersion":1,"routeId":"workbuddy"}"#)
+                .unwrap();
+            crate::config::atomic_write(&wb_paths.models, br#"{"models":[{"id":"sub"}]}"#).unwrap();
+            let mut global = state.db.read_global_proxy_config().unwrap().unwrap();
+            global.listen_address = "127.0.0.1".into();
+            global.listen_port = 0;
+            global.proxy_enabled = true;
+            futures::executor::block_on(state.db.update_global_proxy_config(global)).unwrap();
+            let _info = futures::executor::block_on(state.proxy_service.start()).unwrap();
+            assert!(futures::executor::block_on(
+                state.proxy_service.is_running()
+            ));
+
+            let snapshot_id = capture.finish(state).unwrap().unwrap();
+
+            // Mutate Codex's per-app proxy_config AFTER WorkBuddy saved.
+            let mut codex_after =
+                futures::executor::block_on(state.db.get_proxy_config_for_app("codex")).unwrap();
+            codex_after.max_retries = 11;
+            codex_after.streaming_first_byte_timeout = 66;
+            futures::executor::block_on(state.db.update_proxy_config_for_app(codex_after.clone()))
+                .unwrap();
+
+            // Undoing WorkBuddy must neither conflict with Codex nor overwrite Codex's fields.
+            let undone = undo(&snapshot_id, false, None, &ManagedSnapshotDomain(state)).unwrap();
+            assert_eq!(undone.status, "undone");
+            assert!(!futures::executor::block_on(
+                state.proxy_service.is_running()
+            ));
+            assert!(state
+                .db
+                .get_workbuddy_subscription_binding()
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                std::fs::read(&wb_paths.models).unwrap(),
+                br#"{"models":[]}"#
+            );
+
+            let codex_final =
+                futures::executor::block_on(state.db.get_proxy_config_for_app("codex")).unwrap();
+            assert_eq!(codex_final.max_retries, 11);
+            assert_eq!(codex_final.streaming_first_byte_timeout, 66);
+            assert_eq!(codex_final.streaming_idle_timeout, 88);
+            assert_eq!(codex_final.non_streaming_timeout, 99);
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn workbuddy_legacy_runtime_payload_strips_codex_app_row_on_decode() {
+        let global = crate::proxy::types::GlobalProxyConfig {
+            proxy_enabled: false,
+            listen_address: "127.0.0.1".into(),
+            listen_port: 15721,
+            enable_logging: true,
+        };
+        let codex_row = Database::uninitialized_app_proxy_config("codex");
+        let legacy_doc = json!({
+            "kind": "provider",
+            "payload": {
+                "app": "workbuddy",
+                "rows": {"before": {}, "after": {}},
+                "before": {"pointer": null, "runtime": {"global": global, "app": codex_row, "was_running": false}},
+                "after": {"pointer": null, "runtime": {"global": global, "app": codex_row, "was_running": true}},
+                "pointer_changed": false,
+                "database_path": "/tmp/example/fyagent.db",
+                "database_incarnation": "00000000-0000-4000-8000-000000000001"
+            }
+        });
+        let decoded = payload(&legacy_doc).unwrap();
+        assert!(decoded.before.runtime.get("app").is_none());
+        assert!(decoded.after.runtime.get("app").is_none());
+        assert_eq!(decoded.before.runtime["was_running"], json!(false));
+        assert_eq!(decoded.after.runtime["was_running"], json!(true));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn provider_and_workbuddy_reject_same_path_db_after_incarnation_rotation() {
+        with_test_home(|state, _home| {
+            let another = test_provider("another", "Another");
+            state.db.save_provider("claude", &another).unwrap();
+            state
+                .db
+                .set_current_provider("claude", &another.id)
+                .unwrap();
+            let target = test_provider("incarnation-target", "Incarnation Target");
+            let receipt = ProviderService::tracked_mutation(
+                state,
+                AppType::Claude,
+                Mutation::Add {
+                    provider: &target,
+                    live: false,
+                },
+                || {
+                    ProviderService::add_for_tracked_mutation(
+                        state,
+                        AppType::Claude,
+                        target.clone(),
+                        false,
+                    )
+                },
+            )
+            .unwrap();
+            let provider_snap_id = receipt.snapshot_id.unwrap();
+
+            // Also capture a WorkBuddy binding snapshot under the same DB incarnation.
+            let wb_paths = crate::services::workbuddy::current_paths();
+            std::fs::create_dir_all(&wb_paths.directory).unwrap();
+            std::fs::write(&wb_paths.models, br#"{"models":[]}"#).unwrap();
+            let _scope = crate::config::file_mutation_scope();
+            let wb_capture =
+                Capture::start(state, "workbuddy", "model_save", false, None, &[], false).unwrap();
+            state
+                .db
+                .set_workbuddy_subscription_binding(r#"{"schemaVersion":1,"routeId":"workbuddy"}"#)
+                .unwrap();
+            crate::config::atomic_write(&wb_paths.models, br#"{"models":[{"id":"sub"}]}"#).unwrap();
+            let _wb_snap_id = wb_capture.finish(state).unwrap().unwrap();
+
+            // Before incarnation rotation, workbuddy::visit succeeds against this DB.
+            workbuddy::visit(state, |_| Ok(true)).unwrap();
+
+            // Simulate whole-DB .db restore / SQL import at the exact same path
+            // rotating ROUTE_INCARNATION (as done by database::backup).
+            let rotated = uuid::Uuid::new_v4().to_string();
+            state
+                .db
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                    [Database::ROUTE_INCARNATION, rotated.as_str()],
+                )
+                .unwrap();
+
+            // Provider undo via ManagedSnapshotDomain must be hard-refused even with force=true.
+            let domain = ManagedSnapshotDomain(state);
+            assert!(matches!(
+                undo(&provider_snap_id, false, None, &domain),
+                Err(AppError::Conflict(_))
+            ));
+            let confirmed = vec![db_path()];
+            assert!(matches!(
+                undo(&provider_snap_id, true, Some(&confirmed), &domain),
+                Err(AppError::Conflict(_))
+            ));
+            assert!(state
+                .db
+                .get_provider_by_id(&target.id, "claude")
+                .unwrap()
+                .is_some());
+
+            // WorkBuddy offline projection reader must also reject the pre-restore snapshot.
+            assert!(matches!(
+                workbuddy::visit(state, |_| Ok(true)),
+                Err(AppError::Config(code)) if code == "snapshot_binding_invalid"
+            ));
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn managed_snapshot_domain_forwards_verify_database_binding_for_legacy_provider_snapshot() {
+        with_test_home(|state, _home| {
+            state.db.ensure_route_incarnation().unwrap();
+            let legacy_doc = json!({
+                "kind": "provider",
+                "payload": {
+                    "app": "claude",
+                    "rows": {
+                        "before": {},
+                        "after": {"providers": {"[\"p1\",\"claude\"]": "[\"p1\",\"claude\"]"}}
+                    },
+                    "before": {"pointer": null, "runtime": null},
+                    "after": {"pointer": null, "runtime": null},
+                    "pointer_changed": false
+                }
+            });
+            let domain = ManagedSnapshotDomain(state);
+            let err = domain
+                .verify_database_binding(&legacy_doc, &[db_path()])
+                .unwrap_err();
+            assert!(matches!(err, AppError::Conflict(_)));
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn provider_snapshot_ignores_concurrent_provider_health_telemetry_for_existing_provider() {
+        with_test_home(|state, _home| {
+            let existing = test_provider("existing", "Before Name");
+            state.db.save_provider("claude", &existing).unwrap();
+            state
+                .db
+                .set_current_provider("claude", &existing.id)
+                .unwrap();
+            state
+                .db
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO provider_health (provider_id, app_type, is_healthy, consecutive_failures, updated_at)
+                     VALUES ('existing', 'claude', 1, 0, '2026-01-01T00:00:00Z')",
+                    [],
+                )
+                .unwrap();
+
+            let capture = Capture::start(
+                state,
+                "claude",
+                "model_save",
+                false,
+                None,
+                &[&existing.id],
+                false,
+            )
+            .unwrap();
+            let mut updated = existing.clone();
+            updated.name = "After Name".into();
+            state.db.save_provider("claude", &updated).unwrap();
+            // Concurrent proxy request writes operational provider_health while saving.
+            state
+                .db
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE provider_health SET is_healthy=0, consecutive_failures=3, updated_at='2026-01-01T00:01:00Z'
+                     WHERE provider_id='existing' AND app_type='claude'",
+                    [],
+                )
+                .unwrap();
+            let snapshot_id = capture.finish(state).unwrap().unwrap();
+            assert!(list(None)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.snapshot_id == snapshot_id && entry.can_undo));
+
+            // Subsequent proxy requests update provider_health again before undo.
+            state
+                .db
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE provider_health SET consecutive_failures=5, updated_at='2026-01-01T00:02:00Z'
+                     WHERE provider_id='existing' AND app_type='claude'",
+                    [],
+                )
+                .unwrap();
+
+            // Undoing the provider edit must not conflict with or revert provider_health.
+            let undone = undo(&snapshot_id, false, None, &ManagedSnapshotDomain(state)).unwrap();
+            assert_eq!(undone.status, "undone");
+            assert_eq!(
+                state
+                    .db
+                    .get_provider_by_id("existing", "claude")
+                    .unwrap()
+                    .unwrap()
+                    .name,
+                "Before Name"
+            );
+            let failures: i64 = state
+                .db
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT consecutive_failures FROM provider_health WHERE provider_id='existing' AND app_type='claude'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(failures, 5);
+        });
+    }
+}

@@ -19,7 +19,6 @@ export const queryReadKeys = {
     [scope, "agents", agentId, "install-readiness"] as const,
   agentInstallationInventory: (agentId: AgentCatalogId) =>
     [scope, "agents", agentId, "installation-inventory"] as const,
-  skillDiscovery: [scope, "skills", "discovery"] as const,
   prompts: (app: PromptAppId) => [scope, "prompts", app, "list"] as const,
   promptLiveFile: (app: PromptAppId) =>
     [scope, "prompts", app, "live-file"] as const,
@@ -32,7 +31,6 @@ type NativeReadCommand =
   | "get_prompts"
   | "get_current_prompt_file_content"
   | "probe_local_provider"
-  | "search_skillhub"
   | "list_sessions";
 
 type Flight = { key: QueryKey; promise: Promise<unknown> };
@@ -85,8 +83,7 @@ function isScheduled(key: QueryKey) {
     (key[1] === "agents" &&
       (key[3] === "install-readiness" ||
         key[3] === "installation-inventory")) ||
-    (key[1] === "prompts" && (key[3] === "list" || key[3] === "live-file")) ||
-    (key[1] === "skills" && key[2] === "discovery" && key[3] === "skillhub")
+    (key[1] === "prompts" && (key[3] === "list" || key[3] === "live-file"))
   );
 }
 

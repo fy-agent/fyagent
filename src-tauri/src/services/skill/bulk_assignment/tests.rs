@@ -378,20 +378,25 @@ fn recovery_can_remove_the_link_published_before_a_later_failure() {
 fn old_single_target_snapshot_still_undoes() {
     use SkillTargetId::WorkBuddy;
     let fixture = Fixture::new();
+    let incarnation = fixture.db.ensure_route_incarnation().unwrap();
+    let db_identity =
+        crate::services::change_snapshot::business_database_identity(&fixture.db).unwrap();
     let id = fixture.install("legacy");
     fixture
         .db
         .change_skill_assignment_flag(&id, WorkBuddy, false, true)
         .unwrap();
-    let mut draft = SnapshotDraft::capture(
+
+    // Unbound legacy snapshot missing database_path / database_incarnation must be refused.
+    let mut unbound_draft = SnapshotDraft::capture(
         "skills_batch_assign",
-        "旧批量分配",
+        "旧无代次批量分配",
         vec!["workbuddy".into()],
         vec![],
     )
     .unwrap();
-    draft.add_affected_paths(&[database_path()]);
-    let snapshot = draft
+    unbound_draft.add_affected_paths(&[database_path()]);
+    let unbound = unbound_draft
         .publish(json!({
             "kind": "skillAssignment",
             "assignment": {
@@ -407,9 +412,48 @@ fn old_single_target_snapshot_still_undoes() {
         }))
         .unwrap()
         .unwrap();
-    drop(draft);
+    drop(unbound_draft);
 
     let domain = SkillAssignmentDomain(&fixture.db);
+    assert!(matches!(
+        undo(&unbound.snapshot_id, false, None, &domain),
+        Err(AppError::Conflict(_))
+    ));
+    assert!(matches!(
+        undo(&unbound.snapshot_id, true, None, &domain),
+        Err(AppError::Conflict(_))
+    ));
+    assert!(fixture.apps(&id).workbuddy);
+
+    // Same single-target schema with valid DB path + incarnation still undoes cleanly.
+    let mut bound_draft = SnapshotDraft::capture(
+        "skills_batch_assign",
+        "单目标批量分配",
+        vec!["workbuddy".into()],
+        vec![],
+    )
+    .unwrap();
+    bound_draft.add_affected_paths(&[database_path()]);
+    let snapshot = bound_draft
+        .publish(json!({
+            "kind": "skillAssignment",
+            "assignment": {
+                "selection": {
+                    "target": "workbuddy",
+                    "rows": [{"id": id, "adopted": false, "directory": "legacy"}],
+                    "paths": [],
+                },
+                "before": {"flags": [false], "trees": []},
+                "after_flags": [true],
+                "after_trees": [],
+                "database_path": db_identity,
+                "database_incarnation": incarnation,
+            },
+        }))
+        .unwrap()
+        .unwrap();
+    drop(bound_draft);
+
     assert_eq!(
         undo(&snapshot.snapshot_id, false, None, &domain)
             .unwrap()
@@ -943,15 +987,62 @@ fn review_499_storage_migration_preserves_absent_gemini_and_existing_claude() {
     );
 }
 
+#[test]
+#[serial_test::serial]
+fn review_499_auto_workbuddy_to_opencode_copy_can_be_toggled_twice() {
+    use SkillTargetId::{OpenCode, WorkBuddy};
+    let f = Fixture::new();
+    settings::replace_settings_in_memory_for_test(settings::AppSettings::default());
+    assert_eq!(
+        settings::get_skill_sync_method(),
+        super::super::SyncMethod::Auto
+    );
+
+    let directory = "auto-roundtrip";
+    let id = "local:auto-roundtrip";
+    let source = Resource::resolve(directory, Some(WorkBuddy)).unwrap();
+    let dest = Resource::resolve(directory, Some(OpenCode)).unwrap();
+    let managed = Resource::resolve(directory, None).unwrap();
+    write_skill(&source, "Auto Roundtrip");
+    fs::write(source.join("prompt.md"), "WorkBuddy original").unwrap();
+    let original = SkillService::scan_vendor_tree(&source).unwrap();
+    assert!(f.db.get_installed_skill(id).unwrap().is_none());
+
+    for enabled in [true, false, true, false] {
+        let ops = [operation(id, OpenCode, enabled)];
+        let before = observe(&f.db, &ops, false).unwrap();
+        assert_eq!(before.changes, [true]);
+        assert_eq!(before.drift, [false]);
+        SkillService::toggle_target(&f.db, id, &OpenCode, enabled).unwrap();
+        let after = observe_after(&f.db, &ops, false, &before).unwrap();
+        assert_eq!(after.changes, [false]);
+        assert_eq!(after.drift, [false]);
+        let apps = f.apps(id);
+        assert!(apps.workbuddy);
+        assert_eq!(apps.opencode, enabled);
+        assert_eq!(SkillService::scan_vendor_tree(&source).unwrap(), original);
+        assert!(original.has_same_content(&SkillService::scan_vendor_tree(&managed).unwrap()));
+        if enabled {
+            assert!(fs::symlink_metadata(&dest).unwrap().is_dir());
+            assert!(!SkillService::observed_read_only_targets(directory)
+                .contains(&OpenCode.as_str().to_owned()));
+            assert!(original.has_same_content(&SkillService::scan_vendor_tree(&dest).unwrap()));
+        } else {
+            assert_eq!(
+                fs::symlink_metadata(&dest).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[serial_test::serial]
-fn review_499_auto_link_confirms_creation_without_losing_future_read_only_protection() {
+fn review_499_auto_preserves_explicit_symlink_and_its_read_only_protection() {
     let f = Fixture::new();
+    enable_symlink_sync_for_test();
     let id = f.install("auto-link");
-    let mut settings = settings::get_settings();
-    settings.skill_sync_method = super::super::SyncMethod::Auto;
-    settings::replace_settings_in_memory_for_test(settings);
     let target = SkillTargetId::Codex;
     let ops = [operation(&id, target, true)];
     let before = observe(&f.db, &ops, false).unwrap();
@@ -960,12 +1051,16 @@ fn review_499_auto_link_confirms_creation_without_losing_future_read_only_protec
     assert_eq!(after.changes, [false]);
     assert_eq!(after.drift, [false]);
     let dest = Resource::resolve("auto-link", Some(target)).unwrap();
-    assert_eq!(
-        fs::read_link(&dest).unwrap(),
-        Resource::resolve("auto-link", None).unwrap()
-    );
+    let source = Resource::resolve("auto-link", None).unwrap();
+    assert_eq!(fs::read_link(&dest).unwrap(), source);
+    let mut settings = settings::get_settings();
+    settings.skill_sync_method = super::super::SyncMethod::Auto;
+    settings::replace_settings_in_memory_for_test(settings);
+    SkillService::sync_to_target(&f.db, &target).unwrap();
     assert!(SkillService::observed_read_only_targets("auto-link").contains(&"codex".to_owned()));
     assert!(SkillService::toggle_target(&f.db, &id, &target, false).is_err());
+    assert_eq!(fs::read_link(&dest).unwrap(), source);
+    assert!(f.apps(&id).codex);
     assert_eq!(
         undo(&snapshot, false, None, &SkillAssignmentDomain(&f.db))
             .unwrap()
@@ -1078,4 +1173,240 @@ fn review_499_skill_copy_requires_the_latest_reopened_prompt() {
     assert_eq!(approved.status, "undone");
     assert!(approved.conflict_review_id.is_none());
     assert!(!path.exists());
+}
+
+#[test]
+#[serial_test::serial]
+fn fix490_skill_snapshot_rejects_undo_after_database_incarnation_rotation() {
+    use crate::services::snapshot_domains::ManagedSnapshotDomain;
+    use crate::store::AppState;
+    use SkillTargetId::WorkBuddy;
+
+    let fixture = Fixture::new();
+    let id = fixture.install("incarnation-skill");
+    let dest = Resource::resolve("incarnation-skill", Some(WorkBuddy)).unwrap();
+    let snapshot = apply_operations(&fixture.db, &[operation(&id, WorkBuddy, true)])
+        .unwrap()
+        .unwrap();
+    assert!(fixture.apps(&id).workbuddy);
+    assert!(dest.is_dir());
+
+    // Simulate a whole-DB restore at the same file path rotating ROUTE_INCARNATION.
+    let rotated = uuid::Uuid::new_v4().to_string();
+    fixture
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            [Database::ROUTE_INCARNATION, rotated.as_str()],
+        )
+        .unwrap();
+
+    let state = AppState::new(Arc::clone(&fixture.db));
+    let domain = ManagedSnapshotDomain(&state);
+    assert!(matches!(
+        undo(&snapshot, false, None, &domain),
+        Err(AppError::Conflict(_))
+    ));
+    let confirmed = vec![
+        crate::config::display_user_path(&database_path()),
+        crate::config::display_user_path(&dest),
+    ];
+    assert!(matches!(
+        undo(&snapshot, true, Some(&confirmed), &domain),
+        Err(AppError::Conflict(_))
+    ));
+    // Database flag and target projection must remain untouched.
+    assert!(fixture.apps(&id).workbuddy);
+    assert!(dest.is_dir());
+}
+
+#[test]
+#[serial_test::serial]
+fn fix490_tree_replace_readback_failure_restores_original_and_allows_retry() {
+    use super::super::assignment_tree::set_replace_readback_hook_for_test;
+    use SkillTargetId::WorkBuddy;
+
+    let fixture = Fixture::new();
+    let id = fixture.install("readback-restore");
+    let dest = Resource::resolve("readback-restore", Some(WorkBuddy)).unwrap();
+    // Enable first, then disable to get a snapshot that restores a directory from Missing,
+    // and also test replacing an existing user-edited directory via forced undo.
+    SkillService::toggle_target(&fixture.db, &id, &WorkBuddy, true).unwrap();
+    let snapshot = apply_operations(&fixture.db, &[operation(&id, WorkBuddy, false)])
+        .unwrap()
+        .unwrap();
+    assert!(!dest.exists());
+
+    // User creates a precious manual copy at dest before forcing undo.
+    write_skill(&dest, "precious-user-copy");
+    fs::write(dest.join("precious.txt"), "keep-me").unwrap();
+
+    let domain = SkillAssignmentDomain(&fixture.db);
+    let conflict = undo(&snapshot, false, None, &domain).unwrap();
+    assert_eq!(conflict.status, "conflict");
+
+    // Case 1: transient readback error after rename(new, path) must move `old`
+    // back to `path` cleanly, leave no scratch leftovers, and allow clean retry.
+    set_replace_readback_hook_for_test(Some(Box::new(|_| {
+        Err(anyhow!("injected transient readback error"))
+    })));
+    let failed = undo(&snapshot, true, Some(&conflict.conflict_paths), &domain);
+    set_replace_readback_hook_for_test(None);
+    assert!(failed.is_err());
+    assert_eq!(
+        fs::read_to_string(dest.join("precious.txt")).unwrap(),
+        "keep-me"
+    );
+    assert!(!fixture.apps(&id).workbuddy);
+    let parent = dest.parent().unwrap();
+    let leftovers: Vec<_> = fs::read_dir(parent)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".fyagent-undo-")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "clean rollback should remove scratch");
+
+    // Case 2 (Repro 4G): concurrent write mutates `path` right after rename(new, path)
+    // so readback observes drift -> `old` (precious) is restored to `path` AND the
+    // drifted write is preserved under `.fyagent-undo-*/failed`.
+    set_replace_readback_hook_for_test(Some(Box::new(|target| {
+        fs::write(target.join("raced.txt"), "external-concurrent-write")?;
+        Ok(())
+    })));
+    let raced = undo(&snapshot, true, Some(&conflict.conflict_paths), &domain);
+    set_replace_readback_hook_for_test(None);
+    assert!(raced.is_err());
+    assert_eq!(
+        fs::read_to_string(dest.join("precious.txt")).unwrap(),
+        "keep-me"
+    );
+    assert!(!dest.join("raced.txt").exists());
+    let preserved: Vec<_> = fs::read_dir(parent)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".fyagent-undo-")
+        })
+        .collect();
+    assert_eq!(preserved.len(), 1);
+    assert_eq!(
+        fs::read_to_string(preserved[0].path().join("failed").join("raced.txt")).unwrap(),
+        "external-concurrent-write"
+    );
+    let _ = fs::remove_dir_all(preserved[0].path());
+
+    // After transient failure, retrying forced undo with current confirmation succeeds.
+    let retry_conflict = undo(&snapshot, false, None, &domain).unwrap();
+    assert_eq!(retry_conflict.status, "conflict");
+    let undone = undo(
+        &snapshot,
+        true,
+        Some(&retry_conflict.conflict_paths),
+        &domain,
+    )
+    .unwrap();
+    assert_eq!(undone.status, "undone");
+    assert!(fixture.apps(&id).workbuddy);
+    assert!(!dest.join("precious.txt").exists());
+}
+
+#[test]
+#[serial_test::serial]
+fn fix490_tree_replace_missing_target_keeps_old_on_concurrent_creation() {
+    use super::super::assignment_tree::set_replace_readback_hook_for_test;
+    use SkillTargetId::WorkBuddy;
+
+    let fixture = Fixture::new();
+    let id = fixture.install("missing-race");
+    let dest = Resource::resolve("missing-race", Some(WorkBuddy)).unwrap();
+    let snapshot = apply_operations(&fixture.db, &[operation(&id, WorkBuddy, true)])
+        .unwrap()
+        .unwrap();
+    fs::write(dest.join("precious.txt"), "do-not-lose").unwrap();
+
+    let domain = SkillAssignmentDomain(&fixture.db);
+    let conflict = undo(&snapshot, false, None, &domain).unwrap();
+    assert_eq!(conflict.status, "conflict");
+
+    // During undo back to Missing, another process creates a new directory at `dest`
+    // after `old` was moved into scratch. Must neither overwrite the new directory
+    // nor destroy `scratch/old`.
+    set_replace_readback_hook_for_test(Some(Box::new(|target| {
+        fs::create_dir_all(target)?;
+        fs::write(target.join("newcomer.txt"), "brand-new")?;
+        Ok(())
+    })));
+    let err = undo(&snapshot, true, Some(&conflict.conflict_paths), &domain);
+    set_replace_readback_hook_for_test(None);
+    assert!(err.is_err());
+    assert_eq!(
+        fs::read_to_string(dest.join("newcomer.txt")).unwrap(),
+        "brand-new"
+    );
+    let parent = dest.parent().unwrap();
+    let preserved: Vec<_> = fs::read_dir(parent)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".fyagent-undo-")
+        })
+        .collect();
+    assert_eq!(preserved.len(), 1);
+    assert_eq!(
+        fs::read_to_string(preserved[0].path().join("old").join("precious.txt")).unwrap(),
+        "do-not-lose"
+    );
+    let _ = fs::remove_dir_all(preserved[0].path());
+}
+
+#[test]
+#[serial_test::serial]
+fn fix490_batch_snapshot_budget_preflights_before_writing_any_target_or_db() {
+    use super::super::assignment_tree::TestBatchLimitGuard;
+    use SkillTargetId::{QoderWork, WorkBuddy};
+
+    let fixture = Fixture::new();
+    let id = fixture.install("budget-check");
+    let source = Resource::resolve("budget-check", None).unwrap();
+    fs::write(source.join("payload.txt"), vec![b'x'; 2048]).unwrap();
+
+    // Limit allows 1 copy (before is Missing = 0), but enabling 2 copy targets
+    // projects after_size > limit and must abort BEFORE any disk/DB/snapshot write.
+    let single_size = Tree::estimate_stored_size(&source, &source).unwrap();
+    let _limit = TestBatchLimitGuard::set(single_size + 32);
+
+    let err = apply_operations(
+        &fixture.db,
+        &[
+            operation(&id, QoderWork, true),
+            operation(&id, WorkBuddy, true),
+        ],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("64 MiB"), "{err:#}");
+    assert!(!Resource::resolve("budget-check", Some(QoderWork))
+        .unwrap()
+        .exists());
+    assert!(!Resource::resolve("budget-check", Some(WorkBuddy))
+        .unwrap()
+        .exists());
+    assert!(!fixture.apps(&id).qoderwork);
+    assert!(!fixture.apps(&id).workbuddy);
+    assert!(fixture.new_history().is_empty());
+
+    // Enabling a single target fits within budget and still succeeds cleanly.
+    let ok = apply_operations(&fixture.db, &[operation(&id, WorkBuddy, true)]).unwrap();
+    assert!(ok.is_some());
+    assert!(fixture.apps(&id).workbuddy);
 }

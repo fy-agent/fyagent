@@ -213,24 +213,6 @@ async function installLongFixture(page: Page) {
           ]),
         );
       }
-      if (command === "search_skillhub") {
-        return {
-          skills: Array.from({ length: 20 }, (_, i) => ({
-            key: `market-${i}`,
-            slug: `market-${i}`,
-            name: `Market Skill ${i}`,
-            description: "Long catalogue fixture. ".repeat(8),
-            directory: `market-${i}`,
-            repoOwner: "fixture",
-            repoName: "skills",
-            repoBranch: "main",
-            homepageUrl: "https://example.test/skills",
-          })),
-          totalCount: 20,
-          query: "",
-          categories: [],
-        };
-      }
       return result;
     };
   });
@@ -361,34 +343,9 @@ for (const theme of ["light", "dark"] as const)
       await first.focus();
       await page.keyboard.press("End");
       await expect(tail).toBeInViewport();
-      await page.getByRole("tab", { name: "发现", exact: true }).click();
-      await page.getByRole("tab", { name: "已安装", exact: true }).click();
-      await wheelInside(page, area, 12_000);
-      await expect(tail).toBeInViewport();
       await expectHealthyPage(page, health);
     });
   }
-
-test("Skills discovery keeps its own bounded scroll region after tab switches", async ({
-  page,
-}) => {
-  await installLongFixture(page);
-  const health = monitorPageHealth(page);
-  await openRendererPage(page, "/skills");
-  for (let visit = 0; visit < 2; visit++) {
-    await page.getByRole("tab", { name: "发现", exact: true }).click();
-    const area = page.locator(".fy-feature-discovery-scroll");
-    const tail = page.getByText("Market Skill 19", { exact: true });
-    await expect(tail).toBeAttached();
-    await wheelInside(page, area, 18_000);
-    await expect(tail).toBeInViewport();
-    await page.getByRole("tab", { name: "已安装", exact: true }).click();
-    await expect(
-      page.getByRole("region", { name: "已安装 Skills 列表", exact: true }),
-    ).toBeVisible();
-  }
-  await expectHealthyPage(page, health);
-});
 
 for (const route of [
   "agents",

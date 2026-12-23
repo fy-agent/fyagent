@@ -542,3 +542,259 @@
     margin-left: 0;
   }
 }
+
+/* Digital Persona Dialog (reuses existing tokens & controls) */
+.fy-persona-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.fy-persona-topbar,
+.fy-persona-section-head,
+.fy-persona-subpanel-head,
+.fy-persona-install-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fy-persona-topbar > .fy-feature-tabs {
+  margin-bottom: 0;
+}
+
+.fy-persona-topbar-actions,
+.fy-persona-section-actions,
+.fy-persona-doc-actions,
+.fy-persona-editor-actions,
+.fy-persona-preview-actions,
+.fy-persona-install-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.fy-persona-editor-actions {
+  justify-content: flex-end;
+}
+
+.fy-persona-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--fy-border);
+  min-width: 0;
+}
+
+.fy-persona-section-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--fy-text);
+}
+
+.fy-persona-subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-item);
+  background: var(--fy-surface-soft);
+}
+
+.fy-persona-doc-textarea {
+  width: 100%;
+  min-height: 120px;
+  max-height: 240px;
+  padding: 10px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  resize: vertical;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.fy-persona-target-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.fy-persona-doc-list,
+.fy-persona-candidate-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.fy-persona-doc-card,
+.fy-persona-candidate-row,
+.fy-persona-file-card {
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-item);
+  background: var(--fy-surface-primary);
+  min-width: 0;
+}
+
+.fy-persona-doc-card,
+.fy-persona-candidate-row {
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.fy-persona-doc-main,
+.fy-persona-candidate-info {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.fy-persona-row-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fy-persona-doc-excerpt {
+  margin: 0;
+  color: var(--fy-text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.fy-persona-preview-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fy-persona-report-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fy-persona-file-card {
+  flex-direction: column;
+}
+
+.fy-persona-file-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.fy-persona-file-instance {
+  font-size: 12px;
+  color: var(--fy-text-secondary);
+}
+
+.fy-persona-file-path {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  color: var(--fy-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.fy-persona-missing-box,
+.fy-persona-install-prompt {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fy-persona-diff summary {
+  cursor: pointer;
+  color: var(--fy-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  user-select: none;
+}
+
+.fy-persona-diff-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.fy-persona-diff-lines {
+  margin: 0;
+  max-height: 180px;
+  padding: 8px 10px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--fy-border-control);
+  border-radius: var(--fy-radius-control);
+  background: var(--fy-surface-subtle);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.fy-persona-diff-line {
+  display: block;
+}
+
+.fy-persona-diff-line[data-diff-kind="added"] {
+  color: var(--fy-ok, var(--fy-accent-text));
+}
+
+.fy-persona-diff-line[data-diff-kind="removed"] {
+  color: var(--fy-danger, var(--fy-text-secondary));
+}
+
+.fy-persona-before-after {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.fy-persona-readonly-box {
+  width: 100%;
+  min-height: 76px;
+  max-height: 140px;
+  padding: 8px 10px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  resize: none;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  background: var(--fy-surface-subtle);
+}
+
+@container fy-dialog (max-width: 560px) {
+  .fy-persona-before-after {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -43,11 +43,22 @@ pub(super) fn apply_and_commit(
     let changes = targets
         .into_iter()
         .map(|(target, enabled)| {
-            LiveChange::capture(target, enabled).map_err(|err| {
-                AppError::Message(format!(
-                    "无法读取 {} 的现有 MCP 配置，本次未修改配置：{err}",
+            LiveChange::capture(target, enabled).map_err(|err| match err {
+                AppError::Config(code)
+                    if matches!(
+                        code.as_str(),
+                        "config_file_not_regular"
+                            | "config_directory_not_regular"
+                            | "config_file_path_invalid"
+                            | "config_file_size_or_type_invalid"
+                    ) =>
+                {
+                    AppError::Config(code)
+                }
+                _ => AppError::Message(format!(
+                    "无法读取 {} 的现有 MCP 配置，本次未修改配置",
                     target.as_str()
-                ))
+                )),
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -94,17 +105,17 @@ pub(super) fn apply_and_commit(
             if initial != after {
                 written.push((change, after));
             }
-            result.map_err(|err| {
-                let detail = match err {
-                    AppError::Config(code) if code == "config_external_change" => {
-                        "配置已被外部修改，本次写入已停止"
-                    }
-                    AppError::Config(code) if code == "config_recovery_required" => {
-                        "无法确认配置归属，回滚未完成"
-                    }
-                    _ => "配置更新失败",
-                };
-                AppError::Message(format!("{} 的 MCP {detail}", target.as_str()))
+            result.map_err(|err| match err {
+                AppError::Config(code) if code == "config_external_change" => {
+                    AppError::Conflict(format!(
+                        "{} 的 MCP 配置已被外部修改，本次写入已停止",
+                        target.as_str()
+                    ))
+                }
+                AppError::Config(code) if code == "config_recovery_required" => AppError::Message(
+                    format!("{} 的 MCP 无法确认配置归属，回滚未完成", target.as_str()),
+                ),
+                _ => AppError::Message(format!("{} 的 MCP 配置更新失败", target.as_str())),
             })?;
         }
         commit()
@@ -115,18 +126,16 @@ pub(super) fn apply_and_commit(
         for (change, postimage) in written.iter().rev() {
             if let Err(reason) = change.restore(postimage.as_deref()) {
                 let detail = match &reason {
-                    AppError::Config(code) if code == "config_external_change" => {
-                        "已保留外部修改".to_owned()
-                    }
+                    AppError::Config(code) if code == "config_external_change" => "已保留外部修改",
                     AppError::Config(code)
                         if matches!(
                             code.as_str(),
                             "config_file_not_regular" | "config_directory_not_regular"
                         ) =>
                     {
-                        "文件或父目录已被外部替换，已保留当前状态".to_owned()
+                        "文件或父目录已被外部替换，已保留当前状态"
                     }
-                    _ => reason.to_string(),
+                    _ => "无法恢复原配置",
                 };
                 failures.push(format!("{}（{detail}）", change.target.as_str()));
             }

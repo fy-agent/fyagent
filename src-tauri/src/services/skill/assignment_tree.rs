@@ -18,6 +18,83 @@ use std::{
 #[error("SKILL_LINK_READ_ONLY")]
 pub(super) struct UnownedProjectionLink;
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct SnapshotLimitExceeded(pub(super) &'static str);
+
+pub(super) const MAX_SINGLE_TREE_BYTES: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_BATCH_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(test)]
+static TEST_BATCH_SNAPSHOT_LIMIT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn batch_snapshot_limit() -> usize {
+    #[cfg(test)]
+    {
+        let limit = TEST_BATCH_SNAPSHOT_LIMIT.load(std::sync::atomic::Ordering::SeqCst);
+        if limit > 0 {
+            return limit;
+        }
+    }
+    MAX_BATCH_SNAPSHOT_BYTES
+}
+
+#[cfg(test)]
+pub(super) struct TestBatchLimitGuard(usize);
+
+#[cfg(test)]
+impl TestBatchLimitGuard {
+    pub(super) fn set(limit: usize) -> Self {
+        let prev = TEST_BATCH_SNAPSHOT_LIMIT.swap(limit, std::sync::atomic::Ordering::SeqCst);
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestBatchLimitGuard {
+    fn drop(&mut self) {
+        TEST_BATCH_SNAPSHOT_LIMIT.store(self.0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+type ReplaceReadbackHook = Box<dyn FnOnce(&Path) -> Result<()> + Send>;
+
+#[cfg(test)]
+static TEST_REPLACE_READBACK_HOOK: std::sync::Mutex<Option<ReplaceReadbackHook>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(super) fn set_replace_readback_hook_for_test(hook: Option<ReplaceReadbackHook>) {
+    *TEST_REPLACE_READBACK_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+#[cfg(test)]
+fn run_replace_readback_hook(path: &Path) -> Result<()> {
+    let hook = TEST_REPLACE_READBACK_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(hook) = hook {
+        hook(path)?;
+    }
+    Ok(())
+}
+
+fn estimated_entry_stored_size(relative: &Path, file_bytes: Option<u64>) -> usize {
+    let encoded_len = file_bytes.map_or(0, |size| {
+        usize::try_from(size.div_ceil(3).saturating_mul(4)).unwrap_or(usize::MAX)
+    });
+    relative
+        .as_os_str()
+        .len()
+        .saturating_add(encoded_len)
+        .saturating_add(64)
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum Tree {
     Missing,
@@ -72,7 +149,51 @@ fn normalize_projection_link_target(path: &Path) -> PathBuf {
 }
 
 impl Tree {
+    /// Lightweight preflight size estimator matching `Tree::stored_size` without
+    /// reading file contents or allocating Base64 buffers.
+    pub(super) fn estimate_stored_size(path: &Path, source: &Path) -> Result<usize> {
+        SkillService::require_writable_skill_path(
+            path.parent().ok_or_else(|| anyhow!("无效的 Skill 路径"))?,
+        )?;
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err.into()),
+        };
+        if skill_metadata_is_link(&metadata) {
+            let target = fs::read_link(path)?;
+            ensure!(
+                SkillService::is_current_skill_projection_link(path, source, &metadata),
+                UnownedProjectionLink
+            );
+            return if normalize_projection_link_target(&target)
+                == normalize_projection_link_target(source)
+            {
+                Ok(0)
+            } else {
+                Ok(target.as_os_str().len().saturating_add(64))
+            };
+        }
+        ensure!(metadata.is_dir(), "Skill 快照只接受目录");
+        let scan = SkillService::scan_vendor_tree(path)?;
+        if scan.total_bytes > MAX_SINGLE_TREE_BYTES {
+            return Err(SnapshotLimitExceeded("Skill 快照目录超过 32 MiB").into());
+        }
+        Ok(scan.entries.iter().fold(0usize, |acc, entry| {
+            let bytes = (entry.kind == VendorTreeEntryKind::File).then_some(entry.identity.size);
+            acc.saturating_add(estimated_entry_stored_size(&entry.relative, bytes))
+        }))
+    }
+
     pub(super) fn capture(path: &Path, source: &Path) -> Result<Self> {
+        Self::capture_within_budget(path, source, usize::MAX)
+    }
+
+    pub(super) fn capture_within_budget(
+        path: &Path,
+        source: &Path,
+        remaining_budget: usize,
+    ) -> Result<Self> {
         SkillService::require_writable_skill_path(
             path.parent().ok_or_else(|| anyhow!("无效的 Skill 路径"))?,
         )?;
@@ -93,16 +214,27 @@ impl Tree {
             {
                 Ok(Self::ProjectionLink)
             } else {
+                let alias_size = target.as_os_str().len().saturating_add(64);
+                if alias_size > remaining_budget {
+                    return Err(SnapshotLimitExceeded("Skill 批量快照超过 64 MiB").into());
+                }
                 Ok(Self::ProjectionAlias(target))
             };
         }
         ensure!(metadata.is_dir(), "Skill 快照只接受目录");
         let scan = SkillService::scan_vendor_tree(path)?;
-        ensure!(
-            scan.total_bytes <= 32 * 1024 * 1024,
-            "Skill 快照目录超过 32 MiB"
-        );
+        if scan.total_bytes > MAX_SINGLE_TREE_BYTES {
+            return Err(SnapshotLimitExceeded("Skill 快照目录超过 32 MiB").into());
+        }
+        let estimated = scan.entries.iter().fold(0usize, |acc, entry| {
+            let bytes = (entry.kind == VendorTreeEntryKind::File).then_some(entry.identity.size);
+            acc.saturating_add(estimated_entry_stored_size(&entry.relative, bytes))
+        });
+        if estimated > remaining_budget {
+            return Err(SnapshotLimitExceeded("Skill 批量快照超过 64 MiB").into());
+        }
         let mut entries = Vec::with_capacity(scan.entries.len());
+        let mut accumulated = 0usize;
         for entry in &scan.entries {
             let item = path.join(&entry.relative);
             let metadata = fs::symlink_metadata(&item)?;
@@ -117,6 +249,17 @@ impl Tree {
             } else {
                 None
             };
+            accumulated = accumulated.saturating_add(
+                entry
+                    .relative
+                    .as_os_str()
+                    .len()
+                    .saturating_add(bytes.as_ref().map_or(0, String::len))
+                    .saturating_add(64),
+            );
+            if accumulated > remaining_budget {
+                return Err(SnapshotLimitExceeded("Skill 批量快照超过 64 MiB").into());
+            }
             entries.push(Entry {
                 relative: entry.relative.clone(),
                 mode: mode(&metadata),
@@ -251,10 +394,87 @@ impl Tree {
                 return Err(error.into());
             }
         }
-        ensure!(
-            Self::capture(path, source)? == *self,
-            "Skill 目录恢复后已变更"
-        );
+        let readback = (|| -> Result<()> {
+            #[cfg(test)]
+            run_replace_readback_hook(path)?;
+            ensure!(
+                Self::capture(path, source)? == *self,
+                "Skill 目录恢复后已变更"
+            );
+            Ok(())
+        })();
+        if let Err(error) = readback {
+            let parent_ok =
+                vendor_open_directory(parent).is_ok_and(|(_, id)| id.same_object(parent_id));
+            if *expected != Self::Missing {
+                // Never drop `scratch` while `old` still holds the user's original
+                // tree. Move back to `path` if safe; otherwise keep `scratch/old`.
+                if !parent_ok {
+                    let retained = scratch.keep();
+                    return Err(anyhow!(
+                        "{error}，原目录保存在 {}",
+                        retained.join("old").display()
+                    ));
+                }
+                let failed_new = scratch.path().join("failed");
+                let cleared = if *self == Self::Missing {
+                    match fs::symlink_metadata(path) {
+                        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                        _ => Err(std::io::Error::new(
+                            ErrorKind::AlreadyExists,
+                            "目标路径已被新建内容占用",
+                        )),
+                    }
+                } else {
+                    fs::rename(path, &failed_new)
+                };
+                match cleared {
+                    Ok(()) => {
+                        if let Err(restore_err) = fs::rename(&old, path) {
+                            let retained = scratch.keep();
+                            return Err(anyhow!(
+                                "{error}，原目录保存在 {}：{restore_err}",
+                                retained.join("old").display()
+                            ));
+                        }
+                        let restored_ok =
+                            Self::capture(path, source).is_ok_and(|observed| observed == *expected);
+                        if !restored_ok {
+                            let retained = scratch.keep();
+                            return Err(anyhow!(
+                                "{error}，已尝试恢复原目录但校验失败，暂存目录位于 {}",
+                                retained.display()
+                            ));
+                        }
+                        let had_foreign_write = *self != Self::Missing
+                            && fs::symlink_metadata(&failed_new).is_ok()
+                            && Self::capture(&failed_new, source)
+                                .map_or(true, |observed| observed != *self);
+                        if had_foreign_write {
+                            let retained = scratch.keep();
+                            return Err(anyhow!(
+                                "{error}，已恢复原目录，冲突内容保留在 {}",
+                                retained.join("failed").display()
+                            ));
+                        }
+                    }
+                    Err(clear_err) => {
+                        let retained = scratch.keep();
+                        return Err(anyhow!(
+                            "{error}，原目录保存在 {}：{clear_err}",
+                            retained.join("old").display()
+                        ));
+                    }
+                }
+            } else if *self != Self::Missing
+                && parent_ok
+                && Self::capture(path, source).is_ok_and(|observed| observed == *self)
+            {
+                let failed_new = scratch.path().join("failed");
+                let _ = fs::rename(path, &failed_new);
+            }
+            return Err(error);
+        }
         Ok(())
     }
 }

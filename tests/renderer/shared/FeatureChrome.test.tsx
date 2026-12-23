@@ -436,9 +436,6 @@ describe("FeaturePagination", () => {
       path.resolve(process.cwd(), "src", "app", "styles", "features.css"),
       "utf8",
     );
-    expect(featuresCss).toMatch(
-      /\.fy-feature-discovery-scroll\s*\{[^}]*overflow:\s*auto;/s,
-    );
     const detailBlock =
       featuresCss.match(/\.fy-feature-detail-scroll\s*\{[^}]*\}/s)?.[0] ?? "";
     expect(detailBlock).toContain(".fy-feature-detail-scroll");

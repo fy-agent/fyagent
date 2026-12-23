@@ -158,17 +158,7 @@ pub(crate) async fn undo_change_snapshot(
             expected_conflict_review_id.as_deref(),
             &ManagedSnapshotDomain(&state),
         )
-        .map_err(|error| match error {
-            AppError::Config(code)
-                if code == "snapshot_not_found" || code == "snapshot_invalid_id" =>
-            {
-                "找不到这条变更记录，请刷新历史列表".to_owned()
-            }
-            AppError::Config(code) if code == "snapshot_compensation_incomplete" => {
-                "撤销中断，请检查受影响的文件和当前配置".to_owned()
-            }
-            _ => "无法安全撤销这次变更，请重新读取当前配置".to_owned(),
-        })?;
+        .map_err(map_undo_error)?;
         refresh_tray_after_undo(&result.status, || {
             crate::tray::refresh_tray_menu(&app_handle)
         });
@@ -176,6 +166,24 @@ pub(crate) async fn undo_change_snapshot(
     })
     .await
     .map_err(|_| "无法撤销变更".to_owned())?
+}
+
+fn map_undo_error(error: AppError) -> String {
+    match error {
+        AppError::Config(code) if code == "snapshot_not_found" || code == "snapshot_invalid_id" => {
+            "找不到这条变更记录，请刷新历史列表".to_owned()
+        }
+        AppError::Config(code) if code == "snapshot_compensation_incomplete" => {
+            "撤销中断，请检查受影响的文件和当前配置".to_owned()
+        }
+        AppError::Config(code) if code == "snapshot_target_unrestorable" => {
+            "目标路径类型已变更或包含受保护凭证，无法自动撤销，请先检查目标文件".to_owned()
+        }
+        AppError::Config(code) if code == "snapshot_undo_compensated" => {
+            "上次中断的撤销已自动回滚，请核对当前配置后再决定是否重试".to_owned()
+        }
+        _ => "无法安全撤销这次变更，请重新读取当前配置".to_owned(),
+    }
 }
 
 fn refresh_tray_after_undo(status: &str, refresh: impl FnOnce()) {
@@ -195,6 +203,20 @@ mod tests {
             refresh_tray_after_undo(status, || refreshes += 1);
         }
         assert_eq!(refreshes, 1);
+    }
+
+    #[test]
+    fn map_undo_error_exposes_only_safe_chinese_messages() {
+        let unrestorable = map_undo_error(AppError::Config("snapshot_target_unrestorable".into()));
+        assert!(!unrestorable.contains("snapshot_"));
+        assert!(unrestorable.contains("无法自动撤销"));
+
+        let compensated = map_undo_error(AppError::Config("snapshot_undo_compensated".into()));
+        assert!(!compensated.contains("snapshot_"));
+        assert!(compensated.contains("已自动回滚"));
+
+        let cross_db = map_undo_error(AppError::Conflict("raw internal conflict".into()));
+        assert_eq!(cross_db, "无法安全撤销这次变更，请重新读取当前配置");
     }
 }
 

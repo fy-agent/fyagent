@@ -9,6 +9,7 @@ pub(crate) mod handoff;
 pub(crate) mod memory;
 pub(crate) mod methods;
 pub(crate) mod palette;
+pub(crate) mod persona;
 mod privacy;
 pub(crate) mod projects;
 mod source;
@@ -224,6 +225,7 @@ pub(crate) struct Host {
     team_preview: Mutex<Option<team::Ticket>>,
     method_tickets: Mutex<methods::host::Tickets>,
     pub(crate) catalog_tickets: Mutex<catalog::Tickets>,
+    pub(crate) persona_preview: Mutex<Option<persona::Plan>>,
     pub(crate) rules_preview: Mutex<Option<memory::rules::Plan>>,
 }
 

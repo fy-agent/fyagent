@@ -11,6 +11,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { Provider } from "@/domain/configuration/types";
 import { ModelsPage } from "@/pages/models/Page";
 import { OpenCodeModelsPanel } from "@/pages/models/OpenCodeModelsPanel";
 import { QUICK_SETUP_PROVIDER_IDS } from "@/pages/models/quickSetup";
@@ -990,6 +991,529 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
       expect(screen.getByLabelText("服务地址")).toHaveValue(
         "https://one.example/v1",
       );
+    });
+  });
+
+  describe("#498 & #501 remaining save and draft-protection regressions", () => {
+    it("discards an in-flight regenerate preview when the draft is edited and routes regenerate credential errors to AC-1 feedback", async () => {
+      const user = userEvent.setup();
+      const secret = "sk-regen-guard-101";
+      const ports = createBrowserFeaturePorts();
+      ports.providers.getSummary = vi.fn(async () => ({
+        providers: {},
+        currentId: "",
+        writeTargets: [...WRITE_TARGETS],
+      }));
+
+      let resolveRegen!: (plan: typeof changePlanUpsertWire) => void;
+      ports.changePlans.createCodexProviderUpsertPlan = vi
+        .fn()
+        .mockRejectedValueOnce({ code: "credential_read_failed" })
+        .mockRejectedValueOnce("stale")
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveRegen = resolve;
+            }),
+        )
+        .mockRejectedValueOnce("stale")
+        .mockRejectedValueOnce("credential_read_failed");
+
+      const { getQueryClient } = renderModels(ports, "codex");
+      await screen.findByTestId("provider-status");
+      await user.type(
+        screen.getByLabelText("服务地址"),
+        "https://codex.example/v1",
+      );
+      await user.type(screen.getByLabelText("API Key"), secret);
+      await user.type(screen.getByLabelText("模型 ID"), "gpt-old");
+
+      // Object-shaped AC-1 credential rejection must not be hijacked as a custom-header error
+      await user.click(
+        screen.getByRole("button", { name: "保存并设为当前配置" }),
+      );
+      expect(
+        await screen.findByTestId("models-save-feedback"),
+      ).toHaveTextContent("无法读取系统凭据");
+      expect(screen.getByLabelText("API Key")).toHaveValue(secret);
+
+      await user.click(
+        screen.getByRole("button", { name: "保存并设为当前配置" }),
+      );
+      const regenBtn = await screen.findByRole("button", {
+        name: "重新生成预览",
+      });
+      await user.click(regenBtn);
+
+      // Edit draft while regenerate is in flight -> stale plan must not revive over new draft
+      await user.clear(screen.getByLabelText("模型 ID"));
+      await user.type(screen.getByLabelText("模型 ID"), "gpt-new");
+      await act(async () => {
+        resolveRegen({ ...changePlanUpsertWire });
+      });
+
+      expect(screen.queryByRole("button", { name: "应用更改" })).toBeNull();
+      expect(screen.getByLabelText("API Key")).toHaveValue(secret);
+      expect(
+        screen.getByRole("button", { name: "保存并设为当前配置" }),
+      ).toBeEnabled();
+
+      // Re-submit new draft -> stale -> regenerate rejects with credential_read_failed -> routes to AC-1 feedback
+      await user.click(
+        screen.getByRole("button", { name: "保存并设为当前配置" }),
+      );
+      await user.click(
+        await screen.findByRole("button", { name: "重新生成预览" }),
+      );
+      const feedback = await screen.findByTestId("models-save-feedback");
+      expect(feedback).toHaveTextContent("无法读取系统凭据");
+      expect(screen.getByLabelText("API Key")).toHaveValue(secret);
+      assertSecretNotLeaked(getQueryClient(), secret);
+    });
+
+    it("unlocks re-saving after editing draft when a custom-header Codex save job finishes with baseline-restored failure", async () => {
+      const user = userEvent.setup();
+      const secret = "sk-header-retry-202";
+      const ports = createBrowserFeaturePorts();
+      ports.providers.getSummary = vi.fn(async () => ({
+        providers: {},
+        currentId: "",
+        writeTargets: [...WRITE_TARGETS],
+      }));
+      ports.providers.getProviderHeaderSummary = vi.fn(async () => ({
+        version: 1,
+        origin: "https://gateway.example.com",
+        rules: [
+          {
+            id: "hdr_1",
+            name: "X-Team",
+            sensitive: false,
+            source: { kind: "literal" as const, value: "alpha" },
+            state: "ready" as const,
+          },
+        ],
+      }));
+      const headerPreview = {
+        previewId: "hpv_retry_1",
+        expectedVersion: 1,
+        origin: "https://gateway.example.com",
+        client: "codex" as const,
+        file: "config.toml" as const,
+        added: [],
+        changed: ["X-Team"],
+        removed: [],
+        preserved: [],
+        plaintext: [],
+        externalRedirectRisk: false,
+      };
+      ports.changePlans.createCodexProviderUpsertPlan = vi.fn(async () => ({
+        ...changePlanUpsertWire,
+        requestHeaderPreview: headerPreview,
+      }));
+      const failedRestoredJob: ChangeJobSnapshot = {
+        ...succeededCodexJob(),
+        status: "failed",
+        resultCode: "writer_failed_baseline_restored",
+        recoveryState: "succeeded",
+        liveConfigChanged: false,
+      };
+      ports.changePlans.applyChangePlan = vi.fn(async () => ({
+        kind: "admitted" as const,
+        job: failedRestoredJob,
+      }));
+      ports.changePlans.getChangeJob = vi.fn(async () => failedRestoredJob);
+
+      renderModels(ports, "codex");
+      await screen.findByTestId("provider-status");
+      await user.type(
+        screen.getByLabelText("服务地址"),
+        "https://gateway.example.com/v1",
+      );
+      await user.type(screen.getByLabelText("API Key"), secret);
+      await user.type(screen.getByLabelText("模型 ID"), "gpt-5");
+      await user.click(
+        screen.getByRole("button", { name: /高级选项 · 自定义请求头/ }),
+      );
+      await user.click(screen.getByRole("button", { name: "添加请求头" }));
+      const nameInputs = screen.getAllByLabelText("请求头名称");
+      await user.type(nameInputs[nameInputs.length - 1]!, "X-Extra");
+      await user.type(
+        screen.getAllByPlaceholderText("输入公开请求头值").at(-1)!,
+        "v1",
+      );
+
+      await user.click(
+        screen.getByRole("button", { name: "保存并设为当前配置" }),
+      );
+      const preview = await screen.findByTestId("codex-header-save-preview");
+      await user.click(
+        within(preview).getByRole("button", { name: "确认并保存" }),
+      );
+      expect(
+        await screen.findByText("未能保存设置，已还原之前的状态"),
+      ).toBeVisible();
+      expect(screen.getByLabelText("API Key")).toHaveValue(secret);
+
+      // Edit model ID to fix draft -> save button must unlock immediately
+      await user.clear(screen.getByLabelText("模型 ID"));
+      await user.type(screen.getByLabelText("模型 ID"), "gpt-5-fixed");
+      const saveBtn = screen.getByRole("button", {
+        name: "保存并设为当前配置",
+      });
+      expect(saveBtn).toBeEnabled();
+    });
+
+    it("clears plaintext API key and transient baseUrl when creating a new OpenCode provider whose reread auto-selects it", async () => {
+      const user = userEvent.setup();
+      const secret = "sk-opencode-new-provider-303";
+      const ports = createBrowserFeaturePorts();
+      let snapshot: OpenCodeModelSnapshot = {
+        path: "~/.config/opencode/opencode.json",
+        backupPath: "~/.config/opencode/opencode.json.backup",
+        exists: true,
+        providers: [],
+        revision: "oc-rev-1",
+      };
+      ports.opencodeModels.getSnapshot = vi.fn(async () => snapshot);
+      ports.opencodeModels.saveModels = vi.fn(async (req) => {
+        snapshot = {
+          ...snapshot,
+          revision: "oc-rev-2",
+          providers: [
+            {
+              id: "my-gateway",
+              name: req.providerName,
+              editable: true,
+              modelIds: [...req.selectedModelIds],
+            },
+          ],
+        };
+        return {
+          state: "saved" as const,
+          revision: "oc-rev-2",
+          modelCount: req.selectedModelIds.length,
+          createdEntries: req.selectedModelIds.length,
+          updatedEntries: 0,
+        };
+      });
+
+      const { getQueryClient } = renderModels(ports, "opencode");
+      await user.type(await screen.findByLabelText("供应商名称"), "My Gateway");
+      await user.type(
+        screen.getByLabelText("服务地址"),
+        "https://mygw.example/v1",
+      );
+      await user.type(screen.getByLabelText("API Key"), secret);
+      await user.type(screen.getByLabelText("自定义模型 ID"), "gpt-4o");
+      await user.click(screen.getByRole("button", { name: "保存并应用" }));
+
+      expect(await screen.findByText("OpenCode 模型配置已保存")).toBeVisible();
+      expect(screen.getByLabelText("供应商")).toHaveValue(
+        "existing:my-gateway",
+      );
+      expect(screen.getByLabelText("API Key")).toHaveValue("");
+      expect(screen.getByLabelText("服务地址")).toHaveValue("");
+      const header = screen
+        .getByRole("heading", { name: "OpenCode" })
+        .closest("header")!;
+      expect(within(header).queryByText("待保存")).toBeNull();
+      expect(document.body.innerHTML).not.toContain(secret);
+      assertSecretNotLeaked(getQueryClient(), secret);
+    });
+
+    it("clears confirmed WorkBuddy draft models after save and supports inline 重新检查 recovery without losing unsaved draft", async () => {
+      const user = userEvent.setup();
+      const secret = "sk-workbuddy-recover-404";
+      const ports = createBrowserFeaturePorts();
+      let ids = ["existing-model"];
+      let revision = "wb-rev-1";
+      ports.workbuddy.getStatus = vi.fn(async () => ({
+        path: "~/.workbuddy/models.json",
+        backupPath: "~/.workbuddy/models.json.backup",
+        exists: true,
+        modelCount: ids.length,
+        revision,
+        backupExists: true,
+        format: "objectRoot" as const,
+      }));
+      ports.workbuddy.getModelIds = vi.fn(async () => ({
+        ids: [...ids],
+        revision,
+      }));
+      const wbJob = succeededWorkBuddyJob();
+      ports.changePlans.createWorkBuddySavePlan = vi.fn(async () => ({
+        ...changePlanWorkBuddyWire,
+        risks: [],
+      }));
+      ports.changePlans.applyChangePlan = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("transport lost"))
+        .mockImplementationOnce(async () => {
+          ids = ["existing-model", "wb-saved-model"];
+          revision = "wb-rev-2";
+          return { kind: "admitted" as const, job: wbJob };
+        });
+      ports.changePlans.getChangeJob = vi.fn(async () => wbJob);
+
+      const { getQueryClient } = renderModels(ports, "workbuddy");
+      await screen.findByText("已有第三方模型数量");
+      await user.type(
+        screen.getByLabelText("服务地址"),
+        "https://wb.example/v1",
+      );
+      await user.type(screen.getByLabelText("API Key"), secret);
+      await user.type(screen.getByLabelText("自定义模型 ID"), "wb-saved-model");
+      await user.click(screen.getByRole("button", { name: "保存并应用" }));
+      await user.click(await screen.findByRole("button", { name: "应用更改" }));
+
+      await screen.findByText("无法确认当前配置");
+      await user.click(screen.getByRole("button", { name: "关闭" }));
+      expect(screen.getByRole("button", { name: "保存并应用" })).toBeDisabled();
+      expect(screen.getByLabelText("API Key")).toHaveValue(secret);
+
+      // Inline recovery inside WorkBuddyPanel unblocks writes while keeping draft & key
+      await user.click(screen.getByRole("button", { name: "重新检查" }));
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "保存并应用" }),
+        ).toBeEnabled(),
+      );
+      expect(screen.getByLabelText("API Key")).toHaveValue(secret);
+
+      // Retry save succeeds -> clears API key AND clears待保存的模型 ID queue
+      await user.click(screen.getByRole("button", { name: "保存并应用" }));
+      await user.click(await screen.findByRole("button", { name: "应用更改" }));
+      expect(await screen.findByText("WorkBuddy 模型配置已保存")).toBeVisible();
+      expect(screen.getByLabelText("API Key")).toHaveValue("");
+      expect(screen.getByText("已选择 0 个模型")).toBeVisible();
+      assertSecretNotLeaked(getQueryClient(), secret);
+    });
+
+    it("consumes imported config-pack form once when leaving target and preserves drafts across compact resize and theme toggle", async () => {
+      const user = userEvent.setup();
+      const ports = createBrowserFeaturePorts();
+      ports.configPack.list = vi.fn(async () => ({
+        entries: [
+          {
+            selectionId: "b".repeat(64),
+            provider: {
+              app: "codex" as const,
+              name: "Imported OneShot",
+              endpoint: "https://imported.example/v1",
+              model: "imported-model",
+              wireApi: "responses" as const,
+            },
+          },
+        ],
+        excluded: 0,
+      }));
+      ports.providers.getSummary = vi.fn<typeof ports.providers.getSummary>(
+        async (app) => ({
+          providers: {
+            [QUICK_SETUP_PROVIDER_IDS[app]]: {
+              id: QUICK_SETUP_PROVIDER_IDS[app],
+              name: "Saved Authoritative",
+              connection: {
+                baseUrl: "https://saved.example/v1",
+                modelId: "saved-model",
+                protocol:
+                  app === "claude"
+                    ? ("anthropic" as const)
+                    : ("responses" as const),
+              },
+            },
+          },
+          currentId: QUICK_SETUP_PROVIDER_IDS[app],
+          writeTargets: [...WRITE_TARGETS],
+        }),
+      );
+
+      renderModels(ports, "codex");
+      await screen.findByTestId("provider-status");
+      await user.click(screen.getByRole("button", { name: "导入 / 导出连接" }));
+      await user.click(
+        await screen.findByRole("button", {
+          name: "将 Imported OneShot 填入模型配置表单",
+        }),
+      );
+      expect(screen.getByLabelText("模型 ID")).toHaveValue("imported-model");
+
+      // Leave codex -> claude -> return to codex: stale import must not replay over clean mount
+      await user.click(screen.getByTestId("model-target-claude"));
+      await screen.findByRole("heading", { name: "Claude Code" });
+      await user.click(screen.getByTestId("model-target-codex"));
+      await screen.findByRole("heading", { name: "Codex" });
+      expect(screen.getByLabelText("模型 ID")).not.toHaveValue(
+        "imported-model",
+      );
+      expect(
+        within(screen.getByTestId("models-commit")).queryByText("待保存"),
+      ).toBeNull();
+
+      // Now type an unsaved draft + API key and verify compact resize + theme toggle preserve draft without remount
+      await user.type(
+        screen.getByLabelText("服务地址"),
+        "https://resize-safe.example/v1",
+      );
+      await user.type(screen.getByLabelText("API Key"), "sk-resize-theme-505");
+      await user.type(screen.getByLabelText("模型 ID"), "gpt-resize");
+      act(() => {
+        document.documentElement.dataset.theme = "dark";
+        window.dispatchEvent(new Event("resize"));
+        document.documentElement.dataset.theme = "light";
+      });
+      expect(screen.getByLabelText("服务地址")).toHaveValue(
+        "https://resize-safe.example/v1",
+      );
+      expect(screen.getByLabelText("API Key")).toHaveValue(
+        "sk-resize-theme-505",
+      );
+      expect(screen.getByLabelText("模型 ID")).toHaveValue("gpt-resize");
+    });
+
+    it("handles concurrent API key edits during ProviderModesPanel add without false reread error and updates idempotently after failed reread", async () => {
+      const user = userEvent.setup();
+      const ports = createBrowserFeaturePorts();
+      const providers: Record<string, Provider> = {};
+      ports.providers.getSummary = vi.fn(async () => ({
+        providers: {},
+        currentId: "",
+        writeTargets: [...WRITE_TARGETS],
+      }));
+      ports.providers.getMode = vi.fn(async () => ({
+        mode: "direct" as const,
+        attached: false,
+        directProviderId: null,
+        routeProviderId: null,
+      }));
+      ports.providers.getStack = vi.fn(async () => ({
+        active: false,
+        members: [],
+      }));
+
+      let resolveAdd!: () => void;
+      ports.providers.add = vi
+        .fn()
+        .mockImplementationOnce(
+          (app, saved) =>
+            new Promise((resolve) => {
+              providers[saved.id] = saved;
+              resolveAdd = () =>
+                resolve({
+                  snapshotId: SNAPSHOT_ID,
+                  value: true,
+                  liveConfigChanged: false,
+                  app,
+                });
+            }),
+        )
+        .mockImplementation(async (app, saved) => {
+          providers[saved.id] = saved;
+          return {
+            snapshotId: SNAPSHOT_ID,
+            value: true,
+            liveConfigChanged: false,
+            app,
+          };
+        });
+      ports.providers.update = vi.fn(async (app, saved) => {
+        providers[saved.id] = saved;
+        return {
+          snapshotId: SNAPSHOT_ID,
+          value: true,
+          liveConfigChanged: false,
+          app,
+        };
+      });
+      ports.providers.getAll = vi.fn(async () => ({ ...providers }));
+
+      renderModels(ports, "claude");
+      await user.click(
+        await screen.findByRole("button", { name: "添加供应商" }),
+      );
+      const dialog1 = await screen.findByRole("dialog", {
+        name: "添加供应商",
+      });
+      await user.type(
+        within(dialog1).getByLabelText("供应商名称"),
+        "ConcurrentGW",
+      );
+      await user.type(
+        within(dialog1).getByLabelText("API 地址"),
+        "https://concurrent.example/v1",
+      );
+      await user.type(within(dialog1).getByLabelText("API Key"), "sk-first");
+      await user.click(
+        within(dialog1).getByRole("button", { name: "保存供应商" }),
+      );
+      // Concurrent API key edit while add is in flight
+      await user.type(within(dialog1).getByLabelText("API Key"), "-edited");
+      await act(async () => {
+        resolveAdd();
+      });
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "添加供应商" })).toBeNull(),
+      );
+
+      // Second add: reread fails once -> dialog preserves API key -> retry calls update on same id instead of duplicate add
+      let failGetAll = false;
+      ports.providers.getAll = vi.fn(async () => {
+        if (failGetAll) throw new Error("reread failed");
+        return { ...providers };
+      });
+      await user.click(screen.getByRole("button", { name: "添加供应商" }));
+      const dialog2 = await screen.findByRole("dialog", {
+        name: "添加供应商",
+      });
+      await user.type(within(dialog2).getByLabelText("供应商名称"), "RetryGW");
+      await user.type(
+        within(dialog2).getByLabelText("API 地址"),
+        "ftp://invalid.example",
+      );
+      await user.type(
+        within(dialog2).getByLabelText("API Key"),
+        "sk-keep-on-reread-fail",
+      );
+      await user.click(
+        within(dialog2).getByRole("button", { name: "保存供应商" }),
+      );
+      expect(
+        await within(dialog2).findByText(
+          "请输入有效的 http 或 https API 地址。",
+        ),
+      ).toBeVisible();
+      expect(ports.providers.add).toHaveBeenCalledTimes(1);
+      expect(within(dialog2).getByLabelText("API Key")).toHaveValue(
+        "sk-keep-on-reread-fail",
+      );
+
+      await user.clear(within(dialog2).getByLabelText("API 地址"));
+      await user.type(
+        within(dialog2).getByLabelText("API 地址"),
+        "https://retry.example/v1",
+      );
+      failGetAll = true;
+      await user.click(
+        within(dialog2).getByRole("button", { name: "保存供应商" }),
+      );
+      expect(
+        await within(dialog2).findByText(
+          "模型已保存，但无法刷新列表，请确认后再重试。",
+        ),
+      ).toBeVisible();
+      expect(within(dialog2).getByLabelText("API Key")).toHaveValue(
+        "sk-keep-on-reread-fail",
+      );
+
+      failGetAll = false;
+      await user.click(
+        within(dialog2).getByRole("button", { name: "保存供应商" }),
+      );
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "添加供应商" })).toBeNull(),
+      );
+      expect(ports.providers.add).toHaveBeenCalledTimes(2);
+      expect(ports.providers.update).toHaveBeenCalledTimes(1);
     });
   });
 });

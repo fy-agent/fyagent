@@ -1986,7 +1986,7 @@ fn sync_single_gemini_file_detailed(
     } else if still_has_file_ambiguity {
         result.suspected_duplicates = result.suspected_duplicates.saturating_add(1);
         result.errors.push(format!(
-            "{}: 先前碰撞组歧义尚未经原组正面对账消解，待核验状态持续保留",
+            "{}: 仍有相同内容的用量记录无法区分，已保留原记录，请稍后重新核对",
             file_path.display()
         ));
     }

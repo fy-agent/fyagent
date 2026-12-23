@@ -90,6 +90,11 @@ export function OpenCodeModelsPanel({
   const snapshotQuery = useOpenCodeModelSnapshot(active);
   const [subscriptionEpoch, setSubscriptionEpoch] = useState(0);
   const [providerSelection, setProviderSelection] = useState<string>();
+  const providerSelectionRef = useRef(providerSelection);
+  useEffect(() => {
+    providerSelectionRef.current = providerSelection;
+  }, [providerSelection]);
+  const selectionEpochRef = useRef(0);
   const [pendingProviderSelection, setPendingProviderSelection] = useState<
     string | null
   >(null);
@@ -235,6 +240,8 @@ export function OpenCodeModelsPanel({
   }, [active, selectedTarget, snapshotRevision]);
 
   const applyProviderSelection = (target: string) => {
+    selectionEpochRef.current += 1;
+    providerSelectionRef.current = target;
     setProviderSelection(target);
     setPendingProviderSelection(null);
     setProviderNameDraft(null);
@@ -487,7 +494,8 @@ export function OpenCodeModelsPanel({
   ) => {
     if (readOnlyProvider || writeLock.current || apiWritesBlocked) return;
     writeLock.current = true;
-    const submittedTarget = selectedTargetRef.current;
+    const submittedSelectionEpoch = selectionEpochRef.current;
+    const previousProviderIds = new Set(providers.map((item) => item.id));
     const session = currentBlock.current;
     setBusy("save");
     clear();
@@ -641,14 +649,40 @@ export function OpenCodeModelsPanel({
             });
           }
           if (
-            selectedTargetRef.current === submittedTarget &&
+            selectionEpochRef.current === submittedSelectionEpoch &&
             draftCommit.isCurrentRevision(submittedRevision)
           ) {
+            const addedProviders =
+              request.providerId === null
+                ? (reread.data?.providers ?? []).filter(
+                    (item) =>
+                      item.editable &&
+                      !isManagedOpenCodeProvider(item.id) &&
+                      !previousProviderIds.has(item.id),
+                  )
+                : [];
+            const createdProvider =
+              addedProviders.length === 1
+                ? addedProviders[0]
+                : addedProviders.find(
+                    (item) => item.name === request.providerName,
+                  );
             draftCommit.commitRevision(submittedRevision);
             clearApiKey();
             setDraftModelIds([]);
             setManualDraft("");
-            if (request.providerId !== null) setBaseUrl("");
+            setDraftSearch("");
+            if (request.providerId !== null || createdProvider) {
+              setBaseUrl("");
+              setProviderNameDraft(null);
+              setAllowNoApiKey(false);
+              setFetchedModels(null);
+              setFetchedSearch("");
+              if (createdProvider && providerSelectionRef.current === "new") {
+                providerSelectionRef.current = `existing:${createdProvider.id}`;
+                setProviderSelection(`existing:${createdProvider.id}`);
+              }
+            }
           }
         } else {
           onBlockWrites({

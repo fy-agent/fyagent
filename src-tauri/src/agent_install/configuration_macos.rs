@@ -268,6 +268,8 @@ fn cli_in(agent: Agent, home: PathBuf, extra_roots: bool) -> bool {
             ".local/share/claude/versions",
         ),
         Agent::GrokBuild => ("grok", "@xai-official/grok", ".grok/bin"),
+        Agent::Codex => ("codex", "@openai/codex", ".npm-global/bin"),
+        Agent::OpenCode => ("opencode", "opencode-ai", ".opencode/bin"),
         Agent::Omp => ("omp", "@oh-my-pi/pi-coding-agent", ".omp/bin"),
         _ => return false,
     };
@@ -296,6 +298,16 @@ fn cli_in(agent: Agent, home: PathBuf, extra_roots: bool) -> bool {
             continue;
         };
         if regular(&entry, true).is_none() {
+            continue;
+        }
+        // Persona text is shared by CLI and desktop. One verified reader
+        // is enough. An unrelated secondary launcher must not veto it.
+        if matches!(agent, Agent::Codex | Agent::OpenCode) {
+            if package_matches(&local, &entry, package, tool)
+                || (entry.file_name().is_some_and(|name| name == tool) && mach_executable(&entry))
+            {
+                return true;
+            }
             continue;
         }
         let grok_download = agent == Agent::GrokBuild

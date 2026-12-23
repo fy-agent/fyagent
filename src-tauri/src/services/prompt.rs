@@ -80,6 +80,17 @@ fn project_prompt_set_to_path(
         .collect();
 
     if let Some((_, prompt)) = enabled.first() {
+        let live = crate::config::read_user_file(target_path)?;
+        if live
+            .as_deref()
+            .is_some_and(super::managed_block::contains_persona)
+            || super::managed_block::contains_persona(prompt.content.as_bytes())
+        {
+            return Ok(Some(
+                "已保留包含数字人格的文件。请先在数字人格中核对内容，再启用整份提示词。".into(),
+            ));
+        }
+        let _expected = PromptService::expect_live_preimage(target_path, live.as_deref())?;
         write_text_file(target_path, &prompt.content)?;
     }
     // With nothing enabled, leave the target file untouched. This projection
@@ -184,6 +195,17 @@ impl PromptService {
         prompt: &Prompt,
         commit: impl FnOnce() -> Result<(), AppError>,
     ) -> Result<(), AppError> {
+        if live.is_some_and(super::managed_block::contains_persona)
+            || super::managed_block::contains_persona(prompt.content.as_bytes())
+        {
+            if !prompt.enabled {
+                return commit();
+            }
+            return Err(AppError::Conflict(
+                "已保留数字人格和手写内容。请先在数字人格中移除写入的内容，再启用整份提示词。"
+                    .into(),
+            ));
+        }
         if let Some(previous) = previous.filter(|p| p.enabled) {
             if let Some(bytes) = live.filter(|bytes| *bytes != previous.content.as_bytes()) {
                 let prompts = state.db.get_prompts(app.as_str())?;
@@ -366,6 +388,12 @@ impl PromptService {
             })?
             .ok_or_else(|| AppError::io(&file_path, ErrorKind::NotFound.into()))?;
 
+        if super::managed_block::contains_persona(content.as_bytes()) {
+            return Err(AppError::Conflict(
+                "文件包含数字人格。请在数字人格中编辑这些内容，或只复制手写部分来新建提示词。"
+                    .into(),
+            ));
+        }
         // Every explicit import is a new library entry, even within one second.
         let id = format!("imported-{}", uuid::Uuid::new_v4());
         let prompt = Prompt {
@@ -562,6 +590,18 @@ mod tests {
         assert!(live.starts_with(home.path()));
         fs::create_dir_all(live.parent().unwrap()).unwrap();
         (home, guard, state, live)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn prompt_restore_preserves_owned_persona_and_handwritten_notes() {
+        let (_home, _guard, _, path) = setup();
+        let original = "手写内容\n<!-- fuyu:persona:start -->\n中文\n<!-- fuyu:persona:end -->\n";
+        fs::write(&path, original).unwrap();
+        let entries = IndexMap::from([("one".into(), prompt("one", true))]);
+        let warning = project_prompt_set_to_path(&entries, &path).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+        assert!(warning.is_some());
     }
 
     fn prompt(id: &str, enabled: bool) -> Prompt {

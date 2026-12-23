@@ -412,7 +412,6 @@ describe("FyAgent single renderer architecture boundary", () => {
       {
         relative: "pages/skills/Page.tsx",
         owners: [
-          "FeatureTabs",
           "FeatureSearch",
           "FeatureList",
           "AssignmentPanel",
@@ -430,19 +429,6 @@ describe("FyAgent single renderer architecture boundary", () => {
         forbidden: ['className="fy-feature-check-grid"'],
       },
       {
-        relative: "pages/skills/SkillDiscovery.tsx",
-        owners: [
-          "FeatureTabs",
-          "FeatureSearch",
-          "FeaturePagination",
-          "InstallTargetDialog",
-        ],
-        forbidden: [
-          'className="fy-feature-tab"',
-          "function InstallTargetPicker",
-        ],
-      },
-      {
         relative: "pages/skills/AuxiliaryDialogs.tsx",
         owners: ["FeatureSearch", "AssignmentPanel"],
         forbidden: [
@@ -452,12 +438,7 @@ describe("FyAgent single renderer architecture boundary", () => {
       },
       {
         relative: "pages/mcp/Page.tsx",
-        owners: [
-          "FeatureTabs",
-          "FeatureSearch",
-          "FeatureList",
-          "AssignmentPanel",
-        ],
+        owners: ["FeatureSearch", "FeatureList", "AssignmentPanel"],
         forbidden: [
           'className="fy-feature-tab"',
           'className="fy-feature-check-grid"',
@@ -475,19 +456,6 @@ describe("FyAgent single renderer architecture boundary", () => {
           'className="fy-feature-tab"',
           'className="fy-feature-check-grid"',
         ],
-      },
-      {
-        relative: "pages/mcp/Discovery.tsx",
-        owners: ["FeatureSearch"],
-        forbidden: [
-          "function InstallTargetPicker",
-          'className="fy-feature-check-grid"',
-        ],
-      },
-      {
-        relative: "pages/mcp/InstallDialog.tsx",
-        owners: ["AssignmentPanel", "InstallTargetDialog"],
-        forbidden: ["function InstallTargetPicker"],
       },
       {
         relative: "pages/memory/Page.tsx",

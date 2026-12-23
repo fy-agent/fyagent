@@ -1728,6 +1728,14 @@ pub fn run() {
             crate::services::provider::ProviderCredentials::settle(&app_state.db);
             if app_state.db.ensure_route_incarnation().is_err() || commands::recover_provider_headers(&app_state).is_err() {
                 log::warn!("Native request header recovery requires attention");
+            } else {
+                // Only resume a previously confirmed undo with a durable journal.
+                // Never guess the target when the business database was replaced.
+                let domain = services::snapshot_domains::ManagedSnapshotDomain(&app_state);
+                match services::change_snapshot::recover_interrupted_undos(&domain) {
+                    Ok(report) if report.incomplete_ids.is_empty() => {}
+                    Ok(_) | Err(_) => log::warn!("Interrupted change recovery needs review"),
+                }
             }
 
             // 注册 deep-link URL 处理器（使用正确的 DeepLinkExt API）
@@ -2236,7 +2244,6 @@ pub fn run() {
             commands::set_mcp_enabled,
             // Unified MCP management
             commands::get_mcp_servers,
-            commands::probe_mcp_runtimes,
             commands::probe_remote_mcp_server,
             commands::upsert_mcp_server,
             commands::delete_mcp_server,
@@ -2340,32 +2347,17 @@ pub fn run() {
             commands::get_installed_skills,
             commands::get_skill_backups,
             commands::delete_skill_backup,
-            commands::install_skill_unified,
             commands::uninstall_skill_unified,
             commands::restore_skill_backup,
             commands::toggle_skill_app,
             commands::scan_unmanaged_skills,
             commands::import_skills_from_apps,
-            commands::discover_available_skills,
-            commands::discover_available_skills_page,
-            commands::get_curated_skill_scenes,
-            commands::preview_discoverable_skill,
             commands::check_skill_updates,
             commands::update_skill,
             commands::migrate_skill_storage,
-            commands::search_skills_sh,
-            commands::search_skillhub,
-            commands::install_skillhub,
             // Skill management (legacy API compatibility)
-            commands::get_skills,
-            commands::get_skills_for_app,
-            commands::install_skill,
-            commands::install_skill_for_app,
             commands::uninstall_skill,
             commands::uninstall_skill_for_app,
-            commands::get_skill_repos,
-            commands::add_skill_repo,
-            commands::remove_skill_repo,
             commands::install_skills_from_zip,
             // Auto launch
             commands::set_auto_launch,
@@ -2440,6 +2432,11 @@ pub fn run() {
             commands::read_tool_catalog,
             commands::probe_tool_catalog,
             commands::update_workbench_memory,
+            commands::persona_read,
+            commands::persona_save,
+            commands::persona_preview,
+            commands::persona_apply,
+            commands::persona_undo,
             commands::preview_workbench_rules,
             commands::confirm_workbench_rules,
             commands::inspect_workbench_context,

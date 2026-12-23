@@ -271,11 +271,23 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
                 .iter()
                 .find(|account| account.account_id == account_id)
                 .ok_or_else(ManagedAuthErrorDto::invalid_request)?;
-            if account.health != ManagedAuthHealth::Ready
-                || Some(account.provider) != connection.provider
+            if matches!(
+                account.health,
+                ManagedAuthHealth::MigrationBlocked
+                    | ManagedAuthHealth::Unavailable
+                    | ManagedAuthHealth::Checking
+            ) || Some(account.provider) != connection.provider
             {
                 return Err(ManagedAuthErrorDto::with_reason(
-                    ManagedAuthReasonCode::RequiresReauth,
+                    if Some(account.provider) == connection.provider {
+                        account
+                            .reason_codes
+                            .first()
+                            .copied()
+                            .unwrap_or(ManagedAuthReasonCode::RequiresReauth)
+                    } else {
+                        ManagedAuthReasonCode::RequiresReauth
+                    },
                 ));
             }
             let purpose = match connection.consumer {
@@ -295,13 +307,35 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
                 row.credential.purpose == purpose
                     && row.credential.status == CredentialStatus::Ready
                     && Some(row.credential.provider) == connection.provider
+                    && self.refresh_advisory(&row.credential).is_none_or(|reason| {
+                        matches!(
+                            reason,
+                            ManagedAuthReasonCode::RefreshPaused
+                                | ManagedAuthReasonCode::RefreshRateLimited
+                        )
+                    })
                     && (connection.consumer != ManagedAuthConsumer::Opencode
                         || (row.credential.consumer == Some(ManagedAuthConsumer::Opencode)
                             && row.credential.refresh_owner == RefreshOwner::Fyagent))
             });
-            let selected = matches.next().ok_or_else(|| {
-                ManagedAuthErrorDto::with_reason(ManagedAuthReasonCode::ProviderNotSupported)
-            })?;
+            let selected = match matches.next() {
+                Some(selected) => selected,
+                None => {
+                    let has_consumer_lineage = rows.iter().any(|row| {
+                        row.credential.purpose == purpose
+                            && Some(row.credential.provider) == connection.provider
+                    });
+                    return Err(ManagedAuthErrorDto::with_reason(
+                        if has_consumer_lineage
+                            || account.health == ManagedAuthHealth::RequiresReauth
+                        {
+                            ManagedAuthReasonCode::RequiresReauth
+                        } else {
+                            ManagedAuthReasonCode::ProviderNotSupported
+                        },
+                    ));
+                }
+            };
             if matches.next().is_some() {
                 return Err(conflict());
             }

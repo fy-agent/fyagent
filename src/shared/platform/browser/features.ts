@@ -1,5 +1,6 @@
 import { createIdleUpdaterSnapshot } from "../../features/app-updater-contract";
 import { createBrowserPaletteImportPort } from "./paletteImport";
+import { createBrowserPersonaPort } from "./feature-ports/persona";
 import {
   isChangeSnapshotId,
   type ChangeSnapshotsPort,
@@ -518,37 +519,21 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       applySave: rejectNativeOnly,
     },
     skills: {
-      getCuratedScenes: async () => [],
-      previewDiscoverableSkill: rejectNativeOnly,
-      searchSkillsSh: async (query) => ({ skills: [], totalCount: 0, query }),
       getInstalled: async () => [],
       getBackups: async () => [],
       deleteBackup: rejectNativeOnly,
-      install: rejectNativeOnly,
       uninstall: rejectNativeOnly,
       restoreBackup: rejectNativeOnly,
       toggleApp: rejectNativeOnly,
       scanUnmanaged: async () => [],
       importFromApps: rejectNativeOnly,
-      discoverPage: async () => ({ skills: [], totalCount: 0 }),
       checkUpdates: async () => [],
       update: rejectNativeOnly,
       migrateStorage: rejectNativeOnly,
-      searchSkillHub: async (query) => ({
-        skills: [],
-        totalCount: 0,
-        query,
-        categories: [],
-      }),
-      installSkillHub: rejectNativeOnly,
-      getRepos: async () => [],
-      addRepo: rejectNativeOnly,
-      removeRepo: rejectNativeOnly,
       pickZip: rejectNativeOnly,
       installFromZip: rejectNativeOnly,
     },
     mcp: {
-      probeRuntimes: rejectNativeOnly,
       create: rejectNativeOnly,
       getAll: async () => ({}),
       upsert: rejectNativeOnly,
@@ -565,6 +550,7 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       enable: rejectNativeOnly,
       importFromFile: rejectNativeOnly,
     },
+    persona: createBrowserPersonaPort(),
     memory: {
       readDocument: rejectNativeOnly,
       writeDocument: rejectNativeOnly,

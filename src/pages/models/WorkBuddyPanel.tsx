@@ -69,6 +69,12 @@ import {
   filterModelIds,
   splitWorkBuddyDraft,
 } from "./workBuddyModels";
+import type { BlockedWriteRecord } from "./writeReceipts";
+import {
+  confirmReviewedTarget,
+  reconcileTargetAuthority,
+  type TargetReconciliationResult,
+} from "./writeReconcile";
 
 type WorkBuddySaveRequest = Parameters<
   FeaturePorts["workbuddy"]["saveModels"]
@@ -87,12 +93,16 @@ type WorkBuddyNoticeField =
 export function WorkBuddyPanel({
   active,
   writesBlocked = false,
+  blockedRecord,
   onBlockWrites,
+  onRecoverWrites,
   onPlanWriting,
 }: {
   active: boolean;
   writesBlocked?: boolean;
-  onBlockWrites?: () => void;
+  blockedRecord?: BlockedWriteRecord;
+  onBlockWrites?: (record?: Omit<BlockedWriteRecord, "target">) => void;
+  onRecoverWrites?: () => void;
   onPlanWriting?: (pending: boolean) => void;
 }) {
   const { ports } = useFeatures();
@@ -158,6 +168,10 @@ export function WorkBuddyPanel({
   >([]);
   const [workBuddySaveRequest, setWorkBuddySaveRequest] =
     useState<WorkBuddySaveRequest | null>(null);
+  const workBuddySaveRequestRef = useRef<WorkBuddySaveRequest | null>(null);
+  useLayoutEffect(() => {
+    workBuddySaveRequestRef.current = workBuddySaveRequest;
+  }, [workBuddySaveRequest]);
   const [workBuddySavePlan, setWorkBuddySavePlan] = useState<ChangePlan | null>(
     null,
   );
@@ -165,6 +179,21 @@ export function WorkBuddyPanel({
     code: ChangePlanErrorCode;
     message?: string;
   } | null>(null);
+  const [recheckFeedback, setRecheckFeedback] =
+    useState<TargetReconciliationResult | null>(null);
+  const recheckLockRef = useRef(false);
+  const currentBlock = useRef({ record: blockedRecord });
+  useLayoutEffect(() => {
+    const previous = currentBlock.current.record;
+    if (previous === blockedRecord) return;
+    currentBlock.current = { record: blockedRecord };
+    setPendingDeleteId(null);
+    setRecheckFeedback(null);
+    if (previous) {
+      dismiss("existing");
+      dismiss("save");
+    }
+  }, [blockedRecord, dismiss]);
   const writeLock = useRef(false);
   const notifiedUndoSnapshotsRef = useRef<Set<string>>(new Set());
   const submittedRevisionRef = useRef(0);
@@ -212,13 +241,71 @@ export function WorkBuddyPanel({
   };
 
   const blockUnconfirmed = () => {
-    onBlockWrites?.();
+    onBlockWrites?.({
+      outcome: "unknown",
+      ...(statusQuery.data?.revision
+        ? { beforeRevision: statusQuery.data.revision }
+        : {}),
+      ...(statusQuery.data?.path ? { paths: [statusQuery.data.path] } : {}),
+    });
     if (!mountedRef.current) return;
     writeLock.current = true;
     localWritesBlockedRef.current = true;
     // Keep a local guard as well: dismissing the workspace must never reopen
     // writes while the page-level block is still propagating or absent.
     setLocalWritesBlocked(true);
+  };
+
+  const handleRecheckBlocked = async (review?: TargetReconciliationResult) => {
+    if (
+      recheckLockRef.current ||
+      busy !== null ||
+      planWriting ||
+      subscriptionWriting ||
+      Boolean(
+        workBuddySaveRequest || workBuddySavePlan || workBuddySavePreviewError,
+      )
+    )
+      return;
+    if (review && !blockedRecord) return;
+    recheckLockRef.current = true;
+    const session = currentBlock.current;
+    const isCurrent = () =>
+      mountedRef.current && currentBlock.current === session;
+    setBusy("fetch");
+    setRecheckFeedback(null);
+    try {
+      const result =
+        review && blockedRecord
+          ? await confirmReviewedTarget(
+              ports,
+              queryClient,
+              "workbuddy",
+              blockedRecord,
+              review,
+              isCurrent,
+            )
+          : await reconcileTargetAuthority(
+              ports,
+              queryClient,
+              "workbuddy",
+              blockedRecord,
+              isCurrent,
+            );
+      if (!isCurrent()) return;
+      if (result.ok) {
+        localWritesBlockedRef.current = false;
+        setLocalWritesBlocked(false);
+        writeLock.current = false;
+        onRecoverWrites?.();
+        dismiss("save");
+      } else {
+        setRecheckFeedback(result);
+      }
+    } finally {
+      recheckLockRef.current = false;
+      if (mountedRef.current) setBusy(null);
+    }
   };
 
   const markDraftChanged = () => {
@@ -540,6 +627,7 @@ export function WorkBuddyPanel({
           setWorkBuddySavePreviewError(null);
           presentCredentialError(code);
         } else {
+          workBuddySaveRequestRef.current = request;
           setWorkBuddySaveRequest(request);
           setWorkBuddySavePlan(null);
           setWorkBuddySavePreviewError({ code });
@@ -556,6 +644,7 @@ export function WorkBuddyPanel({
       if (mountedRef.current) setBusy(null);
       return;
     }
+    workBuddySaveRequestRef.current = request;
     setWorkBuddySaveRequest(request);
     setWorkBuddySavePlan(nextPlan);
     setBusy(null);
@@ -563,6 +652,7 @@ export function WorkBuddyPanel({
   };
 
   const handleWorkBuddySaveDismiss = () => {
+    workBuddySaveRequestRef.current = null;
     setWorkBuddySaveRequest(null);
     setWorkBuddySavePlan(null);
     setWorkBuddySavePreviewError(null);
@@ -574,6 +664,7 @@ export function WorkBuddyPanel({
   };
 
   const handleWorkBuddySavePlanChange = (plan: ChangePlan | null) => {
+    if (plan && !workBuddySaveRequestRef.current) return;
     setWorkBuddySavePlan(plan);
     if (plan) setWorkBuddySavePreviewError(null);
   };
@@ -635,6 +726,11 @@ export function WorkBuddyPanel({
           ) {
             draftCommit.commitRevision(submittedRevision);
             clearApiKey();
+            setDraftModelIds([]);
+            setManualDraft("");
+            setFetchedSourceIds(new Set());
+            setTruncated(false);
+            setDraftSearch("");
             focusSavedReceipt(job);
           }
         }
@@ -778,9 +874,57 @@ export function WorkBuddyPanel({
           {busy === "save" ? "保存中…" : "保存并应用"}
         </Button>
       </ModelsPanelHeader>
-      {writesBlocked && (
+      {recheckFeedback && !recheckFeedback.ok ? (
         <InlineNotice tone="warning">
-          已暂停写入，请在「一键配置主流大模型」中重新检查 WorkBuddy。
+          <p>{recheckFeedback.message}</p>
+          {recheckFeedback.requiresExplicitConfirm ? (
+            <div className="fy-models-actions">
+              <Button
+                disabled={
+                  busy !== null ||
+                  planWriting ||
+                  subscriptionWriting ||
+                  Boolean(
+                    workBuddySaveRequest ||
+                      workBuddySavePlan ||
+                      workBuddySavePreviewError,
+                  )
+                }
+                onClick={() => void handleRecheckBlocked(recheckFeedback)}
+              >
+                我已核对文件，解除限制
+              </Button>
+            </div>
+          ) : null}
+        </InlineNotice>
+      ) : null}
+      {writesPaused && (
+        <InlineNotice tone="warning">
+          当前设置状态待核对，已暂停修改。
+          {onRecoverWrites ? (
+            <>
+              请点击“重新检查”核对最新配置。
+              <div className="fy-models-actions">
+                <Button
+                  disabled={
+                    busy !== null ||
+                    planWriting ||
+                    subscriptionWriting ||
+                    Boolean(
+                      workBuddySaveRequest ||
+                        workBuddySavePlan ||
+                        workBuddySavePreviewError,
+                    )
+                  }
+                  onClick={() => void handleRecheckBlocked()}
+                >
+                  重新检查
+                </Button>
+              </div>
+            </>
+          ) : (
+            "请在「一键配置主流大模型」中重新检查 WorkBuddy。"
+          )}
         </InlineNotice>
       )}
       <div className="fy-models-inline-fields" aria-label="WorkBuddy 配置来源">

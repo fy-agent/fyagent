@@ -17,6 +17,9 @@ pub(crate) trait SnapshotDomain {
     ) -> Result<(), AppError> {
         Ok(())
     }
+    fn already_restored(&self, _domain: &Value) -> Result<bool, AppError> {
+        Ok(false)
+    }
     fn conflict_paths(&self, _domain: &Value) -> Result<Vec<String>, AppError> {
         Ok(vec![])
     }
@@ -63,6 +66,183 @@ pub struct UndoChangeSnapshotResult {
     pub conflict_review_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InterruptedUndoRecovery {
+    pub(crate) resumed_ids: Vec<String>,
+    pub(crate) compensated_ids: Vec<String>,
+    pub(crate) incomplete_ids: Vec<String>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum UndoCrashPoint {
+    AfterFileWriteBeforeCommit(usize),
+    AfterFileCommit(usize),
+    AfterDomainRestoreBeforeCommit,
+    BeforeFinalCommit,
+    DuringCompensationAfterFile(usize),
+}
+
+#[cfg(test)]
+thread_local! {
+    static NEXT_UNDO_CRASH: std::cell::Cell<Option<UndoCrashPoint>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn arm_undo_crash(point: Option<UndoCrashPoint>) {
+    NEXT_UNDO_CRASH.set(point);
+}
+
+#[cfg(test)]
+fn should_fail_undo_stage(point: UndoCrashPoint) -> bool {
+    if NEXT_UNDO_CRASH.get() == Some(point) {
+        NEXT_UNDO_CRASH.set(None);
+        true
+    } else {
+        false
+    }
+}
+
+fn has_undo_journal_table(db: &rusqlite::Connection) -> Result<bool, AppError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='undo_journal')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn ensure_undo_journal_tables(db: &rusqlite::Connection) -> Result<(), AppError> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS undo_journal(
+            id TEXT PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,
+            state TEXT NOT NULL CHECK(state IN ('applying','compensating','incomplete')),
+            step INTEGER NOT NULL DEFAULT 0,
+            domain_done INTEGER NOT NULL DEFAULT 0,
+            payload TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS undo_journal_files(
+            id TEXT NOT NULL REFERENCES undo_journal(id) ON DELETE CASCADE,
+            ord INTEGER NOT NULL,
+            path TEXT NOT NULL,
+            pre_undo BLOB NOT NULL,
+            observed TEXT,
+            preimage_hash TEXT,
+            done INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(id, ord)
+        );",
+    )?;
+    Ok(())
+}
+
+pub(super) fn active_journal_ids(db: &rusqlite::Connection) -> Result<String, AppError> {
+    if !has_undo_journal_table(db)? {
+        return Ok("[]".to_owned());
+    }
+    let mut stmt = db.prepare("SELECT id FROM undo_journal")?;
+    let ids: Vec<String> = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    serde_json::to_string(&ids).map_err(|_| error("snapshot_image_invalid"))
+}
+
+pub(super) fn incomplete_journal_ids(db: &rusqlite::Connection) -> Result<String, AppError> {
+    if !has_undo_journal_table(db)? {
+        return Ok("[]".to_owned());
+    }
+    let mut stmt = db.prepare("SELECT id FROM undo_journal WHERE state='incomplete'")?;
+    let ids: Vec<String> = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    serde_json::to_string(&ids).map_err(|_| error("snapshot_image_invalid"))
+}
+
+fn has_active_journal(db: &rusqlite::Connection, id: &str) -> Result<bool, AppError> {
+    if !has_undo_journal_table(db)? {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM undo_journal WHERE id=?)",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+fn undo_file_scope(ord: usize, path: &str) -> String {
+    format!("undo-pre:{ord}:{path}")
+}
+
+fn commit_tx(
+    db: &rusqlite::Connection,
+    op: impl FnOnce(&rusqlite::Connection) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    if db.is_autocommit() {
+        db.execute_batch("BEGIN IMMEDIATE")?;
+    }
+    match op(db) {
+        Ok(()) => {
+            db.execute_batch("COMMIT")?;
+            Ok(())
+        }
+        Err(err) => {
+            if !db.is_autocommit() {
+                let _ = db.execute_batch("ROLLBACK");
+            }
+            Err(err)
+        }
+    }
+}
+
+fn verify_not_in_store(dir: &Path, path: &Path) -> Result<(), AppError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| error("snapshot_path_encoding"))?;
+    let resolved_store = config::resolved_parent(dir)?;
+    let resolved_parent = config::resolved_parent(parent)?;
+    if resolved_parent.starts_with(&resolved_store) {
+        return Err(error("snapshot_recursive_target"));
+    }
+    Ok(())
+}
+
+fn restore_and_verify_file(
+    dir: &Path,
+    domain: &impl SnapshotDomain,
+    path: &Path,
+    target: Option<&[u8]>,
+    expected_hash: Option<&str>,
+) -> Result<(), AppError> {
+    verify_not_in_store(dir, path)?;
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| error("snapshot_path_encoding"))?;
+    // Pin an existing parent directory handle across restore and readback so a
+    // concurrent rename or symlink swap cannot redirect verification or escape
+    // into the snapshot store.
+    let pinned = match config::Parent::open(parent_path, false) {
+        Ok(handle) => {
+            if handle.resolved.starts_with(config::resolved_parent(dir)?) {
+                return Err(error("snapshot_recursive_target"));
+            }
+            Some(handle)
+        }
+        Err(AppError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    domain.restore_file(path, target, expected_hash)?;
+    if let Some(handle) = pinned.as_ref() {
+        handle.verify(parent_path)?;
+    } else {
+        verify_not_in_store(dir, path)?;
+    }
+    if Zeroizing::new(config::read_user_file(path)?).as_deref() != target {
+        return Err(error("snapshot_readback_mismatch"));
+    }
+    if let Some(handle) = pinned.as_ref() {
+        handle.verify(parent_path)?;
+    }
+    Ok(())
+}
+
 /// The caller owns the assignment transaction, app locks and restore guard.
 /// Check the published postimage without preparing, recording or invoking undo.
 pub(crate) fn assignment_current(id: &str, domain: &dyn SnapshotDomain) -> Result<bool, AppError> {
@@ -83,6 +263,9 @@ pub(crate) fn assignment_current(id: &str, domain: &dyn SnapshotDomain) -> Resul
     let Some((snapshot, encoded)) = row else {
         return Ok(false);
     };
+    if has_active_journal(&db, id)? {
+        return Ok(false);
+    }
     let document = private_image::Cipher::load(&db)?.open_domain(id, &encoded)?;
     if !matches!(
         document.get("kind").and_then(Value::as_str),
@@ -257,6 +440,453 @@ struct ChangeSnapshotFileEntry {
     observed: Option<String>,
 }
 
+struct JournalFileEntry {
+    ord: usize,
+    path: PathBuf,
+    preimage: Zeroizing<Option<Vec<u8>>>,
+    current: Zeroizing<Option<Vec<u8>>>,
+    observed: Option<String>,
+    preimage_hash: Option<String>,
+    done: bool,
+}
+
+struct LoadedJournal {
+    state: String,
+    step: usize,
+    domain_done: bool,
+    current_domain: Value,
+    files: Vec<JournalFileEntry>,
+}
+
+fn load_journal(
+    db: &rusqlite::Connection,
+    cipher: &private_image::Cipher,
+    id: &str,
+) -> Result<Option<LoadedJournal>, AppError> {
+    if !has_undo_journal_table(db)? {
+        return Ok(None);
+    }
+    let header: Option<(String, i64, i64, String)> = db
+        .query_row(
+            "SELECT state, step, domain_done, payload FROM undo_journal WHERE id=?",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((state, step_i64, domain_done, sealed_payload)) = header else {
+        return Ok(None);
+    };
+    let step = usize::try_from(step_i64).map_err(|_| error("snapshot_image_invalid"))?;
+    if state == "incomplete" {
+        return Ok(Some(LoadedJournal {
+            state,
+            step,
+            domain_done: domain_done != 0,
+            current_domain: Value::Null,
+            files: Vec::new(),
+        }));
+    }
+    let raw_domain = cipher.open_file(id, "undo-domain", sealed_payload.as_bytes())?;
+    let current_domain: Value = serde_json::from_slice(
+        raw_domain
+            .as_deref()
+            .ok_or_else(|| error("snapshot_image_invalid"))?,
+    )
+    .map_err(|_| error("snapshot_image_invalid"))?;
+    let expected_count: i64 = db.query_row(
+        "SELECT COUNT(*) FROM undo_journal_files WHERE id=?",
+        [id],
+        |row| row.get(0),
+    )?;
+    let mut stmt = db.prepare(
+        "SELECT j.ord, j.path, j.pre_undo, j.observed, j.preimage_hash, j.done, f.preimage
+         FROM undo_journal_files j
+         JOIN files f ON f.id = j.id AND f.path = j.path
+         WHERE j.id=?
+         ORDER BY j.ord ASC",
+    )?;
+    let mut rows = stmt.query([id])?;
+    let mut files = Vec::new();
+    while let Some(row) = rows.next()? {
+        let ord_i64: i64 = row.get(0)?;
+        let ord = usize::try_from(ord_i64).map_err(|_| error("snapshot_image_invalid"))?;
+        let path_str: String = row.get(1)?;
+        let pre_undo_blob: Vec<u8> = row.get(2)?;
+        let observed: Option<String> = row.get(3)?;
+        let preimage_hash: Option<String> = row.get(4)?;
+        let done = row.get::<_, i64>(5)? != 0;
+        let preimage_blob: Vec<u8> = row.get(6)?;
+        let current = cipher.open_file(id, &undo_file_scope(ord, &path_str), &pre_undo_blob)?;
+        let preimage = cipher.open_file(id, &path_str, &preimage_blob)?;
+        if digest(preimage.as_deref()) != preimage_hash {
+            return Err(error("snapshot_image_invalid"));
+        }
+        files.push(JournalFileEntry {
+            ord,
+            path: PathBuf::from(path_str),
+            preimage,
+            current,
+            observed,
+            preimage_hash,
+            done,
+        });
+    }
+    if files.len() as i64 != expected_count {
+        return Err(error("snapshot_image_invalid"));
+    }
+    Ok(Some(LoadedJournal {
+        state,
+        step,
+        domain_done: domain_done != 0,
+        current_domain,
+        files,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compensate_journal(
+    dir: &Path,
+    db: &rusqlite::Connection,
+    id: &str,
+    document: &Value,
+    current_domain: &Value,
+    writes: &mut [JournalFileEntry],
+    domain_attempted: bool,
+    domain: &impl SnapshotDomain,
+) -> Result<(), AppError> {
+    commit_tx(db, |db| {
+        db.execute(
+            "UPDATE undo_journal SET state='compensating' WHERE id=?",
+            [id],
+        )?;
+        Ok(())
+    })?;
+    let mut failed = false;
+    if !document.is_null() && domain_attempted {
+        if domain.compensate(document, current_domain).is_err() {
+            failed = true;
+        } else if commit_tx(db, |db| {
+            db.execute("UPDATE undo_journal SET domain_done=0 WHERE id=?", [id])?;
+            Ok(())
+        })
+        .is_err()
+        {
+            failed = true;
+        }
+    }
+    for file in writes.iter_mut().rev() {
+        // A failed or interrupted write may have reached disk before its
+        // checkpoint committed. Revert only bytes proven to be our preimage.
+        let compensation = (|| {
+            let current = Zeroizing::new(config::read_user_file(&file.path)?);
+            if current.as_deref() == file.current.as_deref() {
+                return Ok(());
+            }
+            if current.as_deref() == file.preimage.as_deref() {
+                restore_and_verify_file(
+                    dir,
+                    domain,
+                    &file.path,
+                    file.current.as_deref(),
+                    file.preimage_hash.as_deref(),
+                )?;
+                return Ok(());
+            }
+            // A third state is not ours to overwrite or claim as compensated.
+            Err(error("snapshot_compensation_incomplete"))
+        })();
+        if compensation.is_ok() {
+            if file.done {
+                file.done = false;
+                if commit_tx(db, |db| {
+                    db.execute(
+                        "UPDATE undo_journal_files SET done=0 WHERE id=? AND ord=?",
+                        params![id, file.ord as i64],
+                    )?;
+                    Ok(())
+                })
+                .is_err()
+                {
+                    failed = true;
+                }
+            }
+            #[cfg(test)]
+            if should_fail_undo_stage(UndoCrashPoint::DuringCompensationAfterFile(file.ord)) {
+                return Err(error("injected_undo_crash"));
+            }
+        } else {
+            failed = true;
+        }
+    }
+    if failed {
+        let _ = commit_tx(db, |db| {
+            db.execute(
+                "UPDATE undo_journal SET state='incomplete' WHERE id=?",
+                [id],
+            )?;
+            Ok(())
+        });
+        return Err(error("snapshot_compensation_incomplete"));
+    }
+    commit_tx(db, |db| {
+        db.execute("DELETE FROM undo_journal WHERE id=?", [id])?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_and_finalize(
+    dir: &Path,
+    db: &rusqlite::Connection,
+    id: &str,
+    snapshot: &mut ChangeSnapshotSummary,
+    document: &Value,
+    current_domain: &Value,
+    writes: &mut [JournalFileEntry],
+    step: usize,
+    domain_done: bool,
+    resuming: bool,
+    domain: &impl SnapshotDomain,
+) -> Result<UndoChangeSnapshotResult, AppError> {
+    if !document.is_null() {
+        domain.verify_database_binding(document, &snapshot.affected_paths)?;
+    }
+    let mut apply_err: Option<AppError> = None;
+    let mut touched = step.min(writes.len());
+    let mut domain_attempted = domain_done;
+
+    for file in writes.iter_mut() {
+        if file.done {
+            touched = touched.max(file.ord + 1);
+            continue;
+        }
+        if resuming {
+            let actual = match config::read_user_file(&file.path) {
+                Ok(bytes) => Zeroizing::new(bytes),
+                Err(err) => {
+                    apply_err = Some(err);
+                    break;
+                }
+            };
+            if actual.as_deref() == file.preimage.as_deref() {
+                file.done = true;
+                touched = touched.max(file.ord + 1);
+                if let Err(err) = commit_tx(db, |db| {
+                    db.execute(
+                        "UPDATE undo_journal_files SET done=1 WHERE id=? AND ord=?",
+                        params![id, file.ord as i64],
+                    )?;
+                    db.execute(
+                        "UPDATE undo_journal SET step=? WHERE id=?",
+                        params![touched as i64, id],
+                    )?;
+                    Ok(())
+                }) {
+                    apply_err = Some(err);
+                    break;
+                }
+                continue;
+            }
+            if actual.as_deref() != file.current.as_deref() {
+                apply_err = Some(AppError::Conflict(config::display_user_path(&file.path)));
+                break;
+            }
+        }
+        // Record the high-water mark before writing so recovery knows which
+        // files may have been mutated and which were never reached.
+        touched = touched.max(file.ord + 1);
+        if let Err(err) = commit_tx(db, |db| {
+            db.execute(
+                "UPDATE undo_journal SET step=? WHERE id=?",
+                params![touched as i64, id],
+            )?;
+            Ok(())
+        }) {
+            apply_err = Some(err);
+            break;
+        }
+        if let Err(err) = restore_and_verify_file(
+            dir,
+            domain,
+            &file.path,
+            file.preimage.as_deref(),
+            file.observed.as_deref(),
+        ) {
+            apply_err = Some(err);
+            break;
+        }
+        #[cfg(test)]
+        if should_fail_undo_stage(UndoCrashPoint::AfterFileWriteBeforeCommit(file.ord)) {
+            return Err(error("injected_undo_crash"));
+        }
+        file.done = true;
+        if let Err(err) = commit_tx(db, |db| {
+            db.execute(
+                "UPDATE undo_journal_files SET done=1 WHERE id=? AND ord=?",
+                params![id, file.ord as i64],
+            )?;
+            Ok(())
+        }) {
+            apply_err = Some(err);
+            break;
+        }
+        #[cfg(test)]
+        if should_fail_undo_stage(UndoCrashPoint::AfterFileCommit(file.ord)) {
+            return Err(error("injected_undo_crash"));
+        }
+    }
+
+    if apply_err.is_none() && !document.is_null() && !domain_done {
+        let skip_restore = if resuming {
+            match domain.already_restored(document) {
+                Ok(done) => done,
+                Err(err) => {
+                    apply_err = Some(err);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if apply_err.is_none() {
+            if skip_restore {
+                domain_attempted = true;
+                if let Err(err) = commit_tx(db, |db| {
+                    db.execute("UPDATE undo_journal SET domain_done=1 WHERE id=?", [id])?;
+                    Ok(())
+                }) {
+                    apply_err = Some(err);
+                }
+            } else {
+                domain_attempted = true;
+                if let Err(err) = domain.restore(document, current_domain) {
+                    apply_err = Some(err);
+                } else {
+                    #[cfg(test)]
+                    if should_fail_undo_stage(UndoCrashPoint::AfterDomainRestoreBeforeCommit) {
+                        return Err(error("injected_undo_crash"));
+                    }
+                    if let Err(err) = commit_tx(db, |db| {
+                        db.execute("UPDATE undo_journal SET domain_done=1 WHERE id=?", [id])?;
+                        Ok(())
+                    }) {
+                        apply_err = Some(err);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(cause) = apply_err {
+        compensate_journal(
+            dir,
+            db,
+            id,
+            document,
+            current_domain,
+            &mut writes[..touched],
+            domain_attempted,
+            domain,
+        )?;
+        return Err(cause);
+    }
+
+    #[cfg(test)]
+    if should_fail_undo_stage(UndoCrashPoint::BeforeFinalCommit) {
+        return Err(error("injected_undo_crash"));
+    }
+
+    let time = now();
+    if let Err(cause) = commit_tx(db, |db| {
+        db.execute(
+            "UPDATE history SET undone=?,published=1 WHERE id=? AND undone IS NULL",
+            params![time, id],
+        )?;
+        db.execute("DELETE FROM undo_journal WHERE id=?", [id])?;
+        Ok(())
+    }) {
+        compensate_journal(
+            dir,
+            db,
+            id,
+            document,
+            current_domain,
+            &mut writes[..touched],
+            domain_attempted,
+            domain,
+        )?;
+        return Err(cause);
+    }
+    snapshot.undone_at = Some(time);
+    snapshot.can_undo = false;
+    REPORTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|entry| entry.id != id);
+    Ok(UndoChangeSnapshotResult {
+        status: "undone".into(),
+        snapshot: snapshot.clone(),
+        conflict_paths: vec![],
+        conflict_review_id: None,
+    })
+}
+
+pub(crate) fn recover_interrupted_undos(
+    domain: &impl SnapshotDomain,
+) -> Result<InterruptedUndoRecovery, AppError> {
+    let _guard = transaction_lock()?;
+    as_user(|| recover_interrupted_undos_at(&storage::directory(), domain))
+}
+
+pub(super) fn recover_interrupted_undos_at(
+    dir: &Path,
+    domain: &impl SnapshotDomain,
+) -> Result<InterruptedUndoRecovery, AppError> {
+    let Some(db) = storage::reader(dir)? else {
+        return Ok(InterruptedUndoRecovery::default());
+    };
+    if !has_undo_journal_table(&db)? {
+        return Ok(InterruptedUndoRecovery::default());
+    }
+    let mut stmt = db.prepare("SELECT id, state FROM undo_journal ORDER BY rowid ASC")?;
+    let entries: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    drop(db);
+
+    let mut report = InterruptedUndoRecovery::default();
+    for (id, state) in entries {
+        if state == "incomplete" {
+            report.incomplete_ids.push(id);
+            continue;
+        }
+        match undo_reviewed_at(dir, &id, false, None, None, domain) {
+            Ok(result) if result.status == "undone" => report.resumed_ids.push(id),
+            Ok(_) => report.incomplete_ids.push(id),
+            Err(AppError::Config(code)) if code == "snapshot_undo_compensated" => {
+                report.compensated_ids.push(id);
+            }
+            Err(AppError::Config(code)) if code == "snapshot_compensation_incomplete" => {
+                report.incomplete_ids.push(id);
+            }
+            Err(_) => {
+                let still_pending = storage::reader(dir)?
+                    .map(|reader| has_active_journal(&reader, &id))
+                    .transpose()?
+                    .unwrap_or(true);
+                if still_pending {
+                    report.incomplete_ids.push(id);
+                } else {
+                    report.compensated_ids.push(id);
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 pub(super) fn undo_at(
     dir: &Path,
@@ -312,6 +942,46 @@ fn undo_reviewed_at(
     } else {
         domain.lock_for_undo(&document)?
     };
+    if let Some(mut journal) = load_journal(&db, &cipher, id)? {
+        if journal.state == "incomplete" {
+            return Err(error("snapshot_compensation_incomplete"));
+        }
+        if !document.is_null() {
+            domain.verify_database_binding(&document, &snapshot.affected_paths)?;
+        }
+        let touched = journal.step.min(journal.files.len());
+        drop(db);
+        let db = storage::writer(&lease)?;
+        return match journal.state.as_str() {
+            "applying" => apply_and_finalize(
+                dir,
+                &db,
+                id,
+                &mut snapshot,
+                &document,
+                &journal.current_domain,
+                &mut journal.files,
+                journal.step,
+                journal.domain_done,
+                true,
+                domain,
+            ),
+            "compensating" => {
+                compensate_journal(
+                    dir,
+                    &db,
+                    id,
+                    &document,
+                    &journal.current_domain,
+                    &mut journal.files[..touched],
+                    !document.is_null(),
+                    domain,
+                )?;
+                Err(error("snapshot_undo_compensated"))
+            }
+            _ => Err(error("snapshot_compensation_incomplete")),
+        };
+    }
     let guarded_headers = document.get("kind").and_then(Value::as_str) == Some("provider")
         && document.pointer("/payload/headers").is_some();
     let codex_provider = document.get("kind").and_then(Value::as_str) == Some("provider")
@@ -372,12 +1042,7 @@ fn undo_reviewed_at(
     let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
         let path = PathBuf::from(row.get::<_, String>(0)?);
-        let parent = path
-            .parent()
-            .ok_or_else(|| error("snapshot_path_encoding"))?;
-        if config::resolved_parent(parent)?.starts_with(config::resolved_parent(dir)?) {
-            return Err(error("snapshot_recursive_target"));
-        }
+        verify_not_in_store(dir, &path)?;
         let current = match config::read_user_file(&path) {
             Ok(bytes) => Zeroizing::new(bytes),
             Err(AppError::Config(code))
@@ -388,16 +1053,12 @@ fn undo_reviewed_at(
                         | "config_file_size_or_type_invalid"
                 ) =>
             {
-                conflicts.push(config::display_user_path(&path));
-                unrestorable = true;
-                continue;
+                return Err(error("snapshot_target_unrestorable"));
             }
             Err(err) => return Err(err),
         };
         if current.as_deref().is_some_and(private_image::rotating) {
-            conflicts.push(config::display_user_path(&path));
-            unrestorable = true;
-            continue;
+            return Err(error("snapshot_target_unrestorable"));
         }
         let observed = digest(current.as_deref());
         let codex_config =
@@ -526,76 +1187,81 @@ fn undo_reviewed_at(
         });
     }
 
+    // Seal the complete pre-undo file bytes and domain state under SnapshotV2
+    // before mutating any target so an abrupt crash mid-undo can safely resume
+    // or compensate without false conflicts or plaintext secret leakage.
+    let domain_bytes = Zeroizing::new(
+        serde_json::to_vec(&current_domain).map_err(|_| error("snapshot_image_invalid"))?,
+    );
+    let sealed_domain = String::from_utf8(cipher.file(id, "undo-domain", Some(&domain_bytes))?)
+        .map_err(|_| error("snapshot_image_invalid"))?;
+    if !private_image::available(&sealed_domain) {
+        return Err(error("snapshot_target_unrestorable"));
+    }
+    let mut journal_rows = Vec::with_capacity(writes.len());
+    let mut journal_files = Vec::with_capacity(writes.len());
+    for (ord, file) in writes.into_iter().enumerate() {
+        let path_str = file
+            .path
+            .to_str()
+            .ok_or_else(|| error("snapshot_path_encoding"))?
+            .to_owned();
+        let pre_undo_blob = cipher.file(
+            id,
+            &undo_file_scope(ord, &path_str),
+            file.current.as_deref(),
+        )?;
+        if !private_image::available(std::str::from_utf8(&pre_undo_blob).unwrap_or("")) {
+            return Err(error("snapshot_target_unrestorable"));
+        }
+        let preimage_hash = digest(file.preimage.as_deref());
+        journal_rows.push((
+            ord as i64,
+            path_str,
+            pre_undo_blob,
+            file.observed.clone(),
+            preimage_hash.clone(),
+        ));
+        journal_files.push(JournalFileEntry {
+            ord,
+            path: file.path,
+            preimage: file.preimage,
+            current: file.current,
+            observed: file.observed,
+            preimage_hash,
+            done: false,
+        });
+    }
+
     drop(db);
     let db = storage::writer(&lease)?;
-    let mut attempted = 0;
-    let mut domain_attempted = false;
-    let result = (|| {
-        for file in &writes {
-            attempted += 1;
-            domain.restore_file(
-                &file.path,
-                file.preimage.as_deref(),
-                file.observed.as_deref(),
-            )?;
-            if Zeroizing::new(config::read_user_file(&file.path)?).as_deref()
-                != file.preimage.as_deref()
-            {
-                return Err(error("snapshot_readback_mismatch"));
-            }
-        }
-        if !document.is_null() {
-            domain_attempted = true;
-            domain.restore(&document, &current_domain)?;
-        }
-        let time = now();
+    commit_tx(&db, |db| {
+        ensure_undo_journal_tables(db)?;
         db.execute(
-            "UPDATE history SET undone=?,published=1 WHERE id=? AND undone IS NULL",
-            params![time, id],
+            "INSERT INTO undo_journal(id,state,step,domain_done,payload) VALUES(?,'applying',0,0,?)",
+            params![id, sealed_domain],
         )?;
-        db.execute_batch("COMMIT")?;
-        snapshot.undone_at = Some(time);
-        snapshot.can_undo = false;
+        for (ord, path_str, pre_undo_blob, observed, preimage_hash) in &journal_rows {
+            db.execute(
+                "INSERT INTO undo_journal_files(id,ord,path,pre_undo,observed,preimage_hash,done)
+                 VALUES(?,?,?,?,?,?,0)",
+                params![id, ord, path_str, pre_undo_blob, observed, preimage_hash],
+            )?;
+        }
         Ok(())
-    })();
-    if let Err(err) = result {
-        let mut failed = domain_attempted && domain.compensate(&document, &current_domain).is_err();
-        for file in writes[..attempted].iter().rev() {
-            // A failed write may have reached disk. Revert only our own bytes.
-            let compensation = (|| {
-                let current = Zeroizing::new(config::read_user_file(&file.path)?);
-                if current.as_deref() == file.preimage.as_deref() {
-                    domain.restore_file(
-                        &file.path,
-                        file.current.as_deref(),
-                        digest(file.preimage.as_deref()).as_deref(),
-                    )?;
-                    if Zeroizing::new(config::read_user_file(&file.path)?).as_deref()
-                        != file.current.as_deref()
-                    {
-                        return Err(error("snapshot_readback_mismatch"));
-                    }
-                } else if current.as_deref() != file.current.as_deref() {
-                    // A third state is not ours to overwrite or claim as compensated.
-                    return Err(error("snapshot_compensation_incomplete"));
-                }
-                Ok::<(), AppError>(())
-            })();
-            failed |= compensation.is_err();
-        }
-        if failed {
-            return Err(error("snapshot_compensation_incomplete"));
-        }
-        return Err(err);
-    }
-    REPORTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|entry| entry.id != id);
-    Ok(UndoChangeSnapshotResult {
-        status: "undone".into(),
-        snapshot,
-        conflict_paths: vec![],
-        conflict_review_id: None,
-    })
+    })?;
+
+    apply_and_finalize(
+        dir,
+        &db,
+        id,
+        &mut snapshot,
+        &document,
+        &current_domain,
+        &mut journal_files,
+        0,
+        false,
+        false,
+        domain,
+    )
 }

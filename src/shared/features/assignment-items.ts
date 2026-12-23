@@ -91,7 +91,7 @@ export function skillAssignmentItem(skill: InstalledSkill): BulkAssignmentItem {
     readbackIdentity: skillReadbackIdentity(skill),
     sourceLabel:
       (skill.repoOwner ?? "").toLowerCase() === SKILLHUB_MARKET_OWNER
-        ? "Skill 市场"
+        ? "SkillHub"
         : skill.repoOwner && skill.repoName
           ? "GitHub 仓库"
           : "本地导入",

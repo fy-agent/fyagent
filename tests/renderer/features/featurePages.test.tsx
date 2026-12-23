@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -34,7 +35,6 @@ import {
   type AgentCatalogId,
   type InstalledSkill,
   type McpServer,
-  type SkillHubSkill,
   type UnmanagedSkill,
 } from "@/shared/features/types";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
@@ -42,7 +42,11 @@ import type { McpImportReport } from "@/shared/features/mcp";
 
 const MCP_SNAPSHOT_ID = "44444444-4444-4444-8444-444444444444";
 
-afterEach(() => {
+afterEach(async () => {
+  // Let the initial assignment recovery microtask settle before unmounting.
+  await act(async () => {
+    await Promise.resolve();
+  });
   cleanup();
   resetUndoToastStore();
   resetBulkAssignmentPendingLocks();
@@ -120,34 +124,6 @@ async function confirmMcpImport(user: UserEvent) {
   await user.click(within(dialog).getByRole("button", { name: "开始导入" }));
 }
 
-async function confirmInstallPath(
-  user: UserEvent,
-  dialog: HTMLElement,
-  path: string,
-  confirmName = "确认安装",
-) {
-  await user.click(within(dialog).getByRole("button", { name: "下一步" }));
-  expect(dialog).toHaveTextContent(path);
-  expect(
-    within(dialog).queryByRole("group", { name: "安装目标" }),
-  ).not.toBeInTheDocument();
-  await user.click(within(dialog).getByRole("button", { name: confirmName }));
-}
-
-async function confirmDirectInstall(
-  user: UserEvent,
-  dialog: HTMLElement,
-  path: string,
-  confirmName = "安装",
-) {
-  expect(
-    within(dialog).queryByRole("button", { name: "下一步" }),
-  ).not.toBeInTheDocument();
-  await user.click(within(dialog).getByText(/查看写入路径/));
-  expect(dialog).toHaveTextContent(path);
-  await user.click(within(dialog).getByRole("button", { name: confirmName }));
-}
-
 function installedSkill(
   id: string,
   name: string,
@@ -162,32 +138,6 @@ function installedSkill(
     updatedAt: 1,
     ...overrides,
   };
-}
-
-function marketSkill(overrides: Partial<SkillHubSkill> = {}): SkillHubSkill {
-  return {
-    key: "skillhub:review-skill",
-    slug: "review-skill",
-    name: "Review Skill",
-    description: "Review changes",
-    directory: "review-skill",
-    repoOwner: "skillhub.cn",
-    repoName: "review-skill",
-    repoBranch: "skillhub",
-    version: "1.0.0",
-    ownerName: "acme",
-    homepageUrl: "https://skillhub.cn/skills/review-skill",
-    readmeUrl: "https://skillhub.cn/skills/review-skill",
-    ...overrides,
-  };
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((resolvePromise) => {
-    resolve = resolvePromise;
-  });
-  return { promise, resolve };
 }
 
 describe("MCP management", () => {
@@ -764,25 +714,16 @@ describe("MCP management", () => {
     expect(onCloseMany).not.toHaveBeenCalled();
   });
 
-  it("keeps import actions on the same header row as Installed/Discover", async () => {
+  it("keeps MCP import and manual creation without discovery", async () => {
     const ports = createBrowserFeaturePorts();
     renderFeature(<McpPage />, ports);
 
     const header = document.querySelector("header.fy-feature-header");
     expect(header).not.toBeNull();
+    expect(screen.queryByRole("tab", { name: "发现" })).not.toBeInTheDocument();
     if (!(header instanceof HTMLElement)) {
       throw new Error("expected feature header");
     }
-    const tabs = screen.getByRole("tablist", { name: "MCP 视图" });
-    expect(header).toContainElement(tabs);
-    expect(
-      within(header).getByRole("button", { name: "导入现有" }),
-    ).toBeVisible();
-    expect(
-      within(header).getByRole("button", { name: "添加 MCP" }),
-    ).toBeVisible();
-
-    await userEvent.setup().click(screen.getByRole("tab", { name: "发现" }));
     expect(
       within(header).getByRole("button", { name: "导入现有" }),
     ).toBeVisible();
@@ -1498,344 +1439,19 @@ describe("MCP management", () => {
     await user.click(copyButton);
     expect(writeText).toHaveBeenCalledWith(directory);
   });
-
-  it("installs a zero-config catalog item onto the chosen MCP target", async () => {
-    const user = userEvent.setup();
-    const store: Record<string, McpServer> = {};
-    const create = vi.fn(async (server: McpServer) => {
-      store[server.id] = structuredClone(server);
-    });
-    const upsert = vi.fn(async () => undefined);
-    const ports = createBrowserFeaturePorts();
-    ports.mcp.getAll = vi.fn(async () => structuredClone(store));
-    ports.mcp.create = create;
-    ports.mcp.upsert = upsert;
-    renderFeature(<McpPage />, ports);
-
-    await screen.findByText("还没有 MCP 服务");
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-    const card = screen
-      .getByRole("heading", { name: "Time" })
-      .closest("article");
-    expect(card).not.toBeNull();
-    await user.click(
-      within(card as HTMLElement).getByRole("button", { name: "安装" }),
-    );
-
-    const picker = await screen.findByRole("dialog", { name: "安装 Time" });
-    expect(
-      within(picker).getByRole("group", { name: "安装目标" }),
-    ).toBeVisible();
-    expect(
-      within(picker)
-        .getAllByRole("checkbox")
-        .map((option) => option.getAttribute("aria-label")),
-    ).toEqual(MCP_TARGETS.map((app) => app.label));
-    // Uncheck default Claude Code and check WorkBuddy
-    await user.click(
-      within(picker).getByRole("checkbox", { name: "Claude Code" }),
-    );
-    await user.click(
-      within(picker).getByRole("checkbox", { name: "WorkBuddy" }),
-    );
-    expect(
-      within(picker).queryByRole("button", { name: "下一步" }),
-    ).not.toBeInTheDocument();
-    await user.click(within(picker).getByText("查看写入路径（1 个软件）"));
-    expect(create).not.toHaveBeenCalled();
-    expect(upsert).not.toHaveBeenCalled();
-    expect(picker).toHaveTextContent("~/.workbuddy/mcp.json");
-    await user.click(within(picker).getByRole("button", { name: "安装" }));
-
-    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
-    expect(upsert).not.toHaveBeenCalled();
-    expect(create.mock.calls[0]?.[0]).toMatchObject({
-      id: "time",
-      apps: createMcpAssignments(["workbuddy"]),
-      server: { type: "stdio", command: "uvx", args: ["mcp-server-time"] },
-    });
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("dialog", { name: "安装 Time" }),
-      ).not.toBeInTheDocument(),
-    );
-    const trust = await screen.findByRole("status", {
-      name: "WorkBuddy 信任提示",
-    });
-    expect(trust).toHaveTextContent("连接器");
-    expect(trust).toHaveTextContent("自定义连接器");
-    await user.click(within(trust).getByRole("button", { name: "知道了" }));
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("status", { name: "WorkBuddy 信任提示" }),
-      ).not.toBeInTheDocument(),
-    );
-  });
-
-  it("opens discover docs through the shared external-link outlet", async () => {
-    const user = userEvent.setup();
-    const openExternal = vi.fn(async () => undefined);
-    const ports = createBrowserFeaturePorts();
-    ports.settings.openExternal = openExternal;
-    renderFeature(<McpPage />, ports);
-
-    await user.click(await screen.findByRole("tab", { name: "发现" }));
-    const card = screen
-      .getByRole("heading", { name: "Time" })
-      .closest("article");
-    expect(card).not.toBeNull();
-    await user.click(
-      within(card as HTMLElement).getByRole("button", { name: "文档" }),
-    );
-    expect(openExternal).toHaveBeenCalledWith(
-      "https://github.com/modelcontextprotocol/servers/tree/main/src/time",
-    );
-  });
-
-  it("does not silently overwrite a conflicting catalog id", async () => {
-    const user = userEvent.setup();
-    const existing: McpServer = {
-      id: "time",
-      name: "Custom time",
-      apps: createMcpAssignments(["claude"]),
-      server: { type: "stdio", command: "python", args: ["time.py"] },
-    };
-    const store: Record<string, McpServer> = {
-      time: structuredClone(existing),
-    };
-    const create = vi.fn(async () => undefined);
-    const upsert = vi.fn(async (server: McpServer) => {
-      store[server.id] = structuredClone(server);
-    });
-    const ports = createBrowserFeaturePorts();
-    ports.mcp.getAll = vi.fn(async () => structuredClone(store));
-    ports.mcp.create = create;
-    ports.mcp.upsert = upsert;
-    renderFeature(<McpPage />, ports);
-
-    await screen.findByRole("heading", { name: "Custom time" });
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-    const card = screen
-      .getByRole("heading", { name: "Time" })
-      .closest("article");
-    expect(card).not.toBeNull();
-    expect(
-      within(card as HTMLElement).getByRole("button", { name: "已存在" }),
-    ).toBeDisabled();
-    expect(upsert).not.toHaveBeenCalled();
-    expect(create).not.toHaveBeenCalled();
-
-    await user.click(
-      within(card as HTMLElement).getByRole("button", { name: "重新配置" }),
-    );
-    await user.click(screen.getByRole("button", { name: "确认" }));
-    const picker = await screen.findByRole("dialog", {
-      name: "重新配置 Time",
-    });
-    await confirmInstallPath(user, picker, "~/.claude.json", "确认覆盖安装");
-    await waitFor(() =>
-      expect(upsert).toHaveBeenCalledWith(
-        expect.objectContaining({
-          id: "time",
-          server: {
-            type: "stdio",
-            command: "uvx",
-            args: ["mcp-server-time"],
-          },
-        }),
-        expect.objectContaining({ original: existing }),
-      ),
-    );
-    expect(create).not.toHaveBeenCalled();
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("dialog", { name: "重新配置 Time" }),
-      ).not.toBeInTheDocument(),
-    );
-  });
-
-  it("keeps catalog install dialogs free of launch-command details", async () => {
-    const user = userEvent.setup();
-    const store: Record<string, McpServer> = {};
-    const create = vi.fn(async (server: McpServer) => {
-      store[server.id] = structuredClone(server);
-    });
-    const upsert = vi.fn(async () => undefined);
-    const ports = createBrowserFeaturePorts();
-    ports.mcp.getAll = vi.fn(async () => structuredClone(store));
-    ports.mcp.create = create;
-    ports.mcp.upsert = upsert;
-    renderFeature(<McpPage />, ports);
-
-    await screen.findByText("还没有 MCP 服务");
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-    const card = screen
-      .getByRole("heading", { name: "高德地图 MCP" })
-      .closest("article");
-    expect(card).not.toBeNull();
-    await user.click(
-      within(card as HTMLElement).getByRole("button", { name: "配置并安装" }),
-    );
-
-    const dialog = await screen.findByRole("dialog", {
-      name: "安装 高德地图 MCP",
-    });
-    expect(dialog).not.toHaveTextContent("npx");
-    expect(dialog).not.toHaveTextContent("cmd");
-    expect(dialog).not.toHaveTextContent("mcp.amap.com");
-    expect(
-      within(dialog).getByRole("group", { name: "安装目标" }),
-    ).toBeVisible();
-    await user.type(
-      within(dialog).getByLabelText(/API Key/),
-      "amap-query-secret",
-    );
-    await confirmInstallPath(user, dialog, "~/.claude.json");
-    await waitFor(() =>
-      expect(create).toHaveBeenCalledWith(
-        expect.objectContaining({
-          id: "amap",
-          server: {
-            type: "http",
-            url: "https://mcp.amap.com/mcp?key=amap-query-secret",
-          },
-        }),
-      ),
-    );
-    expect(upsert).not.toHaveBeenCalled();
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("dialog", { name: "安装 高德地图 MCP" }),
-      ).not.toBeInTheDocument(),
-    );
-    expect(document.body).not.toHaveTextContent("amap-query-secret");
-  });
-
-  it("installs a zero-config China catalog item onto the chosen MCP target", async () => {
-    const user = userEvent.setup();
-    const store: Record<string, McpServer> = {};
-    const create = vi.fn(async (server: McpServer) => {
-      store[server.id] = structuredClone(server);
-    });
-    const upsert = vi.fn(async () => undefined);
-    const probeRuntimes = vi.fn(async () => ({ node: true, npx: true }));
-    const ports = createBrowserFeaturePorts();
-    ports.mcp.getAll = vi.fn(async () => structuredClone(store));
-    ports.mcp.create = create;
-    ports.mcp.upsert = upsert;
-    ports.mcp.probeRuntimes = probeRuntimes;
-    renderFeature(<McpPage />, ports);
-
-    await screen.findByText("还没有 MCP 服务");
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-    const card = screen
-      .getByRole("heading", { name: "AntV 图表 MCP" })
-      .closest("article");
-    expect(card).not.toBeNull();
-    await waitFor(() => expect(probeRuntimes).toHaveBeenCalledTimes(1));
-    expect(
-      await within(card as HTMLElement).findByText(
-        /已找到 Node\.js · 已找到 npx/,
-      ),
-    ).toBeVisible();
-    await user.click(
-      within(card as HTMLElement).getByRole("button", { name: "安装" }),
-    );
-
-    const picker = await screen.findByRole("dialog", {
-      name: "安装 AntV 图表 MCP",
-    });
-    await confirmDirectInstall(user, picker, "~/.claude.json");
-
-    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
-    expect(upsert).not.toHaveBeenCalled();
-    const installed = create.mock.calls[0]?.[0];
-    expect(installed?.id).toBe("antv-chart");
-    expect(installed?.apps).toEqual(createMcpAssignments(["claude"]));
-    expect(installed?.server.type).toBe("stdio");
-    expect(installed?.server.args).toEqual(
-      expect.arrayContaining(["-y", "@antv/mcp-server-chart"]),
-    );
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("dialog", { name: "安装 AntV 图表 MCP" }),
-      ).not.toBeInTheDocument(),
-    );
-    expect(
-      screen.queryByRole("status", { name: "WorkBuddy 信任提示" }),
-    ).not.toBeInTheDocument();
-  });
-
-  it("filters the discovery catalog by install mode", async () => {
-    const user = userEvent.setup();
-    const ports = createBrowserFeaturePorts();
-    renderFeature(<McpPage />, ports);
-
-    await screen.findByText("还没有 MCP 服务");
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-    await user.selectOptions(screen.getByLabelText("分类筛选"), "ready");
-    expect(
-      screen.getByRole("heading", { name: "Playwright MCP" }),
-    ).toBeVisible();
-    expect(
-      screen.queryByRole("heading", { name: "高德地图 MCP" }),
-    ).not.toBeInTheDocument();
-
-    await user.selectOptions(screen.getByLabelText("分类筛选"), "configure");
-    expect(screen.getByRole("heading", { name: "高德地图 MCP" })).toBeVisible();
-    expect(
-      screen.queryByRole("heading", { name: "Playwright MCP" }),
-    ).not.toBeInTheDocument();
-
-    await user.selectOptions(screen.getByLabelText("分类筛选"), "fde");
-    expect(
-      screen.getByRole("heading", { name: "腾讯云 CloudBase MCP" }),
-    ).toBeVisible();
-    expect(
-      screen.getByRole("heading", { name: "飞书 OpenAPI MCP" }),
-    ).toBeVisible();
-    expect(
-      screen.queryByRole("heading", { name: "HowToCook 菜谱 MCP" }),
-    ).not.toBeInTheDocument();
-    await user.type(
-      screen.getByRole("searchbox", { name: "搜索精选 MCP" }),
-      "DMS",
-    );
-    expect(
-      screen.getByRole("heading", { name: "阿里云 DMS MCP" }),
-    ).toBeVisible();
-    expect(
-      screen.queryByRole("heading", { name: "腾讯云 CloudBase MCP" }),
-    ).not.toBeInTheDocument();
-  });
 });
 
 describe("Skills management", () => {
-  it("keeps check-update actions on the same header row after switching to Discover", async () => {
-    const user = userEvent.setup();
+  it("keeps ZIP, import and updates without discovery", async () => {
     const ports = createBrowserFeaturePorts();
     renderFeature(<SkillsPage />, ports);
 
     const header = document.querySelector("header.fy-feature-header");
     expect(header).not.toBeNull();
+    expect(screen.queryByRole("tab", { name: "发现" })).not.toBeInTheDocument();
     if (!(header instanceof HTMLElement)) {
       throw new Error("expected feature header");
     }
-    expect(header).toContainElement(
-      screen.getByRole("tablist", { name: "Skills 视图" }),
-    );
-    expect(
-      within(header).getByRole("button", { name: "导入本地 Skill" }),
-    ).toBeVisible();
-    expect(
-      within(header).getByRole("button", { name: "从 ZIP 安装" }),
-    ).toBeVisible();
-    expect(
-      within(header).getByRole("button", { name: "检查更新" }),
-    ).toBeVisible();
-    expect(within(header).getByRole("button", { name: "更多" })).toBeVisible();
-
-    await user.click(screen.getByRole("tab", { name: "发现" }));
     expect(
       within(header).getByRole("button", { name: "导入本地 Skill" }),
     ).toBeVisible();
@@ -1929,7 +1545,6 @@ describe("Skills management", () => {
       "导入未完成；可重新选择仍未管理的项目并预览重试。",
     );
     await user.click(within(dialog).getByRole("button", { name: "取消" }));
-    await user.click(screen.getByRole("tab", { name: "发现" }));
     expect(screen.queryByText("尚未配置仓库")).not.toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "仓库" })).not.toBeInTheDocument();
     expect(
@@ -2129,7 +1744,7 @@ describe("Skills management", () => {
     await user.click(screen.getByRole("button", { name: "安装信息" }));
     expect(
       within(screen.getByRole("region", { name: "Skill 详情" })).getAllByText(
-        "Skill 市场",
+        "SkillHub",
         { exact: true },
       ),
     ).toHaveLength(1);
@@ -2142,483 +1757,6 @@ describe("Skills management", () => {
     expect(
       screen.queryByRole("button", { name: "打开仓库" }),
     ).not.toBeInTheDocument();
-  });
-
-  it("keeps discovery installation locked until authority refresh completes", async () => {
-    const user = userEvent.setup();
-    const discoverable = marketSkill();
-    const installed = {
-      ...installedSkill("review-skill", "Review Skill"),
-      repoOwner: discoverable.repoOwner,
-      repoName: discoverable.repoName,
-    };
-    const refreshed = deferred<InstalledSkill[]>();
-    let installedReads = 0;
-    const ports = createBrowserFeaturePorts();
-    ports.skills.getInstalled = vi.fn(() => {
-      installedReads += 1;
-      return installedReads === 1 ? Promise.resolve([]) : refreshed.promise;
-    });
-    ports.skills.searchSkillHub = async () => ({
-      query: "",
-      skills: [discoverable],
-      totalCount: 1,
-    });
-    ports.skills.installSkillHub = vi.fn(async () => [installed]);
-
-    renderFeature(<SkillsPage />, ports);
-    await screen.findByText("还没有安装 Skill");
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-    const install = await screen.findByRole("button", {
-      name: "安装",
-    });
-
-    await user.click(install);
-    const picker = await screen.findByRole("dialog", {
-      name: "安装 Review Skill",
-    });
-    await confirmDirectInstall(user, picker, "~/.claude/skills/review-skill");
-    await waitFor(() => expect(install).toBeDisabled());
-    fireEvent.click(install);
-    expect(ports.skills.installSkillHub).toHaveBeenCalledTimes(1);
-
-    refreshed.resolve([installed]);
-    expect(
-      await screen.findByRole("button", { name: "已安装" }),
-    ).toBeDisabled();
-    expect(ports.skills.getInstalled).toHaveBeenCalledTimes(2);
-  });
-
-  it("refreshes authority after a partially failed discovery installation", async () => {
-    const user = userEvent.setup();
-    const discoverable = marketSkill();
-    const installed = {
-      ...installedSkill("review-skill", "Review Skill"),
-      repoOwner: discoverable.repoOwner,
-      repoName: discoverable.repoName,
-    };
-    let backendInstalled = false;
-    const getInstalled = vi.fn(async () =>
-      backendInstalled ? [installed] : [],
-    );
-    const ports = createBrowserFeaturePorts();
-    ports.skills.getInstalled = getInstalled;
-    ports.skills.searchSkillHub = async () => ({
-      query: "",
-      skills: [discoverable],
-      totalCount: 1,
-    });
-    ports.skills.installSkillHub = vi.fn(async () => {
-      backendInstalled = true;
-      throw new Error("partial install");
-    });
-
-    renderFeature(<SkillsPage />, ports);
-    await screen.findByText("还没有安装 Skill");
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-    await user.click(await screen.findByRole("button", { name: "安装" }));
-    await confirmDirectInstall(
-      user,
-      await screen.findByRole("dialog", { name: "安装 Review Skill" }),
-      "~/.claude/skills/review-skill",
-    );
-
-    expect(await screen.findByText("请稍后重试。")).toBeVisible();
-    expect(screen.queryByText("partial install")).not.toBeInTheDocument();
-    expect(
-      await screen.findByRole("button", { name: "已安装" }),
-    ).toBeDisabled();
-    expect(getInstalled).toHaveBeenCalledTimes(2);
-  });
-
-  it("renders Skill discovery as a marketplace card grid without select switchers", async () => {
-    const user = userEvent.setup();
-    const discoverable = marketSkill();
-    const ports = createBrowserFeaturePorts();
-    const openExternal = vi.fn(async () => undefined);
-    const installSkillHub = vi.fn(async () => []);
-    ports.settings.openExternal = openExternal;
-    ports.skills.installSkillHub = installSkillHub;
-    ports.skills.searchSkillHub = async () => ({
-      query: "",
-      skills: [discoverable],
-      totalCount: 1,
-    });
-
-    renderFeature(<SkillsPage />, ports);
-    await screen.findByText("还没有安装 Skill");
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-
-    expect(
-      screen.queryByRole("combobox", { name: "安装目标" }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("tablist", { name: "安装目标" }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "管理仓库" }),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByText(/将安装到 /)).not.toBeInTheDocument();
-    expect(
-      screen.getByRole("searchbox", { name: "搜索 Skill 市场" }),
-    ).toBeVisible();
-    expect(
-      screen.queryByRole("tab", { name: "Skill 市场" }),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByRole("tab", { name: "仓库" })).not.toBeInTheDocument();
-    expect(
-      screen.queryByText(/Skill 市场 · \d+ \/ \d+/),
-    ).not.toBeInTheDocument();
-    expect(screen.getByRole("tablist", { name: "分类筛选" })).toBeVisible();
-    expect(
-      within(screen.getByRole("tablist", { name: "分类筛选" })).getByRole(
-        "tab",
-        { name: "全部", selected: true },
-      ),
-    ).toBeVisible();
-    expect(screen.getByRole("tab", { name: "办公效率" })).toBeVisible();
-    expect(screen.getByRole("tab", { name: "开发编程" })).toBeVisible();
-    expect(screen.getByRole("tab", { name: "IT 运维与安全" })).toBeVisible();
-    const card = await screen.findByRole("heading", { name: "Review Skill" });
-    const article = card.closest("article");
-    expect(article).not.toBeNull();
-    expect(
-      within(article as HTMLElement).getByText("Review changes"),
-    ).toBeVisible();
-    expect(
-      within(article as HTMLElement).queryByText("acme/skills"),
-    ).not.toBeInTheDocument();
-    await user.click(
-      within(article as HTMLElement).getByRole("button", { name: "主页" }),
-    );
-    expect(openExternal).toHaveBeenCalledWith(discoverable.homepageUrl);
-    await user.click(await screen.findByRole("button", { name: "安装" }));
-    const picker = await screen.findByRole("dialog", {
-      name: "安装 Review Skill",
-    });
-    expect(
-      within(picker)
-        .getAllByRole("checkbox")
-        .map((option) => option.getAttribute("aria-label")),
-    ).toEqual(SKILL_TARGETS.map((app) => app.label));
-    expect(
-      within(picker).getByRole("checkbox", {
-        name: "Claude Code",
-      }),
-    ).toBeChecked();
-    expect(
-      picker.querySelectorAll("img.fy-feature-assignment-icon"),
-    ).toHaveLength(SKILL_TARGETS.length);
-    await user.click(
-      within(picker).getByRole("checkbox", { name: "Claude Code" }),
-    );
-    await user.click(
-      within(picker).getByRole("checkbox", { name: "WorkBuddy" }),
-    );
-    await confirmDirectInstall(
-      user,
-      picker,
-      "~/.workbuddy/skills/review-skill",
-    );
-    await waitFor(() =>
-      expect(installSkillHub).toHaveBeenCalledWith("review-skill", "workbuddy"),
-    );
-  });
-
-  it("opens the full discovery description in a details dialog", async () => {
-    const user = userEvent.setup();
-    const longDescription =
-      "Review changes across a long skill summary that must not stretch the discovery card. ".repeat(
-        8,
-      );
-    const ports = createBrowserFeaturePorts();
-    ports.skills.searchSkillHub = async () => ({
-      query: "",
-      skills: [{ ...marketSkill(), description: longDescription }],
-      totalCount: 1,
-    });
-
-    renderFeature(<SkillsPage />, ports);
-    await screen.findByText("还没有安装 Skill");
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-    const card = (
-      await screen.findByRole("heading", { name: "Review Skill" })
-    ).closest("article");
-    expect(card).not.toBeNull();
-    expect(
-      within(card as HTMLElement).getByRole("button", { name: "详情" }),
-    ).toBeVisible();
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    await user.click(
-      within(card as HTMLElement).getByRole("button", { name: "详情" }),
-    );
-    const dialog = await screen.findByRole("dialog", { name: "Review Skill" });
-    expect(dialog).toHaveTextContent(longDescription.trim());
-    expect(dialog).toHaveTextContent("Skill 市场");
-    expect(dialog).toHaveTextContent("review-skill");
-    await user.click(within(dialog).getByRole("button", { name: "关闭" }));
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  });
-
-  it("renders Skill 市场 results with Chinese copy, author, and homepage", async () => {
-    const user = userEvent.setup();
-    const ports = createBrowserFeaturePorts();
-    const openExternal = vi.fn(async () => undefined);
-    const installSkillHub = vi.fn(async () => []);
-    ports.settings.openExternal = openExternal;
-    ports.skills.installSkillHub = installSkillHub;
-    ports.skills.searchSkillHub = async () => ({
-      query: "",
-      totalCount: 48,
-      skills: [
-        {
-          key: "skillhub:tencent-docs",
-          slug: "tencent-docs",
-          name: "腾讯文档",
-          description: "腾讯文档在线云文档平台",
-          directory: "tencent-docs",
-          repoOwner: "skillhub.cn",
-          repoName: "tencent-docs",
-          repoBranch: "1.0.41",
-          version: "1.0.41",
-          ownerName: "tencent-adm",
-          installs: 8107,
-          homepageUrl: "https://skillhub.cn/skills/tencent-docs",
-          readmeUrl: "https://skillhub.cn/skills/tencent-docs",
-          category: "office-efficiency",
-        },
-      ],
-    });
-
-    renderFeature(<SkillsPage />, ports);
-    await screen.findByText("还没有安装 Skill");
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-
-    expect(
-      screen.getByRole("searchbox", { name: "搜索 Skill 市场" }),
-    ).toBeVisible();
-    expect(
-      screen.queryByRole("tab", { name: "Skill 市场" }),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByRole("tab", { name: "仓库" })).not.toBeInTheDocument();
-    expect(
-      screen.queryByText(/Skill 市场 · \d+ \/ \d+/),
-    ).not.toBeInTheDocument();
-    const card = await screen.findByRole("heading", { name: "腾讯文档" });
-    const article = card.closest("article");
-    expect(article).not.toBeNull();
-    expect(
-      within(article as HTMLElement).getByText("腾讯文档在线云文档平台"),
-    ).toBeVisible();
-    expect(
-      within(article as HTMLElement).queryByText(/来自 /),
-    ).not.toBeInTheDocument();
-    expect(
-      within(article as HTMLElement).getByText(
-        "办公效率 · v1.0.41 · tencent-adm",
-      ),
-    ).toBeVisible();
-    expect(screen.queryByText(/将安装到 /)).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("heading", { name: /skillhub\.cn/ }),
-    ).not.toBeInTheDocument();
-    await user.click(
-      within(article as HTMLElement).getByRole("button", { name: "主页" }),
-    );
-    expect(openExternal).toHaveBeenCalledWith(
-      "https://skillhub.cn/skills/tencent-docs",
-    );
-    await user.click(
-      within(article as HTMLElement).getByRole("button", { name: "详情" }),
-    );
-    const dialog = await screen.findByRole("dialog", { name: "腾讯文档" });
-    expect(dialog).toHaveTextContent("Skill 市场");
-    expect(dialog).toHaveTextContent("办公效率");
-    expect(dialog).toHaveTextContent("tencent-docs");
-    expect(dialog).toHaveTextContent("tencent-adm");
-    await user.click(within(dialog).getByRole("button", { name: "关闭" }));
-    await user.click(
-      within(article as HTMLElement).getByRole("button", { name: "安装" }),
-    );
-    await confirmDirectInstall(
-      user,
-      await screen.findByRole("dialog", { name: "安装 腾讯文档" }),
-      "~/.claude/skills/tencent-docs",
-    );
-    await waitFor(() =>
-      expect(installSkillHub).toHaveBeenCalledWith("tencent-docs", "claude"),
-    );
-  });
-
-  it("blocks discovery installation when installed authority is unavailable", async () => {
-    const user = userEvent.setup();
-    const ports = createBrowserFeaturePorts();
-    ports.skills.getInstalled = vi.fn(async () => {
-      throw new Error("installed authority unavailable");
-    });
-    ports.skills.searchSkillHub = async () => ({
-      query: "",
-      skills: [marketSkill()],
-      totalCount: 1,
-    });
-
-    renderFeature(<SkillsPage />, ports);
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-
-    expect(
-      await screen.findByText("无法加载已安装 Skills", undefined, {
-        timeout: 5_000,
-      }),
-    ).toBeVisible();
-    expect(
-      screen.queryByRole("button", { name: "安装" }),
-    ).not.toBeInTheDocument();
-  });
-
-  it("paginates Skill 市场 discovery with page size 21", async () => {
-    const user = userEvent.setup();
-    const all = Array.from({ length: 60 }, (_, index) =>
-      marketSkill({
-        key: `skillhub:skill-${index}`,
-        slug: `skill-${index}`,
-        name: `Paged Skill ${index + 1}`,
-        directory: `skill-${index}`,
-        repoName: `skill-${index}`,
-        homepageUrl: `https://skillhub.cn/skills/skill-${index}`,
-        readmeUrl: `https://skillhub.cn/skills/skill-${index}`,
-      }),
-    );
-    const searchSkillHub = vi.fn(
-      async (_query: string, limit: number, offset: number) => ({
-        query: _query,
-        skills: all.slice(offset, offset + limit),
-        totalCount: all.length,
-      }),
-    );
-    const ports = createBrowserFeaturePorts();
-    ports.skills.searchSkillHub = searchSkillHub;
-
-    renderFeature(<SkillsPage />, ports);
-    await screen.findByText("还没有安装 Skill");
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-    expect(
-      await screen.findByRole("heading", { name: "Paged Skill 1" }),
-    ).toBeVisible();
-    expect(
-      screen.queryByRole("heading", { name: "Paged Skill 22" }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByText(/Skill 市场 · \d+ \/ \d+/),
-    ).not.toBeInTheDocument();
-
-    const pagination = screen.getByRole("navigation", {
-      name: "Skill 市场分页",
-    });
-    await user.click(within(pagination).getByRole("button", { name: "3" }));
-
-    expect(
-      await screen.findByRole("heading", { name: "Paged Skill 43" }),
-    ).toBeVisible();
-    expect(
-      await screen.findByRole("heading", { name: "Paged Skill 51" }),
-    ).toBeVisible();
-    await waitFor(() =>
-      expect(searchSkillHub).toHaveBeenCalledWith("", 21, 42, ""),
-    );
-  });
-
-  it("filters Skill 市场 discovery by official category", async () => {
-    const user = userEvent.setup();
-    const searchSkillHub = vi.fn(
-      async (
-        _query: string,
-        _limit: number,
-        _offset: number,
-        category = "",
-      ) => ({
-        query: _query,
-        skills: [
-          marketSkill({
-            name:
-              category === "office-efficiency" ? "办公 Skill" : "全部 Skill",
-            category: category || undefined,
-          }),
-        ],
-        totalCount: 1,
-      }),
-    );
-    const ports = createBrowserFeaturePorts();
-    ports.skills.searchSkillHub = searchSkillHub;
-
-    renderFeature(<SkillsPage />, ports);
-    await screen.findByText("还没有安装 Skill");
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-    expect(
-      await screen.findByRole("heading", { name: "全部 Skill" }),
-    ).toBeVisible();
-    await waitFor(() =>
-      expect(searchSkillHub).toHaveBeenCalledWith("", 21, 0, ""),
-    );
-
-    await user.click(screen.getByRole("tab", { name: "办公效率" }));
-    expect(
-      await screen.findByRole("heading", { name: "办公 Skill" }),
-    ).toBeVisible();
-    await waitFor(() =>
-      expect(searchSkillHub).toHaveBeenCalledWith(
-        "",
-        21,
-        0,
-        "office-efficiency",
-      ),
-    );
-    expect(
-      screen.queryByRole("tab", { name: "Skill 市场" }),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByRole("tab", { name: "仓库" })).not.toBeInTheDocument();
-  });
-
-  it("resets Skill 市场 discovery to page 1 when search changes", async () => {
-    const user = userEvent.setup();
-    const all = Array.from({ length: 22 }, (_, index) =>
-      marketSkill({
-        key: `skillhub:skill-${index}`,
-        slug: `skill-${index}`,
-        name: `Paged Skill ${index + 1}`,
-        directory: `skill-${index}`,
-        repoName: `skill-${index}`,
-      }),
-    );
-    const searchSkillHub = vi.fn(
-      async (query: string, limit: number, offset: number) => ({
-        query,
-        skills: all.slice(offset, offset + limit),
-        totalCount: all.length,
-      }),
-    );
-    const ports = createBrowserFeaturePorts();
-    ports.skills.searchSkillHub = searchSkillHub;
-
-    renderFeature(<SkillsPage />, ports);
-    await screen.findByText("还没有安装 Skill");
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-    await screen.findByRole("heading", { name: "Paged Skill 1" });
-    await user.click(
-      within(
-        screen.getByRole("navigation", { name: "Skill 市场分页" }),
-      ).getByRole("button", { name: "2" }),
-    );
-    await screen.findByRole("heading", { name: "Paged Skill 22" });
-
-    await user.type(
-      screen.getByRole("searchbox", { name: "搜索 Skill 市场" }),
-      "paged",
-    );
-
-    await waitFor(
-      () => expect(searchSkillHub).toHaveBeenCalledWith("paged", 21, 0, ""),
-      { timeout: 2_000 },
-    );
   });
 
   it("treats a cancelled ZIP picker as a no-op", async () => {
@@ -2803,86 +1941,6 @@ describe("Skills management", () => {
     ).toBeVisible();
   });
 
-  it.each(["other-author", "skillhub.cn"])(
-    "does not use a list entry from %s instead of a missing SkillHub install receipt (P1-4)",
-    async (owner) => {
-      const user = userEvent.setup();
-      const ports = createBrowserFeaturePorts();
-      const otherAuthorsSkill = installedSkill(
-        "other-owner/shared-name/shared-name",
-        "Other Author Skill",
-        {
-          directory: "shared-name",
-          repoOwner: "other-author",
-          contentHash: "hash",
-          sourceRevision: "a".repeat(64),
-          apps: createAssignments(["claude"]),
-          repoName: "shared-name",
-        },
-      );
-      ports.skills.getInstalled = vi.fn(async () => [otherAuthorsSkill]);
-      ports.skills.installSkillHub = vi.fn(async () => {
-        if (owner === "skillhub.cn")
-          ports.skills.getInstalled = vi.fn(async () => [
-            {
-              ...otherAuthorsSkill,
-              id: "skillhub:shared-name",
-              repoOwner: owner,
-              name: "Official Shared Skill",
-            },
-          ]);
-        return [];
-      });
-      const assign = vi.fn<typeof ports.changeSnapshots.assign>();
-      ports.changeSnapshots.assign = assign;
-      const toggleApp = vi.fn(async () => true);
-      ports.skills.toggleApp = toggleApp;
-      ports.skills.searchSkillHub = async () => ({
-        query: "",
-        totalCount: 1,
-        skills: [
-          {
-            ...marketSkill(),
-            key: "skillhub:shared-name",
-            slug: "shared-name",
-            name: "Official Shared Skill",
-            directory: "shared-name",
-            repoOwner: "skillhub.cn",
-            repoName: "shared-name",
-          },
-        ],
-      });
-
-      renderFeature(<SkillsPage />, ports);
-      await screen.findByRole("heading", { name: "Other Author Skill" });
-      await user.click(screen.getByRole("tab", { name: "发现" }));
-      await user.click(await screen.findByRole("button", { name: "安装" }));
-      const picker = await screen.findByRole("dialog", {
-        name: "安装 Official Shared Skill",
-      });
-      await user.click(
-        within(picker).getByRole("checkbox", { name: "OpenCode" }),
-      );
-      mockReadiness(ports, {
-        "claude-code": "installed",
-        opencode: "installed",
-      });
-      await user.click(within(picker).getByRole("button", { name: "安装" }));
-
-      await waitFor(() =>
-        expect(ports.skills.installSkillHub).toHaveBeenCalledWith(
-          "shared-name",
-          "claude",
-        ),
-      );
-      expect(toggleApp).not.toHaveBeenCalled();
-      expect(assign).not.toHaveBeenCalled();
-      expect(
-        await screen.findByText(/首目标已存在同名目录或未返回新安装的 Skill/),
-      ).toBeVisible();
-    },
-  );
-
   it("reports skipped ZIP installs honestly instead of claiming success (P2-5)", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
@@ -2899,44 +1957,5 @@ describe("Skills management", () => {
       await screen.findByText("ZIP 中的 Skill已存在，已跳过重复安装"),
     ).toBeVisible();
     expect(screen.queryByText("ZIP 安装完成")).not.toBeInTheDocument();
-  });
-
-  it("reports MCP install notice based on readback and readiness without claiming unconfigured Grok Build wrote files (P2-6)", async () => {
-    const user = userEvent.setup();
-    const store: Record<string, McpServer> = {};
-    const create = vi.fn(async (server: McpServer) => {
-      store[server.id] = structuredClone(server);
-    });
-    const upsert = vi.fn(async () => undefined);
-    const ports = createBrowserFeaturePorts();
-    ports.mcp.getAll = vi.fn(async () => structuredClone(store));
-    ports.mcp.create = create;
-    ports.mcp.upsert = upsert;
-    mockReadiness(ports, { "claude-code": "installed" });
-
-    renderFeature(<McpPage />, ports);
-    await screen.findByText("还没有 MCP 服务");
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-    const card = screen
-      .getByRole("heading", { name: "Time" })
-      .closest("article");
-    await user.click(
-      within(card as HTMLElement).getByRole("button", { name: "安装" }),
-    );
-    const picker = await screen.findByRole("dialog", { name: "安装 Time" });
-    await user.click(
-      within(picker).getByRole("checkbox", { name: "Grok Build" }),
-    );
-    await user.click(within(picker).getByRole("button", { name: "安装" }));
-
-    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
-    expect(upsert).not.toHaveBeenCalled();
-    expect(await screen.findByText("MCP 已保存到 Claude Code")).toBeVisible();
-    expect(
-      await screen.findByText(/Grok Build 无法确认本地安装或外部配置/),
-    ).toBeVisible();
-    expect(
-      screen.queryByText(/MCP 已安装到 .*Grok Build/),
-    ).not.toBeInTheDocument();
   });
 });

@@ -685,14 +685,6 @@ export const RUST_ALLOWANCE_CONTRACT = Object.freeze([
       "#[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600); }",
   }),
   Object.freeze({
-    id: "guarded-runtime-executable-mode-test",
-    file: "src-tauri/src/services/tooling/mcp_runtime.rs",
-    condition: "#[cfg(unix)]",
-    next: "{",
-    block:
-      "#[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o644)).unwrap(); assert!(!inspect(&paths).npx); std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o755)).unwrap(); }",
-  }),
-  Object.freeze({
     id: "guarded-workbuddy-restore-owned",
     file: "src-tauri/src/services/workbuddy/subscription.rs",
     condition: '#[cfg(not(target_os = "windows"))]',
@@ -703,14 +695,6 @@ export const RUST_ALLOWANCE_CONTRACT = Object.freeze([
 ]);
 const RUST_CFG_MACRO_CONTRACT = Object.freeze(
   [
-    [
-      "src-tauri/src/services/tooling/mcp_runtime.rs",
-      "cfg!(windows)",
-      2,
-      [
-        '#[cfg(test)] mod tests { use super::*; #[test] fn fixed_mcp_runtime_probe_only_reads_executable_metadata() { let dir = tempfile::tempdir().unwrap(); let paths = vec![dir.path().to_owned()]; assert_eq!( inspect(&paths), Availability { node: false, npx: false } ); let node = dir .path() .join(if cfg!(windows) { "node.exe" } else { "node" }); let npx = dir .path() .join(if cfg!(windows) { "npx.cmd" } else { "npx" }); std::fs::create_dir(&node).unwrap(); let marker = dir.path().join("unexpected"); std::fs::write( &npx, format!("#!/bin/sh\\necho ran > \\"{}\\"\\n", marker.display()), ) .unwrap(); #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o644)).unwrap(); assert!(!inspect(&paths).npx); std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o755)).unwrap(); } assert_eq!( inspect(&paths), Availability { node: false, npx: true } ); assert!(!marker.exists()); } }',
-      ],
-    ],
     [
       "src-tauri/src/lib.rs",
       'cfg!(target_os="macos")',

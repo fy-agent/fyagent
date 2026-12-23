@@ -2,14 +2,13 @@
 
 ## 1. Scope / Trigger
 
-Read this contract before changing the Renderer MCP installed/discovery views,
+Read this contract before changing the installed MCP management page,
 quick/advanced editor, presets, import, target assignment, bulk assignment,
 ordinary-detail redaction, or MCP mutation/error handling.
 
 Primary owners are:
 
-- `src/pages/mcp/Page.tsx`, `Discovery.tsx`, `InstallDialog.tsx`, and
-  `catalog.ts` for current route behavior;
+- `src/pages/mcp/Page.tsx`, `McpEditor.tsx` and `matrixAudit.ts` for the management route, import, manual editing and installed permission classification,
 - `src/shared/features/mcp.ts` for renderer MCP types;
 - `src/shared/features/mcpSecurity.ts` and the MCP helpers in
   `src/shared/features/helpers.ts` for display/search redaction and editor
@@ -26,7 +25,7 @@ live-file ordering, import, and conflict semantics are owned by
 QoderWork/TRAE external MCP preflight is not part of this management page; it
 uses `ExternalMcpPort` in the relevant Agent configuration flow.
 
-FDE discovery membership and cloud/data command/env defaults are owned by
+Historical recipe identities for installed permission classification are documented in
 [FDE MCP Catalogue](./mcp-fde-catalog.md); do not duplicate those recipes here.
 
 ## 2. Signatures
@@ -161,10 +160,7 @@ source identity/order or failure shape cannot be presented as successful import.
   required.
 - A global new editor draft starts from empty `DEFAULT_NEW_APPS`: save to the
   library without assigning an Agent. An explicit `creationTarget` prop may
-  select only that one target; remembered discovery preferences are not authority
-  for manual creation. Editing starts from stored flags. Discovery still uses
-  its single selected target and confirmation. The editor makes library-only
-  versus selected-target persistence explicit before saving.
+  select only that one target. Editing starts from stored flags. Show the user whether the action saves to the library or writes selected targets.
 - Native unified upsert validates the base transport shape before DB writes or
   removal of old assignments. Target-specific projection may still partially
   fail after save; this does not introduce an atomic multi-target transaction.
@@ -225,7 +221,7 @@ source identity/order or failure shape cannot be presented as successful import.
   copy/log/analytics path must explicitly redact env/header values and
   secret-bearing URL/argument positions before release.
 
-### Discovery, import, assignment, and trust copy
+### Import, assignment, and trust copy
 
 - Installed detail shows source and transport in its header. Configuration and
   provenance share one installation section, collapsed by default and expandable
@@ -234,8 +230,7 @@ source identity/order or failure shape cannot be presented as successful import.
 - Copy-only directory assertions target `CopyablePath` itself. An explicitly
   displayed absolute command can legitimately contain the same directory;
   combining metadata must not turn that fact into a false redaction failure.
-- Discovery uses the local reviewed catalog and builds an `McpServer` for
-  `McpPort.upsert`; it is not a runtime/network test of the recipe.
+- The management page has no discovery tab or market actions. Keep local permission classification for existing entries. Preserve tool inventory and diagnostics for configured servers.
 - The header owns add/import actions, including when the installed list is empty.
   Import delegates to `importFromApps()` and reports the returned imported count.
   Native code owns per-target parsing and conflict behavior.

@@ -550,7 +550,8 @@ function ConnectionActionDialogContent({
             </InlineNotice>
           ) : preview.isError ? (
             <InlineNotice tone="warning">
-              无法确认文件影响。请检查账号用途及软件状态，关闭后重新打开；尚未修改任何文件。
+              {managedAuthReasonCopy(failure) ??
+                "无法确认文件影响。请检查账号用途及软件状态，关闭后重新打开；尚未修改任何文件。"}
             </InlineNotice>
           ) : null}
         </>

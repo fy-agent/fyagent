@@ -545,6 +545,7 @@ where
             if row.credential.provider != provider
                 || row.credential.status != CredentialStatus::Ready
                 || !is_native_quota_session(&row.credential)
+                || self.detached_opencode(&row.credential)
             {
                 continue;
             }
@@ -630,14 +631,31 @@ where
     ) -> Result<ManagedAuthMutationResult, ManagedAuthCoreError> {
         let authority = self.authority_lock()?;
         let rows = self.credentials_for_account(account_id)?;
-        let Some(selected) = rows
-            .iter()
-            .find(|row| row.credential.status == CredentialStatus::Ready)
-        else {
+        if rows.is_empty() {
             return Err(ManagedAuthCoreError::NotFound);
-        };
-        if account_revision(selected) != expected_revision {
+        }
+        let sibling_refs: Vec<&CredentialWithIdentity> = rows.iter().collect();
+        if account_summary_revision(&sibling_refs) != expected_revision {
             return Err(ManagedAuthCoreError::Stale);
+        }
+        let provider = rows[0].identity.provider;
+        let (purpose, consumer) = purpose_for_provider(provider);
+        let Some(selected) = rows.iter().find(|row| {
+            row.credential.provider == provider
+                && row.credential.purpose == purpose
+                && row.credential.consumer == consumer
+                && row.credential.status == CredentialStatus::Ready
+                && row.credential.refresh_owner == RefreshOwner::Fyagent
+        }) else {
+            return Err(ManagedAuthCoreError::Conflict);
+        };
+        if let Some(reason) = self.refresh_advisory(&selected.credential) {
+            if !matches!(
+                reason,
+                ManagedAuthReasonCode::RefreshPaused | ManagedAuthReasonCode::RefreshRateLimited
+            ) {
+                return Err(ManagedAuthCoreError::Conflict);
+            }
         }
         self.admitted_bundle(&selected.credential)?;
         let now = chrono::Utc::now().timestamp();
@@ -661,10 +679,11 @@ where
     ) -> Result<ManagedAuthAccountRemovalPreview, ManagedAuthCoreError> {
         self.upsert_proxy_connections()?;
         let rows = self.credentials_for_account(account_id)?;
-        let Some(selected) = rows.first() else {
+        if rows.is_empty() {
             return Err(ManagedAuthCoreError::NotFound);
-        };
-        let actual_revision = account_revision(selected);
+        }
+        let sibling_refs: Vec<&CredentialWithIdentity> = rows.iter().collect();
+        let actual_revision = account_summary_revision(&sibling_refs);
         if actual_revision != expected_revision {
             return Err(ManagedAuthCoreError::Stale);
         }
@@ -1769,6 +1788,15 @@ where
                         .retain(|action| !matches!(action, ManagedAuthAccountAction::SetDefault));
                 }
             }
+            let can_reauthenticate = matches!(
+                row.identity.provider,
+                ManagedAuthProvider::Openai | ManagedAuthProvider::Xai
+            ) && !account.reauth_consumers.is_empty();
+            if !can_reauthenticate {
+                account
+                    .allowed_actions
+                    .retain(|action| !matches!(action, ManagedAuthAccountAction::Reauthenticate));
+            }
             self.quota.project(&mut account, &rows);
             accounts.push(account);
         }
@@ -2283,6 +2311,21 @@ pub(super) fn account_revision(row: &CredentialWithIdentity) -> String {
     ])
 }
 
+pub(super) fn account_summary_revision(rows: &[&CredentialWithIdentity]) -> String {
+    match rows {
+        [single] => account_revision(single),
+        _ => {
+            let identity_id = rows
+                .first()
+                .map(|row| row.identity.identity_id.as_str())
+                .unwrap_or_default();
+            let mut parts: Vec<String> = rows.iter().map(|row| account_revision(row)).collect();
+            parts.sort_unstable();
+            stable_revision(&[identity_id, &parts.join("|")])
+        }
+    }
+}
+
 fn account_summary(
     row: &CredentialWithIdentity,
     all: &[CredentialWithIdentity],
@@ -2319,10 +2362,22 @@ fn account_summary(
     if health == ManagedAuthHealth::RequiresReauth {
         reason_codes.push(ManagedAuthReasonCode::RequiresReauth);
     }
+    let (default_purpose, default_consumer) = purpose_for_provider(row.identity.provider);
+    let has_default_eligible_credential = !fail.secret_unavailable
+        && !fail.migration_blocked
+        && siblings.iter().any(|item| {
+            item.credential.provider == row.identity.provider
+                && item.credential.purpose == default_purpose
+                && item.credential.consumer == default_consumer
+                && item.credential.status == CredentialStatus::Ready
+                && item.credential.refresh_owner == RefreshOwner::Fyagent
+        });
     let mut allowed_actions = Vec::new();
     if health == ManagedAuthHealth::Ready {
         allowed_actions.push(ManagedAuthAccountAction::Reauthenticate);
-        allowed_actions.push(ManagedAuthAccountAction::SetDefault);
+        if has_default_eligible_credential {
+            allowed_actions.push(ManagedAuthAccountAction::SetDefault);
+        }
         allowed_actions.push(ManagedAuthAccountAction::Remove);
     } else {
         if health == ManagedAuthHealth::RequiresReauth {
@@ -2389,7 +2444,7 @@ fn account_summary(
         quota_revision: None,
         reauth_consumers,
         account_id: row.identity.identity_id.clone(),
-        revision: account_revision(row),
+        revision: account_summary_revision(&siblings),
         provider: row.identity.provider,
         login,
         display_name: row
@@ -2398,7 +2453,12 @@ fn account_summary(
             .clone()
             .filter(|name| !private_label(name)),
         health,
-        is_default: siblings.iter().any(|item| item.is_default),
+        is_default: siblings.iter().any(|item| {
+            item.is_default
+                && item.credential.provider == row.identity.provider
+                && item.credential.purpose == default_purpose
+                && item.credential.consumer == default_consumer
+        }),
         last_authenticated_at: Some(
             chrono::DateTime::from_timestamp(row.credential.authenticated_at, 0)
                 .map(|value| value.to_rfc3339_opts(SecondsFormat::Secs, true))
@@ -2925,6 +2985,7 @@ mod quota_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::managed_auth::{ManagedAuthLoginPurpose, StartManagedAuthLoginRequest};
     use crate::services::secret::{MemoryFailureMode, MemorySecretBackend};
     use tempfile::tempdir;
 
@@ -4471,5 +4532,238 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn opencode_switch_marks_outgoing_account_requires_reauth_and_blocks_detached_quota_read() {
+        let (raw_service, dir) = service_with_memory();
+        let service = Arc::new(raw_service);
+        let _home = TestHome::set(dir.path());
+
+        let mut first_input = opencode_input("opencode-a");
+        first_input.provider_subject = "opencode-subject-a".to_string();
+        first_input.login = "opencode-a@example.com".to_string();
+        first_input.access_expires_at = Some(chrono::Utc::now().timestamp() + 3600);
+        let first = service
+            .provision_legacy_credential(first_input)
+            .expect("first opencode");
+
+        let mut second_input = opencode_input("opencode-b");
+        second_input.provider_subject = "opencode-subject-b".to_string();
+        second_input.login = "opencode-b@example.com".to_string();
+        second_input.access_token = Some(Zeroizing::new("at-opencode-b".to_string()));
+        second_input.refresh_token = Some(Zeroizing::new("rt-opencode-b".to_string()));
+        second_input.access_expires_at = Some(chrono::Utc::now().timestamp() + 3600);
+        let second = service
+            .provision_legacy_credential(second_input)
+            .expect("second opencode");
+
+        let initial_overview = service.overview();
+        let openai_slot = initial_overview
+            .connections
+            .iter()
+            .find(|row| {
+                row.consumer == ManagedAuthConsumer::Opencode
+                    && row.provider == Some(ManagedAuthProvider::Openai)
+            })
+            .expect("openai slot");
+        let connect_req = ManagedAuthConnectionActionRequest {
+            connection_id: openai_slot.connection_id.clone(),
+            expected_revision: openai_slot.revision.clone(),
+            action: ManagedAuthConnectionAction::ConnectAccount,
+            account_id: Some(first.identity_id.clone()),
+        };
+        let connect_preview = service
+            .preview_connection_action(&connect_req)
+            .expect("connect preview");
+        service
+            .apply_connection_action(&connect_req, Some(&connect_preview.preview_id))
+            .expect("connect first");
+
+        let after_connect = service.overview();
+        let active_first = after_connect
+            .accounts
+            .iter()
+            .find(|account| account.account_id == first.identity_id)
+            .expect("active first summary");
+        assert_eq!(active_first.health, ManagedAuthHealth::Ready);
+        assert!(active_first.reauth_consumers.is_empty());
+        assert!(!active_first
+            .allowed_actions
+            .contains(&ManagedAuthAccountAction::Reauthenticate));
+        assert!(!active_first
+            .allowed_actions
+            .contains(&ManagedAuthAccountAction::SetDefault));
+
+        let blocked_reauth = service
+            .start_login(StartManagedAuthLoginRequest {
+                provider: ManagedAuthProvider::Openai,
+                method: ManagedAuthLoginMethod::DeviceCode,
+                purpose: ManagedAuthLoginPurpose::Reauthenticate,
+                consumer: Some(ManagedAuthConsumer::Opencode),
+                account_id: Some(first.identity_id.clone()),
+            })
+            .expect_err("active native-owned session must fail before spawning OAuth");
+        assert_eq!(
+            blocked_reauth.reason_code,
+            ManagedAuthReasonCode::OperationConflict
+        );
+        assert!(service.overview().active_sessions.is_empty());
+
+        let connected_slot = after_connect
+            .connections
+            .iter()
+            .find(|row| row.connection_id == openai_slot.connection_id)
+            .expect("connected slot");
+        let switch_req = ManagedAuthConnectionActionRequest {
+            connection_id: connected_slot.connection_id.clone(),
+            expected_revision: connected_slot.revision.clone(),
+            action: ManagedAuthConnectionAction::SwitchAccount,
+            account_id: Some(second.identity_id.clone()),
+        };
+        let switch_preview = service
+            .preview_connection_action(&switch_req)
+            .expect("switch preview");
+        service
+            .apply_connection_action(&switch_req, Some(&switch_preview.preview_id))
+            .expect("switch to second");
+
+        let stored_first = service
+            .repository
+            .get_credential(&first.credential_id)
+            .expect("query first")
+            .expect("first present");
+        assert!(service.detached_opencode(&stored_first));
+
+        let after_switch = service.overview();
+        let outgoing_summary = after_switch
+            .accounts
+            .iter()
+            .find(|account| account.account_id == first.identity_id)
+            .expect("outgoing first summary");
+        assert_eq!(outgoing_summary.health, ManagedAuthHealth::RequiresReauth);
+        assert!(outgoing_summary
+            .reason_codes
+            .contains(&ManagedAuthReasonCode::RequiresReauth));
+        assert_eq!(
+            outgoing_summary.reauth_consumers,
+            vec![ManagedAuthConsumer::Opencode]
+        );
+        assert!(outgoing_summary
+            .allowed_actions
+            .contains(&ManagedAuthAccountAction::Reauthenticate));
+
+        let first_rows = service
+            .credentials_for_account(&first.identity_id)
+            .expect("first rows");
+        assert!(matches!(
+            service.read_native_quota_access(&first_rows, ManagedAuthProvider::Openai),
+            Err(NativeQuotaRead::Missing)
+        ));
+
+        let mut reauth_req = StartManagedAuthLoginRequest {
+            provider: ManagedAuthProvider::Openai,
+            method: ManagedAuthLoginMethod::DeviceCode,
+            purpose: ManagedAuthLoginPurpose::Reauthenticate,
+            consumer: None,
+            account_id: Some(first.identity_id.clone()),
+        };
+        service
+            .resolve_login_consumer(&mut reauth_req)
+            .expect("detached opencode resolves for reauth");
+        assert_eq!(reauth_req.consumer, Some(ManagedAuthConsumer::Opencode));
+    }
+
+    #[test]
+    fn multi_credential_account_set_default_targets_proxy_grant_without_dual_defaults_or_stale_revision(
+    ) {
+        let (service, _dir) = service_with_memory();
+        let mut default_a = sample_input("proxy-a", "refresh-a", true);
+        default_a.migration_id = None;
+        default_a.provider_subject = "workspace-a".to_string();
+        default_a.login = "account-a@example.com".to_string();
+        let cred_a = service
+            .provision_legacy_credential(default_a)
+            .expect("provision account A");
+
+        let mut proxy_b_input = sample_input("proxy-b", "refresh-proxy-b", false);
+        proxy_b_input.migration_id = None;
+        proxy_b_input.provider_subject = "workspace-b".to_string();
+        proxy_b_input.provider_tenant = "member-b".to_string();
+        proxy_b_input.login = "account-b@example.com".to_string();
+        proxy_b_input.authenticated_at = 1_700_000_000;
+        let proxy_b = service
+            .provision_legacy_credential(proxy_b_input)
+            .expect("provision account B proxy");
+
+        let mut codex_b_input = sample_input("codex-b", "refresh-codex-b", false);
+        codex_b_input.migration_id = None;
+        codex_b_input.purpose = CredentialPurpose::CodexNative;
+        codex_b_input.consumer = Some(ManagedAuthConsumer::Codex);
+        codex_b_input.provider_subject = "workspace-b".to_string();
+        codex_b_input.provider_tenant = "member-b".to_string();
+        codex_b_input.login = "account-b@example.com".to_string();
+        codex_b_input.authenticated_at = 1_700_000_100;
+        service
+            .provision_legacy_credential(codex_b_input)
+            .expect("provision account B newer codex sibling");
+
+        let before = service.overview();
+        let summary_b = before
+            .accounts
+            .iter()
+            .find(|account| account.account_id == proxy_b.identity_id)
+            .expect("account B summary");
+        assert!(!summary_b.is_default);
+        assert!(summary_b
+            .allowed_actions
+            .contains(&ManagedAuthAccountAction::SetDefault));
+
+        service
+            .set_default_account(&summary_b.account_id, &summary_b.revision)
+            .expect("set default on multi-credential account");
+
+        assert_eq!(
+            service
+                .repository
+                .get_default(
+                    ManagedAuthProvider::Openai,
+                    CredentialPurpose::ProxyUpstream,
+                    Some(ManagedAuthConsumer::FyagentProxy),
+                )
+                .expect("proxy default"),
+            Some(proxy_b.credential_id)
+        );
+        assert_eq!(
+            service
+                .repository
+                .get_default(
+                    ManagedAuthProvider::Openai,
+                    CredentialPurpose::CodexNative,
+                    Some(ManagedAuthConsumer::Codex),
+                )
+                .expect("codex default must stay empty"),
+            None
+        );
+
+        let after = service.overview();
+        let default_accounts: Vec<&str> = after
+            .accounts
+            .iter()
+            .filter(|account| account.is_default)
+            .map(|account| account.account_id.as_str())
+            .collect();
+        assert_eq!(default_accounts, vec![proxy_b.identity_id.as_str()]);
+        assert_ne!(cred_a.identity_id, proxy_b.identity_id);
+
+        let updated_b = after
+            .accounts
+            .iter()
+            .find(|account| account.account_id == proxy_b.identity_id)
+            .expect("updated account B");
+        service
+            .preview_account_removal(&updated_b.account_id, &updated_b.revision)
+            .expect("removal preview uses matching multi-credential revision");
     }
 }

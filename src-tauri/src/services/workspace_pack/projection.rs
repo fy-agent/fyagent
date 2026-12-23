@@ -339,6 +339,18 @@ pub fn sanitize_relative_skill_path(raw: &str) -> Result<String, String> {
     Ok(clean_parts.join("/"))
 }
 
+fn is_skill_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
 fn collect_skill_files_recursive(
     root: &Path,
     dir: &Path,
@@ -356,19 +368,19 @@ fn collect_skill_files_recursive(
     entries.sort_by_key(|entry| entry.file_name());
 
     for entry in entries {
-        let Ok(file_type) = entry.file_type() else {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             *omitted_large += 1;
             continue;
         };
-        // Never follow symlinks when bundling portable skills.
-        if file_type.is_symlink() {
+        // Never follow symlinks or Windows junctions when bundling portable skills.
+        if is_skill_link(&meta) {
             *omitted_large += 1;
             continue;
         }
-        let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if file_type.is_dir() {
+        if meta.is_dir() {
             if IGNORED_SKILL_DIRS.contains(&name_str.as_ref()) {
                 *omitted_large += 1;
                 continue;
@@ -376,14 +388,10 @@ fn collect_skill_files_recursive(
             collect_skill_files_recursive(root, &path, remaining_budget, out, omitted_large);
             continue;
         }
-        if !file_type.is_file() {
+        if !meta.is_file() {
             *omitted_large += 1;
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
-            *omitted_large += 1;
-            continue;
-        };
         let len = meta.len();
         if len > MAX_SKILL_FILE_BYTES || len > *remaining_budget {
             *omitted_large += 1;
@@ -428,7 +436,9 @@ pub fn collect_skill_projections(state: &AppState) -> CollectedSkills {
             return CollectedSkills { skills, warnings };
         }
     };
-    let ssot_dir = SkillService::get_ssot_dir().ok();
+    let ssot_dir = SkillService::get_ssot_dir()
+        .ok()
+        .and_then(|dir| crate::config::resolved_parent(&dir).ok());
     let mut remaining_budget = SKILLS_UNCOMPRESSED_BUDGET_BYTES;
     let mut total_omitted = 0usize;
 
@@ -450,7 +460,7 @@ pub fn collect_skill_projections(state: &AppState) -> CollectedSkills {
         if let Some(root) = ssot_dir.as_ref() {
             let skill_dir = root.join(&dir_clean);
             let is_safe_real_dir = fs::symlink_metadata(&skill_dir)
-                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .map(|m| m.is_dir() && !is_skill_link(&m))
                 .unwrap_or(false);
             if is_safe_real_dir {
                 collect_skill_files_recursive(

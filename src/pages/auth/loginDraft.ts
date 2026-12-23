@@ -156,19 +156,43 @@ export function createLoginDraft(
   }
 
   if (entry.initialConsumer !== null) {
-    const preferredSummary =
-      entry.initialProvider !== undefined && entry.initialProvider !== null
-        ? availableProviders.find(
-            (item) =>
-              item.provider === entry.initialProvider &&
-              item.consumers.includes(entry.initialConsumer!),
-          )
-        : undefined;
-    const matched =
-      preferredSummary ??
-      availableProviders.find((item) =>
-        item.consumers.includes(entry.initialConsumer!),
+    if (entry.initialProvider !== undefined && entry.initialProvider !== null) {
+      const requestedProvider = availableProviders.find(
+        (item) => item.provider === entry.initialProvider,
       );
+      if (
+        requestedProvider &&
+        requestedProvider.consumers.includes(entry.initialConsumer)
+      ) {
+        return {
+          ...base,
+          phase: "configure_use",
+          provider: requestedProvider.provider,
+          consumer: entry.initialConsumer,
+          saveOnly: false,
+          method: preferredMethodForProvider(
+            requestedProvider.provider,
+            requestedProvider,
+          ),
+        };
+      }
+      const fallback = requestedProvider ?? availableProviders[0];
+      return {
+        ...base,
+        phase: "select_provider",
+        provider: fallback.provider,
+        consumer: null,
+        saveOnly: true,
+        method: preferredMethodForProvider(fallback.provider, fallback),
+        incompatibilityNotice: requestedProvider
+          ? `当前 ${managedAuthProviderLabel(entry.initialProvider)} 账号暂不支持直接用于 ${managedAuthConsumerLabel(entry.initialConsumer)}，已切换为仅保存账号。`
+          : `${managedAuthProviderLabel(entry.initialProvider)} 官方登录暂不可用，请重新选择账号提供商。`,
+      };
+    }
+
+    const matched = availableProviders.find((item) =>
+      item.consumers.includes(entry.initialConsumer!),
+    );
     if (!matched) {
       return {
         ...base,

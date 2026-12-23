@@ -10,6 +10,17 @@ async fn run<T: Send + 'static>(
     scope: Option<uuid::Uuid>,
     operation: impl FnOnce(Window, &Host, Workspace) -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    run_local(window, move |window, host, ctx| {
+        ctx.verify_scope(scope)?;
+        operation(window, host, ctx)
+    })
+    .await
+}
+
+async fn run_local<T: Send + 'static>(
+    window: Window,
+    operation: impl FnOnce(Window, &Host, Workspace) -> Result<T> + Send + 'static,
+) -> Result<T> {
     if window.label() != "main" {
         return Err(UnsafeInput);
     }
@@ -26,7 +37,6 @@ async fn run<T: Send + 'static>(
             .try_read()
             .map_err(|_| RewriteError::Stale)?;
         let ctx = Workspace::open(db)?;
-        ctx.verify_scope(scope)?;
         if entered != current_epoch() {
             return Err(RewriteError::NotFocused);
         }
@@ -626,4 +636,96 @@ pub(crate) async fn apply_palette_import(
 #[tauri::command]
 pub(crate) async fn get_palette_receipt(window: Window) -> Result<Vec<palette::History>> {
     in_palette(window, |_, _, ctx| ctx.import_receipt()).await
+}
+
+// Persona revisions bind the native profile and active project. A preview
+// permits one confirmation and carries no renderer-provided filesystem paths.
+#[tauri::command]
+pub(crate) async fn persona_read(window: Window, request: persona::Read) -> Result<persona::State> {
+    run_local(window, move |_, _, ctx| ctx.persona_read(request.scope)).await
+}
+
+#[tauri::command]
+pub(crate) async fn persona_save(window: Window, request: persona::Save) -> Result<persona::State> {
+    run_local(window, move |window, host, ctx| {
+        let _gate = host
+            .review_gate
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
+        focus(&window, false)?;
+        ctx.persona_save(request)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn persona_preview(
+    window: Window,
+    request: persona::Preview,
+) -> Result<persona::Report> {
+    run_local(window, move |window, host, ctx| {
+        focus(&window, false)?;
+        let mut slot = host
+            .persona_preview
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
+        *slot = None;
+        let root = if request.scope == persona::Scope::Project {
+            Some(
+                window
+                    .dialog()
+                    .file()
+                    .set_title("选择项目文件夹，先预览将要写入的内容")
+                    .blocking_pick_folder()
+                    .ok_or(Unavailable)?
+                    .into_path()
+                    .map_err(|_| UnsafeInput)?,
+            )
+        } else {
+            None
+        };
+        let (plan, report) = ctx.persona_preview(request, root)?;
+        *slot = plan;
+        Ok(report)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn persona_apply(
+    window: Window,
+    request: persona::Apply,
+) -> Result<persona::Report> {
+    run_local(window, move |window, host, ctx| {
+        let _gate = host
+            .review_gate
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
+        focus(&window, false)?;
+        let mut slot = host
+            .persona_preview
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
+        slot.as_ref()
+            .ok_or(RewriteError::Stale)?
+            .verify(request.token)?;
+        ctx.persona_apply(slot.take().ok_or(RewriteError::Stale)?)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn persona_undo(
+    window: Window,
+    request: persona::Undo,
+) -> Result<persona::Report> {
+    run_local(window, move |window, host, ctx| {
+        let _gate = host
+            .review_gate
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
+        focus(&window, false)?;
+        ctx.persona_undo(request)
+    })
+    .await
 }

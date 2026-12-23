@@ -40,6 +40,7 @@ import {
   withPublishedModels,
   type PublishedModel,
 } from "./aggregationModels";
+import { isHttpUrl } from "./quickSetup";
 
 type App = "claude" | "codex";
 const MODES = [
@@ -677,6 +678,7 @@ function ProviderModelEditor({
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
   const keyRevisionRef = useRef(0);
+  const createdProviderIdRef = useRef<string | null>(null);
   const [format, setFormat] = useState(
     app === "claude" ? "anthropic" : "openai_responses",
   );
@@ -813,6 +815,10 @@ function ProviderModelEditor({
       setMessage("请填写供应商名称、API 地址和 API Key。");
       return;
     }
+    if (!provider && !isHttpUrl(baseUrl.trim())) {
+      setMessage("请输入有效的 http 或 https API 地址。");
+      return;
+    }
     lock.current = true;
     setBusy(true);
     setMessage("");
@@ -827,8 +833,9 @@ function ProviderModelEditor({
         : format === "openai_chat"
           ? "chat"
           : "responses";
+    const isUpdate = provider !== null || createdProviderIdRef.current !== null;
     const seed: Provider = provider ?? {
-      id: crypto.randomUUID(),
+      id: createdProviderIdRef.current ?? crypto.randomUUID(),
       name: name.trim(),
       category: "custom",
       meta: {
@@ -863,19 +870,24 @@ function ProviderModelEditor({
         models,
         firstModel,
       );
-      const result = provider
+      const result = isUpdate
         ? await ports.providers.update(app, saved)
         : await ports.providers.add(app, saved);
+      if (!provider) {
+        createdProviderIdRef.current = saved.id;
+      }
       const refreshed = await onSaved();
       notifyProviderSnapshot(
         app,
         result,
-        provider
+        isUpdate
           ? `更新 ${formatSnapshotAppLabel(app)} 供应商 ${saved.name}`
           : `添加 ${formatSnapshotAppLabel(app)} 供应商 ${saved.name}`,
       );
-      if (refreshed && keyRevisionRef.current === submittedKeyRevision) {
-        setApiKey("");
+      if (refreshed) {
+        if (keyRevisionRef.current === submittedKeyRevision) {
+          setApiKey("");
+        }
         onClose();
       } else if (provider !== null) {
         onClose();

@@ -1,6 +1,6 @@
 import type { FeaturePorts } from "../../../features/ports";
 import { QueryReads, queryReadKeys } from "../../../features/queryReads";
-// Wrap only the eight read methods, outside the lazy adapters. A request can
+// Wrap only the admitted read methods, outside the lazy adapters. A request can
 // already be obsolete while an adapter module is still loading. Never join a
 // write, account quota, remote model probe or authentication observation.
 export function withSharedReads(ports: FeaturePorts): FeaturePorts {
@@ -57,22 +57,6 @@ export function withSharedReads(ports: FeaturePorts): FeaturePorts {
       probeLocalProvider: (id) =>
         reads.run("probe_local_provider", ["sessions-local-probes"], [id], () =>
           ports.sessions.probeLocalProvider(id),
-        ),
-    },
-    skills: {
-      ...ports.skills,
-      searchSkillHub: (query, limit, offset, category = "") =>
-        reads.run(
-          "search_skillhub",
-          [
-            ...queryReadKeys.skillDiscovery,
-            "skillhub",
-            query,
-            category || "all",
-            offset / limit + 1,
-          ],
-          [limit, offset, category],
-          () => ports.skills.searchSkillHub(query, limit, offset, category),
         ),
     },
   };

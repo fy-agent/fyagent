@@ -23,6 +23,7 @@ import { ApplyWorkspace } from "../../../shared/features/change-plans-ui/ApplyWo
 import {
   changePlanErrorCode,
   isActiveJobStatus,
+  isCredentialChangePlanErrorCode,
   isPreflightRejectionCode,
 } from "../../../shared/features/change-plans-ui/changePlanErrors";
 import { useChangeJob } from "../../../shared/features/change-plans-ui/useChangeJob";
@@ -87,9 +88,22 @@ export function SavePlanWorkspace<Request>({
   const [busy, setBusy] = useState(false);
   const [lostPlanId, setLostPlanId] = useState<string | null>(null);
   const busyRef = useRef(false);
+  const applyingRef = useRef(false);
+  const previousRequestRef = useRef(request);
   const requestRevision = useRef(0);
   const terminalNotified = useRef<string | null>(null);
   const detachRunning = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (previousRequestRef.current === request) return;
+    previousRequestRef.current = request;
+    if (applyingRef.current || detachRunning.current) return;
+    requestRevision.current += 1;
+    if (busyRef.current) {
+      busyRef.current = false;
+      setBusy(false);
+    }
+    setError(null);
+  }, [request]);
   const {
     job,
     error: readError,
@@ -205,8 +219,18 @@ export function SavePlanWorkspace<Request>({
       const next = await create(request, plan ?? undefined);
       if (requestRevision.current === revision) onPlanChange(next);
     } catch (cause) {
-      if (requestRevision.current === revision)
-        setError({ code: changePlanErrorCode(cause) });
+      if (requestRevision.current === revision) {
+        const code = changePlanErrorCode(cause);
+        if (
+          isCredentialChangePlanErrorCode(code) &&
+          onApplyError &&
+          onCredentialAction
+        ) {
+          onApplyError(code);
+        } else {
+          setError({ code });
+        }
+      }
     } finally {
       finish(revision);
     }
@@ -226,6 +250,7 @@ export function SavePlanWorkspace<Request>({
       return;
     const revision = begin();
     if (revision === null) return;
+    applyingRef.current = true;
     onApplyStart?.();
     onPlanWriting?.(true);
     try {
@@ -274,6 +299,7 @@ export function SavePlanWorkspace<Request>({
       }
       onUnobservedApply?.(null);
     } finally {
+      applyingRef.current = false;
       if (!detachRunning.current) onPlanWriting?.(false);
       finish(revision);
     }

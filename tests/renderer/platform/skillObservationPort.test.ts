@@ -126,7 +126,7 @@ describe("Skills native observation boundary", () => {
     },
   );
 
-  it("rejects a legacy observation response while preserving base-only mutation DTO compatibility", async () => {
+  it("rejects a legacy observation response", async () => {
     const legacy: Record<string, unknown> = { ...installed() };
     delete legacy.readOnly;
     delete legacy.readOnlyTargets;
@@ -135,22 +135,6 @@ describe("Skills native observation boundary", () => {
     await expect(skills.getInstalled()).rejects.toThrow(
       SKILL_OBSERVATION_PAYLOAD_ERROR,
     );
-    invoke.mockResolvedValueOnce(legacy);
-    await expect(
-      skills.install(
-        {
-          key: "repo:fixture",
-          name: "Fixture",
-          description: "",
-          directory: "fixture",
-          repoOwner: "owner",
-          repoName: "repo",
-          repoBranch: "main",
-        },
-        "claude",
-      ),
-    ).resolves.toEqual(legacy);
-    expect(invoke.mock.calls[1][0]).toBe("install_skill_unified");
   });
 
   it("preserves base fields and extension values without inventing observations", () => {

@@ -240,6 +240,130 @@ pub(super) fn toggle(
     apply_operations(state, &operations).map(|_| ())
 }
 
+fn grokbuild_entry_has_implicit_http(raw_bytes: Option<&[u8]>, id: &str) -> bool {
+    let Some(text) = raw_bytes.and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
+        return false;
+    };
+    let Ok(root) = toml::from_str::<toml::Table>(text) else {
+        return false;
+    };
+    let Some(entry) = root
+        .get("mcp_servers")
+        .and_then(toml::Value::as_table)
+        .and_then(|servers| servers.get(id))
+        .and_then(toml::Value::as_table)
+    else {
+        return false;
+    };
+    entry.contains_key("url") && !entry.contains_key("type")
+}
+
+fn opencode_import_matches(comparable: &Value, live: &Value) -> bool {
+    let stored_type = comparable
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("stdio");
+    let live_type = live.get("type").and_then(Value::as_str).unwrap_or("stdio");
+    if stored_type != live_type {
+        return false;
+    }
+    let Ok(expected) = mcp::convert_to_opencode_format(comparable) else {
+        return false;
+    };
+    let Ok(actual) = mcp::convert_to_opencode_format(live) else {
+        return false;
+    };
+    expected == actual
+}
+
+fn hermes_import_matches(comparable: &Value, live: &Value) -> bool {
+    let Some(obj) = comparable.as_object() else {
+        return false;
+    };
+    let typ = obj.get("type").and_then(Value::as_str).unwrap_or("stdio");
+    let mut projected = serde_json::Map::new();
+    projected.insert("type".into(), Value::String(typ.to_owned()));
+    match typ {
+        "stdio" => {
+            if let Some(command) = obj.get("command") {
+                projected.insert("command".into(), command.clone());
+            }
+            if let Some(args) = obj
+                .get("args")
+                .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
+            {
+                projected.insert("args".into(), args.clone());
+            }
+            if let Some(env) = obj
+                .get("env")
+                .filter(|value| value.as_object().is_some_and(|map| !map.is_empty()))
+            {
+                projected.insert("env".into(), env.clone());
+            }
+        }
+        "http" | "sse" => {
+            if let Some(url) = obj.get("url") {
+                projected.insert("url".into(), url.clone());
+            }
+            if let Some(headers) = obj
+                .get("headers")
+                .filter(|value| value.as_object().is_some_and(|map| !map.is_empty()))
+            {
+                projected.insert("headers".into(), headers.clone());
+            }
+        }
+        _ => return false,
+    }
+    mcp::server_specs_are_equivalent(&Value::Object(projected), live)
+}
+
+fn json_document_import_matches(comparable: &Value, live: &Value) -> bool {
+    let Some(mut obj) = comparable.as_object().cloned() else {
+        return false;
+    };
+    for key in [
+        "source",
+        "id",
+        "name",
+        "description",
+        "tags",
+        "homepage",
+        "docs",
+    ] {
+        obj.remove(key);
+    }
+    mcp::server_specs_are_equivalent(&Value::Object(obj), live)
+}
+
+fn live_spec_matches(
+    target: McpTargetId,
+    stored: &Value,
+    live: &Value,
+    implicit_http: bool,
+    raw_bytes: Option<&[u8]>,
+    id: &str,
+) -> bool {
+    let mut comparable = stored.clone();
+    let inferred_http = implicit_http
+        || (target == McpTargetId::GrokBuild && grokbuild_entry_has_implicit_http(raw_bytes, id));
+    if inferred_http && comparable.get("type").and_then(Value::as_str) == Some("sse") {
+        comparable["type"] = Value::String("http".into());
+    }
+    if mcp::server_specs_are_equivalent(&comparable, live) {
+        return true;
+    }
+    match target {
+        McpTargetId::Gemini => mcp::gemini_import_matches(&comparable, live),
+        McpTargetId::Codex => mcp::codex_import_matches(&comparable, live),
+        McpTargetId::OpenCode => opencode_import_matches(&comparable, live),
+        McpTargetId::Hermes => hermes_import_matches(&comparable, live),
+        McpTargetId::WorkBuddy | McpTargetId::QoderWork | McpTargetId::TraeWork => {
+            json_document_import_matches(&comparable, live)
+        }
+        McpTargetId::Claude | McpTargetId::GrokBuild => false,
+    }
+}
+
 pub(crate) fn observe(
     state: &AppState,
     operations: &[BatchToggleOperation],
@@ -267,25 +391,28 @@ pub(crate) fn observe(
             if let std::collections::hash_map::Entry::Vacant(entry) = catalogs.entry(target) {
                 let bytes = zeroize::Zeroizing::new(config::read_user_file(&path)?);
                 let before = bytes.as_ref().map(|b| format!("{:x}", Sha256::digest(b)));
-                let (catalog, _) = McpService::read_target(target)?;
+                let (catalog, implicit_http) = McpService::read_target(target)?;
                 if *bytes != config::read_user_file(&path)? {
                     return Err(database_conflict());
                 }
                 view.files.insert(path.clone(), before);
-                entry.insert((catalog, bytes));
+                entry.insert((catalog, implicit_http, bytes));
             }
-            let (catalog, bytes) = &catalogs[&target];
+            let (catalog, implicit_http, bytes) = &catalogs[&target];
             let present = mcp::live_config_contains_id(target, &path, bytes.as_deref(), &op.id)?;
             drift |= match catalog.get(&op.id) {
                 Some(live) => {
                     (live.apps.is_enabled_for_target(&target)
                         && mcp::source_server_is_enabled(&live.server))
                         != enabled
-                        || !(mcp::server_specs_are_equivalent(&server.server, &live.server)
-                            || (target == McpTargetId::Gemini
-                                && mcp::gemini_import_matches(&server.server, &live.server))
-                            || (target == McpTargetId::Codex
-                                && mcp::codex_import_matches(&server.server, &live.server)))
+                        || !live_spec_matches(
+                            target,
+                            &server.server,
+                            &live.server,
+                            implicit_http.contains(&op.id),
+                            bytes.as_deref(),
+                            &op.id,
+                        )
                 }
                 None => enabled || present,
             };
@@ -391,6 +518,9 @@ pub(crate) fn apply_locked(
     }
     draft.add_affected_paths(&[database_path()]);
     let db_identity = crate::services::change_snapshot::business_database_identity(&state.db)?;
+    let db_incarnation = state
+        .db
+        .get_setting(crate::database::Database::ROUTE_INCARNATION)?;
     // Before the flag transaction commits, the recorded flags are the known
     // postimage. A crash after SQLite commit requires the ordinary DB conflict check.
     let recovery: Vec<_> = assignments
@@ -407,6 +537,7 @@ pub(crate) fn apply_locked(
     draft.stage_recovery(&json!({
         "kind": "mcpAssignment",
         "database_path": db_identity,
+        "incarnation": db_incarnation,
         "assignments": recovery,
     }))?;
     let baseline = tracked_paths
@@ -453,6 +584,7 @@ pub(crate) fn apply_locked(
         json!({
             "kind": "mcpAssignment",
             "database_path": db_identity,
+            "incarnation": db_incarnation,
             "assignments": assignments,
         }),
         &expected,
@@ -499,6 +631,7 @@ pub(crate) struct McpAssignmentDomain<'a>(pub &'a AppState);
 struct Decoded {
     assignments: Vec<Assignment>,
     database_path: Option<String>,
+    incarnation: Option<String>,
 }
 
 impl McpAssignmentDomain<'_> {
@@ -506,6 +639,11 @@ impl McpAssignmentDomain<'_> {
         let database_path = match domain.get("database_path") {
             None | Some(Value::Null) => None,
             Some(Value::String(path)) => Some(path.clone()),
+            Some(_) => return Err(invalid()),
+        };
+        let incarnation = match domain.get("incarnation") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => Some(value.clone()),
             Some(_) => return Err(invalid()),
         };
         let assignments: Vec<Assignment> = if let Some(items) = domain.get("assignments") {
@@ -528,15 +666,24 @@ impl McpAssignmentDomain<'_> {
         Ok(Decoded {
             assignments,
             database_path,
+            incarnation,
         })
     }
 
-    fn verify_database_path(&self, recorded: Option<&str>) -> Result<(), AppError> {
-        let Some(recorded) = recorded else {
-            return Ok(());
-        };
-        let active = crate::services::change_snapshot::business_database_identity(&self.0.db)?;
-        if active != recorded {
+    fn verify_database_identity(&self, decoded: &Decoded) -> Result<(), AppError> {
+        if let Some(recorded) = decoded.database_path.as_deref() {
+            let active = crate::services::change_snapshot::business_database_identity(&self.0.db)?;
+            if active != recorded {
+                return Err(AppError::Conflict(
+                    "快照所属数据库与当前数据库不一致，已拒绝撤销".into(),
+                ));
+            }
+        }
+        let active_incarnation = self
+            .0
+            .db
+            .get_setting(crate::database::Database::ROUTE_INCARNATION)?;
+        if active_incarnation != decoded.incarnation {
             return Err(AppError::Conflict(
                 "快照所属数据库与当前数据库不一致，已拒绝撤销".into(),
             ));
@@ -572,6 +719,14 @@ impl McpAssignmentDomain<'_> {
                 .any(|(item, (flags, _))| item.after != *flags)
     }
 
+    fn has_unverified_reenable(assignments: &[Assignment]) -> bool {
+        assignments.iter().any(|item| {
+            item.before
+                .iter()
+                .any(|(id, &was_enabled)| was_enabled && !item.spec_digests.contains_key(id))
+        })
+    }
+
     fn spec_drifted(assignments: &[Assignment], observed: &[(Flags, SpecDigests)]) -> bool {
         assignments.len() != observed.len()
             || assignments
@@ -582,6 +737,12 @@ impl McpAssignmentDomain<'_> {
                         .iter()
                         .any(|(id, expected)| digests.get(id) != Some(expected))
                 })
+    }
+
+    fn missing_spec_digest_error() -> AppError {
+        AppError::Conflict(
+            "旧快照缺少 MCP 服务器配置摘要，无法确认配置未变化，请核对配置后手动重新分配".into(),
+        )
     }
 
     fn spec_drift_error() -> AppError {
@@ -613,19 +774,36 @@ impl SnapshotDomain for McpAssignmentDomain<'_> {
         affected_paths: &[String],
     ) -> Result<(), AppError> {
         let decoded = Self::decode(domain)?;
-        if decoded.database_path.is_some() {
-            self.verify_database_path(decoded.database_path.as_deref())
-        } else {
+        if decoded.database_path.is_none() {
             crate::services::change_snapshot::verify_legacy_database_identity(
                 &self.0.db,
                 affected_paths,
-            )
+            )?;
         }
+        self.verify_database_identity(&decoded)
+    }
+
+    fn already_restored(&self, domain: &Value) -> Result<bool, AppError> {
+        let decoded = Self::decode(domain)?;
+        self.verify_database_identity(&decoded)?;
+        if Self::has_unverified_reenable(&decoded.assignments) {
+            return Err(Self::missing_spec_digest_error());
+        }
+        let live = self.read(&decoded.assignments)?;
+        Ok(!Self::spec_drifted(&decoded.assignments, &live)
+            && decoded
+                .assignments
+                .iter()
+                .zip(live)
+                .all(|(entry, (flags, _))| entry.before == flags))
     }
 
     fn conflict_paths(&self, domain: &Value) -> Result<Vec<String>, AppError> {
         let decoded = Self::decode(domain)?;
-        self.verify_database_path(decoded.database_path.as_deref())?;
+        self.verify_database_identity(&decoded)?;
+        if Self::has_unverified_reenable(&decoded.assignments) {
+            return Err(Self::missing_spec_digest_error());
+        }
         let drifted = match self.read(&decoded.assignments) {
             Ok(current) => {
                 if Self::spec_drifted(&decoded.assignments, &current) {
@@ -645,7 +823,10 @@ impl SnapshotDomain for McpAssignmentDomain<'_> {
 
     fn preflight(&self, domain: &Value, confirmed: &[String]) -> Result<Value, AppError> {
         let decoded = Self::decode(domain)?;
-        self.verify_database_path(decoded.database_path.as_deref())?;
+        self.verify_database_identity(&decoded)?;
+        if Self::has_unverified_reenable(&decoded.assignments) {
+            return Err(Self::missing_spec_digest_error());
+        }
         let observed = self.read(&decoded.assignments)?;
         if Self::spec_drifted(&decoded.assignments, &observed) {
             return Err(Self::spec_drift_error());
@@ -661,7 +842,10 @@ impl SnapshotDomain for McpAssignmentDomain<'_> {
 
     fn restore(&self, domain: &Value, current: &Value) -> Result<(), AppError> {
         let decoded = Self::decode(domain)?;
-        self.verify_database_path(decoded.database_path.as_deref())?;
+        self.verify_database_identity(&decoded)?;
+        if Self::has_unverified_reenable(&decoded.assignments) {
+            return Err(Self::missing_spec_digest_error());
+        }
         let current: Vec<Flags> = serde_json::from_value(current.clone()).map_err(|_| invalid())?;
         if current.len() != decoded.assignments.len() {
             return Err(invalid());
@@ -678,7 +862,7 @@ impl SnapshotDomain for McpAssignmentDomain<'_> {
 
     fn compensate(&self, domain: &Value, current: &Value) -> Result<(), AppError> {
         let decoded = Self::decode(domain)?;
-        self.verify_database_path(decoded.database_path.as_deref())?;
+        self.verify_database_identity(&decoded)?;
         let current: Vec<Flags> = serde_json::from_value(current.clone()).map_err(|_| invalid())?;
         if current.len() != decoded.assignments.len() {
             return Err(invalid());

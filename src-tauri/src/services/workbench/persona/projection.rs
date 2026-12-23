@@ -1,0 +1,657 @@
+//! Only a verified managed section belongs to us. Keep the other bytes in
+//! the pinned file, including comments, BOM and the user's newline convention.
+use super::*;
+
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+struct Image {
+    body: Option<String>,
+    sources: Vec<(Uuid, u64)>,
+    // The file did not exist before this sequence of publications.
+    created: bool,
+}
+#[derive(Clone, Deserialize, Serialize)]
+struct UndoPoint {
+    receipt: Uuid,
+    previous: Image,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Pending {
+    next: Image,
+    undo: Option<UndoPoint>,
+    digest: Option<[u8; 32]>,
+    stage: Option<RuleStage>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+struct History {
+    current: Image,
+    undo: Option<UndoPoint>,
+    pending: Option<Pending>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Link {
+    path: PathBuf,
+    parent: Identity,
+    root: Option<PathBuf>,
+    instances: BTreeMap<App, String>,
+    history: History,
+}
+#[derive(Default, Deserialize, Serialize)]
+struct Ledger {
+    links: Vec<Link>,
+    latest: Option<Uuid>,
+}
+
+type Book = store::Document<Ledger>;
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Prepared {
+    view: FileResult,
+    path: PathBuf,
+    parent: Option<Identity>,
+    instances: BTreeMap<App, String>,
+    desired: Image,
+    version: Option<Uuid>,
+    existed: bool,
+}
+
+fn native<T>(f: impl FnOnce() -> std::result::Result<T, crate::error::AppError>) -> Result<T> {
+    change_snapshot::as_user(f).map_err(storage)
+}
+fn path_of(path: &Path) -> Result<PathBuf> {
+    native(|| {
+        config::validate_user_file_path(path)?;
+        Ok(config::resolved_parent(
+            path.parent()
+                .ok_or_else(|| crate::error::AppError::Config("路径不可用".into()))?,
+        )?
+        .join(
+            path.file_name()
+                .ok_or_else(|| crate::error::AppError::Config("文件名不可用".into()))?,
+        ))
+    })
+}
+fn current(path: &Path) -> Result<(Option<Identity>, Option<Vec<u8>>)> {
+    if !native(|| {
+        path.parent()
+            .ok_or_else(|| crate::error::AppError::Config("路径不可用".into()))?
+            .try_exists()
+            .map_err(|e| crate::error::AppError::io(path, e))
+    })? {
+        return Ok((None, None));
+    }
+    let (_, id, bytes) = native(|| ExportDestination::capture_rules(path))?;
+    Ok((Some(id), bytes))
+}
+
+fn observe(raw: Option<&[u8]>) -> Result<Option<String>> {
+    let preview = block::preview_persona(raw, Request::Bind { proposed: b"probe" })
+        .map_err(|_| UnsafeInput)?;
+    preview
+        .managed()
+        .map(|body| {
+            let text = std::str::from_utf8(body).map_err(|_| UnsafeInput)?;
+            if privacy::sensitive(text) || text.len() > 512 * 1024 {
+                return Err(UnsafeInput);
+            }
+            Ok(text.to_owned())
+        })
+        .transpose()
+}
+
+fn render(raw: Option<&[u8]>, base: Option<&str>, desired: Option<&str>) -> Result<block::Applied> {
+    let (request, consent) = match (base, desired) {
+        (None, None) => {
+            return Ok(block::Applied {
+                next: None,
+                base: None,
+            })
+        }
+        (None, Some(text)) => (
+            Request::Bind {
+                proposed: text.as_bytes(),
+            },
+            Consent::Bind,
+        ),
+        (Some(old), Some(text)) => (
+            Request::Sync {
+                base: Some(old.as_bytes()),
+                proposed: text.as_bytes(),
+            },
+            Consent::Sync,
+        ),
+        (Some(old), None) => (
+            Request::Withdraw {
+                base: Some(old.as_bytes()),
+            },
+            Consent::Withdraw,
+        ),
+    };
+    let plan = block::preview_persona(raw, request).map_err(|_| UnsafeInput)?;
+    let applied = plan
+        .apply(Target::Agents, raw, consent)
+        .map_err(|_| Stale)?;
+    if applied
+        .next
+        .as_ref()
+        .is_some_and(|next| next.len() > 1024 * 1024)
+    {
+        return Err(TooLong);
+    }
+    Ok(applied)
+}
+
+impl History {
+    // A crash never authorizes another write. Reconcile only byte-for-byte
+    // evidence of the published image, or keep the old verified baseline.
+    fn observed(&self, raw: Option<&[u8]>) -> Self {
+        let mut state = self.clone();
+        if let Some(p) = state.pending.take() {
+            if p.digest == raw.map(|b| Sha256::digest(b).into()) {
+                state.current = p.next;
+                state.undo = p.undo;
+            }
+        }
+        state
+    }
+}
+
+impl Image {
+    fn compose(docs: &[Document], apps: &[App]) -> Self {
+        let mut sources = Vec::new();
+        let mut bodies = Vec::new();
+        for d in docs
+            .iter()
+            .filter(|d| d.targets.iter().any(|a| apps.contains(a)))
+        {
+            sources.push((d.id, d.version));
+            bodies.push(d.body.as_str());
+        }
+        Self {
+            body: (!bodies.is_empty()).then(|| bodies.join("\n\n")),
+            sources,
+            created: false,
+        }
+    }
+}
+
+fn inspect(item: &mut Prepared, link: Option<&Link>, undo: Option<Uuid>) -> Result<()> {
+    let (parent, raw) = current(&item.path)?;
+    item.parent = parent;
+    item.existed = raw.is_some();
+    let bytes = raw.as_deref();
+    let live = observe(bytes)?;
+    item.view.before = live.clone().unwrap_or_default();
+    let history = link.map(|l| l.history.observed(bytes)).unwrap_or_default();
+    if let Some(receipt) = undo {
+        let point = history.undo.filter(|p| p.receipt == receipt).ok_or(Stale)?;
+        item.desired = point.previous;
+    }
+    item.view.document_ids = item.desired.sources.iter().map(|(id, _)| *id).collect();
+    item.view.after = item.desired.body.clone().unwrap_or_default();
+    if link.is_some_and(|l| {
+        Some(l.parent) != parent
+            || l.instances
+                .iter()
+                .any(|(a, id)| item.instances.get(a) != Some(id))
+    }) || history.current.body != live
+    {
+        return Err(Stale);
+    }
+    let applied = render(bytes, live.as_deref(), item.desired.body.as_deref())?;
+    item.desired.body = applied
+        .base
+        .map(|b| String::from_utf8(b).map_err(|_| UnsafeInput))
+        .transpose()?;
+    item.view.after = item.desired.body.clone().unwrap_or_default();
+    if undo.is_none() {
+        item.desired.created =
+            item.desired.body.is_some() && (bytes.is_none() || history.current.created);
+    }
+    item.view.status = if applied.next.is_none() {
+        Status::Unchanged
+    } else {
+        Status::Ready
+    };
+    Ok(())
+}
+
+impl Workspace {
+    pub(super) fn latest_receipt(&self, scope: Scope) -> Result<Option<Uuid>> {
+        let ledger = store::read::<Ledger>(&self.ledger_key(scope))
+            .map_err(storage)?
+            .value;
+        Ok(ledger.latest.filter(|id| {
+            ledger
+                .links
+                .iter()
+                .any(|l| l.history.undo.as_ref().is_some_and(|u| u.receipt == *id))
+        }))
+    }
+    fn ledger_key(&self, scope: Scope) -> String {
+        format!("{}/projections", self.persona_key(scope))
+    }
+    fn prepare_files(
+        &self,
+        state: &State,
+        root: Option<&Path>,
+        targets: &[App],
+        resolver: Resolver,
+        book: &Book,
+        undo: Option<Uuid>,
+    ) -> Result<Vec<Prepared>> {
+        validate_targets(targets)?;
+        if (state.scope == Scope::Project) != root.is_some() {
+            return Err(UnsafeInput);
+        }
+        let mut groups: BTreeMap<PathBuf, BTreeMap<App, String>> = BTreeMap::new();
+        let mut missing_by_path: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+        let mut files = Vec::new();
+        let selected_root = root
+            .map(|dir| native(|| config::resolved_parent(dir)))
+            .transpose()?;
+        for app in targets {
+            let destination =
+                resolver(*app, root).and_then(|dest| Ok((path_of(&dest.path)?, dest)));
+            let Ok((path, dest)) = destination else {
+                // An unavailable configuration must not silently redirect this
+                // reader or prevent the other independent results from appearing.
+                let view = FileResult {
+                    targets: vec![*app],
+                    instance: String::new(),
+                    path: String::new(),
+                    status: Status::Failed,
+                    before: String::new(),
+                    after: String::new(),
+                    document_ids: vec![],
+                    missing: vec![],
+                    install_prompt: None,
+                };
+                files.push(Prepared {
+                    view,
+                    path: PathBuf::new(),
+                    parent: None,
+                    instances: BTreeMap::new(),
+                    desired: Image::default(),
+                    version: book.stamp,
+                    existed: false,
+                });
+                continue;
+            };
+            if let Some(dir) = selected_root.as_ref() {
+                if !path.starts_with(dir) || dir.parent().is_none() {
+                    return Err(UnsafeInput);
+                }
+                for product in [App::Codex, App::Opencode, App::Omp] {
+                    if let Ok(personal) = resolver(product, None) {
+                        if path_of(&personal.path).as_ref() == Ok(&path) {
+                            return Err(UnsafeInput);
+                        }
+                    }
+                }
+            }
+            groups
+                .entry(path.clone())
+                .or_default()
+                .insert(*app, dest.instance);
+            missing_by_path
+                .entry(path)
+                .or_default()
+                .extend(dest.missing);
+        }
+        for (path, mut instances) in groups {
+            let link = book.value.links.iter().find(|l| l.path == path);
+            // A shared project AGENTS.md has only one publication. A later
+            // update for one reader must not drop the other reader's entries.
+            if let Some(l) = link {
+                for &app in l.instances.keys() {
+                    if instances.contains_key(&app) {
+                        continue;
+                    }
+                    if let Ok(other) = resolver(app, root) {
+                        if path_of(&other.path).as_ref() == Ok(&path) {
+                            instances.insert(app, other.instance);
+                        }
+                    }
+                }
+            }
+            let apps = instances.keys().copied().collect::<Vec<_>>();
+            let mut missing = missing_by_path.remove(&path).unwrap_or_default();
+            // Undo restores the same pinned file even after a CLI was removed.
+            if undo.is_some() {
+                missing.clear();
+            }
+            missing.sort();
+            missing.dedup();
+            let install_prompt=(!missing.is_empty()).then(||format!("请只安装并验证以下软件及其运行环境：{}。不要修改个人设置、项目规则、账号、工具或记忆。安装好后请停止，我会回到芙柚重新检查。",missing.join("、")));
+            let desired = Image::compose(&state.documents, &apps);
+            let view = FileResult {
+                targets: apps,
+                instance: instances.values().cloned().collect::<Vec<_>>().join(", "),
+                path: config::display_user_path(&path),
+                status: Status::Failed,
+                before: String::new(),
+                after: desired.body.clone().unwrap_or_default(),
+                document_ids: desired.sources.iter().map(|(id, _)| *id).collect(),
+                missing,
+                install_prompt,
+            };
+            let mut item = Prepared {
+                view,
+                path,
+                parent: None,
+                instances,
+                desired,
+                version: book.stamp,
+                existed: false,
+            };
+            if undo.is_none() && !item.view.missing.is_empty() {
+                item.view.status = Status::Incomplete;
+            } else if let Err(error) = inspect(&mut item, link, undo) {
+                item.view.status = if matches!(error, Stale | UnsafeInput) {
+                    Status::Conflict
+                } else {
+                    Status::Failed
+                };
+            }
+            files.push(item);
+        }
+        Ok(files)
+    }
+
+    pub(crate) fn persona_preview(
+        &self,
+        request: Preview,
+        root: Option<PathBuf>,
+    ) -> Result<(Option<Plan>, Report)> {
+        self.plan_persona(request, root, resolve)
+    }
+    fn plan_persona(
+        &self,
+        request: Preview,
+        root: Option<PathBuf>,
+        resolver: Resolver,
+    ) -> Result<(Option<Plan>, Report)> {
+        let Preview {
+            scope,
+            revision,
+            targets,
+        } = request;
+        let state = self.persona_read(scope)?;
+        if revision != state.revision {
+            return Err(Stale);
+        }
+        let book = store::read::<Ledger>(&self.ledger_key(scope)).map_err(storage)?;
+        let files = self.prepare_files(&state, root.as_deref(), &targets, resolver, &book, None)?;
+        let token = files
+            .iter()
+            .any(|f| f.view.status == Status::Ready)
+            .then(Uuid::new_v4);
+        let report = Report {
+            scope,
+            revision,
+            token,
+            receipt: None,
+            files: files.iter().map(|f| f.view.clone()).collect(),
+        };
+        let plan = token.map(|token| Plan {
+            token,
+            scope,
+            revision,
+            root,
+            targets,
+            expires: Instant::now() + Duration::from_secs(300),
+            files,
+        });
+        Ok((plan, report))
+    }
+}
+
+impl Workspace {
+    fn publish_persona(
+        &self,
+        key: &str,
+        book: &mut Book,
+        file: &Prepared,
+        root: Option<&Path>,
+        receipt: Option<Uuid>,
+    ) -> Result<()> {
+        let path = &file.path;
+        if path_of(path)? != *path || !self.active() {
+            return Err(Stale);
+        }
+        if file.parent.is_none() {
+            native(|| {
+                Parent::open(
+                    path.parent()
+                        .ok_or_else(|| crate::error::AppError::Config("路径不可用".into()))?,
+                    true,
+                )
+            })?;
+        }
+        let (dest, parent, raw) = native(|| ExportDestination::capture_rules(path))?;
+        if !dest.allows_rule_write()
+            || file.parent.is_some_and(|id| id != parent)
+            || file.existed != raw.is_some()
+        {
+            return Err(Stale);
+        }
+        let bytes = raw.as_deref();
+        let live = observe(bytes)?;
+        let index = if let Some(i) = book.value.links.iter().position(|l| l.path == *path) {
+            i
+        } else {
+            book.value.links.push(Link {
+                path: path.clone(),
+                parent,
+                root: root.map(Path::to_path_buf),
+                instances: file.instances.clone(),
+                history: History::default(),
+            });
+            book.value.links.len() - 1
+        };
+        let link = &mut book.value.links[index];
+        if link.parent != parent {
+            return Err(Stale);
+        }
+        if let Some(stage) = link.history.pending.as_ref().and_then(|p| p.stage.as_ref()) {
+            native(|| dest.clear_rule_stage(stage))?;
+        }
+        let previous = link.history.observed(bytes);
+        if previous.current.body != live || live.as_deref().unwrap_or_default() != file.view.before
+        {
+            return Err(Stale);
+        }
+        let output = render(bytes, live.as_deref(), file.desired.body.as_deref())?;
+        let next = output.next.ok_or(Stale)?;
+        let remove = previous.current.created && next.is_empty() && file.desired.body.is_none();
+        let expected = (!remove).then_some(next.as_slice());
+        let undo = receipt.map(|receipt| UndoPoint {
+            receipt,
+            previous: previous.current.clone(),
+        });
+        link.instances = file.instances.clone();
+        link.history = previous;
+        link.history.pending = Some(Pending {
+            next: file.desired.clone(),
+            undo,
+            digest: expected.map(|b| Sha256::digest(b).into()),
+            stage: None,
+        });
+        // Journal the exact postimage before rename. Staging belongs to the
+        // same protected database as the source, never to a sibling backup.
+        let mut persist = |stage: Option<RuleStage>| {
+            if let Some(pending) = book.value.links[index].history.pending.as_mut() {
+                pending.stage = stage;
+            }
+            book.stamp = Some(store::write(key, book.stamp, &book.value, || {
+                self.active()
+            })?);
+            Ok(())
+        };
+        if remove {
+            persist(None).map_err(storage)?;
+            native(|| dest.remove_owned_rules())?;
+        } else {
+            let result = native(|| Ok(dest.publish_rules(&next, |stage| persist(Some(stage)))))?;
+            if result.is_err() {
+                return Err(PendingVerification);
+            }
+        }
+        let (directory, reread) = current(path)?;
+        if directory != Some(parent)
+            || reread.as_deref() != expected
+            || observe(reread.as_deref())? != file.desired.body
+        {
+            return Err(PendingVerification);
+        }
+        let link = &mut book.value.links[index];
+        link.history = link.history.observed(reread.as_deref());
+        if let Some(id) = receipt {
+            book.value.latest = Some(id);
+        }
+        book.stamp =
+            Some(store::write(key, book.stamp, &book.value, || self.active()).map_err(storage)?);
+        Ok(())
+    }
+
+    fn write_prepared(
+        &self,
+        scope: Scope,
+        root: Option<&Path>,
+        files: Vec<Prepared>,
+        receipt: Option<Uuid>,
+    ) -> Vec<FileResult> {
+        let key = self.ledger_key(scope);
+        let mut results = Vec::new();
+        for mut file in files {
+            if file.view.status == Status::Ready {
+                // Reload for each target so a failure never commits a pending
+                // in-memory journal from the preceding target.
+                let action = store::read::<Ledger>(&key)
+                    .map_err(storage)
+                    .and_then(|mut book| {
+                        self.publish_persona(&key, &mut book, &file, root, receipt)
+                    });
+                file.view.status = match action {
+                    Ok(()) if receipt.is_some() => Status::Written,
+                    Ok(()) => Status::Undone,
+                    Err(Stale) => Status::Conflict,
+                    Err(_) => Status::Failed,
+                };
+            }
+            results.push(file.view);
+        }
+        results
+    }
+
+    pub(crate) fn persona_apply(&self, plan: Plan) -> Result<Report> {
+        self.apply_with(plan, resolve)
+    }
+    fn apply_with(&self, plan: Plan, resolver: Resolver) -> Result<Report> {
+        let _transaction = change_snapshot::transaction_lock().map_err(storage)?;
+        let _prompts = crate::services::prompt::prompt_mutation_lock();
+        let _restore = crate::services::database_restore::restore_mutex()
+            .try_lock()
+            .map_err(|_| Stale)?;
+        let Plan {
+            scope,
+            revision,
+            root,
+            targets,
+            files: reviewed,
+            ..
+        } = plan;
+        let state = self.persona_read(scope)?;
+        if revision != state.revision {
+            return Err(Stale);
+        }
+        let book = store::read::<Ledger>(&self.ledger_key(scope)).map_err(storage)?;
+        let mut files =
+            self.prepare_files(&state, root.as_deref(), &targets, resolver, &book, None)?;
+        // Never authorize a newly available dependency, changed scope or
+        // replacement directory with the previous confirmation.
+        for file in &mut files {
+            if file.view.status == Status::Ready && !reviewed.contains(file) {
+                file.view.status = Status::Conflict;
+            }
+        }
+        let id = Uuid::new_v4();
+        let files = self.write_prepared(scope, root.as_deref(), files, Some(id));
+        let receipt = files
+            .iter()
+            .any(|f| f.status == Status::Written)
+            .then_some(id);
+        Ok(Report {
+            scope,
+            revision,
+            files,
+            receipt,
+            token: None,
+        })
+    }
+
+    pub(crate) fn persona_undo(&self, request: Undo) -> Result<Report> {
+        self.undo_with(request, resolve)
+    }
+    fn undo_with(&self, request: Undo, resolver: Resolver) -> Result<Report> {
+        let _transaction = change_snapshot::transaction_lock().map_err(storage)?;
+        let _prompts = crate::services::prompt::prompt_mutation_lock();
+        let _restore = crate::services::database_restore::restore_mutex()
+            .try_lock()
+            .map_err(|_| Stale)?;
+        let Undo { scope, receipt } = request;
+        let state = self.persona_read(scope)?;
+        let book = store::read::<Ledger>(&self.ledger_key(scope)).map_err(storage)?;
+        let mut files = Vec::new();
+        for link in &book.value.links {
+            let h = &link.history;
+            if !h.undo.as_ref().is_some_and(|p| p.receipt == receipt)
+                && !h
+                    .pending
+                    .as_ref()
+                    .and_then(|p| p.undo.as_ref())
+                    .is_some_and(|p| p.receipt == receipt)
+            {
+                continue;
+            }
+            let apps = link.instances.keys().copied().collect::<Vec<_>>();
+            let mut prepared = self.prepare_files(
+                &state,
+                link.root.as_deref(),
+                &apps,
+                resolver,
+                &book,
+                Some(receipt),
+            )?;
+            if prepared.len() != 1
+                || prepared[0].path != link.path
+                || prepared[0].instances != link.instances
+            {
+                return Err(Stale);
+            }
+            files.push(prepared.remove(0));
+        }
+        if files.is_empty() {
+            return Err(Stale);
+        }
+        let files = self.write_prepared(scope, None, files, None);
+        let retry = files
+            .iter()
+            .any(|f| f.status != Status::Undone)
+            .then_some(receipt);
+        Ok(Report {
+            scope,
+            revision: state.revision,
+            token: None,
+            receipt: retry,
+            files,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

@@ -33,9 +33,10 @@ impl SkillService {
 
         let rows = db.get_all_installed_skills()?;
         let previous = rows.get(&skill.id);
+        let skill_dir_key = Self::directory_collision_key(&skill.directory);
         if previous.is_some_and(|row| row.directory != skill.directory)
             || rows.values().any(|row| {
-                row.id != skill.id && row.directory.eq_ignore_ascii_case(&skill.directory)
+                row.id != skill.id && Self::directory_collision_key(&row.directory) == skill_dir_key
             })
         {
             bail!("目录或安装 ID 已归属其他 Skill，已保留原记录和目录");
@@ -182,16 +183,21 @@ impl SkillService {
     ) -> Result<()> {
         let app_dir = Self::get_distinct_app_skills_dir(root, target)?;
         let dest = app_dir.join(&skill.directory);
-        match fs::symlink_metadata(&dest) {
+        let metadata = match fs::symlink_metadata(&dest) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
-            Ok(_) => {}
-        }
+            Ok(metadata) => metadata,
+        };
         // Different apps may share a custom skills root.
         for enabled in skill.apps.enabled_targets() {
             if Self::paths_alias(&app_dir, &Self::get_target_skills_dir(&enabled)?) {
                 return Ok(());
             }
+        }
+        Self::require_writable_skill_path(&app_dir)?;
+        let source = root.join(&skill.directory);
+        if super::skill_metadata_is_link(&metadata) {
+            return Self::unlink_ssot_projection_link(&dest, &source);
         }
         Self::require_writable_skill_path(&dest)?;
         let old = before.ok_or_else(|| anyhow!("缺少原 Skill 目录，已保留应用副本"))?;
@@ -214,14 +220,19 @@ impl SkillService {
     ) -> Result<()> {
         let app_dir = Self::get_distinct_app_skills_dir(root, target)?;
         Self::require_writable_skill_path(&app_dir)?;
+        let source = root.join(directory);
         let dest = app_dir.join(directory);
         match fs::symlink_metadata(&dest) {
             Ok(metadata) => {
-                // A live link to this exact SSOT already sees the published bytes.
-                if super::skill_metadata_is_link(&metadata)
-                    && dest.canonicalize()? == root.join(directory).canonicalize()?
-                {
-                    return Ok(());
+                if super::skill_metadata_is_link(&metadata) {
+                    if !Self::is_exact_ssot_projection_link(&dest, &source, &metadata) {
+                        return Self::require_writable_skill_path(&dest);
+                    }
+                    // A live link to this exact SSOT may remain only on link-capable targets.
+                    if !target.requires_copy() {
+                        return Ok(());
+                    }
+                    return Self::replace_ssot_link_with_vendor_copy(&source, &dest, directory);
                 }
                 Self::require_writable_skill_path(&dest)?;
                 let current = Self::scan_vendor_tree(&dest)?;
@@ -236,6 +247,36 @@ impl SkillService {
             Err(error) => return Err(error.into()),
         }
         Self::sync_skill_projection(directory, target, before.is_some())
+    }
+
+    fn replace_ssot_link_with_vendor_copy(
+        source: &Path,
+        dest: &Path,
+        directory: &str,
+    ) -> Result<()> {
+        let trusted_home = crate::config::get_home_dir();
+        let parent = Self::ensure_vendor_target_parent(&trusted_home, dest)?;
+        Self::require_writable_skill_path(source)?;
+        let metadata = fs::symlink_metadata(dest)?;
+        if !Self::is_exact_ssot_projection_link(dest, source, &metadata) {
+            return Self::require_writable_skill_path(dest);
+        }
+        let backup_link = parent.join(format!(
+            ".{}.vendor-link-old-{}",
+            Self::sanitize_backup_segment(directory),
+            uuid::Uuid::new_v4()
+        ));
+        if fs::symlink_metadata(&backup_link).is_ok() {
+            bail!("Vendor Skill 临时链接备份路径冲突");
+        }
+        rename_new_directory(dest, &backup_link).context("暂存旧 Vendor Skill 链接失败")?;
+        if let Err(error) = Self::replace_vendor_dest_with_copy(source, dest, directory, false) {
+            if fs::symlink_metadata(dest).is_err() {
+                let _ = rename_new_directory(&backup_link, dest);
+            }
+            return Err(error);
+        }
+        Self::unlink_ssot_projection_link(&backup_link, source)
     }
 }
 

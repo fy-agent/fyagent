@@ -2235,7 +2235,7 @@ pub(crate) fn clear_reconciled_disputed_stable_ids_on_conn(
                  WHERE data_source = ?1 AND request_id = ?2",
             )
             .and_then(|mut stmt| stmt.execute(rusqlite::params![ambiguity_source, &req_key]))
-            .map_err(|e| AppError::Database(format!("核销已对账争议稳定身份失败: {e}")))?;
+            .map_err(|e| AppError::Database(format!("清除已核实的重复用量标记失败: {e}")))?;
         }
     }
     Ok(())

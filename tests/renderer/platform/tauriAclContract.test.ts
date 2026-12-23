@@ -94,8 +94,16 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(290);
+    expect(renderer.commands.size).toBe(284);
     for (const retiredCommand of [
+      "get_curated_skill_scenes",
+      "preview_discoverable_skill",
+      "search_skills_sh",
+      "search_skillhub",
+      "install_skillhub",
+      "install_skill_unified",
+      "discover_available_skills",
+      "discover_available_skills_page",
       "get_global_proxy_config",
       "update_global_proxy_config",
       "get_proxy_access_key",
@@ -176,6 +184,11 @@ describe("Native ACL contract", () => {
       "accept_team_package",
       "revoke_workbench_team",
       "update_workbench_memory",
+      "persona_read",
+      "persona_save",
+      "persona_preview",
+      "persona_apply",
+      "persona_undo",
       "preview_workbench_rules",
       "confirm_workbench_rules",
       "inspect_workbench_context",
@@ -307,6 +320,7 @@ describe("Native ACL contract", () => {
         "export_workbench_history",
       ]),
     );
+    expect(permissions.has("allow-skill-discovery-preview")).toBe(false);
     expect(permissions.get("allow-workbench-task")).toEqual(
       new Set([
         "get_workbench_source",
@@ -333,6 +347,11 @@ describe("Native ACL contract", () => {
         "accept_team_package",
         "revoke_workbench_team",
         "update_workbench_memory",
+        "persona_read",
+        "persona_save",
+        "persona_preview",
+        "persona_apply",
+        "persona_undo",
         "preview_workbench_rules",
         "confirm_workbench_rules",
         "inspect_workbench_context",
@@ -356,9 +375,6 @@ describe("Native ACL contract", () => {
     const modelLoop = permissions.get("allow-model-management-loop");
     const workspaceTransfer = permissions.get("allow-workspace-transfer");
     const mcpRemoteProbe = permissions.get("allow-mcp-remote-probe");
-    expect(permissions.get("allow-skill-discovery-preview")).toEqual(
-      new Set(["get_curated_skill_scenes", "preview_discoverable_skill"]),
-    );
     expect(permissions.get("allow-app-updater")).toEqual(
       new Set([
         "get_app_update_state",
@@ -393,9 +409,7 @@ describe("Native ACL contract", () => {
         "pause_experimental_subscription",
       ]),
     );
-    expect(permissions.get("allow-mcp-runtime-check")).toEqual(
-      new Set(["probe_mcp_runtimes"]),
-    );
+    expect(permissions.has("allow-mcp-runtime-check")).toBe(false);
     expect(permissions.get("allow-batch-assignment")).toEqual(
       new Set([
         "batch_toggle_skill_app",

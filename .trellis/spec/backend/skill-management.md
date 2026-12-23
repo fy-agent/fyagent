@@ -2,7 +2,7 @@
 
 ## 1. Scope / Trigger
 
-Read this contract before changing Skill discovery, repository sources,
+Read this contract before changing Skill management, saved repository sources,
 installation/update/uninstall, backup/restore, ZIP ingestion, unmanaged-skill
 import, storage migration, target assignment, or the native Skill DTOs exposed
 to the Renderer.
@@ -11,7 +11,7 @@ Primary owners are:
 
 - `src-tauri/src/commands/skill.rs` for the Tauri command surface;
 - `src-tauri/src/services/skill.rs` and `src-tauri/src/services/skill/**` for
-  discovery, validation, filesystem effects, assignment, backup, and import;
+  validation, filesystem effects, assignment, backup, and import,
 - `src-tauri/src/database/dao/skills.rs` for durable rows, repositories, and
   the nine target flags;
 - `src-tauri/src/app_config.rs` for `InstalledSkill`, `SkillApps`, and
@@ -43,7 +43,6 @@ get_installed_skills() -> Vec<ObservedInstalledSkill>
 get_skill_backups() -> Vec<SkillBackupEntry>
 delete_skill_backup(backup_id) -> bool
 
-install_skill_unified(skill, current_app) -> SkillInstallReceipt
 uninstall_skill_unified(id) -> SkillUninstallResult
 restore_skill_backup(backup_id, current_app) -> InstalledSkill
 toggle_skill_app(id, app, enabled) -> bool
@@ -51,28 +50,15 @@ toggle_skill_app(id, app, enabled) -> bool
 scan_unmanaged_skills() -> Vec<ObservedUnmanagedSkill>
 import_skills_from_apps(imports) -> Vec<InstalledSkill>
 
-discover_available_skills() -> Vec<DiscoverableSkill>
-discover_available_skills_page(query, repo?, status, limit, offset)
-  -> DiscoverableSkillsPage
-get_curated_skill_scenes() -> Vec<CuratedSkillScene>
-preview_discoverable_skill(request: PreviewSkillRequest) -> SkillPreview
-search_skills_sh(query, limit, offset) -> SkillsShSearchResult
 check_skill_updates() -> Vec<SkillUpdateInfo>
 update_skill(id) -> InstalledSkill
 migrate_skill_storage(target) -> MigrationResult
 
-search_skillhub(query, limit, offset, category?) -> SkillHubSearchResult
-install_skillhub(slug, current_app) -> Vec<SkillInstallReceipt>
 install_skills_from_zip(file_path, current_app) -> Vec<SkillInstallReceipt>
 
-get_skill_repos() -> Vec<SkillRepo>
-add_skill_repo(repo) -> bool
-remove_skill_repo(owner, name) -> bool
 ```
 
-`get_skills*`, `install_skill*`, and `uninstall_skill*`
-remain compatibility commands. Renderer work uses the unified command
-family through `SkillsPort`; it must not add another page-specific command set.
+Market search, remote install, preview, source management and the legacy compatibility commands have been retired. Preserve the source metadata used by installed Skill updates.
 
 Key DTO contracts are:
 
@@ -96,7 +82,7 @@ The installation source revision is an ephemeral native observation of the
 actual installed bytes. Return it only when both observations agree, including
 the same-repository fast path. Never persist it on the installation row.
 Before adding a second target, verify the original assignment, content hash
-and revision against a fresh catalogue observation. Missing or inconsistent
+and revision against a fresh installed tree observation. Missing or inconsistent
 evidence stops follow-up writes. Reuse and uninstall must check pending
 assignments before projection, backup or removal.
 
@@ -142,50 +128,11 @@ filesystem/database result into success.
   Async install/update releases the guard during download and resolves the
   current SSOT root again after acquiring the guard.
 
-### Discovery and installation
+### Local installation and updates
 
-- The built-in scene catalog works offline. Its `installSpec` feeds the existing
-  `install_skill_unified` command with the exact upstream Skill directory.
-  Only an ID in the native catalog can yield editorial trust.
-- Preview accepts a curated ID, a SkillHub slug, a skills.sh repository and
-  Skill ID, or a GitHub HTTPS repository root with optional branch and Skill
-  directory (omit it for a root-level `SKILL.md`). The wire types and renderer
-  decoders are in [skill-discovery.ts](../../../src/shared/features/skill-discovery.ts).
-  `sourceRepo` is an owner/repo pair when known. Empty compatibility means no
-  positive target declaration or recognized vendor path was found.
-- Catalog and preview do not acquire the database, create temporary files,
-  download archives or execute any Skill content. Preview reads from fixed
-  HTTPS:443 origins (`raw.githubusercontent.com`, `api.github.com`,
-  `api.skillhub.cn`) with an eight-second overall deadline, a 256 KiB limit per
-  standard response (including `SKILL.md` and streamed bodies), and a 1 MiB
-  limit reserved for GitHub recursive git-trees JSON responses. When FyAgent's
-  global proxy is configured, preview routes through that HTTPS proxy while
-  retaining strict origin, redirect, timeout, and byte-cap checks; direct
-  connections pin DNS answers and block loopback, RFC 1918 private,
-  link-local/metadata, CGNAT, multicast, and non-global IPv6 addresses while
-  permitting RFC 2544 (`198.18.0.0/15`) TUN fake-IP resolvers under strict TLS
-  hostname verification. Redirects remain disabled except for a single
-  controlled HTTPS:443 hop on `api.skillhub.cn` `/api/v1/skills/<slug>/file` to
-  an allowlisted `skillhub-*.cos.<region|accelerate>.myqcloud.com` host,
-  re-applying all origin, TLS, proxy/DNS, deadline, and byte-cap checks.
-  `files` contains up to 64 observed names. A failed optional listing may leave
-  only `SKILL.md`. Ambiguous `skills.sh` matches cannot yield a full preview;
-  well-known skill container dot-directories (`.curated`, `.claude`, `.agents`,
-  `.codex`, `.opencode`, `.cursor`) are eligible fallback containers while
-  `.git` and traversal segments remain blocked.
-- `contentStatus: "full"` carries the fetched document text. `"summary"`
-  carries an explicit notice and either built-in editorial text or the entry
-  summary. With neither a document nor a summary, the command rejects.
-  Render the returned Markdown as untrusted text, without interpreting raw
-  HTML, fetching embedded resources, or running scripts. Branches and marketplace
-  versions describe the preview. Installing remains a separate user action
-  using the existing installer, which resolves the upstream again.
-- Repository coordinates (`owner`, `name`, `branch`) are validated before
-  persistence and again before download. The resolved archive must remain on
-  the expected GitHub host/path; a branch cannot inject a second URL.
-- Discovery pagination validates the closed status value and applies query,
-  repository, status, limit, and offset in the service owner. Adding/removing a
-  repository invalidates the discovery cache.
+- Preserve every unmanaged destination. Reject path aliases, hidden controls and reserved device names before extraction or replacement.
+- New Auto assignments create ordinary copies. Existing explicit links retain their read-only protection.
+- Bind the snapshot to the database incarnation. Keep the old tree until the replacement passes readback. Check size budgets before loading file contents.
 - Remote and local ZIP extraction is bounded by entry/size budgets, rejects
   traversal, and owns temporary directories until the extracted tree is no
   longer needed. A failed extraction must not leave a partial managed Skill.
@@ -199,11 +146,6 @@ filesystem/database result into success.
 - Symlink entries are never followed outside the extracted tree. Local ZIP
   installation accepts the path selected by the trusted desktop picker; the
   product must not expose an arbitrary web/path text box as equivalent trust.
-- `install_skillhub` downloads the reviewed archive itself; it does not launch
-  a SkillHub CLI. Installation succeeds only after the service has created the
-  managed Skill, persisted its metadata, and attempted the requested target
-  projection according to the service transaction.
-
 ### Target assignment and non-atomic boundaries
 
 - `SkillService::toggle_target` preflights the requested real target and any
@@ -301,13 +243,11 @@ filesystem/database result into success.
 
 ## 5. Good / Base / Bad Cases
 
-- **Good:** install a reviewed SkillHub archive into the managed root, persist
+- **Good** — install a validated local ZIP into the managed root, persist
   one `InstalledSkill`, project it to WorkBuddy by native target ID, then show
   the reread assignment state.
 - **Good:** a Skill observed in Claude and Codex is returned once with both
   flags; observation itself does not create a database row.
-- **Base:** a repository discovery returns no matching page; return an empty
-  page with correct pagination metadata rather than treating it as failure.
 - **Base:** uninstall cannot create a safe backup; return a successful removal
   with no backup path only when the removal transaction itself completed.
 - **Base:** uninstall a legacy row whose stored directory is invalid; remove
@@ -325,8 +265,7 @@ assertion owners include:
 - `src-tauri/src/services/skill.rs`: repository-coordinate and archive-URL
   validation, entry/size/traversal budgets, temporary cleanup, observed Skill
   merging, every renderer target toggle, direct-copy targets, uninstall/restore path
-  confinement, invalid-stored-directory database-only uninstall, discovery
-  filtering, and migration result semantics;
+  confinement, invalid-stored-directory database-only uninstall, local ZIP protection and migration semantics.
 - Skill regressions also cover the 13,248-entry local ZIP to WorkBuddy copy
   path, exact/overflow vendor entry counts, missing-SSOT update hashes (four
   cases), relocated/renamed source URLs in both storage modes, duplicate

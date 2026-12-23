@@ -21,12 +21,6 @@ import type {
 } from "./claude-quick-setup";
 import type { FirstUseGuideState } from "./first-use-guide";
 import type {
-  CuratedSkillScene,
-  PreviewSkillRequest,
-  SkillPreview,
-  SkillsShSearchResult,
-} from "./skill-discovery";
-import type {
   McpImportReport,
   McpImportSourceId,
   RemoteMcpProbeResult,
@@ -41,9 +35,6 @@ import type {
 import type {
   AgentCatalogResult,
   AgentCatalogId,
-  DiscoverableSkill,
-  DiscoverableSkillsPage,
-  DiscoverSkillsPageRequest,
   FeatureSettings,
   ImportSkillSelection,
   InstalledSkill,
@@ -51,8 +42,6 @@ import type {
   McpServersMap,
   SkillBackupEntry,
   SkillMigrationResult,
-  SkillRepo,
-  SkillHubSearchResult,
   SkillUpdateInfo,
   McpTargetId,
   SkillTargetId,
@@ -135,6 +124,7 @@ import type { OmpModelsPort } from "./omp";
 import type { HeaderDraft, HeaderSummary } from "./provider-headers";
 import type { UsageQuotaPort } from "./usage-quota";
 import type { ProjectHomePort } from "./project-home";
+import type { PersonaPort } from "./persona";
 import type { WorkbenchTaskPort } from "./workbench-task";
 import type { WriteRequest } from "./write-receipts";
 
@@ -333,20 +323,9 @@ export interface OpenCodeModelsPort {
 }
 
 export interface SkillsPort {
-  getCuratedScenes(): Promise<CuratedSkillScene[]>;
-  previewDiscoverableSkill(request: PreviewSkillRequest): Promise<SkillPreview>;
-  searchSkillsSh(
-    query: string,
-    limit: number,
-    offset: number,
-  ): Promise<SkillsShSearchResult>;
   getInstalled(): Promise<InstalledSkill[]>;
   getBackups(): Promise<SkillBackupEntry[]>;
   deleteBackup(backupId: string): Promise<boolean>;
-  install(
-    skill: DiscoverableSkill,
-    currentApp: SkillTargetId,
-  ): Promise<InstalledSkill>;
   uninstall(id: string): Promise<{ backupPath?: string }>;
   restoreBackup(
     backupId: string,
@@ -355,25 +334,9 @@ export interface SkillsPort {
   toggleApp(id: string, app: SkillTargetId, enabled: boolean): Promise<boolean>;
   scanUnmanaged(): Promise<UnmanagedSkill[]>;
   importFromApps(imports: ImportSkillSelection[]): Promise<InstalledSkill[]>;
-  discoverPage(
-    request: DiscoverSkillsPageRequest,
-  ): Promise<DiscoverableSkillsPage>;
   checkUpdates(): Promise<SkillUpdateInfo[]>;
   update(id: string): Promise<InstalledSkill>;
   migrateStorage(target: "fyagent" | "unified"): Promise<SkillMigrationResult>;
-  searchSkillHub(
-    query: string,
-    limit: number,
-    offset: number,
-    category?: string,
-  ): Promise<SkillHubSearchResult>;
-  installSkillHub(
-    slug: string,
-    currentApp: SkillTargetId,
-  ): Promise<InstalledSkill[]>;
-  getRepos(): Promise<SkillRepo[]>;
-  addRepo(repo: SkillRepo): Promise<boolean>;
-  removeRepo(owner: string, name: string): Promise<boolean>;
   pickZip(): Promise<string | null>;
   installFromZip(
     filePath: string,
@@ -382,7 +345,6 @@ export interface SkillsPort {
 }
 
 export interface McpPort {
-  probeRuntimes(): Promise<{ node: boolean; npx: boolean }>;
   create(server: McpServer): Promise<void>;
   getAll(): Promise<McpServersMap>;
   upsert(
@@ -456,6 +418,7 @@ export interface FeaturePorts {
   skills: SkillsPort;
   mcp: McpPort;
   prompts: PromptsPort;
+  persona: PersonaPort;
   memory: MemoryPort;
   sessions: import("./session-migration").SessionMigrationPort;
   workspaceTransfer: import("./workspace-transfer").WorkspaceTransferPort;

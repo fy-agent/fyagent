@@ -18,7 +18,7 @@ FyAgent manages AI software installation, accounts, models, Skills, MCP, prompts
 | 账号与认证    | [Login, software connections and source switching](accounts.md) |
 | 模型管理      | [Configuration, tests and account subscriptions](models.md)     |
 | Skills 管理   | [Installation, import, assignments and backups](skills.md)      |
-| MCP 管理      | [Add, discover, import and assign services](mcp.md)             |
+| MCP 管理      | [Add, import and assign services](mcp.md)                       |
 | 提示词管理    | [Editing, presets, activation and current content](prompts.md)  |
 | 会话中心      | [Browse, packages and restore results](sessions.md)             |
 | 记忆模块      | [Long-term and daily memory](memory.md)                         |

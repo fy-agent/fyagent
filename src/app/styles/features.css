@@ -499,18 +499,6 @@
   min-height: 0;
   padding-bottom: 56px;
 }
-.fy-feature-discovery-scroll {
-  display: grid;
-  align-content: start;
-  gap: 14px;
-  min-width: 0;
-  min-height: 0;
-  flex: 1 1 auto;
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding-bottom: 56px;
-  scrollbar-width: thin;
-}
 .fy-feature-detail-header {
   display: grid;
   gap: 10px;

@@ -60,6 +60,15 @@ pub(crate) fn visit(
             {
                 return Err(error("snapshot_binding_invalid"));
             }
+            let active_incarnation = state
+                .db
+                .route_incarnation()
+                .map_err(|_| error("snapshot_binding_invalid"))?;
+            if document["payload"]["database_incarnation"].as_str()
+                != Some(active_incarnation.as_str())
+            {
+                return Err(error("snapshot_binding_invalid"));
+            }
             let prior = setting(&document, "before")?;
             // An unchanged file contributes no managed delta; follow its predecessor.
             let (before, post_hash) = match (

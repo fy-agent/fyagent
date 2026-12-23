@@ -97,4 +97,94 @@ describe("ConnectionActionDialog", () => {
       /model_provider|\[model_providers/i,
     );
   });
+
+  it("surfaces specific closed preview reason codes on purpose-mismatched candidates while allowing switch to an eligible account", async () => {
+    const user = userEvent.setup();
+    const overview = managedAuthOverviewFixture();
+    const proxyOnlyAccountId = `ma1:${"d".repeat(32)}`;
+    const eligibleAccountId = `ma1:${"f".repeat(32)}`;
+    overview.accounts.push(
+      {
+        ...overview.accounts[0],
+        accountId: proxyOnlyAccountId,
+        login: "proxy-only@example.com",
+        isDefault: false,
+        connectedConsumerCount: 0,
+      },
+      {
+        ...overview.accounts[0],
+        accountId: eligibleAccountId,
+        login: "opencode-ready@example.com",
+        isDefault: false,
+        connectedConsumerCount: 0,
+      },
+    );
+    const opencodeConnection = {
+      ...overview.connections.find((item) => item.consumer === "opencode")!,
+      provider: "openai" as const,
+      accountId: OPENAI_ACCOUNT_ID,
+      authStatus: "connected" as const,
+      allowedActions: [
+        "switch_account" as const,
+        "disconnect" as const,
+        "refresh" as const,
+      ],
+    };
+    overview.connections = overview.connections.map((item) =>
+      item.connectionId === opencodeConnection.connectionId
+        ? opencodeConnection
+        : item,
+    );
+
+    const ports = createBrowserFeaturePorts();
+    ports.managedAuth.previewConnectionAction = vi.fn(async (request) => {
+      if (request.accountId === proxyOnlyAccountId) {
+        throw {
+          contractVersion: 1,
+          reasonCode: "provider_not_supported",
+        };
+      }
+      return connectionPreviewFixture(request);
+    });
+    const onConfirm = vi.fn();
+
+    render(
+      <MemoryRouter>
+        <TooltipProvider>
+          <FeatureProvider ports={ports}>
+            <ConnectionActionDialog
+              connection={opencodeConnection}
+              action="switch_account"
+              overview={overview}
+              pending={false}
+              onCancel={vi.fn()}
+              onConfirm={onConfirm}
+            />
+          </FeatureProvider>
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+
+    const dialog = screen.getByRole("dialog", {
+      name: "切换 OpenCode Desktop 账号",
+    });
+    expect(
+      within(dialog).getByRole("radio", { name: /proxy-only@example.com/ }),
+    ).toBeChecked();
+    expect(
+      await within(dialog).findByText("此官方账号暂时不能连接到目标软件。"),
+    ).toBeVisible();
+    expect(within(dialog).getByRole("button", { name: "确认" })).toBeDisabled();
+
+    await user.click(
+      within(dialog).getByRole("radio", { name: /opencode-ready@example.com/ }),
+    );
+    const confirm = within(dialog).getByRole("button", { name: "确认" });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    await user.click(confirm);
+    expect(onConfirm).toHaveBeenCalledWith(
+      eligibleAccountId,
+      CONNECTION_PREVIEW_ID,
+    );
+  });
 });

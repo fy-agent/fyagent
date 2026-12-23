@@ -1,26 +1,16 @@
-import {
-  keepPreviousData,
-  useQueries,
-  useQuery,
-  type QueryClient,
-} from "@tanstack/react-query";
+import { useQueries, useQuery, type QueryClient } from "@tanstack/react-query";
 
 import { usePersistentVisibility } from "../ui/PersistentSurface";
 import type { FeaturePorts } from "./ports";
 import { useFeatures } from "./provider";
 import { queryReadKeys } from "./queryReads";
 import type { ManagedAuthConnectionActionRequest } from "./managed-auth";
-import type { PreviewSkillRequest } from "./skill-discovery";
 import {
   PRODUCT_DIRECTORY,
   PROMPT_APP_IDS,
-  SKILL_DISCOVERY_PAGE_SIZE,
-  SKILLHUB_CATEGORY_ALL,
   type AgentCatalogId,
   type MemoryDocumentId,
   type PromptAppId,
-  type SkillDiscoveryStatus,
-  type SkillHubCategoryFilter,
   type SkillTargetId,
 } from "./types";
 import type { ProviderAppId } from "./types";
@@ -138,9 +128,6 @@ export const featureKeys = {
     ] as const,
   skills: [scope, "skills", "installed"] as const,
   skillBackups: [scope, "skills", "backups"] as const,
-  skillCuratedScenes: [scope, "skills", "curated-scenes"] as const,
-  skillDiscoveryPreview: (request: PreviewSkillRequest | null) =>
-    [scope, "skills", "discovery-preview", request] as const,
   skillUnmanaged: [scope, "skills", "unmanaged"] as const,
   skillUpdates: [scope, "skills", "updates"] as const,
   mcp: [scope, "mcp"] as const,
@@ -357,36 +344,6 @@ export function useSkillBackups(enabled = true) {
     enabled: useVisibleEnabled(enabled),
   });
 }
-export function useSkillDiscoveryPage(
-  query: string,
-  repo: string | undefined,
-  status: SkillDiscoveryStatus,
-  page: number,
-  enabled = true,
-) {
-  const { ports } = useFeatures();
-  const limit = SKILL_DISCOVERY_PAGE_SIZE;
-  const offset = Math.max(0, page - 1) * limit;
-  return useQuery({
-    queryKey: [
-      ...featureKeys.skillDiscovery,
-      query,
-      repo ?? "all",
-      status,
-      page,
-    ],
-    queryFn: () =>
-      ports.skills.discoverPage({
-        query,
-        repo,
-        status,
-        limit,
-        offset,
-      }),
-    enabled: useVisibleEnabled(enabled),
-    placeholderData: keepPreviousData,
-  });
-}
 export function useUnmanagedSkills(enabled = false) {
   const { ports } = useFeatures();
   return useQuery({
@@ -403,89 +360,6 @@ export function useSkillUpdates(enabled = false) {
     enabled: useVisibleEnabled(enabled),
   });
 }
-export function useSkillHubSearch(
-  query: string,
-  page: number,
-  category: SkillHubCategoryFilter,
-  enabled: boolean,
-) {
-  const { ports } = useFeatures();
-  const limit = SKILL_DISCOVERY_PAGE_SIZE;
-  const categoryKey = category === SKILLHUB_CATEGORY_ALL ? "" : category;
-  return useQuery({
-    queryKey: [
-      ...featureKeys.skillDiscovery,
-      "skillhub",
-      query,
-      category,
-      page,
-    ],
-    queryFn: async () => {
-      const load = (nextPage: number) =>
-        ports.skills.searchSkillHub(
-          query,
-          limit,
-          Math.max(0, nextPage - 1) * limit,
-          categoryKey,
-        );
-      const result = await load(page);
-      const totalPages = Math.max(1, Math.ceil(result.totalCount / limit));
-      if (page <= 1 || page <= totalPages) return result;
-      return load(totalPages);
-    },
-    enabled: useVisibleEnabled(enabled),
-    placeholderData: keepPreviousData,
-  });
-}
-export function useCuratedSkillScenes(enabled = true) {
-  const { ports } = useFeatures();
-  return useQuery({
-    queryKey: featureKeys.skillCuratedScenes,
-    queryFn: ports.skills.getCuratedScenes,
-    enabled: useVisibleEnabled(enabled),
-    staleTime: 60_000,
-    retry: false,
-  });
-}
-export function useSkillDiscoveryPreview(
-  request: PreviewSkillRequest | null,
-  enabled = true,
-) {
-  const { ports } = useFeatures();
-  return useQuery({
-    queryKey: featureKeys.skillDiscoveryPreview(request),
-    queryFn: () => ports.skills.previewDiscoverableSkill(request!),
-    enabled: useVisibleEnabled(enabled && request !== null),
-    staleTime: 60_000,
-    retry: false,
-  });
-}
-export function useSkillsShSearch(
-  query: string,
-  page: number,
-  enabled: boolean,
-) {
-  const { ports } = useFeatures();
-  const limit = SKILL_DISCOVERY_PAGE_SIZE;
-  return useQuery({
-    queryKey: [...featureKeys.skillDiscovery, "skills-sh", query, page],
-    queryFn: async () => {
-      const load = (nextPage: number) =>
-        ports.skills.searchSkillsSh(
-          query,
-          limit,
-          Math.max(0, nextPage - 1) * limit,
-        );
-      const result = await load(page);
-      const totalPages = Math.max(1, Math.ceil(result.totalCount / limit));
-      if (page <= 1 || page <= totalPages) return result;
-      return load(totalPages);
-    },
-    enabled: useVisibleEnabled(enabled),
-    placeholderData: keepPreviousData,
-  });
-}
-
 const ASSIGNMENT_DIRECTORY_ENTRIES = PRODUCT_DIRECTORY.flatMap((entry) =>
   entry.assignmentId === null
     ? []

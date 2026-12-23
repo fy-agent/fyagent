@@ -24,6 +24,7 @@ import {
   type ManagedPrompt,
   type PromptAppId,
 } from "../../shared/features/types";
+import type { PersonaId, PersonaScope } from "../../shared/features/persona";
 import { Button, PressableButton } from "../../shared/ui/Button";
 import { ConfirmDialog } from "../../shared/ui/Dialog";
 import {
@@ -57,6 +58,7 @@ import {
 } from "../../shared/ui/usePersistentSearchParams";
 
 import { PresetBrowser } from "./PresetBrowser";
+import { PersonaDialog, type PersonaPromptCandidate } from "./PersonaDialog";
 import {
   PromptEditorDialog,
   type PromptDraft,
@@ -205,6 +207,7 @@ function PromptsWorkspace({
   onAppChange: (value: PromptAppId) => void;
 }) {
   const dialogOriginRef = useRef<HTMLElement | null>(null);
+  const personaOriginRef = useRef<HTMLElement | null>(null);
   const discardOriginRef = useRef<HTMLElement | null>(null);
   const editorContentRef = useRef<HTMLTextAreaElement | null>(null);
   const sessionTargetsRef = useRef<
@@ -226,6 +229,11 @@ function PromptsWorkspace({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editorSeed, setEditorSeed, editorSessionKey] =
     useDialogState<EditorSeed>();
+  const [personaOpen, setPersonaOpen, personaSessionKey] =
+    useDialogState<true>();
+  const [personaReceipts, setPersonaReceipts] = useState<
+    Partial<Record<PersonaScope, PersonaId>>
+  >({});
   const [editorDraft, setEditorDraft] = useState<PromptDraft>(EMPTY_DRAFT);
   const [editorBaseline, setEditorBaseline] =
     useState<PromptDraft>(EMPTY_DRAFT);
@@ -263,6 +271,35 @@ function PromptsWorkspace({
     }
     return counts;
   }, [promptLibraries]);
+
+  const personaPromptCandidates = useMemo<PersonaPromptCandidate[]>(() => {
+    const candidates: PersonaPromptCandidate[] = [];
+    for (const [index, appId] of PROMPT_APP_IDS.entries()) {
+      const items = promptLibraries[index]?.data ?? [];
+      for (const item of items) {
+        candidates.push({
+          app: appId,
+          appLabel: APP_LABELS[appId],
+          prompt: item,
+        });
+      }
+    }
+    return candidates;
+  }, [promptLibraries]);
+
+  const handlePersonaReceiptChange = useCallback(
+    (targetScope: PersonaScope, receipt: PersonaId | null) => {
+      setPersonaReceipts((current) => {
+        if (receipt === null) {
+          const next = { ...current };
+          delete next[targetScope];
+          return next;
+        }
+        return { ...current, [targetScope]: receipt };
+      });
+    },
+    [],
+  );
 
   const liveEditingPrompt =
     editorSeed?.mode === "edit"
@@ -895,6 +932,14 @@ function PromptsWorkspace({
         {view === "library" && (
           <div className="fy-feature-actions">
             <Button
+              disabled={busy}
+              dialogOriginRef={personaOriginRef}
+              onClick={() => setPersonaOpen(true)}
+              type="button"
+            >
+              数字人格
+            </Button>
+            <Button
               disabled={busy || nativeUnavailable}
               onClick={() => void importFromFile()}
             >
@@ -1004,6 +1049,20 @@ function PromptsWorkspace({
           onUse={requestPreset}
         />
       </FeatureTabPanel>
+
+      <AnimatePresence>
+        {personaOpen !== null && (
+          <PersonaDialog
+            key={personaSessionKey}
+            open
+            originRef={personaOriginRef}
+            promptCandidates={personaPromptCandidates}
+            lastReceipts={personaReceipts}
+            onReceiptChange={handlePersonaReceiptChange}
+            onClose={() => setPersonaOpen(null)}
+          />
+        )}
+      </AnimatePresence>
 
       <AnimatePresence>
         {editorSeed !== null && (

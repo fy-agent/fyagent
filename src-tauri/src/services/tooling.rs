@@ -12,7 +12,6 @@ pub(crate) mod grok_npm;
 mod install_preflight;
 pub(crate) use install_preflight::CliInstallPreflight;
 mod lifecycle;
-pub(crate) mod mcp_runtime;
 #[cfg(target_os = "macos")]
 mod npm_runtime;
 mod terminal;
@@ -262,6 +261,30 @@ fn detected_tool_execution_boundary_for(formal_windows_build: bool) -> Result<()
 }
 
 /// Probe locally without contacting npm or invoking an updater.
+#[cfg(target_os = "windows")]
+pub(crate) fn persona_cli_installed(
+    agent: crate::services::external_agents::AgentCatalogId,
+) -> bool {
+    use crate::services::external_agents::AgentCatalogId;
+    let tool = match agent {
+        AgentCatalogId::Codex => "codex",
+        AgentCatalogId::OpenCode => "opencode",
+        _ => return false,
+    };
+    build_tool_search_paths_from(tool, None)
+        .iter()
+        .filter(|dir| dir.is_absolute() && crate::windows_runtime::is_local_command_path(dir))
+        .take(256)
+        .flat_map(|dir| tool_executable_candidates(tool, dir))
+        .any(|path| {
+            matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("exe" | "cmd")
+            ) && path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+                && is_executable_file(&path)
+        })
+}
+
 pub(crate) async fn configuration_cli_installed(
     agent: crate::services::external_agents::AgentCatalogId,
 ) -> bool {

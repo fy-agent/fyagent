@@ -1766,3 +1766,40 @@ fn crud508_pending_config_blocks_older_preference_undo() {
 fn crud508_pending_config_blocks_older_live_assignment_undo() {
     check_interrupted_undo(false);
 }
+
+#[test]
+#[serial_test::serial]
+fn crud508_config_write_undo_hard_refuses_after_database_incarnation_rotation() {
+    let (_home, state) = setup();
+    let domain = ManagedSnapshotDomain(&state);
+    let path = prompt_file_path(&AppType::Claude).unwrap();
+    let p = prompt("incarnation-bound", true);
+    let id = changed(&state, upsert(p.clone()));
+    assert_eq!(fs::read_to_string(&path).unwrap(), p.content);
+
+    // Simulate a whole-DB restore at the same path rotating ROUTE_INCARNATION.
+    let rotated = Uuid::new_v4().to_string();
+    state
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            [Database::ROUTE_INCARNATION, rotated.as_str()],
+        )
+        .unwrap();
+
+    // ManagedSnapshotDomain forwards ConfigWriteDomain::verify_database_binding and
+    // hard-refuses undo (Err(Conflict)) instead of looping a conflict prompt.
+    assert!(matches!(
+        undo(&id, false, None, &domain),
+        Err(AppError::Conflict(_))
+    ));
+    assert!(matches!(
+        undo(&id, true, None, &domain),
+        Err(AppError::Conflict(_))
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), p.content);
+    assert!(state.db.get_prompts("claude").unwrap().contains_key(&p.id));
+}

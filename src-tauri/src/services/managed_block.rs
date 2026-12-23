@@ -8,6 +8,31 @@ use syntax::{reserved, Literal};
 
 const OPEN: &[u8] = b"<!-- fyagent:managed:start -->";
 const CLOSE: &[u8] = b"<!-- fyagent:managed:end -->";
+const PERSONA_OPEN: &[u8] = b"<!-- fuyu:persona:start -->";
+const PERSONA_CLOSE: &[u8] = b"<!-- fuyu:persona:end -->";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Section {
+    Rules,
+    Persona,
+}
+
+impl Section {
+    fn delimiters(self) -> (&'static [u8], &'static [u8]) {
+        match self {
+            Self::Rules => (OPEN, CLOSE),
+            Self::Persona => (PERSONA_OPEN, PERSONA_CLOSE),
+        }
+    }
+}
+
+/// A whole-file prompt must never replace or re-import a persona publication,
+/// including one with a torn or externally edited delimiter.
+pub(crate) fn contains_persona(bytes: &[u8]) -> bool {
+    let marker = b"<!-- fuyu:persona:";
+    bytes.windows(marker.len()).any(|part| part == marker)
+}
+
 const BOM: &[u8] = b"\xef\xbb\xbf";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +110,7 @@ struct Block {
 }
 
 pub(crate) struct Preview {
+    section: Section,
     target: Target,
     original: Option<Vec<u8>>,
     block: Option<Block>,
@@ -142,10 +168,20 @@ fn bom_len(bytes: &[u8]) -> usize {
     }
 }
 
-fn parse(file: &[u8]) -> Result<(Option<Block>, &'static [u8]), BlockError> {
+fn parse_section(
+    file: &[u8],
+    section: Section,
+) -> Result<(Option<Block>, &'static [u8]), BlockError> {
     if file.contains(&0) || std::str::from_utf8(file).is_err() {
         return Err(BlockError::Malformed);
     }
+    let (open, close) = section.delimiters();
+    let (other_open, other_close) = match section {
+        Section::Persona => Section::Rules,
+        Section::Rules => Section::Persona,
+    }
+    .delimiters();
+    let mut other = false;
     let mut opening = None;
     let mut found = None;
     let mut newline: Option<&'static [u8]> = None;
@@ -156,15 +192,32 @@ fn parse(file: &[u8]) -> Result<(Option<Block>, &'static [u8]), BlockError> {
             newline = Some(line.eol);
         }
         match line.content {
-            OPEN | CLOSE if !literal.plain() => return Err(BlockError::Malformed),
-            OPEN => {
+            OPEN | CLOSE | PERSONA_OPEN | PERSONA_CLOSE if !literal.plain() => {
+                return Err(BlockError::Malformed)
+            }
+            c if c == other_open => {
+                if opening.is_some() || other {
+                    return Err(BlockError::Malformed);
+                }
+                other = true;
+            }
+            c if c == other_close => {
+                if !other {
+                    return Err(BlockError::Malformed);
+                }
+                other = false;
+            }
+            c if c == open => {
+                if other {
+                    return Err(BlockError::Malformed);
+                }
                 if opening.is_some() || found.is_some() || line.eol.is_empty() {
                     return Err(BlockError::Malformed);
                 }
                 opening = Some((line.start, line.end));
                 newline = Some(line.eol);
             }
-            CLOSE => {
+            c if c == close => {
                 let (first, body_start) = opening.take().ok_or(BlockError::Malformed)?;
                 let empty_without_separator = body_start == line.start;
                 let body_end = if empty_without_separator {
@@ -183,7 +236,7 @@ fn parse(file: &[u8]) -> Result<(Option<Block>, &'static [u8]), BlockError> {
         }
         previous_eol = line.eol.len();
     }
-    if opening.is_some() || !literal.plain() {
+    if opening.is_some() || other || !literal.plain() {
         return Err(BlockError::Malformed);
     }
     Ok((found, newline.unwrap_or(b"\n")))
@@ -225,8 +278,24 @@ pub(crate) fn preview(
     current: Option<&[u8]>,
     request: Request<'_>,
 ) -> Result<Preview, BlockError> {
+    preview_section(target, current, request, Section::Rules)
+}
+
+pub(crate) fn preview_persona(
+    current: Option<&[u8]>,
+    request: Request<'_>,
+) -> Result<Preview, BlockError> {
+    preview_section(Target::Agents, current, request, Section::Persona)
+}
+
+fn preview_section(
+    target: Target,
+    current: Option<&[u8]>,
+    request: Request<'_>,
+    section: Section,
+) -> Result<Preview, BlockError> {
     let file = current.unwrap_or_default();
-    let (block, eol) = parse(file)?;
+    let (block, eol) = parse_section(file, section)?;
     let managed = block.as_ref().map(|part| &file[part.body.clone()]);
     let proposal = match request {
         Request::Bind { proposed } | Request::Sync { proposed, .. } => Some(proposed),
@@ -257,6 +326,7 @@ pub(crate) fn preview(
         }
     };
     Ok(Preview {
+        section,
         target,
         original: current.map(<[u8]>::to_vec),
         block,
@@ -290,6 +360,7 @@ impl Preview {
             return Err(BlockError::Stale);
         }
         let file = live.unwrap_or_default();
+        let (open, close) = self.section.delimiters();
         let bytes = match (self.status, consent) {
             (Status::Adopt, Consent::Bind) | (Status::Unchanged, Consent::Sync) => {
                 return Ok(Applied {
@@ -308,11 +379,11 @@ impl Preview {
                 let body = self.proposed.as_deref().ok_or(BlockError::InvalidContent)?;
                 [
                     &file[..offset],
-                    OPEN,
+                    open,
                     self.eol,
                     body,
                     self.eol,
-                    CLOSE,
+                    close,
                     self.eol,
                     &file[offset..],
                 ]
@@ -342,7 +413,7 @@ impl Preview {
             (Status::Conflict, _) => return Err(BlockError::Conflict),
             _ => return Err(BlockError::Unauthorized),
         };
-        let (parsed, _) = parse(&bytes)?;
+        let (parsed, _) = parse_section(&bytes, self.section)?;
         let verified = parsed.as_ref().map(|block| &bytes[block.body.clone()]);
         if verified != self.proposed.as_deref() {
             return Err(BlockError::Malformed);

@@ -2070,3 +2070,158 @@ fn review501_including_credentials_rejects_missing_or_wrong_passphrase() {
     assert!(inspect("other-passphrase").is_err());
     assert!(!inspect("fixture-passphrase").unwrap().secrets_locked);
 }
+
+#[test]
+#[serial_test::serial]
+fn extensionless_selection_discloses_final_name_and_requires_explicit_overwrite_confirmation() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-ext-confirm-");
+    let source = AppState::new(Arc::new(Database::memory().unwrap()));
+    let dir = home.path().join("exports");
+    fs::create_dir(&dir).unwrap();
+
+    // 1. Fresh extensionless picker selection returns normalized `.fyagent-pack` path
+    // and keeps the pinned absence guard when export is called with that returned path.
+    let picked_path = super::remember_export_selection(dir.join("team-pack")).unwrap();
+    let final_path = dir.join("team-pack.fyagent-pack");
+    assert_eq!(Path::new(&picked_path), final_path);
+
+    let first = export_workspace_pack(
+        &source,
+        WorkspacePackExportRequest {
+            target_path: picked_path.clone(),
+            options: mcp_export_options(false),
+            passphrase: None,
+        },
+    )
+    .unwrap();
+    let original_bytes = fs::read(&final_path).unwrap();
+    assert_eq!(Path::new(&first.path), final_path);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+    // 2. Picking extensionless `team-pack` when `team-pack.fyagent-pack` already exists
+    // returns the normalized final name (never crashing the picker) while leaving export
+    // unconfirmed so the UI prompts overwrite confirmation and preserves original bytes.
+    let unconfirmed = super::remember_export_selection(dir.join("team-pack")).unwrap();
+    assert_eq!(Path::new(&unconfirmed), final_path);
+    let err = export_workspace_pack(
+        &source,
+        WorkspacePackExportRequest {
+            target_path: unconfirmed,
+            options: mcp_export_options(false),
+            passphrase: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "workspace_pack_overwrite_confirmation_required");
+    assert_eq!(fs::read(&final_path).unwrap(), original_bytes);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+    // 3. Explicit confirmation with the exact `.fyagent-pack` name replaces cleanly.
+    let confirmed = super::remember_export_selection(final_path.clone()).unwrap();
+    assert_eq!(Path::new(&confirmed), final_path);
+    let replaced = export_workspace_pack(
+        &source,
+        WorkspacePackExportRequest {
+            target_path: confirmed,
+            options: mcp_export_options(false),
+            passphrase: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(Path::new(&replaced.path), final_path);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+#[test]
+#[serial_test::serial]
+fn imported_sessions_archive_has_zero_undo_sidecars_and_pack_reader_rejects_leaf_symlinks() {
+    use super::schema::{
+        sha256_hex, ProjectedDialogueTurn, ProjectedSessionEntry, ProjectedSessionKind,
+    };
+
+    let home = IsolatedHomeGuard::new("fyagent-pack-session-clean-");
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let payload = WorkspacePackPayload {
+        sessions: vec![ProjectedSessionEntry {
+            content_digest: sha256_hex(b"portable-turn"),
+            provider_id: "codex".to_string(),
+            session_id: "sess-1".to_string(),
+            title: Some("Clean archive test".to_string()),
+            workspace_label: Some("storage".to_string()),
+            created_at: Some(1_763_500_000),
+            last_active_at: Some(1_763_500_100),
+            kind: ProjectedSessionKind::PortableDialogue,
+            omitted_tool_and_reasoning_blocks: 0,
+            strict_session: None,
+            turns: vec![ProjectedDialogueTurn {
+                role: "user".to_string(),
+                text: "Verify clean session archive".to_string(),
+                ts: Some(1_763_500_000),
+            }],
+        }],
+        ..Default::default()
+    };
+    let (payload_json, payload_sha) = serialize_payload_with_sha256(&payload).unwrap();
+    let mut manifest = WorkspacePackManifest {
+        schema: PACK_SCHEMA.to_string(),
+        pack_id: "fypk-clean-sessions".to_string(),
+        exported_at: 1_763_550_000,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: "macos".to_string(),
+        has_encrypted_secrets: false,
+        session_projection_mode: SessionProjectionMode::FullDialogue,
+        payload_sha256: String::new(),
+        uncompressed_bytes: 0,
+        compressed_bytes: 0,
+        budget_limit_bytes: HARD_LIMIT_BYTES,
+        counts: PackSectionCounts {
+            sessions_included: 1,
+            ..Default::default()
+        },
+        warnings: Vec::new(),
+    };
+    let pack_bytes =
+        encode_pack_container_from_json(&mut manifest, &payload_json, &payload_sha, None).unwrap();
+    let pack_path = home.path().join("sessions.fyagent-pack");
+    fs::write(&pack_path, &pack_bytes).unwrap();
+
+    #[cfg(target_os = "macos")]
+    {
+        let link_path = home.path().join("linked.fyagent-pack");
+        std::os::unix::fs::symlink(&pack_path, &link_path).unwrap();
+        assert!(inspect_workspace_pack(WorkspacePackInspectRequest {
+            path: link_path.to_string_lossy().into_owned(),
+            passphrase: None,
+        })
+        .is_err());
+    }
+
+    let imported = apply_workspace_pack_import(
+        &state,
+        WorkspacePackImportRequest {
+            path: pack_path.to_string_lossy().into_owned(),
+            passphrase: None,
+            import_models: false,
+            import_custom_templates: false,
+            import_mcp: false,
+            import_prompts: false,
+            import_skills: false,
+            import_sessions: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(imported.sessions_archived, 1);
+    let archive_dir = PathBuf::from(imported.session_archive_dir.expect("session archive dir"));
+    let entries: Vec<String> = fs::read_dir(&archive_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(entries.contains(&"sessions-projection.json".to_string()));
+    assert!(entries.contains(&"README.md".to_string()));
+    assert!(
+        !entries
+            .iter()
+            .any(|name| name.contains(".fyagent.undo") || name.contains(".fyagent.backup")),
+        "unexpected undo/backup sidecars in session archive dir: {entries:?}"
+    );
+}

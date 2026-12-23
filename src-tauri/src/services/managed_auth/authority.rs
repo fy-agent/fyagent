@@ -72,10 +72,16 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         matching.next().is_none() && self.refresh_advisory(&row.credential).is_none()
     }
 
-    pub(super) fn refresh_advisory(&self, c: &CredentialRecord) -> Option<ManagedAuthReasonCode> {
+    pub(in crate::services::managed_auth) fn refresh_advisory(
+        &self,
+        c: &CredentialRecord,
+    ) -> Option<ManagedAuthReasonCode> {
         use ManagedAuthReasonCode as Reason;
         if c.status != CredentialStatus::Ready {
             return None;
+        }
+        if self.detached_opencode(c) {
+            return Some(Reason::RequiresReauth);
         }
         match fence::read_state(&self.secrets, c) {
             Ok(GrantState::Active) => None,

@@ -315,6 +315,10 @@ export function ProviderPanel({
   const [codexWriteTargets, setCodexWriteTargets] = useState<
     readonly ModelWriteTarget[]
   >([]);
+  const codexSaveRequestRef = useRef<ProviderQuickSetupRequest | null>(null);
+  useLayoutEffect(() => {
+    codexSaveRequestRef.current = codexSaveRequest;
+  }, [codexSaveRequest]);
   const [codexSavePlan, setCodexSavePlan] = useState<ChangePlan | null>(null);
   const [codexAutoJob, setCodexAutoJob] = useState<ChangeJobSnapshot | null>(
     null,
@@ -682,15 +686,21 @@ export function ProviderPanel({
   const clearPendingDirectWrite = () => {
     if (planWritingRef.current || codexHeaderApplyBusy) return;
     setSaveCredentialError(null);
+    const autoJobActive = Boolean(
+      codexAutoJob && isActiveJobStatus(codexAutoJob.status),
+    );
     if (
-      !codexAutoJob &&
-      (codexSaveRequest ||
+      !autoJobActive &&
+      (codexAutoJob ||
+        codexSaveRequest ||
         codexSavePlan ||
         codexSavePreviewError ||
         codexHeaderDraft ||
         codexCredentialStorage ||
         codexHeaderApplyError)
     ) {
+      codexSaveRequestRef.current = null;
+      setCodexAutoJob(null);
       setCodexSaveRequest(null);
       setCodexWriteTargets([]);
       setCodexSavePlan(null);
@@ -1048,7 +1058,12 @@ export function ProviderPanel({
       ) {
         return;
       }
-      const headerError = parseHeaderError(cause);
+      const parsedHeaderError =
+        app === "codex" ? parseHeaderError(cause) : null;
+      const headerError =
+        parsedHeaderError && isClosedHeaderErrorCode(parsedHeaderError.code)
+          ? parsedHeaderError
+          : null;
       if (headerError) {
         focusHeaderFeedback(trigger);
         applyBackendHeaderError(headerError, headerRows);
@@ -1456,7 +1471,16 @@ export function ProviderPanel({
               )
             : await ports.changePlans.createCodexProviderUpsertPlan(request);
       } catch (cause) {
-        const headerError = parseHeaderError(cause);
+        const parsedHeaderError = parseHeaderError(cause);
+        const headerError =
+          parsedHeaderError &&
+          isClosedHeaderErrorCode(parsedHeaderError.code) &&
+          (Boolean(headerDraft) ||
+            (parsedHeaderError.code !== "stale" &&
+              parsedHeaderError.code !== "repreview_required" &&
+              parsedHeaderError.code !== "unknown"))
+            ? parsedHeaderError
+            : null;
         writeLock.current = false;
         if (mountedRef.current) {
           setBusy(false);
@@ -1470,6 +1494,7 @@ export function ProviderPanel({
               headerError,
               matchedRow?.name.trim() || undefined,
             );
+            codexSaveRequestRef.current = null;
             setCodexSaveRequest(null);
             setCodexSavePlan(null);
             setCodexHeaderDraft(null);
@@ -1484,6 +1509,7 @@ export function ProviderPanel({
           const code = changePlanErrorCode(cause);
           codexVault.handlePlanCredentialFailure(code);
           if (isCredentialChangePlanErrorCode(code)) {
+            codexSaveRequestRef.current = null;
             setCodexSaveRequest(null);
             setCodexSavePlan(null);
             setCodexHeaderDraft(null);
@@ -1491,6 +1517,7 @@ export function ProviderPanel({
             setCodexSavePreviewError(null);
             presentCredentialError(code);
           } else {
+            codexSaveRequestRef.current = request;
             setCodexSaveRequest(request);
             setCodexHeaderDraft(headerDraft ?? null);
             setCodexCredentialStorage(credentialStorage ?? null);
@@ -1512,6 +1539,7 @@ export function ProviderPanel({
       setWarningCodes(
         sanitizeWarningCodes(nextPlan.risks.map((risk) => risk.code)),
       );
+      codexSaveRequestRef.current = request;
       setCodexSaveRequest(request);
       setCodexHeaderDraft(headerDraft ?? null);
       setCodexCredentialStorage(credentialStorage ?? null);
@@ -1655,6 +1683,7 @@ export function ProviderPanel({
   };
 
   const handleCodexSaveDismiss = useCallback(() => {
+    codexSaveRequestRef.current = null;
     setCodexSaveRequest(null);
     setCodexWriteTargets([]);
     setCodexSavePlan(null);
@@ -1698,7 +1727,11 @@ export function ProviderPanel({
       );
     } catch (cause) {
       if (!mountedRef.current) return;
-      const headerError = parseHeaderError(cause);
+      const parsedHeaderError = parseHeaderError(cause);
+      const headerError =
+        parsedHeaderError && isClosedHeaderErrorCode(parsedHeaderError.code)
+          ? parsedHeaderError
+          : null;
       if (headerError) {
         applyBackendHeaderError(headerError, headerRows);
         setCodexHeaderApplyError(headerError);
@@ -1772,6 +1805,7 @@ export function ProviderPanel({
   ]);
 
   const handleCodexSavePlanChange = useCallback((plan: ChangePlan | null) => {
+    if (plan && !codexSaveRequestRef.current) return;
     setCodexSavePlan(plan);
     if (plan) {
       setCodexSavePreviewError(null);

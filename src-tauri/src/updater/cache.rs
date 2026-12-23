@@ -93,20 +93,29 @@ impl Cache {
         Self { app_cache_dir }
     }
 
+    #[cfg(test)]
     fn root(&self) -> PathBuf {
         self.app_cache_dir.join("updater")
+    }
+
+    fn resolved_app_cache_dir(&self) -> Result<PathBuf, String> {
+        crate::config::resolved_parent(&self.app_cache_dir)
+            .map_err(|_| describe("invalid cache directory"))
+    }
+
+    fn resolved_root(&self) -> Result<PathBuf, String> {
+        Ok(self.resolved_app_cache_dir()?.join("updater"))
     }
 
     fn directory(&self) -> Result<Directory, String> {
         #[cfg(target_os = "macos")]
         {
-            let root = crate::config::resolved_parent(&self.app_cache_dir)
-                .map_err(|_| describe("invalid cache directory"))?;
+            let root = self.resolved_app_cache_dir()?;
             let base = Directory::at(&root).map_err(describe)?;
             base.ensure_child("updater".as_ref()).map_err(describe)
         }
         #[cfg(target_os = "windows")]
-        Directory::at(&self.root()).map_err(describe)
+        Directory::at(&self.resolved_root()?).map_err(describe)
     }
     fn downloads(&self) -> Result<Directory, String> {
         #[cfg(target_os = "macos")]
@@ -116,7 +125,7 @@ impl Cache {
                 .map_err(describe)
         }
         #[cfg(target_os = "windows")]
-        Directory::at(&self.root().join("downloads")).map_err(describe)
+        Directory::at(&self.resolved_root()?.join("downloads")).map_err(describe)
     }
 
     pub(super) fn open_download(&self, name: &str) -> Result<File, String> {
@@ -143,7 +152,7 @@ impl Cache {
 
     pub(super) fn download_path(&self, name: &str) -> Result<PathBuf, String> {
         self.open_download(name)?;
-        Ok(self.root().join("downloads").join(name))
+        Ok(self.resolved_root()?.join("downloads").join(name))
     }
 
     pub(super) fn remove_download(&self, name: &str) -> Result<(), String> {
@@ -246,7 +255,7 @@ impl Cache {
     #[cfg(target_os = "windows")]
     pub(super) fn write_handoff(&self, script: &str) -> Result<PathBuf, String> {
         self.replace(HANDOFF, script.as_bytes())?;
-        Ok(self.root().join(HANDOFF))
+        Ok(self.resolved_root()?.join(HANDOFF))
     }
     #[cfg(target_os = "windows")]
     pub(super) fn open_log(&self) -> Result<File, String> {
@@ -296,7 +305,7 @@ impl Cache {
             rustix::fs::getpath(pin).map_err(describe)?.into_bytes(),
         ));
         let expected_path = self
-            .app_cache_dir
+            .resolved_app_cache_dir()?
             .canonicalize()
             .map_err(describe)?
             .join("updater")
@@ -497,9 +506,45 @@ fn cache_info_allows_private_directory_alias_and_rejects_linked_child() {
     fs::create_dir(&target).unwrap();
     let alias = dir.join("alias");
     std::os::unix::fs::symlink(&target, &alias).unwrap();
-    let cache = Cache::new(alias);
+    let nested_cache = alias.join("Caches").join("com.fyagent.desktop");
+    let cache = Cache::new(nested_cache);
     cache.info().unwrap();
-    let updater = target.join("updater");
+    cache
+        .open_part("update.dmg.part", false)
+        .unwrap()
+        .write_all(b"dmg")
+        .unwrap();
+    cache.promote("update.dmg.part", "update.dmg").unwrap();
+    let expected_dmg = target
+        .join("Caches")
+        .join("com.fyagent.desktop")
+        .join("updater")
+        .join("downloads")
+        .join("update.dmg");
+    assert_eq!(cache.download_path("update.dmg").unwrap(), expected_dmg);
+    let pin = cache.open_download("update.dmg").unwrap();
+    let meta = pin.metadata().unwrap();
+    assert_eq!(
+        cache.file_reference("update.dmg", &pin, &meta).unwrap(),
+        expected_dmg
+    );
+
+    // Swapping the alias to an untrusted directory outside the parent boundary must be rejected.
+    let outside = tempfile::tempdir().unwrap();
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &alias).unwrap();
+    assert!(cache.info().is_err());
+    assert!(cache.download_path("update.dmg").is_err());
+    assert!(cache.file_reference("update.dmg", &pin, &meta).is_err());
+    drop(pin);
+
+    // Restore trusted alias, then verify symlinked `updater` child is still rejected.
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    let updater = target
+        .join("Caches")
+        .join("com.fyagent.desktop")
+        .join("updater");
     fs::rename(&updater, target.join("previous")).unwrap();
     std::os::unix::fs::symlink(target.join("previous"), &updater).unwrap();
     assert!(cache.info().is_err());

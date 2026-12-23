@@ -24,7 +24,7 @@ const experimentalSubscriptions =
 // Keep the list explicit: additional lazy entries still require review.
 export const RENDERER_BOOTSTRAP_DEFERRED_PORT_ENTRIES = Object.freeze([
   "shared/features/palette-import.ts",
-  "shared/features/skill-discovery.ts",
+  "shared/platform/tauri/feature-ports/persona.ts",
   "shared/platform/tauri/app-updater.ts",
   "shared/platform/tauri/feature-ports/agentAuth.ts",
   "shared/platform/tauri/feature-ports/agentInstallReadiness.ts",

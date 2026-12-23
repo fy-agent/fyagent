@@ -26,7 +26,9 @@ use std::time::Instant;
 use url::Url;
 use uuid::Uuid;
 
+pub(crate) mod context;
 mod headers;
+pub(crate) mod profile;
 pub(crate) use headers::observe_header_names;
 mod yaml_patch;
 use yaml_patch::{parse_yaml_strict, patch_default_model_in_yaml, patch_provider_in_yaml};
@@ -187,6 +189,7 @@ struct OmpResolvedPaths {
     config_path: PathBuf,
     legacy_json_path: PathBuf,
     source: String,
+    relocated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,10 +284,11 @@ fn resolve_omp_paths_from_input(input: OmpResolverInput) -> Result<OmpResolvedPa
     validate_root_name(root_name)?;
     let omp_root = input.home.join(root_name);
 
-    let (agent_dir, source) = if profile != DEFAULT_PROFILE {
+    let (agent_dir, source, relocated) = if profile != DEFAULT_PROFILE {
         (
             omp_root.join("profiles").join(&profile).join("agent"),
             format!("named profile '{profile}'"),
+            root_name != ".omp",
         )
     } else if let Some(dir) = input
         .pi_coding_agent_dir
@@ -292,15 +296,14 @@ fn resolve_omp_paths_from_input(input: OmpResolverInput) -> Result<OmpResolvedPa
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        let dir = PathBuf::from(dir);
-        let dir = if dir.is_absolute() {
-            dir
-        } else {
-            input.cwd.join(dir)
-        };
-        (dir, "PI_CODING_AGENT_DIR".to_string())
+        let dir = context::resolve_env_path(dir, &input.home, Some(&input.cwd))?;
+        (dir, "PI_CODING_AGENT_DIR".to_string(), true)
     } else {
-        (omp_root.join("agent"), "omp default".to_string())
+        (
+            omp_root.join("agent"),
+            "omp default".to_string(),
+            root_name != ".omp",
+        )
     };
 
     if !agent_dir.is_absolute() {
@@ -321,6 +324,7 @@ fn resolve_omp_paths_from_input(input: OmpResolverInput) -> Result<OmpResolvedPa
         config_path,
         legacy_json_path,
         source,
+        relocated,
     })
 }
 
@@ -350,18 +354,15 @@ fn validate_root_name(value: &str) -> Result<(), AppError> {
     validate_bounded_component("PI_CONFIG_DIR", value, 64)
 }
 
+// Match OMP 19.8 normalizeProfileName (packages/utils/src/dirs.ts).
+// Even on macOS a reserved device basename cannot identify an OMP profile.
 fn validate_profile_name(value: &str) -> Result<(), AppError> {
-    if value == "."
-        || value == ".."
-        || value.contains('/')
-        || value.contains('\\')
-        || value.contains(':')
-    {
-        return Err(AppError::InvalidInput(format!(
-            "invalid omp profile name '{value}'"
-        )));
+    if !profile::is_valid_profile(value) {
+        return Err(AppError::InvalidInput(
+            "OMP 无法使用这个环境名。请先在 OMP 中选择有效的环境，再重试。".into(),
+        ));
     }
-    validate_bounded_component("omp profile", value, 64)
+    Ok(())
 }
 
 fn validate_bounded_component(label: &str, value: &str, max: usize) -> Result<(), AppError> {
@@ -1306,6 +1307,16 @@ pub(crate) fn omp_candidates(
     path_dirs: Vec<PathBuf>,
     is_windows: bool,
 ) -> Vec<PathBuf> {
+    omp_candidates_with_options(local_app_data, home, path_dirs, is_windows, true)
+}
+
+pub(super) fn omp_candidates_with_options(
+    local_app_data: Option<&Path>,
+    home: Option<&Path>,
+    path_dirs: Vec<PathBuf>,
+    is_windows: bool,
+    include_system_bins: bool,
+) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     let push_unique = |list: &mut Vec<PathBuf>, item: PathBuf| {
         if !list.contains(&item) {
@@ -1351,8 +1362,10 @@ pub(crate) fn omp_candidates(
             push_unique(&mut candidates, home.join(".omp").join("bin").join("omp"));
             push_unique(&mut candidates, home.join(".local").join("bin").join("omp"));
         }
-        push_unique(&mut candidates, PathBuf::from("/opt/homebrew/bin/omp"));
-        push_unique(&mut candidates, PathBuf::from("/usr/local/bin/omp"));
+        if include_system_bins {
+            push_unique(&mut candidates, PathBuf::from("/opt/homebrew/bin/omp"));
+            push_unique(&mut candidates, PathBuf::from("/usr/local/bin/omp"));
+        }
         for dir in path_dirs {
             push_unique(&mut candidates, dir.join("omp"));
         }

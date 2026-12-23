@@ -182,6 +182,9 @@ export function createTauriFeaturePorts(): FeaturePorts {
     );
     return createContentFeaturePorts();
   });
+  const persona = memoizePort(async () =>
+    (await import("./feature-ports/persona")).createPersonaPort(),
+  );
 
   return withSharedReads({
     usageQuota: {
@@ -518,6 +521,13 @@ export function createTauriFeaturePorts(): FeaturePorts {
       enable: async (...args) => (await content()).prompts.enable(...args),
       importFromFile: async (...args) =>
         (await content()).prompts.importFromFile(...args),
+    },
+    persona: {
+      read: async (...args) => (await persona()).read(...args),
+      save: async (...args) => (await persona()).save(...args),
+      preview: async (...args) => (await persona()).preview(...args),
+      apply: async (...args) => (await persona()).apply(...args),
+      undo: async (...args) => (await persona()).undo(...args),
     },
     memory: {
       readDocument: async (...args) =>

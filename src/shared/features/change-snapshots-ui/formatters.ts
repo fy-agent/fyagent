@@ -62,6 +62,8 @@ export function formatFullTimestamp(iso: string): string {
 }
 
 const SAFE_UNDO_MESSAGES = [
+  "目标路径类型已变更或包含受保护凭证，无法自动撤销，请先检查目标文件",
+  "上次中断的撤销已自动回滚，请核对当前配置后再决定是否重试",
   "找不到这条变更记录，请刷新历史列表",
   "撤销中断，请检查受影响的文件和当前配置",
   "无法安全撤销这次变更，请重新读取当前配置",

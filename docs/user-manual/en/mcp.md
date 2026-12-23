@@ -11,9 +11,7 @@ In 「快速配置」 (Quick configuration), fill in the transport's fields:
 
 Alternatively, enter a single service configuration in 「JSON 编辑」. Review software assignments before saving. Use 「编辑」 in an existing service's details to change it.
 
-## Discover and import
-
-Search the curated catalog in 「发现」. Check its documentation, authentication and runtime requirements, select a target, fill in the requested parameters and install. Prepare Node.js / npx or uv / uvx when required.
+## Import an existing configuration
 
 「导入现有」 (Import existing) reads MCP configurations from installed software. Check the imported count and content under 「已安装」.
 

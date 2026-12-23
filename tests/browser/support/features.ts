@@ -2786,8 +2786,6 @@ export async function installRichTauriFeatureFixture(
                 readOnlyTargets: [],
               })),
             );
-          case "probe_mcp_runtimes":
-            return { node: true, npx: true };
           case "preview_user_config_write": {
             const request = payload.request as {
               targetId: string;
@@ -2859,20 +2857,7 @@ export async function installRichTauriFeatureFixture(
           }
           case "get_skill_backups":
           case "scan_unmanaged_skills":
-          case "discover_available_skills":
           case "check_skill_updates":
-          case "get_skill_repos":
-            return [];
-          case "discover_available_skills_page":
-            return { skills: [], totalCount: 0 };
-          case "search_skillhub":
-            return {
-              skills: [],
-              totalCount: 0,
-              query: payload.query ?? "",
-              categories: [],
-            };
-          case "install_skillhub":
             return [];
           case "get_agent_installation_inventory": {
             const agentId = String(payload.agentId);

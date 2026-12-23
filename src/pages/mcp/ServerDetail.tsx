@@ -26,7 +26,6 @@ import { Badge, InlineNotice } from "../../shared/ui/primitives";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
 import { CopyablePath } from "../../shared/features/controls/CopyablePath";
 import { ExternalLinkButton } from "../../shared/features/controls/ExternalLinkButton";
-import { findCatalogItem, MCP_PROVENANCE_LABEL } from "./catalog";
 import { useActiveProject } from "../../shared/features/active-project";
 import { usePersistentVisibility } from "../../shared/ui/PersistentSurface";
 import { ToolCatalogPanel } from "./tool-catalog";
@@ -202,7 +201,6 @@ export function ServerDetail({
     }
   };
 
-  const catalogItem = findCatalogItem(server.id);
   const sourceLabel = server.sources?.length
     ? server.sources
         .map(
@@ -214,9 +212,9 @@ export function ServerDetail({
     (source) => server.apps[source.id],
   ).length;
   const installDirectory = mcpInstallDirectory(spec);
-  const description = server.description?.trim() || catalogItem?.description;
-  const homepage = server.homepage || catalogItem?.homepage;
-  const docs = server.docs || catalogItem?.docs;
+  const description = server.description?.trim();
+  const homepage = server.homepage;
+  const docs = server.docs;
 
   return (
     <section
@@ -341,14 +339,6 @@ export function ServerDetail({
               <dl className="fy-feature-definition">
                 <dt>导入来源</dt>
                 <dd>{sourceLabel}</dd>
-                {catalogItem && (
-                  <>
-                    <dt>发布方</dt>
-                    <dd>{catalogItem.publisher}</dd>
-                    <dt>目录收录依据</dt>
-                    <dd>{MCP_PROVENANCE_LABEL[catalogItem.provenance]}</dd>
-                  </>
-                )}
                 <dt>ID</dt>
                 <dd>
                   <code className="fy-feature-code">{server.id}</code>

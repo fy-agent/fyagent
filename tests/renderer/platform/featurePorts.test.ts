@@ -1709,52 +1709,6 @@ describe("Renderer feature ports", () => {
     );
   });
 
-  it("reads discovery previews through native commands and preserves nullable metadata", async () => {
-    const { createTauriFeaturePorts } = await import(
-      "@/shared/platform/tauri/features"
-    );
-    const { skills } = createTauriFeaturePorts();
-    const request = { sourceType: "skillhub", slug: "example" } as const;
-    const preview = {
-      name: "Example",
-      summary: "",
-      sourceType: "skillhub",
-      sourceRepo: null,
-      sourceUrl: "https://skillhub.cn/skills/example",
-      author: null,
-      version: null,
-      trustLevel: "community",
-      compatibleApps: ["gemini", "hermes"],
-      previewMarkdown: "Instructions",
-      files: ["SKILL.md"],
-      contentStatus: "full",
-      notice: null,
-    };
-    invoke
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce(preview)
-      .mockResolvedValueOnce({ query: "example", skills: [], totalCount: 0 });
-    expect(await skills.getCuratedScenes()).toEqual([]);
-    expect(await skills.previewDiscoverableSkill(request)).toEqual(preview);
-    expect((await skills.searchSkillsSh("example", 21, 0)).totalCount).toBe(0);
-    expect(invoke.mock.calls).toEqual([
-      ["get_curated_skill_scenes"],
-      ["preview_discoverable_skill", { request }],
-      ["search_skills_sh", { query: "example", limit: 21, offset: 0 }],
-    ]);
-    for (const invalid of [
-      { ...preview, sourceType: "unknown" },
-      { ...preview, sourceRepo: undefined },
-      { ...preview, installed: true },
-    ]) {
-      invoke.mockResolvedValueOnce(invalid);
-      await expect(skills.previewDiscoverableSkill(request)).rejects.toThrow();
-    }
-    await expect(
-      createBrowserFeaturePorts().skills.previewDiscoverableSkill(request),
-    ).rejects.toThrow(NATIVE_ONLY_ERROR);
-  });
-
   it("uses exact existing Tauri commands and camelCase payloads", async () => {
     const { createTauriFeaturePorts } = await import(
       "@/shared/platform/tauri/features"
@@ -1787,21 +1741,6 @@ describe("Renderer feature ports", () => {
       },
     );
     const ports = createTauriFeaturePorts();
-    const skill = {
-      key: "owner/repo:skill-a",
-      name: "Skill A",
-      description: "A",
-      directory: "skill-a",
-      repoOwner: "owner",
-      repoName: "repo",
-      repoBranch: "main",
-    };
-    const repo = {
-      owner: "owner",
-      name: "repo",
-      branch: "main",
-      enabled: true,
-    };
     const server = {
       id: "server-a",
       name: "Server A",
@@ -1824,7 +1763,6 @@ describe("Renderer feature ports", () => {
     await ports.skills.getInstalled();
     await ports.skills.getBackups();
     await ports.skills.deleteBackup("backup-a");
-    await ports.skills.install(skill, "claude");
     await ports.skills.uninstall("skill-a");
     await ports.skills.restoreBackup("backup-a", "opencode");
     await ports.skills.toggleApp("skill-a", "codex", true);
@@ -1832,20 +1770,9 @@ describe("Renderer feature ports", () => {
     await ports.skills.importFromApps([
       { directory: "skill-a", apps: skillApps },
     ]);
-    await ports.skills.discoverPage({
-      query: "",
-      status: "all",
-      limit: 20,
-      offset: 0,
-    });
     await ports.skills.checkUpdates();
     await ports.skills.update("skill-a");
     await ports.skills.migrateStorage("unified");
-    await ports.skills.searchSkillHub("飞书", 21, 42, "office-efficiency");
-    await ports.skills.installSkillHub("tencent-docs", "claude");
-    await ports.skills.getRepos();
-    await ports.skills.addRepo(repo);
-    await ports.skills.removeRepo("owner", "repo");
     await ports.skills.pickZip();
     await ports.skills.installFromZip("C:/skill.zip", "workbuddy");
     await ports.mcp.getAll();
@@ -1860,7 +1787,6 @@ describe("Renderer feature ports", () => {
       ["get_installed_skills"],
       ["get_skill_backups"],
       ["delete_skill_backup", { backupId: "backup-a" }],
-      ["install_skill_unified", { skill, currentApp: "claude" }],
       ["uninstall_skill_unified", { id: "skill-a" }],
       [
         "restore_skill_backup",
@@ -1872,32 +1798,9 @@ describe("Renderer feature ports", () => {
         "import_skills_from_apps",
         { imports: [{ directory: "skill-a", apps: skillApps }] },
       ],
-      [
-        "discover_available_skills_page",
-        {
-          query: "",
-          repo: null,
-          status: "all",
-          limit: 20,
-          offset: 0,
-        },
-      ],
       ["check_skill_updates"],
       ["update_skill", { id: "skill-a" }],
       ["migrate_skill_storage", { target: "unified" }],
-      [
-        "search_skillhub",
-        {
-          query: "飞书",
-          limit: 21,
-          offset: 42,
-          category: "office-efficiency",
-        },
-      ],
-      ["install_skillhub", { slug: "tencent-docs", currentApp: "claude" }],
-      ["get_skill_repos"],
-      ["add_skill_repo", { repo }],
-      ["remove_skill_repo", { owner: "owner", name: "repo" }],
       ["open_zip_file_dialog"],
       [
         "install_skills_from_zip",

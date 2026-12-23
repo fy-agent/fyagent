@@ -273,12 +273,19 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         slot.pending.is_none()
             && slot
                 .active
+                .as_ref()
                 .is_none_or(|proof| proof.credential != row.credential_id)
             && fence::require(&self.secrets, row, GrantState::Active).is_ok()
             && self.repository.list_connections().is_ok_and(|rows| {
                 !rows
                     .iter()
                     .any(|r| r.credential_id.as_ref() == Some(&row.credential_id))
+                    && (slot.active.is_some()
+                        || slot.disconnected.is_some()
+                        || rows.iter().any(|r| {
+                            r.consumer == ManagedAuthConsumer::Opencode
+                                && r.provider_slot == row.provider.as_str()
+                        }))
             })
     }
 }

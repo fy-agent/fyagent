@@ -81,13 +81,21 @@ pub(crate) fn normalize(
 
     let mut cells = IndexMap::new();
     for mut op in operations {
+        if op.id.trim().is_empty() || op.id.len() > 1024 {
+            return Err(AppError::InvalidInput("批量分配条目标识无效".into()));
+        }
         let target = parse_target(&op.target)?;
         op.target = target.to_owned();
-        if op.expected_identity.is_none() {
-            op.expected_identity = expected_identities
-                .as_ref()
-                .and_then(|map| map.get(&op.id))
-                .cloned();
+        if let Some(mapped) = expected_identities.as_ref().and_then(|map| map.get(&op.id)) {
+            match &op.expected_identity {
+                None => op.expected_identity = Some(mapped.clone()),
+                Some(existing) if existing != mapped => {
+                    return Err(AppError::InvalidInput(
+                        "同一条目和目标存在冲突的批量操作".into(),
+                    ));
+                }
+                Some(_) => {}
+            }
         }
         match cells.entry((op.id.clone(), target)) {
             Entry::Vacant(cell) => {
@@ -155,5 +163,44 @@ mod tests {
         assert!(parse(vec![operation.clone(), duplicate]).is_err());
         assert!(parse(vec![operation.clone(); 512]).is_ok());
         assert!(parse(vec![operation; 513]).is_err());
+    }
+
+    #[test]
+    fn bulk_assignment_rejects_blank_overlong_ids_and_conflicting_identity_sources() {
+        for bad_id in ["", "   ", &"a".repeat(1025)] {
+            assert!(normalize(
+                None,
+                Some(vec![bad_id.into()]),
+                Some("codex".into()),
+                Some(true),
+                None,
+                target_name,
+            )
+            .is_err());
+        }
+        let op = BatchToggleOperation {
+            id: "a".into(),
+            target: "codex".into(),
+            enabled: true,
+            expected_identity: Some(json!({"name": "v1"})),
+        };
+        assert!(normalize(
+            Some(vec![op.clone()]),
+            None,
+            None,
+            None,
+            Some(BTreeMap::from([("a".into(), json!({"name": "v1"}))])),
+            target_name,
+        )
+        .is_ok());
+        assert!(normalize(
+            Some(vec![op]),
+            None,
+            None,
+            None,
+            Some(BTreeMap::from([("a".into(), json!({"name": "v2"}))])),
+            target_name,
+        )
+        .is_err());
     }
 }

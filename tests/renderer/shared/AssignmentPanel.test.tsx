@@ -129,4 +129,49 @@ describe("AssignmentPanel", () => {
     await user.click(screen.getByRole("checkbox", { name: "Codex" }));
     expect(onChange).toHaveBeenCalledWith(["codex", "claude"]);
   });
+
+  it("deduplicates targets and honors per-target disabledTargets without blocking siblings", async () => {
+    const user = userEvent.setup();
+    const onToggle = vi.fn();
+    render(
+      <AssignmentPanel
+        apps={createMcpAssignments(["codex"])}
+        disabled={false}
+        disabledTargets={["codex"]}
+        labelSuffix="MCP 分配"
+        onToggle={onToggle}
+        targets={[MCP_TARGETS[4], MCP_TARGETS[4], MCP_TARGETS[5]]}
+      />,
+    );
+
+    expect(screen.getAllByRole("switch")).toHaveLength(2);
+    const codexSwitch = screen.getByRole("switch", { name: "Codex MCP 分配" });
+    const claudeSwitch = screen.getByRole("switch", {
+      name: "Claude Code MCP 分配",
+    });
+    expect(codexSwitch).toBeDisabled();
+    expect(claudeSwitch).toBeEnabled();
+
+    await user.click(codexSwitch);
+    await user.click(claudeSwitch);
+    expect(onToggle).toHaveBeenCalledExactlyOnceWith("claude", true);
+  });
+
+  it("deduplicates checkbox targets and emits unique target IDs in catalog order", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(
+      <AssignmentPanel
+        mode="checkbox"
+        ariaLabel="安装目标"
+        onChange={onChange}
+        targets={[SKILL_TARGETS[4], SKILL_TARGETS[4], SKILL_TARGETS[5]]}
+        values={["claude", "claude"]}
+      />,
+    );
+
+    expect(screen.getAllByRole("checkbox")).toHaveLength(2);
+    await user.click(screen.getByRole("checkbox", { name: "Codex" }));
+    expect(onChange).toHaveBeenCalledWith(["codex", "claude"]);
+  });
 });

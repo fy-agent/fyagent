@@ -168,8 +168,14 @@ function ModelsTargetPanel({
           writesBlocked={Boolean(
             blockedWrites.workbuddy && blockedWrites.workbuddy !== owner,
           )}
+          blockedRecord={
+            blockedWrites.workbuddy === owner
+              ? undefined
+              : blockedWrites.workbuddy
+          }
           onPlanWriting={onPlanWriting}
-          onBlockWrites={() => onBlockTarget("workbuddy")}
+          onBlockWrites={(record) => onBlockTarget("workbuddy", record)}
+          onRecoverWrites={() => onRecoverTarget("workbuddy")}
         />
       );
     case "codex":
@@ -525,6 +531,9 @@ export function ModelsPage() {
   };
 
   const selectTarget = (candidate: ModelTarget) => {
+    if (importedForm && candidate !== importedForm.app) {
+      setImportedForm(null);
+    }
     setSearchParams(
       (current) => {
         const next = new URLSearchParams(current);

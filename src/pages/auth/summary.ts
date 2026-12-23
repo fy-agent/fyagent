@@ -267,6 +267,11 @@ export function summarizeAuthOverview(overview: ManagedAuthOverview) {
   const unknownSource = visibleConnections.some(
     (connection) =>
       connection.requestMode === "unknown" &&
+      !(
+        connection.accountId === null &&
+        connection.authStatus === "disconnected" &&
+        connection.reasonCodes.includes("native_projection_unavailable")
+      ) &&
       (overview.accounts.length > 0 ||
         connection.authStatus !== "disconnected" ||
         connection.accountId !== null),

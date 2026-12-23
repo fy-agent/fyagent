@@ -616,8 +616,8 @@ describe("Rust modular architecture boundaries", () => {
     expect(provider).toContain("mod common_config;");
     expect(provider).toContain("mod universal;");
     expect(skill).toContain("mod assignment;");
-    expect(skill).toContain("mod discovery;");
-    expect(skill).toContain("mod marketplace;");
+    expect(skill).not.toContain("mod discovery;");
+    expect(skill).not.toContain("mod marketplace;");
     expect(skill).toContain("mod migration;");
     expect(skill).toContain("mod repository;");
     expect(proxy).toContain("mod takeover;");

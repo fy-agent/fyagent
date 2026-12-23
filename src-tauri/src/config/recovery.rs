@@ -47,6 +47,7 @@ pub(crate) fn pin_reviewed_file(
     path: &Path,
     expected: Option<String>,
 ) -> Result<ReviewedFileScope, AppError> {
+    let key = canonical_file_key(path)?;
     let bytes = Zeroizing::new(read_user_file(path)?);
     if digest(bytes.as_deref()) != expected {
         return Err(failure("config_external_change"));
@@ -56,17 +57,25 @@ pub(crate) fn pin_reviewed_file(
         if pinned.is_some() {
             return Err(failure("config_review_already_active"));
         }
-        *pinned = Some((path.to_owned(), expected));
+        *pinned = Some((key, expected));
         Ok(ReviewedFileScope(PhantomData))
     })
 }
 pub(crate) fn is_reviewed_file(path: &Path) -> bool {
-    REVIEWED.with(|slot| slot.borrow().as_ref().is_some_and(|(file, _)| file == path))
+    let key = canonical_file_key(path).ok();
+    REVIEWED.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|(file, _)| {
+            file == path || key.as_deref().is_some_and(|resolved| file == resolved)
+        })
+    })
 }
 pub(crate) fn verify_reviewed_input(path: &Path, actual: Option<&str>) -> Result<(), AppError> {
+    let key = canonical_file_key(path).ok();
     REVIEWED.with(|slot| {
         if let Some((file, expected)) = slot.borrow().as_ref() {
-            if file == path && expected.as_deref() != actual {
+            if (file == path || key.as_deref().is_some_and(|resolved| file == resolved))
+                && expected.as_deref() != actual
+            {
                 return Err(failure("config_external_change"));
             }
         }
@@ -82,19 +91,33 @@ pub(crate) struct FileRestoreScope(PhantomData<Rc<()>>);
 impl FileRestoreScope {
     /// Last image confirmed by the writer, including an admitted missing file.
     pub(crate) fn expected_hash(&self, path: &Path) -> Option<Option<String>> {
-        RESTORE_EXPECTED.with(|state| state.borrow().as_ref()?.get(path).cloned())
+        let key = canonical_file_key(path).ok();
+        RESTORE_EXPECTED.with(|state| {
+            let borrow = state.borrow();
+            let map = borrow.as_ref()?;
+            if let Some(resolved) = key.as_ref() {
+                if let Some(found) = map.get(resolved) {
+                    return Some(found.clone());
+                }
+            }
+            map.get(path).cloned()
+        })
     }
 }
 
 pub(crate) fn file_restore_scope(
     expected: Vec<(PathBuf, Option<String>)>,
 ) -> Result<FileRestoreScope, AppError> {
+    let mut normalized = HashMap::with_capacity(expected.len());
+    for (path, hash) in expected {
+        normalized.insert(canonical_file_key(&path)?, hash);
+    }
     RESTORE_EXPECTED.with(|state| {
         let mut state = state.borrow_mut();
         if state.is_some() {
             return Err(failure("config_restore_already_active"));
         }
-        *state = Some(expected.into_iter().collect());
+        *state = Some(normalized);
         Ok(FileRestoreScope(PhantomData))
     })
 }
@@ -201,9 +224,7 @@ pub(super) fn validate_file_leaf(path: &Path) -> Result<(), AppError> {
     }
 }
 
-/// Inspect the lexical path before opening it. For ordinary config paths the
-/// frozen user home is the trusted root. Overrides can be outside that home.
-pub(crate) fn validate_user_file_path(path: &Path) -> Result<(), AppError> {
+fn canonical_file_key(path: &Path) -> Result<PathBuf, AppError> {
     if !path.is_absolute()
         || path
             .components()
@@ -211,11 +232,20 @@ pub(crate) fn validate_user_file_path(path: &Path) -> Result<(), AppError> {
     {
         return Err(failure("config_file_path_invalid"));
     }
-    super::resolved_parent(
-        path.parent()
-            .ok_or_else(|| failure("config_file_path_invalid"))?,
-    )?;
-    validate_file_leaf(path)
+    let directory = path
+        .parent()
+        .ok_or_else(|| failure("config_file_path_invalid"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| failure("config_file_path_invalid"))?;
+    Ok(super::resolved_parent(directory)?.join(name))
+}
+
+/// Inspect the lexical path before opening it. For ordinary config paths the
+/// frozen user home is the trusted root. Overrides can be outside that home.
+pub(crate) fn validate_user_file_path(path: &Path) -> Result<(), AppError> {
+    let resolved = canonical_file_key(path)?;
+    validate_file_leaf(&resolved)
 }
 
 pub(crate) fn read_user_file(path: &Path) -> Result<Option<Vec<u8>>, AppError> {
@@ -384,6 +414,16 @@ pub(super) fn write_with(
     if bytes.is_some_and(|bytes| bytes.len() as u64 > MAX_FILE_BYTES) {
         return Err(failure("config_file_size_or_type_invalid"));
     }
+    let key = canonical_file_key(path)?;
+    validate_file_leaf(&key)?;
+    RESTORE_EXPECTED.with(|state| {
+        if let Some(expected) = state.borrow().as_ref() {
+            if !expected.contains_key(&key) {
+                return Err(failure("config_external_change"));
+            }
+        }
+        Ok(())
+    })?;
     let directory = path
         .parent()
         .ok_or_else(|| failure("config_file_path_invalid"))?;
@@ -393,18 +433,29 @@ pub(super) fn write_with(
         Err(AppError::Io { source, .. })
             if source.kind() == std::io::ErrorKind::NotFound && bytes.is_none() =>
         {
-            return Ok(())
+            if is_reviewed_file(&key) {
+                verify_reviewed_input(&key, None)?;
+            }
+            RESTORE_EXPECTED.with(|state| {
+                if let Some(expected) = state.borrow().as_ref() {
+                    if expected.get(&key) != Some(&None) {
+                        return Err(failure("config_external_change"));
+                    }
+                }
+                Ok(())
+            })?;
+            return Ok(());
         }
         Err(error) => return Err(error),
     };
     let original = parent.identity(path)?;
-    let before = Zeroizing::new(read_file(path, MAX_FILE_BYTES)?);
-    if is_reviewed_file(path) {
-        verify_reviewed_input(path, digest(before.as_deref()).as_deref())?;
+    let before = Zeroizing::new(read_at(&parent, path, MAX_FILE_BYTES)?);
+    if is_reviewed_file(&key) {
+        verify_reviewed_input(&key, digest(before.as_deref()).as_deref())?;
     }
     RESTORE_EXPECTED.with(|state| {
         if let Some(expected) = state.borrow().as_ref() {
-            if expected.get(path) != Some(&digest(before.as_deref())) {
+            if expected.get(&key) != Some(&digest(before.as_deref())) {
                 return Err(failure("config_external_change"));
             }
         }
@@ -415,8 +466,10 @@ pub(super) fn write_with(
     }
     let backup = rolling_backup_path(path);
     let marker = record_path(path);
-    let old_backup = Zeroizing::new(read_file(&backup, MAX_FILE_BYTES)?);
-    let old_marker = read_file(&marker, MAX_RECORD_BYTES)?;
+    validate_file_leaf(&rolling_backup_path(&key))?;
+    validate_file_leaf(&record_path(&key))?;
+    let old_backup = Zeroizing::new(read_at(&parent, &backup, MAX_FILE_BYTES)?);
+    let old_marker = read_at(&parent, &marker, MAX_RECORD_BYTES)?;
     let restore_history = || -> Result<(), AppError> {
         parent.verify(directory)?;
         replace(&backup, old_backup.as_deref(), true)?;
@@ -426,7 +479,7 @@ pub(super) fn write_with(
         operation
             .borrow()
             .as_ref()
-            .and_then(|paths| paths.get(path).cloned())
+            .and_then(|paths| paths.get(&key).or_else(|| paths.get(path)).cloned())
     });
     let continuation = previous_receipt
         .map(|receipt| -> Result<RecoveryRecord, AppError> {
@@ -444,7 +497,7 @@ pub(super) fn write_with(
     let mut record = continuation.unwrap_or_else(|| RecoveryRecord {
         version: 1,
         receipt_id: uuid::Uuid::new_v4().to_string(),
-        path_sha256: path_digest(path),
+        path_sha256: path_digest(&key),
         preimage_sha256: digest(before.as_deref()),
         postimage_sha256: digest(bytes),
     });
@@ -464,30 +517,32 @@ pub(super) fn write_with(
     }
     parent.verify(directory)?;
     if parent.identity(path)? != original
-        || Zeroizing::new(read_file(path, MAX_FILE_BYTES)?).as_deref() != before.as_deref()
+        || Zeroizing::new(read_at(&parent, path, MAX_FILE_BYTES)?).as_deref() != before.as_deref()
     {
         restore_history()?;
         return Err(failure("config_external_change"));
     }
     let result = apply(path, bytes, &parent, original, digest(before.as_deref()));
-    parent.verify(directory)?;
-    let after = read_file(path, MAX_FILE_BYTES).map(Zeroizing::new);
+    if parent.verify(directory).is_err() {
+        return Err(failure("config_recovery_required"));
+    }
+    let after = read_at(&parent, path, MAX_FILE_BYTES).map(Zeroizing::new);
     if result.is_ok() && after.as_ref().is_ok_and(|after| after.as_deref() == bytes) {
         REVIEWED.with(|slot| {
             if let Some((file, expected)) = slot.borrow_mut().as_mut() {
-                if file == path {
+                if file == &key || file == path {
                     *expected = digest(bytes);
                 }
             }
         });
         RESTORE_EXPECTED.with(|state| {
             if let Some(expected) = state.borrow_mut().as_mut() {
-                expected.insert(path.to_path_buf(), digest(bytes));
+                expected.insert(key.clone(), digest(bytes));
             }
         });
         OPERATION.with(|operation| {
             if let Some(paths) = operation.borrow_mut().as_mut() {
-                paths.insert(path.to_path_buf(), record.receipt_id);
+                paths.insert(key, record.receipt_id);
             }
         });
         return Ok(());
@@ -497,18 +552,25 @@ pub(super) fn write_with(
     // back only if the file still contains our postimage, never an external edit.
     match after {
         Ok(after) if after.as_deref() == bytes => {
+            let current_id = parent
+                .identity(path)
+                .map_err(|_| failure("config_recovery_required"))?;
             replace_owned(
                 path,
                 before.as_deref(),
                 false,
                 &parent,
-                parent.identity(path)?,
+                current_id,
                 digest(bytes),
-            )?;
-            if Zeroizing::new(read_file(path, MAX_FILE_BYTES)?).as_deref() != before.as_deref() {
+            )
+            .map_err(|_| failure("config_recovery_required"))?;
+            let restored = read_at(&parent, path, MAX_FILE_BYTES)
+                .map(Zeroizing::new)
+                .map_err(|_| failure("config_recovery_required"))?;
+            if restored.as_deref() != before.as_deref() {
                 return Err(failure("config_recovery_required"));
             }
-            restore_history()?;
+            restore_history().map_err(|_| failure("config_recovery_required"))?;
         }
         Ok(after) if after.as_deref() == before.as_deref() => restore_history()?,
         _ => return Err(failure("config_recovery_required")),
@@ -517,6 +579,7 @@ pub(super) fn write_with(
 }
 
 fn read_record(path: &Path) -> Result<Option<RecoveryRecord>, AppError> {
+    let key = canonical_file_key(path)?;
     let Some(bytes) = read_file(&record_path(path), MAX_RECORD_BYTES)? else {
         return Ok(None);
     };
@@ -533,7 +596,7 @@ fn read_record(path: &Path) -> Result<Option<RecoveryRecord>, AppError> {
         })
     };
     if record.version != 1
-        || record.path_sha256 != path_digest(path)
+        || (record.path_sha256 != path_digest(&key) && record.path_sha256 != path_digest(path))
         || uuid.get_version() != Some(uuid::Version::Random)
         || uuid.to_string() != record.receipt_id
         || !valid_hash(&record.preimage_sha256)
@@ -588,11 +651,12 @@ pub(crate) fn verified_file_recovery(
 /// of potentially externally edited contents. The outer Option distinguishes
 /// an untouched path from an intentional deletion.
 pub(crate) fn file_mutation_expected_hash(path: &Path) -> Result<Option<Option<String>>, AppError> {
+    let key = canonical_file_key(path)?;
     let receipt = OPERATION.with(|operation| {
         operation
             .borrow()
             .as_ref()
-            .and_then(|paths| paths.get(path).cloned())
+            .and_then(|paths| paths.get(&key).or_else(|| paths.get(path)).cloned())
     });
     let Some(receipt) = receipt else {
         return Ok(None);
@@ -651,7 +715,15 @@ pub(super) fn restore_preimage(path: &Path, bytes: Option<&[u8]>) -> Result<(), 
     let _guard = WRITER
         .lock()
         .map_err(|_| failure("config_writer_unavailable"))?;
-    replace(path, bytes, false)
+    validate_user_file_path(path)?;
+    match replace(path, bytes, false) {
+        Err(AppError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound && bytes.is_none() =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 // Checked synchronous compensation only; external processes do not share WRITER.
@@ -663,10 +735,21 @@ pub(crate) fn restore_file_preimage_if_owned(
     let _guard = WRITER
         .lock()
         .map_err(|_| failure("config_writer_unavailable"))?;
-    let parent = Parent::open(
+    validate_user_file_path(path)?;
+    let parent = match Parent::open(
         path.parent().ok_or_else(super::invalid_path)?,
         bytes.is_some(),
-    )?;
+    ) {
+        Ok(parent) => parent,
+        Err(AppError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound
+                && bytes.is_none()
+                && expected_hash.is_none() =>
+        {
+            return Ok(())
+        }
+        Err(err) => return Err(err),
+    };
     let identity = parent.identity(path)?;
     let current = Zeroizing::new(read_at(&parent, path, MAX_FILE_BYTES)?);
     if current.as_deref() == bytes {
@@ -984,6 +1067,81 @@ mod tests {
             read_user_file(&file).unwrap().as_deref(),
             Some(b"original".as_slice())
         );
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn trusted_parent_alias_shares_receipts_and_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("managed");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("alias")).unwrap();
+        let via_alias = root.join("alias").join("config.json");
+        let via_target = target.join("config.json");
+        fs::write(&via_alias, b"original").unwrap();
+        assert_eq!(
+            read_user_file(&via_alias).unwrap().as_deref(),
+            Some(b"original".as_slice())
+        );
+
+        // Pinning, mutation scope, restore scope, and receipt undo must match
+        // across trusted dotfiles/parent symlink spellings of the same file.
+        {
+            let _pin = pin_reviewed_file(&via_alias, digest(Some(b"original"))).unwrap();
+            assert!(is_reviewed_file(&via_target));
+            let _op = file_mutation_scope();
+            write(&via_target, Some(b"step1"), false).unwrap();
+            write(&via_alias, Some(b"step2"), false).unwrap();
+            assert_eq!(
+                file_mutation_expected_hash(&via_target).unwrap(),
+                Some(digest(Some(b"step2")))
+            );
+            assert_eq!(
+                file_mutation_expected_hash(&via_alias).unwrap(),
+                Some(digest(Some(b"step2")))
+            );
+            assert_eq!(
+                fs::read(rolling_backup_path(&via_target)).unwrap(),
+                b"original"
+            );
+        }
+        {
+            let scope =
+                file_restore_scope(vec![(via_alias.clone(), digest(Some(b"step2")))]).unwrap();
+            assert_eq!(
+                scope.expected_hash(&via_target),
+                Some(digest(Some(b"step2")))
+            );
+            let unplanned = target.join("unplanned_sub").join("other.json");
+            assert!(write(&unplanned, Some(b"blocked"), false).is_err());
+            assert!(!target.join("unplanned_sub").exists());
+            write(&via_target, Some(b"step3"), false).unwrap();
+        }
+        let receipt = file_recovery(&via_target).unwrap().unwrap();
+        assert!(receipt.can_restore);
+        restore_file_recovery(&via_alias, &receipt.receipt_id).unwrap();
+        assert_eq!(fs::read(&via_target).unwrap(), b"step2");
+    }
+
+    #[test]
+    fn failed_rollback_after_primary_replace_reports_recovery_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, b"original").unwrap();
+        let err = write_with(&path, Some(b"new"), |path, bytes, _, _, _| {
+            replace(path, bytes, false)?;
+            BEFORE_PUBLICATION.with(|slot| slot.replace(Some(path.to_path_buf())));
+            Err(AppError::io(
+                path,
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            ))
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, AppError::Config(ref code) if code == "config_recovery_required"),
+            "expected config_recovery_required, got {err:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"editor");
     }
     #[cfg(target_os = "macos")]
     #[test]

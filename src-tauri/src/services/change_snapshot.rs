@@ -41,6 +41,7 @@ pub(crate) use storage::{
 pub(crate) use storage::{
     check_file as check_private_file, lease as private_lease, Lease as PrivateLease,
 };
+pub(crate) use undo::recover_interrupted_undos;
 pub(crate) use undo::{
     assignment_current, undo, undo_reviewed, SnapshotDomain, UndoChangeSnapshotResult,
 };
@@ -713,13 +714,15 @@ fn list_at(dir: &Path, limit: Option<usize>) -> Result<Vec<ChangeSnapshotSummary
         }
     }
     let interrupted = "history.id IN (SELECT value FROM json_each(?2))";
-    // Outstanding reviews survive turnover of the ordinary timeline. Small
-    // callers asking only for the newest entry still get exactly that.
+    let incomplete_undo = "history.id IN (SELECT value FROM json_each(?3))";
+    // Outstanding reviews and incomplete undo recoveries survive turnover of the
+    // ordinary timeline. Small callers asking only for the newest entry still get
+    // exactly that.
     let sql = format!(
-        "SELECT {},published,domain,{interrupted} FROM history
+        "SELECT {},published,domain,{interrupted},{incomplete_undo} FROM history
          WHERE published IN (1,-3,-4,-5)
            AND (seq IN (SELECT seq FROM history WHERE published IN (1,-3,-4,-5) ORDER BY seq DESC LIMIT ?1)
-                OR (?1=30 AND {interrupted})) ORDER BY seq DESC",
+                OR (?1=30 AND ({interrupted} OR {incomplete_undo}))) ORDER BY seq DESC",
         storage::COLUMNS
     );
     let mut stmt = db.prepare(&sql)?;
@@ -727,14 +730,16 @@ fn list_at(dir: &Path, limit: Option<usize>) -> Result<Vec<ChangeSnapshotSummary
     let rows = stmt.query_map(
         params![
             limit.unwrap_or(30).min(30) as i64,
-            config_head::review_ids(&db)?
+            config_head::review_ids(&db)?,
+            undo::incomplete_journal_ids(&db)?
         ],
         |row| {
             let mut item = storage::summary(row)?;
             let published = row.get::<_, i64>(7)?;
             let available = published == 1 && private_image::available(&row.get::<_, String>(8)?);
             item.interrupted = row.get::<_, bool>(9)?.then_some(true);
-            item.can_undo &= available && item.interrupted.is_none();
+            let incomplete_undo = row.get::<_, bool>(10)?;
+            item.can_undo &= available && item.interrupted.is_none() && !incomplete_undo;
             if published == 1 {
                 if let Some(files) = files.as_mut() {
                     item.file_changes = file_changes::list(files, &item)?;

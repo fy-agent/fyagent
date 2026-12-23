@@ -33,7 +33,6 @@ import {
 import {
   MCP_TARGET_IDS,
   MCP_TARGETS,
-  PRODUCT_DIRECTORY,
   type McpServer,
   type McpTargetId,
 } from "../../shared/features/types";
@@ -93,10 +92,8 @@ import {
 import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import { FeatureList, FeatureListItem } from "../../shared/ui/FeatureList";
 import { FeatureSearch } from "../../shared/ui/FeatureSearch";
-import { FeatureTabPanel, FeatureTabs } from "../../shared/ui/FeatureTabs";
 import { SplitPanes } from "../../shared/ui/split";
 import { DETAIL_PANE_SIZING } from "../../shared/ui/split/sizing";
-import { McpDiscovery } from "./Discovery";
 import { InspectorDialog } from "./InspectorDialog";
 import { McpEditor } from "./McpEditor";
 import {
@@ -121,12 +118,11 @@ export function McpPage({
 }: { creationTarget?: McpTargetId } = {}) {
   const dialogOriginRef = useRef<HTMLElement | null>(null);
   const queryClient = useQueryClient();
-  const { ports, notify, installTarget, setInstallTarget } = useFeatures();
+  const { ports, notify } = useFeatures();
   const wideLayout = useWideFeatureLayout();
   const compactLayout = useCompactFeatureLayout();
   const query = useMcpServers();
   const servers = useMemo(() => Object.values(query.data ?? {}), [query.data]);
-  const [tab, setTab] = useState<"installed" | "discovery">("installed");
   const [layoutMode, setLayoutMode] = useState<"detail" | "matrix">("detail");
   const [matrixDraft, setMatrixDraft] = useState<ResourceMatrixDraft>({});
   const [matrixEmptyNotice, setMatrixEmptyNotice] = useState<{
@@ -155,9 +151,7 @@ export function McpPage({
   const [search, setSearch] = useState("");
   const [bulkOpen, setBulkOpen] = useState(false);
   const [editing, setEditing, editingKey] = useDialogState<McpServer | "new">();
-  const targetInstallStates = useAssignmentTargetInstallStates(
-    bulkOpen || editing !== null || tab === "installed",
-  );
+  const targetInstallStates = useAssignmentTargetInstallStates(true);
   const matrixTargets = useMemo<ResourceMatrixTarget[]>(
     () => [
       ...MCP_TARGETS.map((target) => ({
@@ -174,7 +168,7 @@ export function McpPage({
     ],
     [targetInstallStates],
   );
-  const reviewing = tab === "installed" && layoutMode === "matrix";
+  const reviewing = layoutMode === "matrix";
   const drift = useMatrixDrift(reviewing, servers, ports.toolCatalog.readDrift);
   const matrixItems = useMemo<ResourceMatrixItem[]>(() => {
     const platform = currentMcpLaunchPlatform();
@@ -227,6 +221,7 @@ export function McpPage({
     total: number;
   } | null>(null);
   const writeLock = useRef(false);
+  const selectedBatch = useRef<typeof editingKey | null>(null);
   const filtered = useMemo(() => {
     const value = search.trim().toLocaleLowerCase();
     return value
@@ -669,7 +664,9 @@ export function McpPage({
           if (result === "pending_verification") {
             failed.push({
               itemId: change.itemId,
+              itemName: change.itemName,
               targetId: target,
+              targetLabel: change.targetLabel,
               pendingVerification: true,
               reason: "未能确认分配结果，请重新读取后再操作。",
             });
@@ -810,19 +807,6 @@ export function McpPage({
     >
       <header className="fy-feature-header">
         <h1 className="fy-mcp-page-title">MCP 管理</h1>
-        <FeatureTabs
-          id="mcp-view-tabs"
-          label="MCP 视图"
-          value={tab}
-          disabled={matrixApplying}
-          onChange={(nextTab) => {
-            if (!matrixApplying) setTab(nextTab);
-          }}
-          options={[
-            { id: "installed", label: "已安装" },
-            { id: "discovery", label: "发现" },
-          ]}
-        />
         <div className="fy-feature-actions">
           <Button
             disabled={assignmentBusy || !servers.length}
@@ -963,319 +947,192 @@ export function McpPage({
           />
         )}
       </AnimatePresence>
-      <FeatureTabPanel
-        tabsId="mcp-view-tabs"
-        value="discovery"
-        layout="workspace"
-        active={tab === "discovery"}
-        unmountOnExit
-      >
-        {query.isLoading ? (
-          <EmptyState title="正在加载 MCP">
-            <Spinner />
-          </EmptyState>
-        ) : (
-          <div className="fy-feature-workspace">
-            <McpDiscovery
-              servers={servers}
-              busy={busy}
-              defaultTarget={installTarget}
-              onPickTarget={setInstallTarget}
-              onInstall={async (server) => {
-                let resolvedTitle = "MCP 已保存";
-                let resolvedDescription: string | undefined;
-                let workbuddyEnabled = false;
-                return write(
-                  "MCP 安装",
-                  async () => {
-                    const current = (await ports.mcp.getAll())[server.id];
-                    const initial = servers.find(
-                      (item) => item.id === server.id,
-                    );
-                    if (initial) {
-                      if (!sameSavedServer(initial, current))
-                        throw new Error("配置已改变，请重新确认");
-                      await ports.mcp.upsert(server, editorBaseline(initial));
-                    } else {
-                      if (current)
-                        throw new Error("已有同名服务，请核对后再添加");
-                      await ports.mcp.create(server);
-                    }
-                    const observed = (await ports.mcp.getAll())[server.id];
-                    if (!sameSavedServer(server, observed))
-                      throw new Error("无法核对添加结果，请检查管理列表");
-                    setSelectedId(server.id);
-                    const activeApps = observed.apps;
-                    const enabledTargets = MCP_TARGETS.filter(
-                      (target) => activeApps[target.id],
-                    );
-                    workbuddyEnabled = Boolean(activeApps.workbuddy);
-
-                    const readinessResults = await Promise.allSettled(
-                      enabledTargets.map(async (target) => {
-                        const entry = PRODUCT_DIRECTORY.find(
-                          (item) => item.assignmentId === target.id,
-                        );
-                        if (!entry) return { target, skippedMissingDir: true };
-                        const readiness = await ports.agentInstallReadiness.get(
-                          entry.agentId,
-                        );
-                        const skippedMissingDir =
-                          readiness.installState !== "installed";
-                        return { target, skippedMissingDir };
-                      }),
-                    );
-
-                    const confirmedLabels: string[] = [];
-                    const skippedLabels: string[] = [];
-                    readinessResults.forEach((result, index) => {
-                      const target = enabledTargets[index];
-                      if (
-                        result.status !== "fulfilled" ||
-                        result.value.skippedMissingDir
-                      ) {
-                        skippedLabels.push(target.label);
-                      } else {
-                        confirmedLabels.push(target.label);
-                      }
-                    });
-
-                    if (skippedLabels.length > 0) {
-                      resolvedTitle =
-                        confirmedLabels.length > 0
-                          ? `MCP 已保存到 ${confirmedLabels.join("、")}`
-                          : "MCP 已保存到管理库";
-                      resolvedDescription = `${skippedLabels.join("、")} 无法确认本地安装或外部配置，已保留分配记录，请在对应软件中核对。`;
-                    } else if (confirmedLabels.length > 1) {
-                      resolvedTitle = `MCP 已保存并分配到 ${confirmedLabels.join("、")}`;
-                    } else if (confirmedLabels.length === 1) {
-                      resolvedTitle = "MCP 已安装";
-                    } else {
-                      resolvedTitle = "MCP 已保存到管理库";
-                    }
-                  },
-                  () => {
-                    notify({
-                      tone: "success",
-                      title: resolvedTitle,
-                      ...(resolvedDescription
-                        ? { description: resolvedDescription }
-                        : {}),
-                    });
-                    if (workbuddyEnabled) noteWorkBuddyTrust([server.id]);
-                  },
-                  false,
-                );
-              }}
-              onViewInstalled={(id) => {
-                setSelectedId(id);
-                setLayoutMode("detail");
-                setTab("installed");
-              }}
-            />
-          </div>
-        )}
-      </FeatureTabPanel>
-      <FeatureTabPanel
-        tabsId="mcp-view-tabs"
-        value="installed"
-        layout="workspace"
-        active={tab === "installed"}
-        unmountOnExit
-      >
-        {query.isLoading ? (
-          <EmptyState title="正在加载 MCP">
-            <Spinner />
-          </EmptyState>
-        ) : query.error && query.data === undefined ? (
-          <EmptyState
-            title="无法加载 MCP"
-            description={errorMessage(query.error)}
-            actions={<Button onClick={() => void query.refetch()}>重试</Button>}
-          />
-        ) : servers.length === 0 ? (
-          <>
-            {matrixEmptyNotice ? (
-              <InlineNotice tone={matrixEmptyNotice.tone}>
-                <div className="fy-matrix-feedback">
-                  <p className="fy-matrix-feedback-summary">
-                    {matrixEmptyNotice.summary}
-                  </p>
-                  {matrixEmptyNotice.details.length > 0 ? (
-                    <ul
-                      className="fy-matrix-feedback-list"
-                      aria-label="变更执行明细"
-                    >
-                      {matrixEmptyNotice.details.map((detail) => (
-                        <li
-                          key={detail.key}
-                          className="fy-matrix-feedback-item"
-                        >
-                          <strong>{detail.label}</strong>
-                          <span>：{detail.reason}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                </div>
-              </InlineNotice>
-            ) : null}
-            <EmptyState
-              title="还没有 MCP 服务"
-              description="添加新的 MCP，从现有 Agent 配置导入，或到发现页浏览精选"
-              actions={
-                <Button onClick={() => setTab("discovery")}>浏览发现</Button>
-              }
-            />
-          </>
-        ) : (
-          <div className="fy-feature-workspace">
-            <div className="fy-feature-toolbar fy-installed-toolbar">
-              {layoutMode === "detail" ? (
-                <FeatureSearch
-                  ariaLabel="搜索 MCP"
-                  placeholder="搜索名称、命令、标签或来源"
-                  value={search}
-                  onValueChange={setSearch}
-                />
-              ) : null}
-              <div
-                className="fy-view-mode-switch"
-                role="group"
-                aria-label="MCP 已安装视图切换"
-              >
-                <Button
-                  className={classNames(
-                    "fy-view-mode-button",
-                    layoutMode === "detail" && "fy-view-mode-button-active",
-                  )}
-                  aria-pressed={layoutMode === "detail"}
-                  disabled={matrixApplying}
-                  onClick={() => {
-                    if (!matrixApplying) setLayoutMode("detail");
-                  }}
-                >
-                  列表详情
-                </Button>
-                <Button
-                  className={classNames(
-                    "fy-view-mode-button",
-                    layoutMode === "matrix" && "fy-view-mode-button-active",
-                  )}
-                  aria-pressed={layoutMode === "matrix"}
-                  disabled={matrixApplying}
-                  onClick={() => {
-                    if (!matrixApplying) setLayoutMode("matrix");
-                  }}
-                >
-                  分配矩阵
-                </Button>
-              </div>
-            </div>
-            {layoutMode === "detail" && matrixPendingCount > 0 ? (
-              <InlineNotice tone="info">
-                分配矩阵中保留了 {matrixPendingCount}{" "}
-                项未提交草稿，切回「分配矩阵」可继续核对或应用。
-              </InlineNotice>
-            ) : null}
-            {layoutMode === "detail" && selected && (
-              <AssignmentFeedback
-                item={bulkItem(selected)}
-                actions={singleToggle}
-                items={servers.map(bulkItem)}
-                busy={assignmentBusy}
-              />
-            )}
-            {layoutMode === "matrix" ? (
-              <TooltipProvider delayDuration={250} skipDelayDuration={100}>
-                <ResourceAssignmentMatrix
-                  kind="MCP"
-                  items={matrixItems.map((item) => ({
-                    ...item,
-                    lockedTargets: singleToggle.getLockedTargetsForServer(
-                      item.id,
-                    ),
-                  }))}
-                  targets={matrixTargets}
-                  busy={assignmentBusy}
-                  draft={matrixDraft}
-                  onDraftChange={setMatrixDraft}
-                  onSelectItem={(itemId) => {
-                    setSearch("");
-                    setSelectedId(itemId);
-                    setLayoutMode("detail");
-                  }}
-                  onApplyChanges={applyMatrixChanges}
-                />
-              </TooltipProvider>
-            ) : filtered.length === 0 ? (
-              <EmptyState
-                title="没有匹配的 MCP"
-                description="请尝试名称、命令、标签或来源。"
-              />
-            ) : (
-              <SplitPanes
-                {...DETAIL_PANE_SIZING}
-                separatorLabels={INSTALLED_SPLIT_LABELS}
-                forceStacked={compactLayout}
-              >
-                <section
-                  className="fy-feature-panel fy-feature-list-panel"
-                  aria-label="MCP 列表"
-                >
-                  <h2>已安装 · {servers.length}</h2>
-                  <FeatureList id="mcp-server-list">
-                    {filtered.map((server) => (
-                      <FeatureListItem
-                        key={server.id}
-                        selected={server.id === selected?.id}
-                        title={server.name}
-                        onSelect={() => setSelectedId(server.id)}
-                      >
-                        <span>
-                          {[
-                            server.description || server.tags?.join(" · "),
-                            transportOf(server),
-                            `${MCP_IMPORT_SOURCES.filter((source) => server.apps[source.id]).length} 个分配`,
-                            server.preconfiguredTargets?.length
-                              ? `${server.preconfiguredTargets.length} 个预配置`
-                              : null,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </span>
-                      </FeatureListItem>
+      {query.isLoading ? (
+        <EmptyState title="正在加载 MCP">
+          <Spinner />
+        </EmptyState>
+      ) : query.error && query.data === undefined ? (
+        <EmptyState
+          title="无法加载 MCP"
+          description={errorMessage(query.error)}
+          actions={<Button onClick={() => void query.refetch()}>重试</Button>}
+        />
+      ) : servers.length === 0 ? (
+        <>
+          {matrixEmptyNotice ? (
+            <InlineNotice tone={matrixEmptyNotice.tone}>
+              <div className="fy-matrix-feedback">
+                <p className="fy-matrix-feedback-summary">
+                  {matrixEmptyNotice.summary}
+                </p>
+                {matrixEmptyNotice.details.length > 0 ? (
+                  <ul
+                    className="fy-matrix-feedback-list"
+                    aria-label="变更执行明细"
+                  >
+                    {matrixEmptyNotice.details.map((detail) => (
+                      <li key={detail.key} className="fy-matrix-feedback-item">
+                        <strong>{detail.label}</strong>
+                        <span>：{detail.reason}</span>
+                      </li>
                     ))}
-                  </FeatureList>
-                </section>
-                {selected && (
-                  <ServerDetail
-                    key={selected.id}
-                    originRef={dialogOriginRef}
-                    server={selected}
-                    busy={busy}
-                    onToggle={(app, enabled) => toggle(selected, app, enabled)}
-                    onEdit={() => setEditing(selected)}
-                    onInspect={() => setInspecting(selected)}
-                    onDelete={() => {
-                      setDeleteError(null);
-                      setDeleteTarget(selected);
-                    }}
-                    showAssignment={!wideLayout}
-                    assignmentPanel={assignmentPanel}
-                  />
+                  </ul>
+                ) : null}
+              </div>
+            </InlineNotice>
+          ) : null}
+          <EmptyState
+            title="还没有 MCP 服务"
+            description="可添加新的 MCP 服务，或从现有软件配置导入。"
+          />
+        </>
+      ) : (
+        <div className="fy-feature-workspace">
+          <div className="fy-feature-toolbar fy-installed-toolbar">
+            {layoutMode === "detail" ? (
+              <FeatureSearch
+                ariaLabel="搜索 MCP"
+                placeholder="搜索名称、命令、标签或来源"
+                value={search}
+                onValueChange={setSearch}
+              />
+            ) : null}
+            <div
+              className="fy-view-mode-switch"
+              role="group"
+              aria-label="MCP 已安装视图切换"
+            >
+              <Button
+                className={classNames(
+                  "fy-view-mode-button",
+                  layoutMode === "detail" && "fy-view-mode-button-active",
                 )}
-                {selected && wideLayout && (
-                  <section className="fy-feature-panel fy-feature-assign-scroll">
-                    {assignmentPanel}
-                    <hr />
-                  </section>
+                aria-pressed={layoutMode === "detail"}
+                disabled={matrixApplying}
+                onClick={() => {
+                  if (!matrixApplying) setLayoutMode("detail");
+                }}
+              >
+                列表详情
+              </Button>
+              <Button
+                className={classNames(
+                  "fy-view-mode-button",
+                  layoutMode === "matrix" && "fy-view-mode-button-active",
                 )}
-              </SplitPanes>
-            )}
+                aria-pressed={layoutMode === "matrix"}
+                disabled={matrixApplying}
+                onClick={() => {
+                  if (!matrixApplying) setLayoutMode("matrix");
+                }}
+              >
+                分配矩阵
+              </Button>
+            </div>
           </div>
-        )}
-      </FeatureTabPanel>
+          {layoutMode === "detail" && matrixPendingCount > 0 ? (
+            <InlineNotice tone="info">
+              分配矩阵中保留了 {matrixPendingCount}{" "}
+              项未提交草稿，切回「分配矩阵」可继续核对或应用。
+            </InlineNotice>
+          ) : null}
+          {layoutMode === "detail" && selected && (
+            <AssignmentFeedback
+              item={bulkItem(selected)}
+              actions={singleToggle}
+              items={servers.map(bulkItem)}
+              busy={assignmentBusy}
+            />
+          )}
+          {layoutMode === "matrix" ? (
+            <TooltipProvider delayDuration={250} skipDelayDuration={100}>
+              <ResourceAssignmentMatrix
+                kind="MCP"
+                items={matrixItems.map((item) => ({
+                  ...item,
+                  lockedTargets: singleToggle.getLockedTargetsForServer(
+                    item.id,
+                  ),
+                }))}
+                targets={matrixTargets}
+                busy={assignmentBusy}
+                draft={matrixDraft}
+                onDraftChange={setMatrixDraft}
+                onSelectItem={(itemId) => {
+                  setSearch("");
+                  setSelectedId(itemId);
+                  setLayoutMode("detail");
+                }}
+                onApplyChanges={applyMatrixChanges}
+              />
+            </TooltipProvider>
+          ) : filtered.length === 0 ? (
+            <EmptyState
+              title="没有匹配的 MCP"
+              description="请尝试名称、命令、标签或来源。"
+            />
+          ) : (
+            <SplitPanes
+              {...DETAIL_PANE_SIZING}
+              separatorLabels={INSTALLED_SPLIT_LABELS}
+              forceStacked={compactLayout}
+            >
+              <section
+                className="fy-feature-panel fy-feature-list-panel"
+                aria-label="MCP 列表"
+              >
+                <h2>已安装 · {servers.length}</h2>
+                <FeatureList id="mcp-server-list">
+                  {filtered.map((server) => (
+                    <FeatureListItem
+                      key={server.id}
+                      selected={server.id === selected?.id}
+                      title={server.name}
+                      onSelect={() => setSelectedId(server.id)}
+                    >
+                      <span>
+                        {[
+                          server.description || server.tags?.join(" · "),
+                          transportOf(server),
+                          `${MCP_IMPORT_SOURCES.filter((source) => server.apps[source.id]).length} 个分配`,
+                          server.preconfiguredTargets?.length
+                            ? `${server.preconfiguredTargets.length} 个预配置`
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                    </FeatureListItem>
+                  ))}
+                </FeatureList>
+              </section>
+              {selected && (
+                <ServerDetail
+                  key={selected.id}
+                  originRef={dialogOriginRef}
+                  server={selected}
+                  busy={busy}
+                  onToggle={(app, enabled) => toggle(selected, app, enabled)}
+                  onEdit={() => setEditing(selected)}
+                  onInspect={() => setInspecting(selected)}
+                  onDelete={() => {
+                    setDeleteError(null);
+                    setDeleteTarget(selected);
+                  }}
+                  showAssignment={!wideLayout}
+                  assignmentPanel={assignmentPanel}
+                />
+              )}
+              {selected && wideLayout && (
+                <section className="fy-feature-panel fy-feature-assign-scroll">
+                  {assignmentPanel}
+                  <hr />
+                </section>
+              )}
+            </SplitPanes>
+          )}
+        </div>
+      )}
       {inspecting && (
         <InspectorDialog
           key={inspectingKey}
@@ -1345,17 +1202,42 @@ export function McpPage({
                     batch,
                     confirmedIds,
                   ),
-                () =>
-                  noteWorkBuddyTrust(
-                    batch
-                      .filter((server) => server.apps.workbuddy)
-                      .map((server) => server.id),
-                  ),
+                undefined,
                 true,
                 () => {
                   /* The editor preserves unconfirmed entries and owns inline feedback. */
                 },
               );
+              if (confirmedIds.length > 0) {
+                const confirmedSet = new Set(confirmedIds);
+                // Retrying the rest of a pasted batch should keep the first
+                // confirmed service selected while this same editor is open.
+                if (selectedBatch.current !== editingKey) {
+                  selectedBatch.current = editingKey;
+                  setSelectedId(confirmedIds[0]);
+                }
+                if (search.trim()) {
+                  const needle = search.trim().toLocaleLowerCase();
+                  const anyMatchesSearch = batch.some(
+                    (server) =>
+                      confirmedSet.has(server.id) &&
+                      buildMcpSearchText(server)
+                        .toLocaleLowerCase()
+                        .includes(needle),
+                  );
+                  if (!anyMatchesSearch) {
+                    setSearch("");
+                  }
+                }
+                noteWorkBuddyTrust(
+                  batch
+                    .filter(
+                      (server) =>
+                        confirmedSet.has(server.id) && server.apps.workbuddy,
+                    )
+                    .map((server) => server.id),
+                );
+              }
               return { confirmedIds, failed: !ok, unavailableTargets };
             }}
             busy={busy}
@@ -1434,8 +1316,20 @@ export function McpPage({
           const removed = await write("MCP 已删除", async () => {
             await ports.mcp.delete(target.id);
           });
-          if (removed) setDeleteTarget(null);
-          else
+          if (removed) {
+            setMatrixDraft((current) => {
+              const prefix = `${target.id}\u0000`;
+              if (!Object.keys(current).some((key) => key.startsWith(prefix))) {
+                return current;
+              }
+              return Object.fromEntries(
+                Object.entries(current).filter(
+                  ([key]) => !key.startsWith(prefix),
+                ),
+              );
+            });
+            setDeleteTarget(null);
+          } else
             setDeleteError(
               "无法确认是否已删除，部分目标可能已更改。请先核对管理列表和目标配置，再决定是否重试或取消。",
             );

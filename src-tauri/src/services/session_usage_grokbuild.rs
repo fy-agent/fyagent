@@ -11788,7 +11788,7 @@ fn sync_single_grok_file(
     } else if still_has_session_ambiguity {
         result.suspected_duplicates = result.suspected_duplicates.saturating_add(1);
         result.errors.push(format!(
-            "{}: 先前碰撞组歧义尚未经原组正面对账消解，待核验状态持续保留",
+            "{}: 仍有相同内容的用量记录无法区分，已保留原记录，请稍后重新核对",
             file_path.display()
         ));
     }
@@ -27861,7 +27861,7 @@ mod tests {
                         sync_grokbuild_usage_from_roots(&db10, std::slice::from_ref(&s10))?;
                     assert_eq!((r10_rb.imported, r10_rb.errors.len()), (0, 1));
                     assert!(
-                        r10_rb.errors[0].contains("尚未经原组正面对账消解"),
+                        r10_rb.errors[0].contains("仍有相同内容的用量记录无法区分"),
                         "unexpected warning: {}",
                         r10_rb.errors[0]
                     );
@@ -27885,7 +27885,7 @@ mod tests {
                         (expected_imported, 1)
                     );
                     assert!(
-                        r10_res.errors[0].contains("尚未经原组正面对账消解"),
+                        r10_res.errors[0].contains("仍有相同内容的用量记录无法区分"),
                         "unexpected warning: {}",
                         r10_res.errors[0]
                     );

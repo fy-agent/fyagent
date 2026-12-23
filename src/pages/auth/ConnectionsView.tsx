@@ -114,6 +114,15 @@ function ConnectionCard({
       ),
   );
 
+  const canRepairUnknownSource =
+    connection.requestMode === "unknown" &&
+    !(
+      isUnconfiguredUnknown &&
+      connection.reasonCodes.includes("native_projection_unavailable")
+    ) &&
+    !connection.allowedActions.includes("refresh") &&
+    Boolean(onRefreshOverview);
+
   return (
     <article className="fy-auth-consumer-connection">
       <div className="fy-auth-connection-card-heading">
@@ -190,7 +199,7 @@ function ConnectionCard({
 
       {canStartDirectLogin ||
       bottomActions.length > 0 ||
-      (connection.requestMode === "unknown" && onRefreshOverview) ? (
+      canRepairUnknownSource ? (
         <div className="fy-feature-actions">
           {canStartDirectLogin && connection.provider ? (
             <Button
@@ -217,9 +226,7 @@ function ConnectionCard({
               {connectionActionLabel(action, connection)}
             </Button>
           ))}
-          {connection.requestMode === "unknown" &&
-          !connection.allowedActions.includes("refresh") &&
-          onRefreshOverview ? (
+          {canRepairUnknownSource && onRefreshOverview ? (
             <Button disabled={mutationBusy} onClick={onRefreshOverview}>
               刷新核验
             </Button>

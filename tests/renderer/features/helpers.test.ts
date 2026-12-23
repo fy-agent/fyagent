@@ -3,7 +3,6 @@ import { describe, expect, it, vi } from "vitest";
 import {
   buildMcpSearchText,
   convergeSelection,
-  isDiscoverableInstalled,
   mcpInstallDestination,
   mcpInstallDirectory,
   overlayKnownMcpFields,
@@ -17,8 +16,6 @@ import {
 import {
   createAssignments,
   SKILL_TARGET_IDS,
-  type DiscoverableSkill,
-  type InstalledSkill,
   type McpServer,
 } from "@/shared/features/types";
 
@@ -206,70 +203,5 @@ describe("Renderer feature helpers", () => {
         cwd: "D:\\workspace\\mcp-tools",
       }),
     ).toBe("D:\\workspace\\mcp-tools");
-  });
-
-  it("matches discoverable installs by directory tail and owner/name", () => {
-    const discoverable: DiscoverableSkill = {
-      key: "acme/skills:review-skill",
-      name: "Review",
-      description: "",
-      directory: "skills/Review-Skill",
-      repoOwner: "Acme",
-      repoName: "Skills",
-      repoBranch: "main",
-    };
-    const installed: InstalledSkill[] = [
-      {
-        id: "acme/skills:review-skill",
-        name: "Review",
-        directory: "Review-Skill",
-        repoOwner: "acme",
-        repoName: "skills",
-        apps: createAssignments(["claude"]),
-        installedAt: 1,
-        updatedAt: 1,
-      },
-    ];
-    expect(isDiscoverableInstalled(discoverable, installed)).toBe(true);
-    expect(
-      isDiscoverableInstalled(discoverable, [
-        { ...installed[0], repoOwner: "other" },
-      ]),
-    ).toBe(false);
-    expect(
-      isDiscoverableInstalled(discoverable, [
-        { ...installed[0], repoOwner: undefined, repoName: undefined },
-      ]),
-    ).toBe(false);
-  });
-
-  it("matches Skill 市场 installs by market owner and slug", () => {
-    const discoverable: DiscoverableSkill = {
-      key: "skillhub:tencent-docs",
-      name: "腾讯文档",
-      description: "中文介绍",
-      directory: "tencent-docs",
-      repoOwner: "skillhub.cn",
-      repoName: "tencent-docs",
-      repoBranch: "skillhub",
-    };
-    const installed: InstalledSkill[] = [
-      {
-        id: "skillhub:tencent-docs",
-        name: "腾讯文档 TENCENT DOCS",
-        directory: "腾讯文档-TENCENT-DOCS",
-        repoOwner: "skillhub.cn",
-        repoName: "tencent-docs",
-        apps: createAssignments(["claude"]),
-        installedAt: 1,
-        updatedAt: 1,
-      },
-    ];
-    expect(isDiscoverableInstalled(discoverable, installed)).toBe(true);
-    expect(
-      isDiscoverableInstalled(discoverable, [
-        { ...installed[0], id: "skillhub:other", repoName: "other" },
-      ]),
-    ).toBe(false);
   });
 });

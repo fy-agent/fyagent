@@ -2,8 +2,8 @@
 
 ## 1. Scope / Trigger
 
-Read this contract before changing the Renderer Skills installed/discovery views,
-SkillHub search, install-target selection, ZIP installation, unmanaged import,
+Read this contract before changing the installed Skills view,
+install-target selection, ZIP installation, unmanaged import,
 update, uninstall, backups, storage migration, sync-method settings, or
 management-page target assignment.
 
@@ -12,7 +12,7 @@ Primary owners are:
 - `src/pages/skills/Page.tsx` for the current route and dialogs;
 - `src/shared/features/skills.ts` for renderer Skill DTOs, category/status
   unions, and page-size constants;
-- `src/shared/features/queries.ts` for installed, SkillHub, backup, update,
+- `src/shared/features/queries.ts` for installed, backup, update,
   and unmanaged queries;
 - `src/shared/features/ports.ts` and
   `src/shared/platform/tauri/feature-ports/simple.ts` for `SkillsPort` IPC;
@@ -32,10 +32,6 @@ interface SkillsPort {
   getInstalled(): Promise<InstalledSkill[]>;
   getBackups(): Promise<SkillBackupEntry[]>;
   deleteBackup(backupId: string): Promise<boolean>;
-  install(
-    skill: DiscoverableSkill,
-    currentApp: SkillTargetId,
-  ): Promise<InstalledSkill>;
   uninstall(id: string): Promise<{ backupPath?: string }>;
   restoreBackup(
     backupId: string,
@@ -44,25 +40,9 @@ interface SkillsPort {
   toggleApp(id: string, app: SkillTargetId, enabled: boolean): Promise<boolean>;
   scanUnmanaged(): Promise<UnmanagedSkill[]>;
   importFromApps(imports: ImportSkillSelection[]): Promise<InstalledSkill[]>;
-  discoverPage(
-    request: DiscoverSkillsPageRequest,
-  ): Promise<DiscoverableSkillsPage>;
   checkUpdates(): Promise<SkillUpdateInfo[]>;
   update(id: string): Promise<InstalledSkill>;
   migrateStorage(target: "fyagent" | "unified"): Promise<SkillMigrationResult>;
-  searchSkillHub(
-    query: string,
-    limit: number,
-    offset: number,
-    category?: string,
-  ): Promise<SkillHubSearchResult>;
-  installSkillHub(
-    slug: string,
-    currentApp: SkillTargetId,
-  ): Promise<InstalledSkill[]>;
-  getRepos(): Promise<SkillRepo[]>;
-  addRepo(repo: SkillRepo): Promise<boolean>;
-  removeRepo(owner: string, name: string): Promise<boolean>;
   pickZip(): Promise<string | null>;
   installFromZip(
     filePath: string,
@@ -84,10 +64,7 @@ introduce a versioned schema. Base TypeScript observation fields remain optional
 for mutation results/fixtures; current native observation responses require them.
 Other Skill mutation responses retain their existing typed mapping.
 
-The current route actively uses SkillHub search/install, installed Skills,
-updates, unmanaged import, backups, ZIP, migration, settings, and assignment.
-`install`, `discoverPage`, and repository CRUD remain available through the
-Port/query layer but are not the current Skill discovery UI path.
+Only the installed list is exposed. Keep historical provenance on existing items. The page must make no market, recommendation or repository discovery request.
 
 ## 3. Contracts
 
@@ -96,15 +73,6 @@ Port/query layer but are not the current Skill discovery UI path.
 - `useInstalledSkills()` owns installed data under `featureKeys.skills`.
   Search is local over ID, name, description, directory, and repository
   metadata; it does not inspect Skill file contents.
-- The current discovery tab uses `useSkillHubSearch`, not
-  `useSkillDiscoveryPage`. Search text is debounced by 300 ms; category and page
-  reset/clamp explicitly.
-- The SkillHub query key contains `skillhub`, query, category, and page. It uses
-  `keepPreviousData`, and an out-of-range page performs one request for the last
-  valid page after total count is known.
-- `SKILL_DISCOVERY_PAGE_SIZE` is 21. The current category tabs are the closed
-  `SKILLHUB_OFFICIAL_CATEGORIES` plus `all`; the page does not accept a free-form
-  category from route state.
 - Unmanaged, backup, and settings queries are enabled only while their owning
   dialog is visible. Installed/update queries remain independent.
 - `convergeSelection` keeps the selected canonical Skill ID when it remains in
@@ -116,7 +84,7 @@ Port/query layer but are not the current Skill discovery UI path.
 - `SkillsPage.write` owns one page-wide `writeLock`, busy state, success/error
   notification, and cleanup. A second management-page write is ignored while
   the lock is held.
-- Every terminal write invalidates installed, backup, discovery, and unmanaged
+- Every terminal write invalidates installed, backup, and unmanaged
   query keys. It refetches updates only when update data has already been
   loaded. The page does not optimistically edit installed query data.
 - Single management-page assignment awaits `toggleApp`, then freshly calls
@@ -148,14 +116,7 @@ Port/query layer but are not the current Skill discovery UI path.
 - Non-`UserFacingError` messages are collapsed by `errorMessage` to a generic
   retry message. The page does not render raw native errors.
 
-### SkillHub, ZIP, and unmanaged import
-
-- A SkillHub card is discoverable until native installation completes. The
-  installed badge is derived from canonical market ID/repository identity plus
-  a normalized directory tail, not name alone.
-- Installing a SkillHub item opens `InstallTargetDialog`, persists the chosen
-  target in feature context, and calls `installSkillHub(slug, target)`. React
-  does not download or extract the archive.
+### ZIP and unmanaged import
 - ZIP flow calls the native `pickZip()` first. Cancellation (`null`) performs no
   install. A selected path is held only until target confirmation, then passed
   unchanged to `installFromZip(path, target)`; native code owns validation,
@@ -223,8 +184,7 @@ Port/query layer but are not the current Skill discovery UI path.
   user-initiated path UI; do not claim paths never enter the renderer.
 - Target destination previews are static renderer labels only. Native code
   resolves the actual user/home/platform paths and enforces confinement.
-- GitHub links are built only when owner/name match `^[\w.-]+$`; SkillHub
-  entries use their supplied reviewed homepage/readme metadata. All external
+- GitHub links require a valid owner and name. Historical source labels are read-only. External
   opening goes through `ExternalLinkButton`/the HTTP(S)-only settings Port.
 - Install/update completion means the FyAgent operation returned and its
   queries were invalidated; assignment/import confirmation additionally requires
@@ -236,12 +196,11 @@ Port/query layer but are not the current Skill discovery UI path.
 | Condition                                                | Required UI result                                                                            |
 | -------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | Installed query fails before data                        | Render load failure and retry; do not fabricate an empty list.                                |
-| Installed/SkillHub refresh fails with cached data        | Preserve the last successful data and show a warning.                                         |
+| Installed refresh fails with cached data | Preserve the last successful data and show a retry action. |
 | Search/category changes                                  | Reset page to 1; key the new request independently.                                           |
-| Requested SkillHub page exceeds new total                | Fetch the last valid page; do not display an impossible page.                                 |
 | Skill already matches installed identity                 | Disable install and label installed.                                                          |
 | Native picker returns `null`                             | Close the attempt with no install command.                                                    |
-| ZIP/SkillHub install fails                               | Show generic/safe failure, invalidate relevant queries, and retain no optimistic install.     |
+| ZIP installation fails | Show a safe failure and reload affected lists. |
 | A second page mutation starts while busy                 | Do not issue a second native write.                                                           |
 | One bulk item fails                                      | Continue remaining items, report partial counts, and refresh all affected queries.            |
 | Current native `toggleApp` throws                        | Treat the management-page write as failed, refresh, and do not force the requested flag.      |
@@ -257,8 +216,7 @@ Port/query layer but are not the current Skill discovery UI path.
 
 ## 5. Good / Base / Bad Cases
 
-- **Good:** debounce a SkillHub query, install its slug to a selected closed
-  target, then render the invalidated installed query result.
+- **Good** — refresh installed items after local ZIP installation.
 - **Good:** import an unmanaged Skill by directory with adjusted target flags;
   do not pass its observed absolute path as destination authority.
 - **Base:** a ZIP picker is cancelled; no target dialog or install call occurs.
@@ -282,8 +240,8 @@ owners include:
 
 - `tests/renderer/platform/featurePorts.test.ts`: every `SkillsPort` command/payload,
   target ID, picker cancellation, and returned-value mapping;
-- `tests/renderer/features/featurePages.test.tsx`: installed/discovery states,
-  debounced SkillHub pagination, install target, ZIP cancellation/install,
+- `tests/renderer/features/featurePages.test.tsx` covers installed states,
+  ZIP cancellation and installation,
   unmanaged import, update/bulk partial outcomes, assignment invalidation,
   explicit-false/mismatched-reread assignment rejection, backups, restore target,
   settings, and migration;

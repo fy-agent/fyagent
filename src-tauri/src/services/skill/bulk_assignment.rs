@@ -49,6 +49,9 @@ impl Resource {
     fn capture(&self) -> Result<Tree> {
         Tree::capture(self.path()?, &self.source()?)
     }
+    fn capture_within_budget(&self, remaining_budget: usize) -> Result<Tree> {
+        Tree::capture_within_budget(self.path()?, &self.source()?, remaining_budget)
+    }
     fn restore(&self, desired: &Tree, expected: &Tree) -> Result<()> {
         let path = self.path()?;
         if desired != expected && self.target.is_some_and(|target| target.requires_copy()) {
@@ -93,6 +96,8 @@ struct Domain {
     planned_projection_links: Vec<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     database_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    database_incarnation: Option<String>,
 }
 
 struct Step {
@@ -137,13 +142,13 @@ impl Step {
         Ok(serde_json::to_value(skill)? == *expected)
     }
 
-    fn owns_tree(&self, path: &Resource, tree: &Tree, input: Option<&String>) -> Result<bool> {
+    fn owns_tree(&self, planned_link: bool, tree: &Tree, input: Option<&String>) -> Result<bool> {
         if !self.enabled {
             return Ok(matches!(tree, Tree::Missing));
         }
         Ok(match tree {
             Tree::Missing | Tree::ProjectionAlias(_) => false,
-            Tree::ProjectionLink => path.target.is_some_and(|app| !app.requires_copy()),
+            Tree::ProjectionLink => planned_link,
             Tree::Directory(_) => tree.content_digest()?.as_ref() == input,
         })
     }
@@ -452,14 +457,20 @@ impl Selection {
         }
     }
     fn read(&self, db: &Database) -> Result<State> {
+        let batch_limit = super::assignment_tree::batch_snapshot_limit();
         let mut size = 0usize;
         let mut trees = Vec::new();
         for resource in &self.paths {
-            let tree = resource.capture().map_err(|_| {
-                AppError::Conflict(crate::config::display_user_path(&resource.bound))
+            let remaining = batch_limit.saturating_sub(size);
+            let tree = resource.capture_within_budget(remaining).map_err(|error| {
+                if error.is::<super::assignment_tree::SnapshotLimitExceeded>() {
+                    error
+                } else {
+                    AppError::Conflict(crate::config::display_user_path(&resource.bound)).into()
+                }
             })?;
             size = size.saturating_add(tree.stored_size());
-            ensure!(size <= 64 * 1024 * 1024, "Skill 批量快照超过 64 MiB");
+            ensure!(size <= batch_limit, "Skill 批量快照超过 64 MiB");
             trees.push(tree);
         }
         Ok(State {
@@ -802,6 +813,50 @@ fn project_locked(
             );
         }
     }
+    // Freeze the method for the entire batch and enforce the 64 MiB snapshot
+    // budget before allocating Base64 preimages, creating a draft, or writing.
+    let sync_method = SkillService::get_sync_method();
+    let planned_projection_links: Vec<usize> = steps
+        .iter()
+        .filter(|step| step.enabled && sync_method == super::SyncMethod::Symlink)
+        .flat_map(|step| step.paths.iter().copied())
+        .filter(|&index| {
+            selection.paths[index]
+                .target
+                .is_some_and(|app| !app.requires_copy())
+                && matches!(before.trees[index], Tree::Missing)
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let batch_limit = super::assignment_tree::batch_snapshot_limit();
+    let mut source_estimates: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut projected_after_size = 0usize;
+    for (index, _resource) in selection.paths.iter().enumerate() {
+        let step = steps.iter().find(|step| step.paths.contains(&index));
+        let next_size = match step {
+            None => before.trees[index].stored_size(),
+            Some(step) if !step.enabled => 0,
+            Some(_) if planned_projection_links.contains(&index) => 0,
+            Some(step) => {
+                let dir_key = selection.rows[step.row].directory.as_str();
+                match source_estimates.entry(dir_key) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let source = step.input.canonicalize()?;
+                        let estimated = Tree::estimate_stored_size(&source, &source)?;
+                        *entry.insert(estimated)
+                    }
+                }
+            }
+        };
+        projected_after_size = projected_after_size.saturating_add(next_size);
+        ensure!(
+            projected_after_size <= batch_limit,
+            "Skill 批量快照超过 64 MiB"
+        );
+    }
+
     let mut inputs = BTreeMap::new();
     for step in &steps {
         let row = &selection.rows[step.row];
@@ -839,19 +894,7 @@ fn project_locked(
     )?;
     draft.add_affected_paths(&[database_path()]);
     let db_identity = crate::services::change_snapshot::business_database_identity(db)?;
-    let planned_projection_links: Vec<usize> = steps
-        .iter()
-        .filter(|step| step.enabled)
-        .flat_map(|step| step.paths.iter().copied())
-        .filter(|&index| {
-            selection.paths[index]
-                .target
-                .is_some_and(|app| !app.requires_copy())
-                && matches!(before.trees[index], Tree::Missing)
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let db_incarnation = db.ensure_route_incarnation()?;
     let mut baseline_hashes = before
         .trees
         .iter()
@@ -865,6 +908,7 @@ fn project_locked(
             "after_trees":hashes,
             "planned_projection_links":planned_projection_links,
             "database_path":db_identity,
+            "database_incarnation":db_incarnation,
         }})
     };
     draft.stage_recovery_with_paths(
@@ -906,6 +950,7 @@ fn project_locked(
                 &step.target,
                 step.enabled,
                 false,
+                sync_method,
                 || {
                     for &index in &step.paths {
                         let path = &selection.paths[index];
@@ -913,7 +958,7 @@ fn project_locked(
                         ensure!(
                             (step.enabled && tree == before.trees[index])
                                 || step.owns_tree(
-                                    path,
+                                    planned_projection_links.contains(&index),
                                     &tree,
                                     inputs.get(row.directory.as_str())
                                 )?,
@@ -971,6 +1016,7 @@ fn project_locked(
             "before":{"flags":before.flags,"trees":preimages},
             "after_flags":after.flags,"after_trees":hashes,
             "database_path":db_identity,
+            "database_incarnation":db_incarnation,
         }});
         Ok(draft
             .publish_assignment(domain, &[], publication)?
@@ -1018,12 +1064,7 @@ fn project_locked(
                     let owned = if let Some(postimage) = &trees[index] {
                         current == *postimage
                     } else {
-                        !current.is_projection_link()
-                            && step.owns_tree(
-                                path,
-                                &current,
-                                inputs.get(path.directory.as_str()),
-                            )?
+                        step.owns_tree(false, &current, inputs.get(path.directory.as_str()))?
                     };
                     ensure!(owned, "Skill 目录已被外部修改");
                     path.restore(&before.trees[index], &current)?;
@@ -1155,14 +1196,37 @@ impl SkillAssignmentDomain<'_> {
             })
             .collect()
     }
-    fn verify_database_path(&self, domain: &Domain) -> Result<(), AppError> {
-        let Some(recorded) = domain.database_path.as_deref() else {
-            return Ok(());
+    fn verify_database_identity(&self, domain: &Domain) -> Result<(), AppError> {
+        let Some(recorded_path) = domain
+            .database_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+        else {
+            return Err(AppError::Conflict(
+                "旧快照缺少可验证的数据库标识，已拒绝撤销".into(),
+            ));
         };
-        let active = crate::services::change_snapshot::business_database_identity(self.0)?;
-        if active != recorded {
+        let active_path = crate::services::change_snapshot::business_database_identity(self.0)?;
+        if active_path != recorded_path {
             return Err(AppError::Conflict(
                 "快照所属数据库与当前数据库不一致，已拒绝撤销".into(),
+            ));
+        }
+        let Some(recorded_incarnation) = domain
+            .database_incarnation
+            .as_deref()
+            .filter(|incarnation| !incarnation.is_empty())
+        else {
+            return Err(AppError::Conflict(
+                "旧快照缺少数据库代次标识，已拒绝撤销".into(),
+            ));
+        };
+        let active_incarnation = self.0.route_incarnation().map_err(|_| {
+            AppError::Conflict("快照所属数据库与当前数据库不一致，已拒绝撤销".into())
+        })?;
+        if active_incarnation != recorded_incarnation {
+            return Err(AppError::Conflict(
+                "快照所属数据库已发生整库恢复或切换，已拒绝撤销".into(),
             ));
         }
         Ok(())
@@ -1235,22 +1299,22 @@ impl SnapshotDomain for SkillAssignmentDomain<'_> {
     fn verify_database_binding(
         &self,
         domain: &Value,
-        affected_paths: &[String],
+        _affected_paths: &[String],
     ) -> Result<(), AppError> {
         let domain = Self::decode(domain)?;
-        if domain.database_path.is_some() {
-            self.verify_database_path(&domain)
-        } else {
-            crate::services::change_snapshot::verify_legacy_database_identity(
-                self.0,
-                affected_paths,
-            )
-        }
+        self.verify_database_identity(&domain)
+    }
+
+    fn already_restored(&self, domain: &Value) -> Result<bool, AppError> {
+        let domain = Self::decode(domain)?;
+        self.verify_database_identity(&domain)?;
+        let current = domain.selection.read(self.0).map_err(err)?;
+        Ok(current == domain.before)
     }
 
     fn conflict_paths(&self, domain: &Value) -> Result<Vec<String>, AppError> {
         let domain = Self::decode(domain)?;
-        self.verify_database_path(&domain)?;
+        self.verify_database_identity(&domain)?;
         let mut conflicts = Self::source_conflicts(&domain).map_err(err)?;
         for (i, path) in domain.selection.paths.iter().enumerate() {
             let current = path.capture().and_then(|tree| tree.digest());
@@ -1272,7 +1336,7 @@ impl SnapshotDomain for SkillAssignmentDomain<'_> {
     }
     fn preflight(&self, domain: &Value, confirmed: &[String]) -> Result<Value, AppError> {
         let domain = Self::decode(domain)?;
-        self.verify_database_path(&domain)?;
+        self.verify_database_identity(&domain)?;
         Self::verify_sources(&domain)?;
         let current = domain.selection.read(self.0).map_err(err)?;
         // Force may overwrite an ordinary changed copy. A link is removable
@@ -1325,7 +1389,7 @@ impl SnapshotDomain for SkillAssignmentDomain<'_> {
     }
     fn restore(&self, domain: &Value, current: &Value) -> Result<(), AppError> {
         let domain = Self::decode(domain)?;
-        self.verify_database_path(&domain)?;
+        self.verify_database_identity(&domain)?;
         let current = serde_json::from_value(current.clone())
             .map_err(|_| AppError::Config("Skill 快照无效".into()))?;
         Self::verify_sources(&domain)?;
@@ -1336,7 +1400,7 @@ impl SnapshotDomain for SkillAssignmentDomain<'_> {
     }
     fn compensate(&self, domain: &Value, current: &Value) -> Result<(), AppError> {
         let domain = Self::decode(domain)?;
-        self.verify_database_path(&domain)?;
+        self.verify_database_identity(&domain)?;
         let current = serde_json::from_value(current.clone())
             .map_err(|_| AppError::Config("Skill 快照无效".into()))?;
         if domain.selection.read(self.0).map_err(err)? == current {

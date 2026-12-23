@@ -62,6 +62,14 @@ function TargetIcon({ id }: { id: SkillTargetId }) {
 export function AssignmentPanel<T extends SkillTargetId>(
   props: AssignmentPanelProps<T>,
 ) {
+  const uniqueTargets: TargetOption<T>[] = [];
+  const seen = new Set<T>();
+  for (const target of props.targets) {
+    if (seen.has(target.id)) continue;
+    seen.add(target.id);
+    uniqueTargets.push(target);
+  }
+
   if (props.mode === "radio") {
     return (
       <div
@@ -69,7 +77,7 @@ export function AssignmentPanel<T extends SkillTargetId>(
         role="radiogroup"
         aria-label={props.ariaLabel}
       >
-        {props.targets.map((app) => {
+        {uniqueTargets.map((app) => {
           const selected = app.id === props.value;
           return (
             <PressableButton
@@ -97,7 +105,7 @@ export function AssignmentPanel<T extends SkillTargetId>(
         role="group"
         aria-label={props.ariaLabel}
       >
-        {props.targets.map((app) => {
+        {uniqueTargets.map((app) => {
           const selected = props.values.includes(app.id);
           const detected = props.detectedIds?.has(app.id);
           return (
@@ -111,13 +119,13 @@ export function AssignmentPanel<T extends SkillTargetId>(
                 disabled={props.disabled}
                 label={app.label}
                 onCheckedChange={(checked) => {
-                  const next = checked
-                    ? props.targets
-                        .map((item) => item.id)
-                        .filter(
-                          (id) => id === app.id || props.values.includes(id),
-                        )
-                    : props.values.filter((id) => id !== app.id);
+                  const next = uniqueTargets
+                    .map((item) => item.id)
+                    .filter((id) =>
+                      checked
+                        ? id === app.id || props.values.includes(id)
+                        : id !== app.id && props.values.includes(id),
+                    );
                   props.onChange(next);
                 }}
               />
@@ -138,7 +146,7 @@ export function AssignmentPanel<T extends SkillTargetId>(
   return (
     <div className="fy-feature-assignments">
       <h3>应用分配</h3>
-      {props.targets.map((app) => (
+      {uniqueTargets.map((app) => (
         <label key={app.id} className="fy-feature-assignment">
           <span className="fy-feature-assignment-label">
             <TargetIcon id={app.id} />

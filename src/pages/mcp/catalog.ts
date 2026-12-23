@@ -79,7 +79,6 @@ export interface McpCatalogItem {
   maturity: McpCatalogMaturity;
   installable: boolean;
   disabledReason?: string;
-  recommended?: boolean;
   build(
     values: McpInstallValues,
     apps: readonly McpTargetId[],
@@ -326,7 +325,6 @@ export const MCP_CATALOG: readonly McpCatalogItem[] = [
     requirements: ["none"],
     authLabel: "API Key",
     privilege: "read",
-    recommended: true,
     fields: [
       {
         key: "key",
@@ -385,7 +383,6 @@ export const MCP_CATALOG: readonly McpCatalogItem[] = [
     requirements: ["node"],
     authLabel: "App ID + Secret",
     privilege: "write",
-    recommended: true,
     risk: "可访问企业文档、消息与日历等数据。",
     fields: [
       { key: "appId", label: "App ID", type: "text", required: true },
@@ -663,7 +660,6 @@ export const MCP_CATALOG: readonly McpCatalogItem[] = [
     requirements: ["none"],
     authLabel: "Access Token",
     privilege: "read",
-    recommended: true,
     risk: "完整工具集含创建仓库、评论和合并 PR。默认只开放只读查询。",
     fields: [
       {
@@ -748,7 +744,6 @@ export const MCP_CATALOG: readonly McpCatalogItem[] = [
     requirements: ["uv"],
     authLabel: "Access Token",
     privilege: "write",
-    recommended: true,
     risk: "可读写需求、缺陷与任务。请使用个人访问令牌并限制项目范围。",
     fields: [
       {
@@ -793,7 +788,6 @@ export const MCP_CATALOG: readonly McpCatalogItem[] = [
     requirements: ["none"],
     authLabel: "API Key",
     privilege: "read",
-    recommended: true,
     fields: [
       {
         key: "apiKey",
@@ -826,7 +820,6 @@ export const MCP_CATALOG: readonly McpCatalogItem[] = [
     requirements: ["none"],
     authLabel: "百炼 API Key",
     privilege: "read",
-    recommended: true,
     risk: "联网搜索可能产生服务调用费用。请使用百炼通用 API Key，不要使用 Token Plan 的 sk-sp- 前缀密钥。",
     fields: [
       {
@@ -859,7 +852,6 @@ export const MCP_CATALOG: readonly McpCatalogItem[] = [
     requirements: ["node"],
     authLabel: "Access Token",
     privilege: "write",
-    recommended: true,
     risk: "可读写语雀知识库。请使用个人访问令牌，不要把 Token 写进启动参数。",
     fields: [
       {
@@ -932,7 +924,6 @@ export const MCP_CATALOG: readonly McpCatalogItem[] = [
     requirements: ["node"],
     authLabel: "无",
     privilege: "read",
-    recommended: true,
     fields: [],
     buildSpec: (_values, platform) =>
       npxSpec("@antv/mcp-server-chart", platform),

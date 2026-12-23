@@ -33,16 +33,35 @@ export function BulkAssignmentPanel<T extends SkillTargetId>({
   const [showUninstalled, setShowUninstalled] = useState(false);
 
   const uniqueTargets: BulkAssignmentPanelTarget<T>[] = [];
-  const seen = new Set<T>();
+  const indexById = new Map<T, number>();
   for (const target of targets) {
-    if (seen.has(target.id)) continue;
-    seen.add(target.id);
-    uniqueTargets.push(target);
+    const existingIndex = indexById.get(target.id);
+    if (existingIndex === undefined) {
+      indexById.set(target.id, uniqueTargets.length);
+      uniqueTargets.push(target);
+      continue;
+    }
+    const existing = uniqueTargets[existingIndex];
+    const installed =
+      existing.installed === target.installed ? existing.installed : undefined;
+    uniqueTargets[existingIndex] = {
+      ...existing,
+      installed,
+      readOnly: Boolean(existing.readOnly || target.readOnly),
+      disabled: Boolean(existing.disabled || target.disabled),
+    };
   }
 
-  const primaryTargets = uniqueTargets.filter(
-    (target) => target.installed !== false,
+  const hasInstallStateData = targets.some(
+    (target) => typeof target.installed === "boolean",
   );
+  const installedTargets = hasInstallStateData
+    ? uniqueTargets.filter((target) => target.installed === true)
+    : uniqueTargets;
+  const unknownTargets = hasInstallStateData
+    ? uniqueTargets.filter((target) => target.installed === undefined)
+    : [];
+  const primaryTargets = [...installedTargets, ...unknownTargets];
   const uninstalledTargets = uniqueTargets.filter(
     (target) => target.installed === false,
   );
@@ -52,13 +71,15 @@ export function BulkAssignmentPanel<T extends SkillTargetId>({
       target.readOnly || readOnlyTargets?.includes(target.id),
     );
     const isUninstalled = target.installed === false;
+    const isUnknown = hasInstallStateData && target.installed === undefined;
     const rowDisabled = Boolean(
       disabled ||
         target.disabled ||
         isReadOnly ||
+        isUnknown ||
         disabledTargets?.includes(target.id),
     );
-    const hasBadges = isReadOnly || isUninstalled;
+    const hasBadges = isReadOnly || isUninstalled || isUnknown;
 
     return (
       <div
@@ -79,6 +100,7 @@ export function BulkAssignmentPanel<T extends SkillTargetId>({
           >
             <span className="fy-feature-bulk-label">{target.label}</span>
             {isReadOnly ? <Badge tone="warning">只读（不可写）</Badge> : null}
+            {isUnknown ? <Badge tone="warning">安装状态未知</Badge> : null}
             {isUninstalled ? (
               <Badge tone="neutral">未安装（仅预配置）</Badge>
             ) : null}

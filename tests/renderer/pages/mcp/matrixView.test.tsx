@@ -792,7 +792,7 @@ describe("McpPage assignment matrix view", () => {
       expect(
         within(viewSwitch).getByRole("button", { name: "列表详情" }),
       ).toBeDisabled();
-      expect(screen.getByRole("tab", { name: "发现" })).toBeDisabled();
+      expect(screen.queryByRole("tab", { name: "发现" })).toBeNull();
     });
 
     resolveWrite();
@@ -806,7 +806,6 @@ describe("McpPage assignment matrix view", () => {
     expect(
       within(viewSwitch).getByRole("button", { name: "列表详情" }),
     ).toBeEnabled();
-    expect(screen.getByRole("tab", { name: "发现" })).toBeEnabled();
   });
 
   it("marks concurrently deleted MCP server as drifted on uncommitted rejection and clears its stale draft", async () => {

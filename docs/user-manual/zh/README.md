@@ -16,7 +16,7 @@ FyAgent 在 Windows 和 macOS 上集中管理 AI 软件的安装、账号、模�
 | 账号与认证  | [登录、软件连接与来源切换](accounts.md)  |
 | 模型管理    | [模型配置、测试和账号订阅](models.md)    |
 | Skills 管理 | [安装、导入、分配和备份恢复](skills.md)  |
-| MCP 管理    | [添加、发现、导入和分配](mcp.md)         |
+| MCP 管理    | [添加、导入和分配](mcp.md)               |
 | 提示词管理  | [编辑、预设、启用和当前内容](prompts.md) |
 | 会话中心    | [浏览、迁移包和恢复结果](sessions.md)    |
 | 记忆模块    | [长期与每日记忆](memory.md)              |

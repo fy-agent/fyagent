@@ -1826,7 +1826,7 @@ dependencies = [
 
 [[package]]
 name = "fyagent"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1914,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "fyagent-user-helper"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "embed-resource",
  "serde",

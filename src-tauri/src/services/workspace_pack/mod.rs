@@ -15,7 +15,7 @@ pub mod schema;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,9 @@ use self::{
 };
 use crate::{
     app_config::{AppType, McpApps},
-    config::{atomic_write, get_app_config_dir, ExportDestination, ExportFailure},
+    config::{
+        get_app_config_dir, read_user_file_limited, ExportDestination, ExportFailure, Parent,
+    },
     services::{
         mcp::McpService,
         prompt::PromptService,
@@ -56,7 +58,7 @@ use crate::{
     },
     session_manager::migrate::{
         model::{limits, MigratableSession},
-        package::{build_package, write_package},
+        package::{build_package, parse_package},
     },
     store::AppState,
 };
@@ -397,15 +399,23 @@ pub fn preview_workspace_pack_export(
 }
 
 fn read_pack_file_bounded(raw_path: &str) -> Result<Vec<u8>, String> {
-    let file = fs::File::open(raw_path).map_err(|e| format!("无法读取迁移包文件: {e}"))?;
-    let mut bytes = Vec::new();
-    file.take(HARD_LIMIT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("读取迁移包失败: {e}"))?;
-    if bytes.len() as u64 > HARD_LIMIT_BYTES {
-        return Err("迁移包文件超出 100 MiB 硬上限，拒绝读取".to_string());
+    let path = Path::new(raw_path);
+    match read_user_file_limited(path, HARD_LIMIT_BYTES) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Err("未找到迁移包文件，请确认路径有效后重试".to_string()),
+        Err(crate::error::AppError::Config(code)) => match code.as_str() {
+            "config_file_size_or_type_invalid" => {
+                Err("迁移包文件超出 100 MiB 硬上限或不是普通文件，拒绝读取".to_string())
+            }
+            "config_file_not_regular"
+            | "config_directory_not_regular"
+            | "config_file_path_invalid" => {
+                Err("迁移包路径不受信任或包含不安全的符号链接，拒绝读取".to_string())
+            }
+            _ => Err("无法读取迁移包文件，请检查文件权限后重试".to_string()),
+        },
+        Err(_) => Err("无法读取迁移包文件，请检查文件权限后重试".to_string()),
     }
-    Ok(bytes)
 }
 
 /// Only writes inside a newly allocated private staging tree.
@@ -435,6 +445,7 @@ fn stage_skill_files(root: &Path, files: &[schema::ProjectedSkillFile]) -> anyho
 
 struct PickedExport {
     selected: PathBuf,
+    target: PathBuf,
     destination: ExportDestination,
     picked: std::time::Instant,
 }
@@ -463,23 +474,40 @@ fn export_error(error: ExportFailure) -> String {
     .into()
 }
 
-/// Only a native dialog selection may confirm replacement of an existing file.
+/// Only a native dialog selection of the exact final `.fyagent-pack` filename
+/// may confirm replacement of an existing file. Always return the normalized
+/// `.fyagent-pack` path so the UI discloses and confirms the final filename.
 pub(crate) fn remember_export_selection(selected: PathBuf) -> Result<String, String> {
     let target = final_export_path(&selected);
-    let destination =
-        ExportDestination::capture(&target, selected == target).map_err(export_error)?;
-    let result = selected
+    let result = target
         .to_str()
         .ok_or("workspace_pack_export_failed")?
         .to_owned();
-    *PICKED_EXPORT
+    let mut slot = PICKED_EXPORT
         .lock()
-        .map_err(|_| "workspace_pack_export_failed")? = Some(PickedExport {
-        selected,
-        destination,
-        picked: std::time::Instant::now(),
-    });
-    Ok(result)
+        .map_err(|_| "workspace_pack_export_failed")?;
+    match ExportDestination::capture(&target, selected == target) {
+        Ok(destination) => {
+            *slot = Some(PickedExport {
+                selected,
+                target,
+                destination,
+                picked: std::time::Instant::now(),
+            });
+            Ok(result)
+        }
+        Err(ExportFailure::ConfirmationRequired) if selected != target => {
+            // The native dialog checked `selected` without `.fyagent-pack`, so
+            // an existing `<selected>.fyagent-pack` was not yet confirmed by the user.
+            // Return the normalized final path so export triggers overwrite confirmation.
+            *slot = None;
+            Ok(result)
+        }
+        Err(error) => {
+            *slot = None;
+            Err(export_error(error))
+        }
+    }
 }
 
 fn selected_destination(selected: &Path, target: &Path) -> Result<ExportDestination, String> {
@@ -487,9 +515,11 @@ fn selected_destination(selected: &Path, target: &Path) -> Result<ExportDestinat
         .lock()
         .map_err(|_| "workspace_pack_export_failed")?
         .take();
-    if let Some(picked) =
-        picked.filter(|p| p.selected == selected && p.picked.elapsed().as_secs() < 300)
-    {
+    if let Some(picked) = picked.filter(|p| {
+        (p.selected == selected || p.target == selected)
+            && p.target == target
+            && p.picked.elapsed().as_secs() < 300
+    }) {
         return Ok(picked.destination);
     }
     ExportDestination::capture(target, false).map_err(export_error)
@@ -655,6 +685,14 @@ fn sanitize_single_segment(raw: &str, fallback: &str) -> String {
     }
 }
 
+fn write_clean_archive_file(path: &Path, data: &[u8]) -> Result<PathBuf, String> {
+    let destination =
+        ExportDestination::capture(path, true).map_err(|_| "写入会话归档文件失败".to_string())?;
+    destination
+        .publish(data)
+        .map_err(|_| "写入会话归档文件失败".to_string())
+}
+
 fn write_imported_sessions_archive(
     pack_id: &str,
     sessions: &[schema::ProjectedSessionEntry],
@@ -663,12 +701,18 @@ fn write_imported_sessions_archive(
     let archive_dir = get_app_config_dir()
         .join("imported-sessions")
         .join(&safe_pack);
-    fs::create_dir_all(&archive_dir).map_err(|e| format!("创建会话档案目录失败: {e}"))?;
+    let parent = Parent::open(&archive_dir, true)
+        .map_err(|_| "创建会话档案目录失败，请检查配置目录权限".to_string())?;
+    let resolved_archive_dir = parent.resolved.clone();
+    drop(parent);
 
     let index_json =
         serde_json::to_vec_pretty(sessions).map_err(|e| format!("序列化会话档案索引失败: {e}"))?;
-    atomic_write(&archive_dir.join("sessions-projection.json"), &index_json)
-        .map_err(|e| format!("写入会话记录索引失败：{e}"))?;
+    write_clean_archive_file(
+        &resolved_archive_dir.join("sessions-projection.json"),
+        &index_json,
+    )
+    .map_err(|e| format!("写入会话记录索引失败：{e}"))?;
 
     // Render human-readable Markdown summary for quick browsing on the new machine.
     let mut md = String::from("# FyAgent 迁移会话索引\n\n");
@@ -701,7 +745,7 @@ fn write_imported_sessions_archive(
             }
         }
     }
-    atomic_write(&archive_dir.join("README.md"), md.as_bytes())
+    write_clean_archive_file(&resolved_archive_dir.join("README.md"), md.as_bytes())
         .map_err(|e| format!("写入会话可读摘要失败: {e}"))?;
 
     let mut truncation_warning = None;
@@ -717,16 +761,22 @@ fn write_imported_sessions_archive(
                 total_strict - max_native
             ));
         }
-        let pkg_path = archive_dir.join("native-restore.fyagent-session.json");
+        let pkg_path = resolved_archive_dir.join("native-restore.fyagent-session.json");
         let pkg = build_package(strict_sessions, chrono::Utc::now().timestamp_millis());
-        write_package(&pkg, &pkg_path.to_string_lossy())
+        let pkg_json = serde_json::to_string_pretty(&pkg)
+            .map_err(|_| "序列化原生会话还原包失败".to_string())?;
+        if pkg_json.len() as u64 > limits::PACKAGE_FILE_BYTES {
+            return Err("原生会话还原包体积超出上限".to_string());
+        }
+        parse_package(&pkg_json).map_err(|e| format!("校验原生会话还原包失败: {e}"))?;
+        let saved_pkg = write_clean_archive_file(&pkg_path, pkg_json.as_bytes())
             .map_err(|e| format!("生成原生会话还原包失败: {e}"))?;
-        Some(pkg_path)
+        Some(saved_pkg)
     } else {
         None
     };
 
-    Ok((archive_dir, native_pkg_path, truncation_warning))
+    Ok((resolved_archive_dir, native_pkg_path, truncation_warning))
 }
 
 fn has_mcp_redaction_marker(value: &Value) -> bool {
@@ -778,16 +828,16 @@ fn restore_mcp_fields(spec: &mut Value, secrets: Option<&mut McpSecretEntry>) ->
 
 fn ensure_mcp_target_dirs_for_fresh_pc(apps: &McpApps) {
     if apps.claude {
-        let _ = fs::create_dir_all(crate::config::get_claude_config_dir());
+        let _ = Parent::open(&crate::config::get_claude_config_dir(), true);
     }
     if apps.codex {
-        let _ = fs::create_dir_all(crate::codex_config::get_codex_config_dir());
+        let _ = Parent::open(&crate::codex_config::get_codex_config_dir(), true);
     }
     if apps.opencode {
-        let _ = fs::create_dir_all(crate::opencode_config::get_opencode_dir());
+        let _ = Parent::open(&crate::opencode_config::get_opencode_dir(), true);
     }
     if apps.gemini {
-        let _ = fs::create_dir_all(crate::gemini_config::get_gemini_dir());
+        let _ = Parent::open(&crate::gemini_config::get_gemini_dir(), true);
     }
 }
 

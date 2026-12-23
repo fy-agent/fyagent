@@ -56,7 +56,7 @@ export function SkillDetail({
     skill.repoOwner && skill.repoName
       ? githubRepoUrl(skill.repoOwner, skill.repoName)
       : null;
-  const sourceLabel = market ? "Skill 市场" : repo ? "GitHub 仓库" : "本地导入";
+  const sourceLabel = market ? "SkillHub" : repo ? "GitHub 仓库" : "本地导入";
   const description = skill.description?.trim();
 
   return (

@@ -1,4 +1,0 @@
-[[permission]]
-identifier = "allow-mcp-runtime-check"
-description = "Check local availability of Node.js and npx without starting either."
-commands.allow = ["probe_mcp_runtimes"]

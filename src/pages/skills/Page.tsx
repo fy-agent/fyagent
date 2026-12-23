@@ -96,20 +96,16 @@ import {
 import { ExternalLinkButton } from "../../shared/features/controls/ExternalLinkButton";
 import { FeatureList, FeatureListItem } from "../../shared/ui/FeatureList";
 import { FeatureSearch } from "../../shared/ui/FeatureSearch";
-import { FeatureTabPanel, FeatureTabs } from "../../shared/ui/FeatureTabs";
 import { SplitPanes } from "../../shared/ui/split";
 import { DETAIL_PANE_SIZING } from "../../shared/ui/split/sizing";
 import { AuxiliaryDialogs } from "./AuxiliaryDialogs";
 import { SkillDetail } from "./SkillDetail";
-import { SkillDiscovery } from "./SkillDiscovery";
 import {
   githubRepoUrl,
   INSTALLED_SPLIT_LABELS,
   invalidations,
-  isMarketSkill,
   type DialogName,
   type SkillsInstalledLayout,
-  type SkillsTab,
 } from "./skillsShared";
 
 import "./page.css";
@@ -144,7 +140,6 @@ export function SkillsPage() {
   const queryClient = useQueryClient();
   const { ports, installTarget, setInstallTarget, notify } = useFeatures();
   const wideLayout = useWideFeatureLayout();
-  const [tab, setTab] = useState<SkillsTab>("installed");
   const [layoutMode, setLayoutMode] = useState<SkillsInstalledLayout>("detail");
   const [matrixDraft, setMatrixDraft] = useState<ResourceMatrixDraft>({});
   const [search, setSearch] = useState("");
@@ -177,9 +172,7 @@ export function SkillsPage() {
   const writeLock = useRef(false);
   const installedQuery = useInstalledSkills();
   const updatesQuery = useSkillUpdates(false);
-  const targetInstallStates = useAssignmentTargetInstallStates(
-    bulkOpen || tab === "installed",
-  );
+  const targetInstallStates = useAssignmentTargetInstallStates(true);
   const installed = useMemo(
     () => installedQuery.data ?? [],
     [installedQuery.data],
@@ -1011,19 +1004,6 @@ export function SkillsPage() {
     >
       <header className="fy-feature-header">
         <h1 className="fy-skills-page-title">Skills 管理</h1>
-        <FeatureTabs
-          id="skills-view-tabs"
-          label="Skills 视图"
-          value={tab}
-          disabled={matrixApplying}
-          onChange={(nextTab) => {
-            if (!matrixApplying) setTab(nextTab);
-          }}
-          options={[
-            { id: "installed", label: "已安装" },
-            { id: "discovery", label: "发现" },
-          ]}
-        />
         <div className="fy-feature-actions">
           <Button
             disabled={busy}
@@ -1137,272 +1117,196 @@ export function SkillsPage() {
           />
         )}
       </AnimatePresence>
-      <FeatureTabPanel
-        tabsId="skills-view-tabs"
-        value="installed"
-        layout="workspace"
-        active={tab === "installed"}
-        unmountOnExit
-      >
-        <>
-          {installedQuery.error && installedQuery.data !== undefined && (
-            <InlineNotice tone="error">
-              刷新失败，正在显示上一次成功加载的数据：
-              {errorMessage(installedQuery.error)}
-            </InlineNotice>
-          )}
-          {installedQuery.isLoading ? (
-            <EmptyState title="正在加载 Skills">
-              <Spinner />
-            </EmptyState>
-          ) : installedQuery.error && installedQuery.data === undefined ? (
-            <EmptyState
-              title="无法加载 Skills"
-              description={errorMessage(installedQuery.error)}
-              actions={
-                <Button onClick={() => void installedQuery.refetch()}>
-                  重试
-                </Button>
-              }
-            />
-          ) : installed.length === 0 ? (
-            <>
-              {matrixEmptyNotice ? (
-                <InlineNotice tone={matrixEmptyNotice.tone}>
-                  <div className="fy-matrix-feedback">
-                    <p className="fy-matrix-feedback-summary">
-                      {matrixEmptyNotice.summary}
-                    </p>
-                    {matrixEmptyNotice.details.length > 0 ? (
-                      <ul
-                        className="fy-matrix-feedback-list"
-                        aria-label="变更执行明细"
-                      >
-                        {matrixEmptyNotice.details.map((detail) => (
-                          <li
-                            key={detail.key}
-                            className="fy-matrix-feedback-item"
-                          >
-                            <strong>{detail.label}</strong>
-                            <span>：{detail.reason}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    ) : null}
-                  </div>
-                </InlineNotice>
-              ) : null}
-              <EmptyState
-                title="还没有安装 Skill"
-                description="从发现页、ZIP 或已安装的应用中导入第一个 Skill。"
-                actions={
-                  <Button
-                    className="fy-control-button-primary"
-                    onClick={() => setTab("discovery")}
-                  >
-                    浏览发现
-                  </Button>
-                }
-              />
-            </>
-          ) : (
-            <div className="fy-feature-workspace">
-              <div className="fy-feature-toolbar fy-installed-toolbar">
-                {layoutMode === "detail" ? (
-                  <FeatureSearch
-                    ariaLabel="搜索已安装 Skills"
-                    placeholder="搜索名称、说明或仓库"
-                    value={search}
-                    onValueChange={setSearch}
-                  />
-                ) : null}
-                <div
-                  className="fy-view-mode-switch"
-                  role="group"
-                  aria-label="Skills 已安装视图切换"
-                >
-                  <Button
-                    className={classNames(
-                      "fy-view-mode-button",
-                      layoutMode === "detail" && "fy-view-mode-button-active",
-                    )}
-                    aria-pressed={layoutMode === "detail"}
-                    disabled={matrixApplying}
-                    onClick={() => {
-                      if (!matrixApplying) setLayoutMode("detail");
-                    }}
-                  >
-                    列表详情
-                  </Button>
-                  <Button
-                    className={classNames(
-                      "fy-view-mode-button",
-                      layoutMode === "matrix" && "fy-view-mode-button-active",
-                    )}
-                    aria-pressed={layoutMode === "matrix"}
-                    disabled={matrixApplying}
-                    onClick={() => {
-                      if (!matrixApplying) setLayoutMode("matrix");
-                    }}
-                  >
-                    分配矩阵
-                  </Button>
-                </div>
-              </div>
-              {layoutMode === "detail" && matrixPendingCount > 0 ? (
-                <InlineNotice tone="info">
-                  分配矩阵中保留了 {matrixPendingCount}{" "}
-                  项未提交草稿，切回「分配矩阵」可继续核对或应用。
-                </InlineNotice>
-              ) : null}
-              {layoutMode === "detail" && selected && (
-                <AssignmentFeedback
-                  item={bulkItem(selected)}
-                  actions={singleToggle}
-                  items={installed.map(bulkItem)}
-                  busy={assignmentBusy}
-                />
-              )}
-              {layoutMode === "matrix" ? (
-                <TooltipProvider delayDuration={250} skipDelayDuration={100}>
-                  <ResourceAssignmentMatrix
-                    kind="Skills"
-                    items={matrixItems.map((item) => ({
-                      ...item,
-                      lockedTargets: singleToggle.getLockedTargetsForServer(
-                        item.id,
-                      ),
-                    }))}
-                    targets={matrixTargets}
-                    busy={assignmentBusy}
-                    draft={matrixDraft}
-                    onDraftChange={setMatrixDraft}
-                    onSelectItem={(itemId) => {
-                      setSearch("");
-                      setSelectedId(itemId);
-                      setLayoutMode("detail");
-                    }}
-                    onApplyChanges={applyMatrixChanges}
-                  />
-                </TooltipProvider>
-              ) : filtered.length === 0 ? (
-                <EmptyState
-                  title="没有匹配的 Skill"
-                  description="请调整搜索关键词"
-                />
-              ) : (
-                <SplitPanes
-                  {...DETAIL_PANE_SIZING}
-                  separatorLabels={INSTALLED_SPLIT_LABELS}
-                >
-                  <section
-                    className="fy-feature-panel fy-feature-list-panel"
-                    aria-label="已安装 Skills 列表"
-                  >
-                    <h2>已安装 · {installed.length}</h2>
-                    <FeatureList id="skills-installed-list">
-                      {filtered.map((skill) => (
-                        <FeatureListItem
-                          key={skill.id}
-                          selected={skill.id === selected?.id}
-                          title={skill.name}
-                          onSelect={() => setSelectedId(skill.id)}
-                        >
-                          {skill.description && (
-                            <span>{skill.description}</span>
-                          )}
-                          {skill.preconfiguredTargets?.length ? (
-                            <span>
-                              {skill.preconfiguredTargets.length} 个预配置
-                            </span>
-                          ) : null}
-                        </FeatureListItem>
-                      ))}
-                    </FeatureList>
-                  </section>
-                  {selected && (
-                    <SkillDetail
-                      originRef={dialogOriginRef}
-                      key={selected.id}
-                      skill={selected}
-                      update={updatesById.get(selected.id)}
-                      busy={busy}
-                      onToggle={(app, enabled) =>
-                        toggle(selected, app, enabled)
-                      }
-                      onUpdate={() =>
-                        void write("Skill 更新完成", async () => {
-                          await ports.skills.update(selected.id);
-                        })
-                      }
-                      onUninstall={() =>
-                        setConfirm({ kind: "uninstall", skill: selected })
-                      }
-                      showAssignment={!wideLayout}
-                      assignmentPanel={assignmentPanel}
-                    />
-                  )}
-                  {selected && wideLayout && (
-                    <section className="fy-feature-panel fy-feature-assign-scroll">
-                      {assignmentPanel}
-                      <hr />
-                    </section>
-                  )}
-                </SplitPanes>
-              )}
-            </div>
-          )}
-        </>
-      </FeatureTabPanel>
-      <FeatureTabPanel
-        tabsId="skills-view-tabs"
-        value="discovery"
-        layout="workspace"
-        active={tab === "discovery"}
-        unmountOnExit
-      >
-        <SkillDiscovery
-          busy={assignmentBusy}
-          defaultTarget={installTarget}
-          onInstall={(skill, targets) =>
-            write(
-              `${skill.name} 安装`,
-              async () => {
-                if (isMarketSkill(skill)) {
-                  const slug = skill.slug ?? skill.repoName;
-                  await installForTargets({
-                    subject: skill.name,
-                    singleSuccessTitle: `${skill.name} 已安装`,
-                    targets,
-                    installFirst: (first) =>
-                      ports.skills.installSkillHub(slug, first),
-                  });
-                } else {
-                  const spec = {
-                    key: skill.key,
-                    name: skill.name,
-                    description: skill.description,
-                    directory: skill.directory,
-                    readmeUrl: skill.readmeUrl ?? null,
-                    repoOwner: skill.repoOwner,
-                    repoName: skill.repoName,
-                    repoBranch: skill.repoBranch,
-                  };
-                  await installForTargets({
-                    subject: skill.name,
-                    singleSuccessTitle: `${skill.name} 已安装`,
-                    targets,
-                    installFirst: async (first) => [
-                      await ports.skills.install(spec, first),
-                    ],
-                  });
-                }
-              },
-              false,
-            )
+      {installedQuery.error && installedQuery.data !== undefined && (
+        <InlineNotice tone="error">
+          刷新失败，正在显示上一次成功加载的数据：
+          {errorMessage(installedQuery.error)}
+        </InlineNotice>
+      )}
+      {installedQuery.isLoading ? (
+        <EmptyState title="正在加载 Skills">
+          <Spinner />
+        </EmptyState>
+      ) : installedQuery.error && installedQuery.data === undefined ? (
+        <EmptyState
+          title="无法加载 Skills"
+          description={errorMessage(installedQuery.error)}
+          actions={
+            <Button onClick={() => void installedQuery.refetch()}>重试</Button>
           }
         />
-      </FeatureTabPanel>
+      ) : installed.length === 0 ? (
+        <>
+          {matrixEmptyNotice ? (
+            <InlineNotice tone={matrixEmptyNotice.tone}>
+              <div className="fy-matrix-feedback">
+                <p className="fy-matrix-feedback-summary">
+                  {matrixEmptyNotice.summary}
+                </p>
+                {matrixEmptyNotice.details.length > 0 ? (
+                  <ul
+                    className="fy-matrix-feedback-list"
+                    aria-label="变更执行明细"
+                  >
+                    {matrixEmptyNotice.details.map((detail) => (
+                      <li key={detail.key} className="fy-matrix-feedback-item">
+                        <strong>{detail.label}</strong>
+                        <span>：{detail.reason}</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            </InlineNotice>
+          ) : null}
+          <EmptyState
+            title="还没有安装 Skill"
+            description="可从本地应用导入已有 Skill，或从 ZIP 安装。"
+          />
+        </>
+      ) : (
+        <div className="fy-feature-workspace">
+          <div className="fy-feature-toolbar fy-installed-toolbar">
+            {layoutMode === "detail" ? (
+              <FeatureSearch
+                ariaLabel="搜索已安装 Skills"
+                placeholder="搜索名称、说明或仓库"
+                value={search}
+                onValueChange={setSearch}
+              />
+            ) : null}
+            <div
+              className="fy-view-mode-switch"
+              role="group"
+              aria-label="Skills 已安装视图切换"
+            >
+              <Button
+                className={classNames(
+                  "fy-view-mode-button",
+                  layoutMode === "detail" && "fy-view-mode-button-active",
+                )}
+                aria-pressed={layoutMode === "detail"}
+                disabled={matrixApplying}
+                onClick={() => {
+                  if (!matrixApplying) setLayoutMode("detail");
+                }}
+              >
+                列表详情
+              </Button>
+              <Button
+                className={classNames(
+                  "fy-view-mode-button",
+                  layoutMode === "matrix" && "fy-view-mode-button-active",
+                )}
+                aria-pressed={layoutMode === "matrix"}
+                disabled={matrixApplying}
+                onClick={() => {
+                  if (!matrixApplying) setLayoutMode("matrix");
+                }}
+              >
+                分配矩阵
+              </Button>
+            </div>
+          </div>
+          {layoutMode === "detail" && matrixPendingCount > 0 ? (
+            <InlineNotice tone="info">
+              分配矩阵中保留了 {matrixPendingCount}{" "}
+              项未提交草稿，切回「分配矩阵」可继续核对或应用。
+            </InlineNotice>
+          ) : null}
+          {layoutMode === "detail" && selected && (
+            <AssignmentFeedback
+              item={bulkItem(selected)}
+              actions={singleToggle}
+              items={installed.map(bulkItem)}
+              busy={assignmentBusy}
+            />
+          )}
+          {layoutMode === "matrix" ? (
+            <TooltipProvider delayDuration={250} skipDelayDuration={100}>
+              <ResourceAssignmentMatrix
+                kind="Skills"
+                items={matrixItems.map((item) => ({
+                  ...item,
+                  lockedTargets: singleToggle.getLockedTargetsForServer(
+                    item.id,
+                  ),
+                }))}
+                targets={matrixTargets}
+                busy={assignmentBusy}
+                draft={matrixDraft}
+                onDraftChange={setMatrixDraft}
+                onSelectItem={(itemId) => {
+                  setSearch("");
+                  setSelectedId(itemId);
+                  setLayoutMode("detail");
+                }}
+                onApplyChanges={applyMatrixChanges}
+              />
+            </TooltipProvider>
+          ) : filtered.length === 0 ? (
+            <EmptyState
+              title="没有匹配的 Skill"
+              description="请调整搜索关键词"
+            />
+          ) : (
+            <SplitPanes
+              {...DETAIL_PANE_SIZING}
+              separatorLabels={INSTALLED_SPLIT_LABELS}
+            >
+              <section
+                className="fy-feature-panel fy-feature-list-panel"
+                aria-label="已安装 Skills 列表"
+              >
+                <h2>已安装 · {installed.length}</h2>
+                <FeatureList id="skills-installed-list">
+                  {filtered.map((skill) => (
+                    <FeatureListItem
+                      key={skill.id}
+                      selected={skill.id === selected?.id}
+                      title={skill.name}
+                      onSelect={() => setSelectedId(skill.id)}
+                    >
+                      {skill.description && <span>{skill.description}</span>}
+                      {skill.preconfiguredTargets?.length ? (
+                        <span>
+                          {skill.preconfiguredTargets.length} 个预配置
+                        </span>
+                      ) : null}
+                    </FeatureListItem>
+                  ))}
+                </FeatureList>
+              </section>
+              {selected && (
+                <SkillDetail
+                  originRef={dialogOriginRef}
+                  key={selected.id}
+                  skill={selected}
+                  update={updatesById.get(selected.id)}
+                  busy={busy}
+                  onToggle={(app, enabled) => toggle(selected, app, enabled)}
+                  onUpdate={() =>
+                    void write("Skill 更新完成", async () => {
+                      await ports.skills.update(selected.id);
+                    })
+                  }
+                  onUninstall={() =>
+                    setConfirm({ kind: "uninstall", skill: selected })
+                  }
+                  showAssignment={!wideLayout}
+                  assignmentPanel={assignmentPanel}
+                />
+              )}
+              {selected && wideLayout && (
+                <section className="fy-feature-panel fy-feature-assign-scroll">
+                  {assignmentPanel}
+                  <hr />
+                </section>
+              )}
+            </SplitPanes>
+          )}
+        </div>
+      )}
       <AnimatePresence>
         {pendingZipPath ? (
           <InstallTargetDialog
@@ -1446,7 +1350,6 @@ export function SkillsPage() {
             write={write}
             onViewInstalled={(id) => {
               setDialog(null);
-              setTab("installed");
               setLayoutMode("detail");
               setSearch("");
               setSelectedId(id ?? null);

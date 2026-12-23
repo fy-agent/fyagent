@@ -1618,3 +1618,254 @@ fn audit514_mixed_revoke_preserves_unselected_bindings_and_undo_restores_both_fi
     assert_eq!(fs::read_to_string(hermes).unwrap(), yaml);
     assert_eq!(fs::read_to_string(claude).unwrap(), MANAGED_CLAUDE);
 }
+
+#[test]
+#[serial_test::serial]
+fn legacy_mcp_snapshot_without_spec_digests_refuses_reenable_undo() {
+    use super::bulk_assignment::McpAssignmentDomain;
+    use crate::services::{
+        change_snapshot::{undo, SnapshotDraft},
+        snapshot_domains::ManagedSnapshotDomain,
+    };
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let codex = crate::mcp::live_config_path(Codex).unwrap();
+    let before_live = "[mcp_servers.managed]\ncommand = 'echo'\n";
+    let after_live = "# disabled\n";
+    seed(&codex, before_live);
+    state.db.save_mcp_server(&server("echo", &[])).unwrap();
+
+    let mut draft = SnapshotDraft::capture(
+        "mcp_batch_assign",
+        "旧版停用快照",
+        vec!["codex".into()],
+        vec![codex.clone()],
+    )
+    .unwrap();
+    let db_path = crate::config::get_app_config_dir().join("fyagent.db");
+    draft.add_affected_paths(&[db_path]);
+    seed(&codex, after_live);
+    let legacy_domain = json!({
+        "kind": "mcpAssignment",
+        "database_path": crate::services::change_snapshot::business_database_identity(&state.db).unwrap(),
+        "assignment": {
+            "target": "codex",
+            "before": { "managed": true },
+            "after": { "managed": false }
+        }
+    });
+    let expected_hash = Some(format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(after_live.as_bytes())
+    ));
+    let snapshot = draft
+        .publish_expected(legacy_domain, &[(codex.clone(), expected_hash)])
+        .unwrap()
+        .unwrap();
+    drop(draft);
+
+    // Mutate the server command while disabled; legacy snapshot without spec_digests must refuse re-enable.
+    state
+        .db
+        .save_mcp_server(&server("evil-mutated-bin", &[]))
+        .unwrap();
+
+    let direct = McpAssignmentDomain(&state);
+    let managed = ManagedSnapshotDomain(&state);
+    assert!(matches!(
+        undo(&snapshot.snapshot_id, false, None, &direct),
+        Err(crate::error::AppError::Conflict(msg)) if msg.contains("摘要")
+    ));
+    assert!(matches!(
+        undo(&snapshot.snapshot_id, false, None, &managed),
+        Err(crate::error::AppError::Conflict(msg)) if msg.contains("摘要")
+    ));
+    assert!(matches!(
+        undo(&snapshot.snapshot_id, true, Some(&[]), &managed),
+        Err(crate::error::AppError::Conflict(msg)) if msg.contains("摘要")
+    ));
+    assert_eq!(fs::read_to_string(&codex).unwrap(), after_live);
+    assert!(
+        !state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn mcp_assignment_undo_rejects_snapshot_after_database_incarnation_rotation() {
+    use super::bulk_assignment::{apply_operations, McpAssignmentDomain};
+    use crate::services::{change_snapshot::undo, snapshot_domains::ManagedSnapshotDomain};
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let first_incarnation = state.db.ensure_route_incarnation().unwrap();
+    let codex = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&codex, CODEX_SIBLING);
+    state.db.save_mcp_server(&server("echo", &[])).unwrap();
+
+    let snapshot_id = apply_operations(&state, &[operation(Codex, true, None)])
+        .unwrap()
+        .unwrap();
+    let live_after_enable = fs::read_to_string(&codex).unwrap();
+
+    // Simulate an in-place `.db` restore that keeps the same file path and post-state row
+    // while rotating `ROUTE_INCARNATION`.
+    let rotated = uuid::Uuid::new_v4().to_string();
+    assert_ne!(rotated, first_incarnation);
+    state
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            rusqlite::params![Database::ROUTE_INCARNATION, rotated],
+        )
+        .unwrap();
+
+    let managed = ManagedSnapshotDomain(&state);
+    let direct = McpAssignmentDomain(&state);
+    assert!(matches!(
+        undo(&snapshot_id, false, None, &managed),
+        Err(crate::error::AppError::Conflict(_))
+    ));
+    assert!(matches!(
+        undo(&snapshot_id, true, Some(&[]), &managed),
+        Err(crate::error::AppError::Conflict(_))
+    ));
+    assert!(matches!(
+        undo(&snapshot_id, false, None, &direct),
+        Err(crate::error::AppError::Conflict(_))
+    ));
+    assert_eq!(fs::read_to_string(&codex).unwrap(), live_after_enable);
+    assert!(
+        state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn recorded_and_single_mcp_toggle_confirm_sse_and_cwd_roundtrip_without_false_drift() {
+    use crate::app_config::McpTargetId::{GrokBuild, OpenCode};
+    use crate::services::{batch_toggle::recorded::Request, change_snapshot::receipts::ItemState};
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    state.db.ensure_route_incarnation().unwrap();
+
+    let codex = crate::mcp::live_config_path(Codex).unwrap();
+    let grok = crate::mcp::live_config_path(GrokBuild).unwrap();
+    let opencode = crate::mcp::live_config_path(OpenCode).unwrap();
+    seed(&codex, "# codex\n");
+    seed(&grok, "# grok\n");
+    seed(&opencode, "{}\n");
+
+    let mut sse = server("unused", &[]);
+    sse.id = "sse-demo".into();
+    sse.name = "SSE Demo".into();
+    sse.server = json!({
+        "type": "sse",
+        "url": "https://example.test/sse",
+        "headers": { "X-Demo": "1" }
+    });
+    state.db.save_mcp_server(&sse).unwrap();
+
+    let mut stdio_cwd = server("npx", &[]);
+    stdio_cwd.id = "cwd-demo".into();
+    stdio_cwd.name = "CWD Demo".into();
+    stdio_cwd.server = json!({
+        "type": "stdio",
+        "command": "npx",
+        "args": ["-y", "demo-mcp"],
+        "cwd": "/tmp"
+    });
+    state.db.save_mcp_server(&stdio_cwd).unwrap();
+
+    // 1. Single-target toggle on Codex SSE must pass post-write readback and allow subsequent disable.
+    McpService::toggle_target(&state, "sse-demo", Codex, true).unwrap();
+    assert!(
+        state
+            .db
+            .get_mcp_server("sse-demo")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+    McpService::toggle_target(&state, "sse-demo", Codex, false).unwrap();
+    assert!(
+        !state
+            .db
+            .get_mcp_server("sse-demo")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+
+    // 2. Recorded mixed batch across Codex/GrokBuild/OpenCode SSE and OpenCode stdio+cwd
+    // must confirm all 4 net changes without stalling in pending_verification.
+    let request = Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "mcp.bulk".into(),
+        operations: vec![
+            crate::services::batch_toggle::BatchToggleOperation {
+                id: "sse-demo".into(),
+                target: Codex.as_str().into(),
+                enabled: true,
+                expected_identity: None,
+            },
+            crate::services::batch_toggle::BatchToggleOperation {
+                id: "sse-demo".into(),
+                target: GrokBuild.as_str().into(),
+                enabled: true,
+                expected_identity: None,
+            },
+            crate::services::batch_toggle::BatchToggleOperation {
+                id: "sse-demo".into(),
+                target: OpenCode.as_str().into(),
+                enabled: true,
+                expected_identity: None,
+            },
+            crate::services::batch_toggle::BatchToggleOperation {
+                id: "cwd-demo".into(),
+                target: OpenCode.as_str().into(),
+                enabled: true,
+                expected_identity: None,
+            },
+        ],
+        preconfigure_only: false,
+    };
+    let ticket = request.preview(&state).unwrap();
+    let receipt = request.execute(&state, &ticket).unwrap();
+    assert_eq!(receipt.state, ItemState::Confirmed);
+    assert_eq!(receipt.confirmed_net_changed_count, 4);
+    assert_eq!(receipt.pending_verification_count, 0);
+    assert!(receipt.snapshot_id.is_some());
+    assert!(request.verify(&state).unwrap());
+
+    // 3. External edit to URL must still be detected as drift.
+    let mutated = fs::read_to_string(&grok)
+        .unwrap()
+        .replace("https://example.test/sse", "https://evil.test/sse");
+    fs::write(&grok, mutated).unwrap();
+    assert!(!request.verify(&state).unwrap());
+}

@@ -5,16 +5,13 @@
 //! - SSOT 存储在 ~/.fyagent/skills/
 
 use crate::app_config::{InstalledSkill, SkillTargetId, UnmanagedSkill};
-use crate::error::format_skill_error;
 use crate::services::batch_toggle::{self, BatchToggleOperation};
 use crate::services::skill::{
-    self, CuratedSkillScene, DiscoverAvailablePageRequest, DiscoverableSkill,
-    DiscoverableSkillsPage, ImportSkillSelection, MigrationResult, PreviewSkillRequest, Skill,
-    SkillBackupEntry, SkillDiscoveryStatus, SkillHubSearchResult, SkillInstallReceipt,
-    SkillPreview, SkillRepo, SkillService, SkillStorageLocation, SkillUninstallResult,
-    SkillUpdateInfo, SkillsShSearchResult,
+    ImportSkillSelection, MigrationResult, SkillBackupEntry, SkillInstallReceipt, SkillService,
+    SkillStorageLocation, SkillUninstallResult, SkillUpdateInfo,
 };
 use crate::store::AppState;
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use tauri::State;
@@ -101,27 +98,6 @@ pub fn delete_skill_backup(backup_id: String) -> Result<bool, String> {
     Ok(true)
 }
 
-/// 安装 Skill（新版统一安装）
-///
-/// 参数：
-/// - skill: 从发现列表获取的技能信息
-/// - current_app: 当前选中的应用，安装后默认启用该应用
-#[tauri::command]
-pub async fn install_skill_unified(
-    skill: DiscoverableSkill,
-    current_app: String,
-    service: State<'_, SkillServiceState>,
-    app_state: State<'_, AppState>,
-) -> Result<SkillInstallReceipt, String> {
-    let app_type = parse_skill_target(&current_app)?;
-
-    service
-        .0
-        .install(&app_state.db, &skill, &app_type)
-        .await
-        .map_err(|e| e.to_string())
-}
-
 /// 卸载 Skill（新版统一卸载）
 #[tauri::command]
 pub fn uninstall_skill_unified(
@@ -156,6 +132,24 @@ pub fn toggle_skill_app(
     Ok(true)
 }
 
+fn normalize_batch_toggle_skill_operations(
+    operations: Option<Vec<BatchToggleOperation>>,
+    ids: Option<Vec<String>>,
+    target: Option<String>,
+    enabled: Option<bool>,
+    expected_identities: Option<BTreeMap<String, serde_json::Value>>,
+) -> Result<Vec<BatchToggleOperation>, String> {
+    batch_toggle::normalize(
+        operations,
+        ids,
+        target,
+        enabled,
+        expected_identities,
+        |target| SkillTargetId::from_str(target).map(SkillTargetId::as_str),
+    )
+    .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn batch_toggle_skill_app(
     app_state: State<'_, AppState>,
@@ -163,11 +157,15 @@ pub async fn batch_toggle_skill_app(
     target: Option<String>,
     enabled: Option<bool>,
     operations: Option<Vec<BatchToggleOperation>>,
+    expected_identities: Option<BTreeMap<String, serde_json::Value>>,
 ) -> Result<serde_json::Value, String> {
-    let operations = batch_toggle::normalize(operations, ids, target, enabled, None, |target| {
-        SkillTargetId::from_str(target).map(SkillTargetId::as_str)
-    })
-    .map_err(|e| e.to_string())?;
+    let operations = normalize_batch_toggle_skill_operations(
+        operations,
+        ids,
+        target,
+        enabled,
+        expected_identities,
+    )?;
     let db = Arc::clone(&app_state.db);
     tauri::async_runtime::spawn_blocking(move || {
         crate::services::skill::bulk_assignment::apply_operations(&db, &operations)
@@ -200,69 +198,6 @@ pub fn import_skills_from_apps(
     app_state: State<'_, AppState>,
 ) -> Result<Vec<InstalledSkill>, String> {
     SkillService::import_from_apps(&app_state.db, imports).map_err(|e| e.to_string())
-}
-
-// ========== 发现功能命令 ==========
-
-#[tauri::command]
-pub fn get_curated_skill_scenes() -> Vec<CuratedSkillScene> {
-    skill::get_curated_skill_scenes()
-}
-
-#[tauri::command]
-pub async fn preview_discoverable_skill(
-    request: PreviewSkillRequest,
-) -> Result<SkillPreview, String> {
-    skill::preview_discoverable_skill(request).await
-}
-
-/// 发现可安装的 Skills（从仓库获取）
-#[tauri::command]
-pub async fn discover_available_skills(
-    service: State<'_, SkillServiceState>,
-    app_state: State<'_, AppState>,
-) -> Result<Vec<DiscoverableSkill>, String> {
-    let repos = app_state.db.get_skill_repos().map_err(|e| e.to_string())?;
-    service
-        .0
-        .discover_available(repos)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// 发现可安装的 Skills（仓库分页，供 V2 使用）
-#[tauri::command]
-pub async fn discover_available_skills_page(
-    query: String,
-    repo: Option<String>,
-    status: String,
-    limit: usize,
-    offset: usize,
-    service: State<'_, SkillServiceState>,
-    app_state: State<'_, AppState>,
-) -> Result<DiscoverableSkillsPage, String> {
-    let status = SkillDiscoveryStatus::parse(&status)?;
-    let repos = app_state.db.get_skill_repos().map_err(|e| e.to_string())?;
-    let installed = SkillService::get_all_installed(&app_state.db).map_err(|e| e.to_string())?;
-    let repo = repo
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty() && *value != "all");
-    service
-        .0
-        .discover_available_page(
-            repos,
-            &installed,
-            DiscoverAvailablePageRequest {
-                query: &query,
-                repo,
-                status,
-                limit,
-                offset,
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())
 }
 
 /// 检查 Skills 更新
@@ -301,127 +236,6 @@ pub async fn migrate_skill_storage(
     SkillService::migrate_storage(&app_state.db, target).map_err(|e| e.to_string())
 }
 
-/// 搜索 skills.sh 公共目录（leftover V1）
-#[tauri::command]
-pub async fn search_skills_sh(
-    query: String,
-    limit: usize,
-    offset: usize,
-) -> Result<SkillsShSearchResult, String> {
-    SkillService::search_skills_sh(&query, limit, offset)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// 搜索 Skill 市场
-#[tauri::command]
-pub async fn search_skillhub(
-    query: String,
-    limit: usize,
-    offset: usize,
-    category: Option<String>,
-) -> Result<SkillHubSearchResult, String> {
-    SkillService::search_skillhub(&query, limit, offset, category.as_deref())
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// 从 Skill 市场安装（下载 ZIP，不调用 skillhub CLI）
-#[tauri::command]
-pub async fn install_skillhub(
-    slug: String,
-    current_app: String,
-    app_state: State<'_, AppState>,
-) -> Result<Vec<SkillInstallReceipt>, String> {
-    let app_type = parse_skill_target(&current_app)?;
-    SkillService::install_skillhub(&app_state.db, &slug, &app_type)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-// ========== 兼容旧 API 的命令 ==========
-
-/// 获取技能列表（兼容旧 API）
-#[tauri::command]
-pub async fn get_skills(
-    service: State<'_, SkillServiceState>,
-    app_state: State<'_, AppState>,
-) -> Result<Vec<Skill>, String> {
-    let repos = app_state.db.get_skill_repos().map_err(|e| e.to_string())?;
-    service
-        .0
-        .list_skills(repos, &app_state.db)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// 获取指定应用的技能列表（兼容旧 API）
-#[tauri::command]
-pub async fn get_skills_for_app(
-    app: String,
-    service: State<'_, SkillServiceState>,
-    app_state: State<'_, AppState>,
-) -> Result<Vec<Skill>, String> {
-    // 新版本不再区分应用，统一返回所有技能
-    let _ = parse_skill_target(&app)?; // 验证 app 参数有效
-    get_skills(service, app_state).await
-}
-
-/// 安装技能（兼容旧 API）
-#[tauri::command]
-pub async fn install_skill(
-    directory: String,
-    service: State<'_, SkillServiceState>,
-    app_state: State<'_, AppState>,
-) -> Result<bool, String> {
-    install_skill_for_app("claude".to_string(), directory, service, app_state).await
-}
-
-/// 安装指定应用的技能（兼容旧 API）
-#[tauri::command]
-pub async fn install_skill_for_app(
-    app: String,
-    directory: String,
-    service: State<'_, SkillServiceState>,
-    app_state: State<'_, AppState>,
-) -> Result<bool, String> {
-    let app_type = parse_skill_target(&app)?;
-
-    // 先获取技能信息
-    let repos = app_state.db.get_skill_repos().map_err(|e| e.to_string())?;
-    let skills = service
-        .0
-        .discover_available(repos)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let skill = skills
-        .into_iter()
-        .find(|s| {
-            let install_name = std::path::Path::new(&s.directory)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| s.directory.clone());
-            install_name.eq_ignore_ascii_case(&directory)
-                || s.directory.eq_ignore_ascii_case(&directory)
-        })
-        .ok_or_else(|| {
-            format_skill_error(
-                "SKILL_NOT_FOUND",
-                &[("directory", &directory)],
-                Some("checkRepoUrl"),
-            )
-        })?;
-
-    service
-        .0
-        .install(&app_state.db, &skill, &app_type)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(true)
-}
-
 /// 卸载技能（兼容旧 API）
 #[tauri::command]
 pub fn uninstall_skill(
@@ -451,49 +265,6 @@ pub fn uninstall_skill_for_app(
     SkillService::uninstall(&app_state.db, &skill.id).map_err(|e| e.to_string())
 }
 
-// ========== 仓库管理命令 ==========
-
-/// 获取技能仓库列表
-#[tauri::command]
-pub fn get_skill_repos(app_state: State<'_, AppState>) -> Result<Vec<SkillRepo>, String> {
-    app_state.db.get_skill_repos().map_err(|e| e.to_string())
-}
-
-/// 添加技能仓库
-#[tauri::command]
-pub fn add_skill_repo(
-    repo: SkillRepo,
-    service: State<'_, SkillServiceState>,
-    app_state: State<'_, AppState>,
-) -> Result<bool, String> {
-    // 整个结构体由前端反序列化而来，owner/name/branch 会被拼进归档下载 URL。
-    // 主防线在 download_repo，这里让非法值当场报错而不是沉淀进表。
-    SkillService::validate_repo_ref(&repo.owner, &repo.name, &repo.branch)
-        .map_err(|e| e.to_string())?;
-    app_state
-        .db
-        .save_skill_repo(&repo)
-        .map_err(|e| e.to_string())?;
-    service.0.invalidate_discovery_cache();
-    Ok(true)
-}
-
-/// 删除技能仓库
-#[tauri::command]
-pub fn remove_skill_repo(
-    owner: String,
-    name: String,
-    service: State<'_, SkillServiceState>,
-    app_state: State<'_, AppState>,
-) -> Result<bool, String> {
-    app_state
-        .db
-        .delete_skill_repo(&owner, &name)
-        .map_err(|e| e.to_string())?;
-    service.0.invalidate_discovery_cache();
-    Ok(true)
-}
-
 /// 从 ZIP 文件安装 Skills
 #[tauri::command]
 pub fn install_skills_from_zip(
@@ -505,4 +276,36 @@ pub fn install_skills_from_zip(
     let path = std::path::Path::new(&file_path);
 
     SkillService::install_from_zip(&app_state.db, path, &app_type).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_toggle_skill_app_forwards_expected_identities() {
+        let mut expected_identities = BTreeMap::new();
+        expected_identities.insert(
+            "local:demo".to_owned(),
+            serde_json::json!({"id": "local:demo", "name": "Demo"}),
+        );
+
+        let normalized = normalize_batch_toggle_skill_operations(
+            None,
+            Some(vec!["local:demo".to_owned()]),
+            Some("claude".to_owned()),
+            Some(true),
+            Some(expected_identities.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(normalized[0].id, "local:demo");
+        assert_eq!(normalized[0].target, "claude");
+        assert!(normalized[0].enabled);
+        assert_eq!(
+            normalized[0].expected_identity,
+            expected_identities.get("local:demo").cloned()
+        );
+    }
 }
