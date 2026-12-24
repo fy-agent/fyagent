@@ -221,16 +221,16 @@ pub(super) async fn search_skills_sh(
     // Live skills.sh ignores `offset` and caps `count = skills.len()`.
     // Request a generous single-page batch without offset.
     let effective_limit = clamp_skills_sh_limit(limit);
-    let client = crate::proxy::http_client::get();
     let url = skills_sh_search_url(trimmed, effective_limit)?;
-    let resp = client
-        .get(url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<SkillsShApiResponse>()
-        .await?;
+    let bytes = super::preview_fetch::fetch_marketplace_json(
+        url,
+        "skills.sh",
+        super::preview_fetch::MAX_MARKETPLACE_SEARCH_BYTES,
+        super::preview_fetch::MARKETPLACE_SEARCH_TIMEOUT,
+    )
+    .await
+    .map_err(|e| anyhow!(e))?;
+    let resp: SkillsShApiResponse = serde_json::from_slice(&bytes)?;
 
     let skills = resp
         .skills
@@ -442,15 +442,15 @@ pub(super) async fn search_skillhub(
     let page_size = clamp_skillhub_page_size(limit);
     let page = offset / page_size.max(1) + 1;
     let url = skillhub_list_url(&query, category, page, page_size)?;
-    let client = crate::proxy::http_client::get();
-    let resp = client
-        .get(url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<SkillHubListApiResponse>()
-        .await?;
+    let bytes = super::preview_fetch::fetch_marketplace_json(
+        url,
+        "api.skillhub.cn",
+        super::preview_fetch::MAX_MARKETPLACE_SEARCH_BYTES,
+        super::preview_fetch::MARKETPLACE_SEARCH_TIMEOUT,
+    )
+    .await
+    .map_err(|e| anyhow!(e))?;
+    let resp: SkillHubListApiResponse = serde_json::from_slice(&bytes)?;
     if resp.code != 0 {
         return Err(anyhow!(format_skill_error(
             "SKILLHUB_LIST_FAILED",
@@ -495,6 +495,7 @@ pub(super) async fn install_skillhub(
         repo_name: slug.to_string(),
         repo_branch: "skillhub".to_string(),
         readme_url: homepage,
+        fallback_name: Some(slug.to_string()),
     };
     SkillService::install_from_zip_with_provenance(db, tmp.path(), current_app, Some(&provenance))
 }

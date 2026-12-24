@@ -181,17 +181,27 @@ impl SkillService {
         before: Option<&VendorTreeSnapshot>,
     ) -> Result<()> {
         let app_dir = Self::get_distinct_app_skills_dir(root, target)?;
+        Self::require_writable_skill_path(&app_dir)?;
         let dest = app_dir.join(&skill.directory);
-        match fs::symlink_metadata(&dest) {
+        let metadata = match fs::symlink_metadata(&dest) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
-            Ok(_) => {}
-        }
+            Ok(metadata) => metadata,
+        };
         // Different apps may share a custom skills root.
         for enabled in skill.apps.enabled_targets() {
             if Self::paths_alias(&app_dir, &Self::get_target_skills_dir(&enabled)?) {
                 return Ok(());
             }
+        }
+        // If a disabled target still holds a managed symlink to the current SSOT
+        // directory, unlink only the symlink (never follow it or touch SSOT bytes)
+        // so the disabled target does not keep exposing newly imported content.
+        if super::skill_metadata_is_link(&metadata)
+            && is_symlink_to_exact_ssot(&dest, &root.join(&skill.directory))
+        {
+            return remove_link_only(&dest, &metadata)
+                .with_context(|| format!("移除已禁用目标的受管符号链接失败: {}", dest.display()));
         }
         Self::require_writable_skill_path(&dest)?;
         let old = before.ok_or_else(|| anyhow!("缺少原 Skill 目录，已保留应用副本"))?;
@@ -215,13 +225,24 @@ impl SkillService {
         let app_dir = Self::get_distinct_app_skills_dir(root, target)?;
         Self::require_writable_skill_path(&app_dir)?;
         let dest = app_dir.join(directory);
+        let ssot_entry = root.join(directory);
         match fs::symlink_metadata(&dest) {
             Ok(metadata) => {
-                // A live link to this exact SSOT already sees the published bytes.
-                if super::skill_metadata_is_link(&metadata)
-                    && dest.canonicalize()? == root.join(directory).canonicalize()?
-                {
-                    return Ok(());
+                if super::skill_metadata_is_link(&metadata) {
+                    if is_symlink_to_exact_ssot(&dest, &ssot_entry) {
+                        // A live link to this exact SSOT already sees the published bytes,
+                        // except for targets that require independent copies.
+                        if !target.requires_copy() {
+                            return Ok(());
+                        }
+                        Self::validate_sync_source_dir(&ssot_entry, directory)?;
+                        remove_link_only(&dest, &metadata).with_context(|| {
+                            format!("移除 copy-only 目标的旧符号链接失败: {}", dest.display())
+                        })?;
+                        return Self::sync_skill_projection(directory, target, false);
+                    }
+                    // Symlink does not point to the current SSOT directory: fail closed.
+                    Self::require_writable_skill_path(&dest)?;
                 }
                 Self::require_writable_skill_path(&dest)?;
                 let current = Self::scan_vendor_tree(&dest)?;
@@ -236,6 +257,31 @@ impl SkillService {
             Err(error) => return Err(error.into()),
         }
         Self::sync_skill_projection(directory, target, before.is_some())
+    }
+}
+
+fn is_symlink_to_exact_ssot(dest: &Path, ssot_entry: &Path) -> bool {
+    match (dest.canonicalize(), ssot_entry.canonicalize()) {
+        (Ok(dest_target), Ok(ssot_canonical)) => dest_target == ssot_canonical,
+        _ => false,
+    }
+}
+
+fn remove_link_only(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = metadata;
+        fs::remove_file(path)
     }
 }
 
@@ -306,5 +352,154 @@ mod tests {
         assert!(rename_new_directory(&original, &destination).is_err());
         assert_eq!(fs::read(original.join("content")).unwrap(), b"staged");
         assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn create_dir_junction(source: &Path, link: &Path) {
+        let output = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:I489_LINK -Target $env:I489_SOURCE -ErrorAction Stop | Out-Null",
+            ])
+            .env("I489_LINK", link)
+            .env("I489_SOURCE", source)
+            .output()
+            .expect("junction helper");
+        assert!(
+            output.status.success(),
+            "junction creation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn create_dir_junction(source: &Path, link: &Path) {
+        std::os::unix::fs::symlink(source, link).unwrap();
+    }
+
+    struct PackHomeGuard {
+        previous_home: Option<std::ffi::OsString>,
+        previous_settings: crate::settings::AppSettings,
+    }
+
+    impl PackHomeGuard {
+        fn set(home: &Path) -> Self {
+            let previous_home = std::env::var_os("FYAGENT_TEST_HOME");
+            std::env::set_var("FYAGENT_TEST_HOME", home);
+            let previous_settings = crate::settings::get_settings();
+            crate::settings::update_settings(crate::settings::AppSettings {
+                skill_sync_method: crate::services::skill::SyncMethod::Symlink,
+                skill_storage_location: crate::services::skill::SkillStorageLocation::FyAgent,
+                ..crate::settings::AppSettings::default()
+            })
+            .expect("isolated settings");
+            Self {
+                previous_home,
+                previous_settings,
+            }
+        }
+    }
+
+    impl Drop for PackHomeGuard {
+        fn drop(&mut self) {
+            crate::settings::replace_settings_in_memory_for_test(self.previous_settings.clone());
+            match self.previous_home.take() {
+                Some(v) => std::env::set_var("FYAGENT_TEST_HOME", v),
+                None => std::env::remove_var("FYAGENT_TEST_HOME"),
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn pack_import_replaces_managed_symlink_on_copy_only_target_and_unlinks_disabled_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = PackHomeGuard::set(temp.path());
+        let db = crate::database::Database::memory().unwrap();
+        let root = SkillService::get_ssot_dir().unwrap();
+        let directory = "pack-link-skill";
+        let ssot_skill = root.join(directory);
+        fs::create_dir_all(&ssot_skill).unwrap();
+        fs::write(ssot_skill.join("SKILL.md"), "---\nname: old\n---\nold\n").unwrap();
+        let old_hash = SkillService::compute_dir_hash(&ssot_skill).unwrap();
+
+        let mut prev_apps = crate::app_config::SkillApps::default();
+        prev_apps.set_enabled_for_target(&SkillTargetId::WorkBuddy, true);
+        prev_apps.set_enabled_for_target(&SkillTargetId::Claude, true);
+        let prev = InstalledSkill {
+            id: format!("local:{directory}"),
+            name: "pack-link-skill".into(),
+            description: None,
+            directory: directory.into(),
+            repo_owner: None,
+            repo_name: None,
+            repo_branch: None,
+            readme_url: None,
+            apps: prev_apps,
+            installed_at: 1,
+            content_hash: Some(old_hash),
+            updated_at: 0,
+            path: None,
+        };
+        db.save_skill(&prev).unwrap();
+
+        let workbuddy_dir = SkillService::get_target_skills_dir(&SkillTargetId::WorkBuddy).unwrap();
+        let claude_dir = SkillService::get_target_skills_dir(&SkillTargetId::Claude).unwrap();
+        fs::create_dir_all(&workbuddy_dir).unwrap();
+        fs::create_dir_all(&claude_dir).unwrap();
+        let workbuddy_dest = workbuddy_dir.join(directory);
+        let claude_dest = claude_dir.join(directory);
+        create_dir_junction(&ssot_skill, &workbuddy_dest);
+        create_dir_junction(&ssot_skill, &claude_dest);
+
+        // External symlink on Codex must be preserved (fail closed).
+        let external = temp.path().join("external-skill");
+        fs::create_dir_all(&external).unwrap();
+        fs::write(external.join("SKILL.md"), "---\nname: ext\n---\next\n").unwrap();
+        let codex_dir = SkillService::get_target_skills_dir(&SkillTargetId::Codex).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+        let codex_dest = codex_dir.join(directory);
+        create_dir_junction(&external, &codex_dest);
+
+        // Re-import: keep WorkBuddy enabled (copy-only), disable Claude, enable Codex (external link).
+        let mut new_apps = crate::app_config::SkillApps::default();
+        new_apps.set_enabled_for_target(&SkillTargetId::WorkBuddy, true);
+        new_apps.set_enabled_for_target(&SkillTargetId::Codex, true);
+        let next = InstalledSkill {
+            apps: new_apps,
+            ..prev
+        };
+        let warnings = SkillService::import_pack_skill(&db, next, 0, true, |staged| {
+            fs::write(staged.join("SKILL.md"), "---\nname: new\n---\nnew\n")?;
+            Ok(())
+        })
+        .unwrap();
+
+        // WorkBuddy (requires_copy) must now be an independent real directory copy, NOT a link.
+        let wb_meta = fs::symlink_metadata(&workbuddy_dest).unwrap();
+        assert!(!super::super::skill_metadata_is_link(&wb_meta));
+        assert!(fs::read_to_string(workbuddy_dest.join("SKILL.md"))
+            .unwrap()
+            .contains("new"));
+
+        // Claude (disabled) must have had its managed symlink unlinked without deleting SSOT bytes.
+        assert!(fs::symlink_metadata(&claude_dest).is_err());
+        assert!(fs::read_to_string(ssot_skill.join("SKILL.md"))
+            .unwrap()
+            .contains("new"));
+
+        // Codex (unmanaged external link) must remain untouched and emit a warning.
+        assert!(super::super::skill_metadata_is_link(
+            &fs::symlink_metadata(&codex_dest).unwrap()
+        ));
+        assert!(fs::read_to_string(external.join("SKILL.md"))
+            .unwrap()
+            .contains("ext"));
+        assert!(
+            warnings.iter().any(|w| w.contains("codex")),
+            "expected warning for unmanaged codex symlink, got {warnings:?}"
+        );
     }
 }

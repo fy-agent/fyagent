@@ -451,7 +451,7 @@
     ],
     [
       "src-tauri/src/services/skill.rs",
-      "942e4fe4f61fd44835e0bfb2fe4af5e980fb0edc9e0df62eae722caa87b567a4"
+      "aa4dfad5b132a054bba1ce7e41f350df9d23758e485449d7d73a352bbec7646f"
     ],
     [
       "src-tauri/src/services/skill/assignment_tree.rs",
@@ -471,7 +471,7 @@
     ],
     [
       "src-tauri/src/services/skill/pack_import.rs",
-      "e1acd17a7bdd9bf3cf499c2c43c7decc1b0fec9a1966dd41e2f49873aeafb42b"
+      "2000d548cbf5e0eb725df4bcdf5dd8522480d23735d037a3c30651d65787e309"
     ],
     [
       "src-tauri/src/services/skill/update/tests.rs",

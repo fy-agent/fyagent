@@ -262,6 +262,7 @@ struct ZipInstallProvenance {
     repo_name: String,
     repo_branch: String,
     readme_url: Option<String>,
+    fallback_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3170,20 +3171,54 @@ impl SkillService {
         has_component.then_some(normalized)
     }
 
+    fn is_windows_reserved_device_name(name: &str) -> bool {
+        let stem = name.split('.').next().unwrap_or(name).trim_end();
+        matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
+    }
+
     /// 校验并规范化安装目录名（最终落盘目录名，仅单段）
     fn sanitize_install_name(raw: &str) -> Option<String> {
+        if raw.is_empty()
+            || raw.ends_with('.')
+            || raw.chars().last().is_some_and(char::is_whitespace)
+            || raw.contains(['/', '\\', ':'])
+            || raw.chars().any(preview::is_hidden_control)
+        {
+            return None;
+        }
+
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;
         }
 
-        // 显式拒绝两种分隔符，不能依赖 components() 的平台语义：
+        // 显式拒绝分隔符与 NTFS ADS/盘符冒号，不能依赖 components() 的平台语义：
         // `\` 在 macOS 上不是分隔符，会被当成合法单段名放行，
         // 但同一个值同步/还原到 Windows 上就变成了嵌套路径。
-        if trimmed.contains('/') || trimmed.contains('\\') {
-            return None;
-        }
-
         let path = Path::new(trimmed);
         let mut components = path.components();
         match (components.next(), components.next()) {
@@ -3193,6 +3228,10 @@ impl SkillService {
                     || normalized == "."
                     || normalized == ".."
                     || normalized.starts_with('.')
+                    || normalized.ends_with('.')
+                    || normalized.contains(['/', '\\', ':'])
+                    || normalized.chars().any(preview::is_hidden_control)
+                    || Self::is_windows_reserved_device_name(&normalized)
                 {
                     None
                 } else {
@@ -3360,9 +3399,19 @@ impl SkillService {
     /// 在目录树中查找名称匹配且包含 SKILL.md 的子目录
     ///
     /// 用于 skills.sh 安装回退：API 只返回 skillId（如 "find-skills"），
-    /// 但实际文件可能在仓库子目录中（如 "skills/find-skills"）。
-    fn find_skill_dir_by_name(root: &Path, target_name: &str) -> Option<PathBuf> {
-        fn walk(dir: &Path, target: &str, depth: usize) -> Option<PathBuf> {
+    /// 但实际文件可能在仓库子目录中（如 "skills/find-skills" 或 "skills/.curated/find-skills"）。
+    fn find_skill_dir_by_name(
+        root: &Path,
+        target_name: &str,
+        allow_dot_dirs: bool,
+    ) -> Option<PathBuf> {
+        fn walk(
+            dir: &Path,
+            target: &str,
+            depth: usize,
+            allow_dot_dirs: bool,
+            saw_dot_dir: bool,
+        ) -> Option<PathBuf> {
             if depth >= SkillService::MAX_SKILL_DIRECTORY_COMPONENTS {
                 return None;
             }
@@ -3374,19 +3423,35 @@ impl SkillService {
                 }
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if name_str.starts_with('.') {
+                let is_dot = name_str.starts_with('.');
+                if is_dot
+                    && (!allow_dot_dirs || !preview_repository::is_allowed_skill_dot_dir(&name_str))
+                {
                     continue;
                 }
-                if name_str.eq_ignore_ascii_case(target) && path.join("SKILL.md").exists() {
+                let branch_saw_dot = saw_dot_dir || is_dot;
+                if !is_dot
+                    && (!allow_dot_dirs || branch_saw_dot)
+                    && name_str.eq_ignore_ascii_case(target)
+                    && path.join("SKILL.md").exists()
+                {
                     return Some(path);
                 }
-                if let Some(found) = walk(&path, target, depth + 1) {
+                if let Some(found) = walk(&path, target, depth + 1, allow_dot_dirs, branch_saw_dot)
+                {
                     return Some(found);
                 }
             }
             None
         }
-        walk(root, target_name, 0)
+        walk(root, target_name, 0, allow_dot_dirs, false)
+    }
+
+    fn has_dot_segment_relative(root: &Path, candidate: &Path) -> bool {
+        candidate.strip_prefix(root).ok().is_some_and(|rel| {
+            rel.components()
+                .any(|component| component.as_os_str().to_string_lossy().starts_with('.'))
+        })
     }
 
     /// 在仓库扫描结果中定位已安装的技能：已保存的源路径优先，其次目录名，
@@ -3448,8 +3513,8 @@ impl SkillService {
             return Some(direct);
         }
 
-        // 2. 按名字递归查找（find_skill_dir_by_name 已校验 SKILL.md）
-        if let Some(found) = Self::find_skill_dir_by_name(root, &install_name) {
+        // 2. 按名字递归查找（优先可见目录，与 preview_repository 保持一致）
+        if let Some(found) = Self::find_skill_dir_by_name(root, &install_name, false) {
             log::info!(
                 "Skill directory '{}' not found at direct path, using fallback: {}",
                 install_name,
@@ -3459,13 +3524,15 @@ impl SkillService {
         }
 
         // 3. skills.sh 的 skillId 可能与目录名不同；仅接受唯一 metadata 匹配，
-        //    避免同名 skill 因文件系统遍历顺序不同而随机安装。
-        if let Ok(skill_dirs) = Self::scan_skills_in_dir(root) {
-            let mut metadata_matches = skill_dirs.into_iter().filter(|path| {
-                Self::parse_skill_metadata_static(&path.join("SKILL.md"))
-                    .ok()
-                    .and_then(|metadata| metadata.name)
-                    .is_some_and(|name| name.trim().eq_ignore_ascii_case(install_name.as_str()))
+        //    避免同名 skill 因文件系统遍历顺序不同而随机安装。先查可见目录。
+        let scanned_dirs = Self::scan_skills_in_dir(root).ok();
+        if let Some(skill_dirs) = &scanned_dirs {
+            let mut metadata_matches = skill_dirs.iter().filter(|path| {
+                !Self::has_dot_segment_relative(root, path)
+                    && Self::parse_skill_metadata_static(&path.join("SKILL.md"))
+                        .ok()
+                        .and_then(|metadata| metadata.name)
+                        .is_some_and(|name| name.trim().eq_ignore_ascii_case(install_name.as_str()))
             });
             if let Some(found) = metadata_matches.next() {
                 if metadata_matches.next().is_some() {
@@ -3480,7 +3547,7 @@ impl SkillService {
                     install_name,
                     found.display()
                 );
-                return Some(found);
+                return Some(found.clone());
             }
         }
 
@@ -3491,6 +3558,42 @@ impl SkillService {
                 install_name,
             );
             return Some(root.to_path_buf());
+        }
+
+        // 5. 受控 dot 容器目录回退（.curated/.claude/.agents/.codex/.opencode/.cursor），
+        //    与 preview_repository::skills_sh_document 保持严格一致。
+        if let Some(found) = Self::find_skill_dir_by_name(root, &install_name, true) {
+            log::info!(
+                "Skill directory '{}' resolved inside allowed dot container: {}",
+                install_name,
+                found.display()
+            );
+            return Some(found);
+        }
+
+        if let Some(skill_dirs) = &scanned_dirs {
+            let mut metadata_matches = skill_dirs.iter().filter(|path| {
+                Self::has_dot_segment_relative(root, path)
+                    && Self::parse_skill_metadata_static(&path.join("SKILL.md"))
+                        .ok()
+                        .and_then(|metadata| metadata.name)
+                        .is_some_and(|name| name.trim().eq_ignore_ascii_case(install_name.as_str()))
+            });
+            if let Some(found) = metadata_matches.next() {
+                if metadata_matches.next().is_some() {
+                    log::warn!(
+                        "Multiple dot-container skill directories declare metadata name '{}'; refusing ambiguous install",
+                        install_name
+                    );
+                    return None;
+                }
+                log::info!(
+                    "Skill directory '{}' resolved from dot-container SKILL.md metadata: {}",
+                    install_name,
+                    found.display()
+                );
+                return Some(found.clone());
+            }
         }
 
         None
@@ -3634,9 +3737,26 @@ impl SkillService {
     }
 
     /// 按实际上传字节卡住压缩体大小，不信 Content-Length。
+    /// 复用 preview_fetch 的 HTTPS:443、DNS 校验（含显式 socks5://）与单跳白名单重定向。
     async fn download_bounded_bytes(url: url::Url, timeout: Duration) -> Result<Vec<u8>> {
-        let client = crate::proxy::http_client::get();
-        Self::download_bounded_bytes_with_client(&client, url, timeout).await
+        let (status, body) =
+            preview_fetch::fetch_archive(url, MAX_ARCHIVE_DOWNLOAD_BYTES as usize, timeout)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+        if !status.is_success() {
+            let status_code = status.as_u16().to_string();
+            return Err(anyhow::anyhow!(format_skill_error(
+                "DOWNLOAD_FAILED",
+                &[("status", &status_code)],
+                match status_code.as_str() {
+                    "403" => Some("http403"),
+                    "404" => Some("http404"),
+                    "429" => Some("http429"),
+                    _ => Some("checkNetwork"),
+                },
+            )));
+        }
+        Ok(body)
     }
 
     async fn download_bounded_bytes_with_client(
@@ -4186,6 +4306,13 @@ impl SkillService {
         let ssot_dir = Self::get_ssot_dir()?;
         let mut installed = Vec::new();
         let existing_skills = db.get_all_installed_skills()?;
+        let mut occupied_dirs: std::collections::HashSet<String> = existing_skills
+            .values()
+            .map(|s| s.directory.to_lowercase())
+            .collect();
+        let mut occupied_ids: std::collections::HashSet<String> =
+            existing_skills.keys().cloned().collect();
+        let is_multi_skill = skill_dirs.len() > 1;
         let zip_stem = zip_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -4213,23 +4340,22 @@ impl SkillService {
                     || dir_name.is_empty()
                     || dir_name.starts_with('.')
                 {
-                    // SKILL.md 在根目录：优先用元数据 name，否则用 ZIP 文件名
+                    // SKILL.md 在根目录：优先用元数据 name，其次 provenance fallback_name（如 slug），否则用 ZIP 文件名
                     meta.as_ref()
                         .and_then(|m| m.name.as_deref())
                         .and_then(Self::sanitize_install_name)
-                        .or_else(|| zip_stem.as_deref().and_then(Self::sanitize_install_name))
-                } else {
-                    Self::sanitize_install_name(&dir_name)
                         .or_else(|| {
-                            meta.as_ref()
-                                .and_then(|m| m.name.as_deref())
+                            provenance
+                                .and_then(|p| p.fallback_name.as_deref())
                                 .and_then(Self::sanitize_install_name)
                         })
                         .or_else(|| zip_stem.as_deref().and_then(Self::sanitize_install_name))
+                } else {
+                    Self::sanitize_install_name(&dir_name)
                 }
             };
             let install_name = match install_name {
-                Some(name) => name,
+                Some(name) => Self::require_valid_directory(&name)?,
                 None => {
                     return Err(anyhow!(format_skill_error(
                         "INVALID_SKILL_DIRECTORY",
@@ -4239,18 +4365,26 @@ impl SkillService {
                 }
             };
 
-            // 检查是否已有同名 directory 的 skill
-            let conflict = existing_skills
-                .values()
-                .find(|s| s.directory.eq_ignore_ascii_case(&install_name));
-
-            if let Some(existing) = conflict {
+            // 检查是否已有同名 directory 的 skill（大小写无关，且在循环内实时更新）
+            let normalized_dir_key = install_name.to_lowercase();
+            if occupied_dirs.contains(&normalized_dir_key) {
                 log::warn!(
-                    "Skill directory '{}' already exists (from {}), skipping",
-                    install_name,
-                    existing.id
+                    "Skill directory '{}' already exists, skipping",
+                    install_name
                 );
                 continue;
+            }
+
+            let skill_id = match provenance {
+                Some(source) if is_multi_skill => format!("{}:{install_name}", source.id),
+                Some(source) => source.id.clone(),
+                None => format!("local:{install_name}"),
+            };
+            if occupied_ids.contains(&skill_id) {
+                return Err(anyhow!(
+                    "Skill ID '{}' already exists; refusing to overwrite existing record",
+                    skill_id
+                ));
             }
 
             let (name, description) = match meta {
@@ -4263,11 +4397,18 @@ impl SkillService {
 
             Self::require_available_skill_projection(&install_name, current_app, false)?;
 
-            // 复制到 SSOT
+            // 复制到 SSOT：绝不覆盖或删除磁盘上已存在的未受管目录或悬空符号链接
             let dest = ssot_dir.join(&install_name);
             Self::require_writable_skill_path(&dest)?;
-            if dest.exists() {
-                let _ = Self::remove_skill_tree(&dest);
+            match fs::symlink_metadata(&dest) {
+                Ok(_) => {
+                    return Err(anyhow!(
+                        "Skill directory '{}' already exists on disk and is not managed; refusing to overwrite",
+                        install_name
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
             }
             Self::copy_dir_recursive(&skill_dir, &dest)?;
 
@@ -4276,9 +4417,7 @@ impl SkillService {
 
             // 创建 InstalledSkill 记录
             let skill = InstalledSkill {
-                id: provenance
-                    .map(|source| source.id.clone())
-                    .unwrap_or_else(|| format!("local:{install_name}")),
+                id: skill_id,
                 name,
                 description,
                 directory: install_name.clone(),
@@ -4295,7 +4434,10 @@ impl SkillService {
 
             // 保存到数据库
             let before = SkillInstallReceipt::capture(&skill);
-            db.save_skill(&skill)?;
+            if let Err(err) = db.save_skill(&skill) {
+                let _ = Self::remove_skill_tree(&dest);
+                return Err(err.into());
+            }
 
             // 同步到当前应用目录
             if let Err(err) = Self::sync_skill_projection(&install_name, current_app, false) {
@@ -4303,6 +4445,9 @@ impl SkillService {
                 let _ = Self::remove_skill_tree(&dest);
                 return Err(err);
             }
+
+            occupied_dirs.insert(normalized_dir_key);
+            occupied_ids.insert(skill.id.clone());
 
             log::info!(
                 "Skill {} installed from ZIP, enabled for {:?}",
@@ -4431,9 +4576,11 @@ impl SkillService {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    // 跳过隐藏目录
+                    // 跳过未列入白名单的隐藏目录；受控容器（如 .curated）与 preview_repository 对齐。
                     let dir_name = entry.file_name().to_string_lossy().to_string();
-                    if dir_name.starts_with('.') {
+                    if dir_name.starts_with('.')
+                        && !preview_repository::is_allowed_skill_dot_dir(&dir_name)
+                    {
                         continue;
                     }
                     Self::scan_skills_recursive(&path, results)?;
@@ -8197,5 +8344,217 @@ mod tests {
         assert!(SkillDiscoveryStatus::parse("uninstalled").is_ok());
         assert!(SkillDiscoveryStatus::parse("ready").is_err());
         assert!(SkillDiscoveryStatus::parse("").is_err());
+    }
+
+    #[test]
+    fn sanitize_and_require_valid_directory_reject_windows_unsafe_names() {
+        for valid in ["my-skill", "console", "null-checker", "com10", "skill.v2"] {
+            assert_eq!(
+                SkillService::sanitize_install_name(valid).as_deref(),
+                Some(valid),
+                "must accept {valid:?}"
+            );
+            assert_eq!(
+                SkillService::require_valid_directory(valid).unwrap(),
+                valid,
+                "must accept {valid:?}"
+            );
+        }
+        for bad in [
+            "existing-skill.",
+            "existing-skill..",
+            "existing-skill ",
+            "existing-skill\t",
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "NUL.txt",
+            "COM1",
+            "com9.md",
+            "LPT1",
+            "lpt9.yaml",
+            "AUX .txt",
+            "foo:ads",
+            "C:evil",
+            "bad\x00name",
+            "bad\nname",
+            "bad\x7fname",
+            "bad\u{202e}name",
+            ".hidden",
+            "..",
+            "a/b",
+            r"a\b",
+        ] {
+            assert!(
+                SkillService::sanitize_install_name(bad).is_none(),
+                "sanitize_install_name must reject {bad:?}"
+            );
+            assert!(
+                SkillService::require_valid_directory(bad).is_err(),
+                "require_valid_directory must reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dot_container_parity_matches_preview_allowlist_and_blocks_hidden() {
+        let root = tempdir().unwrap();
+        for allowed in [
+            ".curated",
+            ".claude",
+            ".agents",
+            ".codex",
+            ".opencode",
+            ".cursor",
+        ] {
+            let dir = root.path().join("skills").join(allowed).join("gh-fix-ci");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), "---\nname: gh-fix-ci\n---\n# ok\n").unwrap();
+            let resolved = SkillService::resolve_skill_source_dir(root.path(), "gh-fix-ci")
+                .expect("must resolve allowed dot container");
+            assert_eq!(resolved, dir);
+            let scanned = SkillService::scan_skills_in_dir(root.path()).unwrap();
+            assert!(scanned.contains(&dir), "scan must include {allowed}");
+            fs::remove_dir_all(root.path().join("skills").join(allowed)).unwrap();
+        }
+        for blocked in [".git", ".hidden"] {
+            let dir = root.path().join(blocked).join("gh-fix-ci");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), "---\nname: gh-fix-ci\n---\n").unwrap();
+            assert!(
+                SkillService::resolve_skill_source_dir(root.path(), "gh-fix-ci").is_none(),
+                "must block {blocked}"
+            );
+            assert!(
+                !SkillService::scan_skills_in_dir(root.path())
+                    .unwrap()
+                    .contains(&dir),
+                "scan must exclude {blocked}"
+            );
+        }
+    }
+
+    fn write_test_zip(path: &Path, entries: &[(&str, &str)]) {
+        use std::io::Write;
+        let file = fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, content) in entries {
+            writer.start_file(*name, opts).unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn zip_install_preserves_unmanaged_dir_handles_multi_skill_ids_and_slug_fallback() {
+        let temp = tempdir().unwrap();
+        let _home = TestHomeGuard::set(temp.path());
+        let prev_settings = crate::settings::get_settings();
+        crate::settings::update_settings(crate::settings::AppSettings {
+            skill_sync_method: SyncMethod::Copy,
+            skill_storage_location: SkillStorageLocation::FyAgent,
+            ..crate::settings::AppSettings::default()
+        })
+        .expect("isolated settings");
+        struct RestoreSettings(crate::settings::AppSettings);
+        impl Drop for RestoreSettings {
+            fn drop(&mut self) {
+                crate::settings::replace_settings_in_memory_for_test(self.0.clone());
+            }
+        }
+        let _restore = RestoreSettings(prev_settings);
+
+        let db = Arc::new(Database::memory().unwrap());
+        let ssot = SkillService::get_ssot_dir().unwrap();
+
+        // 1. Pre-existing unmanaged directory on disk must NOT be wiped or overwritten.
+        let unmanaged = ssot.join("unmanaged-skill");
+        fs::create_dir_all(&unmanaged).unwrap();
+        fs::write(unmanaged.join("keep.txt"), "precious user file").unwrap();
+        let unmanaged_zip = temp.path().join("unmanaged.zip");
+        write_test_zip(
+            &unmanaged_zip,
+            &[("unmanaged-skill/SKILL.md", "---\nname: unmanaged\n---\n")],
+        );
+        assert!(
+            SkillService::install_from_zip(&db, &unmanaged_zip, &SkillTargetId::Claude).is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(unmanaged.join("keep.txt")).unwrap(),
+            "precious user file"
+        );
+        assert!(db.get_all_installed_skills().unwrap().is_empty());
+
+        // 2. Multi-skill ZIP with SkillHub provenance assigns distinct DB IDs and skips
+        //    case-insensitive duplicates within the same archive (distinct dirs on NTFS & APFS).
+        let multi_zip = temp.path().join("bundle.zip");
+        write_test_zip(
+            &multi_zip,
+            &[
+                ("alpha/SKILL.md", "---\nname: Alpha\n---\n# Alpha\n"),
+                ("sub/ALPHA/SKILL.md", "---\nname: Alpha Dup\n---\n# Dup\n"),
+                ("beta/SKILL.md", "---\nname: Beta\n---\n# Beta\n"),
+            ],
+        );
+        let multi_prov = ZipInstallProvenance {
+            id: "skillhub:my-bundle".into(),
+            repo_owner: marketplace::SKILLHUB_MARKET_OWNER.into(),
+            repo_name: "my-bundle".into(),
+            repo_branch: "skillhub".into(),
+            readme_url: None,
+            fallback_name: Some("my-bundle".into()),
+        };
+        let installed = SkillService::install_from_zip_with_provenance(
+            &db,
+            &multi_zip,
+            &SkillTargetId::Claude,
+            Some(&multi_prov),
+        )
+        .unwrap();
+        assert_eq!(installed.len(), 2);
+        let rows = db.get_all_installed_skills().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains_key("skillhub:my-bundle:alpha"));
+        assert!(rows.contains_key("skillhub:my-bundle:beta"));
+
+        // 3. Root SKILL.md without `name:` falls back to provenance slug rather than temp ZIP stem.
+        let root_zip = temp.path().join("skillhub-random123.zip");
+        write_test_zip(
+            &root_zip,
+            &[("SKILL.md", "# Root skill without frontmatter\n")],
+        );
+        let root_prov = ZipInstallProvenance {
+            id: "skillhub:real-slug".into(),
+            repo_owner: marketplace::SKILLHUB_MARKET_OWNER.into(),
+            repo_name: "real-slug".into(),
+            repo_branch: "skillhub".into(),
+            readme_url: None,
+            fallback_name: Some("real-slug".into()),
+        };
+        let root_installed = SkillService::install_from_zip_with_provenance(
+            &db,
+            &root_zip,
+            &SkillTargetId::Claude,
+            Some(&root_prov),
+        )
+        .unwrap();
+        assert_eq!(root_installed.len(), 1);
+        assert_eq!(root_installed[0].skill.directory, "real-slug");
+        assert_eq!(root_installed[0].skill.id, "skillhub:real-slug");
+
+        // 4. Existing skill is never overwritten by a trailing-dot variant directory in ZIP.
+        let evil_zip = temp.path().join("evil.zip");
+        write_test_zip(
+            &evil_zip,
+            &[("real-slug./SKILL.md", "---\nname: evil\n---\n")],
+        );
+        let _ = SkillService::install_from_zip(&db, &evil_zip, &SkillTargetId::Claude);
+        assert!(fs::read_to_string(ssot.join("real-slug").join("SKILL.md"))
+            .unwrap()
+            .contains("Root skill without frontmatter"));
     }
 }

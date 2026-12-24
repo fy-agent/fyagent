@@ -24,7 +24,7 @@ fn safe_name(name: &str) -> bool {
         && !name.chars().any(is_hidden_control)
 }
 
-fn is_allowed_skill_dot_dir(segment: &str) -> bool {
+pub(super) fn is_allowed_skill_dot_dir(segment: &str) -> bool {
     matches!(
         segment,
         ".curated" | ".claude" | ".agents" | ".codex" | ".opencode" | ".cursor"
