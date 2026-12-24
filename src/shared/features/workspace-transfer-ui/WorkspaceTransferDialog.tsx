@@ -510,6 +510,7 @@ export function WorkspaceTransferDialog({
   });
   const [sshTestResult, setSshTestResult] =
     useState<SshConnectionTestResult | null>(null);
+  const [sshHostKeyConfirmed, setSshHostKeyConfirmed] = useState(false);
   const [sshOutcome, setSshOutcome] = useState<RemotePushApplyResult | null>(
     null,
   );
@@ -552,6 +553,14 @@ export function WorkspaceTransferDialog({
   const sshError = sshActionError ?? sshPlan.error;
   const sshPreview = sshPlan.accepted?.result;
   const sshBusy = sshActionBusy || sshPlan.pending;
+  const sshHostKey = sshPreview?.hostKey;
+  const sshHostKeyUnknown = sshHostKey?.status === "unknown_first_time";
+  const sshHostKeyProbeFailed = sshHostKey?.status === "probe_failed";
+  const sshHostKeyFingerprints = sshHostKey?.fingerprints ?? [];
+  const sshPushBlockedByHostKey =
+    sshHostKeyProbeFailed ||
+    (sshHostKeyUnknown &&
+      (sshHostKeyFingerprints.length === 0 || !sshHostKeyConfirmed));
 
   const wslPlan = useTransferPreview<WslSyncRequest>(
     open ? effectiveWslDistro : null,
@@ -1142,6 +1151,7 @@ export function WorkspaceTransferDialog({
 
   const resetSshTransientState = () => {
     setSshTestResult(null);
+    setSshHostKeyConfirmed(false);
     sshPlan.invalidate();
     setSshOutcome(null);
     setSshError(null);
@@ -1277,6 +1287,7 @@ export function WorkspaceTransferDialog({
     }
     setSshError(null);
     setSshOutcome(null);
+    setSshHostKeyConfirmed(false);
     const pathMapping = toOptionalPathMapping(sshPathMapping);
     await sshPlan.preview(
       {
@@ -1294,17 +1305,29 @@ export function WorkspaceTransferDialog({
       sshApplyLockRef.current ||
       sshTestLockRef.current ||
       sshBusy ||
-      !sshPlan.accepted
+      !sshPlan.accepted ||
+      sshPushBlockedByHostKey
     )
       return;
     sshApplyLockRef.current = true;
     setSshBusy(true);
     setSshError(null);
     try {
-      const outcome = await ports.workspaceTransfer.applySshPush(
-        sshPlan.accepted.request,
-      );
+      const request: RemotePushRequest =
+        sshHostKeyUnknown && sshHostKeyFingerprints.length > 0
+          ? {
+              ...sshPlan.accepted.request,
+              hostKeyConfirmation: {
+                confirmed: true,
+                expectedFingerprints: sshHostKeyFingerprints.map(
+                  (fp) => fp.fingerprintSha256,
+                ),
+              },
+            }
+          : sshPlan.accepted.request;
+      const outcome = await ports.workspaceTransfer.applySshPush(request);
       setSshOutcome(outcome);
+      setSshHostKeyConfirmed(false);
     } catch (err) {
       setSshError(err instanceof Error ? err.message : "远程配置推送失败。");
     } finally {
@@ -1451,6 +1474,7 @@ export function WorkspaceTransferDialog({
                   disabled={sshBusy}
                   onClick={() => {
                     sshPlan.invalidate();
+                    setSshHostKeyConfirmed(false);
                     setSshOutcome(null);
                   }}
                 >
@@ -1458,7 +1482,11 @@ export function WorkspaceTransferDialog({
                 </Button>
                 <Button
                   className="fy-control-button-primary"
-                  disabled={sshBusy || sshPreview.files.length === 0}
+                  disabled={
+                    sshBusy ||
+                    sshPreview.files.length === 0 ||
+                    sshPushBlockedByHostKey
+                  }
                   onClick={() => void handleApplySsh()}
                 >
                   {sshBusy ? "正在推送…" : "确认推送配置文件"}
@@ -2312,6 +2340,33 @@ export function WorkspaceTransferDialog({
                   </Badge>
                 ) : null}
               </div>
+              {sshTestResult?.hostKey?.status === "unknown_first_time" &&
+              (sshTestResult.hostKey.fingerprints?.length ?? 0) > 0 ? (
+                <div
+                  className="fy-transfer-hostkey-box"
+                  role="region"
+                  aria-label="首次连接主机 SHA-256 指纹"
+                >
+                  <strong>
+                    首次连接，请核对主机 SHA-256 指纹（
+                    {sshTestResult.hostKey.lookupHost}）
+                  </strong>
+                  <ul className="fy-transfer-fingerprint-list">
+                    {sshTestResult.hostKey.fingerprints!.map((fp) => (
+                      <li
+                        key={`${fp.algorithm}-${fp.fingerprintSha256}`}
+                        className="fy-transfer-fingerprint-row"
+                      >
+                        <Badge tone="neutral">{fp.algorithm}</Badge>
+                        <code>{fp.fingerprintSha256}</code>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="fy-transfer-hostkey-desc">
+                    点击「预览远端推送清单」后勾选确认指纹，即可继续推送配置。
+                  </p>
+                </div>
+              ) : null}
               {saveProfileOpen ? (
                 <div className="fy-transfer-field-row">
                   <label className="fy-transfer-field">
@@ -2361,6 +2416,7 @@ export function WorkspaceTransferDialog({
                           [key]: Boolean(v),
                         }));
                         sshPlan.invalidate();
+                        setSshHostKeyConfirmed(false);
                         setSshOutcome(null);
                       }}
                       label={label}
@@ -2392,9 +2448,63 @@ export function WorkspaceTransferDialog({
                     个文件（{formatBytes(sshPreview.totalBytes)}）
                   </strong>
                   <Badge tone={sshPreview.reachable ? "accent" : "warning"}>
-                    {sshPreview.reachable ? "已探测远端状态" : "未连通预览"}
+                    {sshPreview.reachable
+                      ? "已探测远端状态"
+                      : sshHostKeyUnknown
+                        ? "待确认主机指纹"
+                        : sshHostKeyProbeFailed
+                          ? "无法核对主机指纹"
+                          : "未连通预览"}
                   </Badge>
                 </div>
+                {sshHostKeyUnknown ? (
+                  <div
+                    className="fy-transfer-hostkey-box"
+                    role="region"
+                    aria-label="首次连接主机指纹确认"
+                    data-testid="ssh-hostkey-confirmation"
+                  >
+                    <strong>
+                      首次连接，请核对主机 SHA-256 指纹（
+                      {sshHostKey?.lookupHost}）
+                    </strong>
+                    <p className="fy-transfer-hostkey-desc">
+                      此主机尚未保存在本机 known_hosts
+                      中。请向主机管理员核对上方指纹一致后再继续推送。
+                    </p>
+                    {sshHostKeyFingerprints.length > 0 ? (
+                      <>
+                        <ul className="fy-transfer-fingerprint-list">
+                          {sshHostKeyFingerprints.map((fp) => (
+                            <li
+                              key={`${fp.algorithm}-${fp.fingerprintSha256}`}
+                              className="fy-transfer-fingerprint-row"
+                            >
+                              <Badge tone="neutral">{fp.algorithm}</Badge>
+                              <code>{fp.fingerprintSha256}</code>
+                            </li>
+                          ))}
+                        </ul>
+                        <label className="fy-transfer-check-row">
+                          <Checkbox
+                            checked={sshHostKeyConfirmed}
+                            onCheckedChange={(checked) =>
+                              setSshHostKeyConfirmed(Boolean(checked))
+                            }
+                            label="我已核对并确认以上主机 SHA-256 指纹，继续推送配置"
+                          />
+                          <span>
+                            我已核对并确认以上主机 SHA-256 指纹，继续推送配置
+                          </span>
+                        </label>
+                      </>
+                    ) : (
+                      <InlineNotice tone="error">
+                        未能获取可用的主机 SHA-256 指纹，请返回修改后重新预览。
+                      </InlineNotice>
+                    )}
+                  </div>
+                ) : null}
                 <ul className="fy-transfer-file-list">
                   {sshPreview.files.map((file) => (
                     <li key={file.remotePath} className="fy-transfer-file-row">

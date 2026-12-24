@@ -1094,7 +1094,185 @@ describe("WorkspaceTransferDialog", () => {
         }),
       ),
     );
+    expect(screen.queryByTestId("ssh-hostkey-confirmation")).toBeNull();
     expect(await screen.findByText(/推送已完成/)).toBeVisible();
+  });
+
+  it("requires explicit SHA-256 fingerprint confirmation for unknown first-time SSH hosts and resets on target edit", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const fpEd = "SHA256:fixtureEd25519FingerprintValue0123456789";
+
+    ports.workspaceTransfer.listSshHosts = vi.fn(async () => []);
+    ports.workspaceTransfer.listSshPushProfiles = vi.fn(async () => []);
+    ports.workspaceTransfer.testSshTarget = vi.fn(async () => ({
+      ok: false,
+      message: "首次连接此 SSH 主机，请先核对并确认主机 SHA-256 指纹。",
+      hostKey: {
+        status: "unknown_first_time" as const,
+        lookupHost: "[10.0.0.20]:2222",
+        fingerprints: [
+          {
+            algorithm: "ssh-ed25519",
+            fingerprintSha256: fpEd,
+          },
+        ],
+      },
+    }));
+    ports.workspaceTransfer.previewSshPush = vi.fn(async () => ({
+      destination: "dev@10.0.0.20",
+      reachable: false,
+      files: [
+        {
+          remotePath: "~/.codex/config.toml",
+          category: "model_config" as const,
+          bytes: 200,
+          mode: "644",
+          containsSecret: false,
+          action: "unknown" as const,
+        },
+      ],
+      totalBytes: 200,
+      warnings: ["首次连接此主机，请在推送前核对并确认下方主机 SHA-256 指纹。"],
+      hostKey: {
+        status: "unknown_first_time" as const,
+        lookupHost: "[10.0.0.20]:2222",
+        fingerprints: [
+          {
+            algorithm: "ssh-ed25519",
+            fingerprintSha256: fpEd,
+          },
+        ],
+      },
+    }));
+    ports.workspaceTransfer.applySshPush = vi.fn(async () => ({
+      ok: true,
+      backupDir: "~/.fyagent-remote-backups/20261225T100000Z",
+      outcomes: [
+        {
+          remotePath: "~/.codex/config.toml",
+          ok: true,
+          action: "created",
+          message: "已创建并生效",
+        },
+      ],
+      warnings: [],
+    }));
+
+    renderDialog(ports);
+    await user.click(screen.getByRole("tab", { name: "推送到 SSH 远端" }));
+    const hostInput = screen.getByPlaceholderText("例如 dev-box 或 10.0.0.12");
+    await user.type(hostInput, "10.0.0.20");
+    await user.type(screen.getByPlaceholderText("例如 dev 或 alice"), "dev");
+    await user.type(screen.getByPlaceholderText("22"), "2222");
+
+    await user.click(screen.getByRole("button", { name: "测试 SSH 连通性" }));
+    expect(await screen.findByText(fpEd)).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "预览远端推送清单" }));
+    const confirmBox = await screen.findByTestId("ssh-hostkey-confirmation");
+    expect(within(confirmBox).getByText(fpEd)).toBeVisible();
+    expect(
+      within(confirmBox).getByText("[10.0.0.20]:2222", { exact: false }),
+    ).toBeVisible();
+
+    const pushButton = screen.getByRole("button", { name: "确认推送配置文件" });
+    expect(pushButton).toBeDisabled();
+
+    const checkbox = within(confirmBox).getByRole("checkbox", {
+      name: "我已核对并确认以上主机 SHA-256 指纹，继续推送配置",
+    });
+    await user.click(checkbox);
+    expect(pushButton).toBeEnabled();
+
+    // Editing host resets confirmation and invalidates preview.
+    await user.clear(hostInput);
+    await user.type(hostInput, "10.0.0.21");
+    expect(screen.queryByTestId("ssh-hostkey-confirmation")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "预览远端推送清单" }),
+    ).toBeVisible();
+
+    // Re-preview requires re-checking the checkbox before push.
+    await user.click(screen.getByRole("button", { name: "预览远端推送清单" }));
+    const nextConfirmBox = await screen.findByTestId(
+      "ssh-hostkey-confirmation",
+    );
+    const nextPushButton = screen.getByRole("button", {
+      name: "确认推送配置文件",
+    });
+    expect(nextPushButton).toBeDisabled();
+
+    await user.click(
+      within(nextConfirmBox).getByRole("checkbox", {
+        name: "我已核对并确认以上主机 SHA-256 指纹，继续推送配置",
+      }),
+    );
+    expect(nextPushButton).toBeEnabled();
+    await user.click(nextPushButton);
+
+    await waitFor(() =>
+      expect(ports.workspaceTransfer.applySshPush).toHaveBeenCalledWith(
+        expect.objectContaining({
+          target: expect.objectContaining({
+            host: "10.0.0.21",
+            user: "dev",
+            port: 2222,
+          }),
+          hostKeyConfirmation: {
+            confirmed: true,
+            expectedFingerprints: [fpEd],
+          },
+        }),
+      ),
+    );
+    expect(await screen.findByText(/推送已完成/)).toBeVisible();
+  });
+
+  it("blocks SSH push when host key probe fails", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    ports.workspaceTransfer.listSshHosts = vi.fn(async () => []);
+    ports.workspaceTransfer.listSshPushProfiles = vi.fn(async () => []);
+    ports.workspaceTransfer.previewSshPush = vi.fn(async () => ({
+      destination: "offline.example",
+      reachable: false,
+      files: [
+        {
+          remotePath: "~/.codex/config.toml",
+          category: "model_config" as const,
+          bytes: 120,
+          mode: "644",
+          containsSecret: false,
+          action: "unknown" as const,
+        },
+      ],
+      totalBytes: 120,
+      warnings: [
+        "无法连接远端主机获取公钥指纹，请检查主机地址、端口或网络后重试。",
+      ],
+      hostKey: {
+        status: "probe_failed" as const,
+        lookupHost: "offline.example",
+        message:
+          "无法连接远端主机获取公钥指纹，请检查主机地址、端口或网络后重试。",
+      },
+    }));
+
+    renderDialog(ports);
+    await user.click(screen.getByRole("tab", { name: "推送到 SSH 远端" }));
+    await user.type(
+      screen.getByPlaceholderText("例如 dev-box 或 10.0.0.12"),
+      "offline.example",
+    );
+    await user.click(screen.getByRole("button", { name: "预览远端推送清单" }));
+
+    expect(await screen.findByText("无法核对主机指纹")).toBeVisible();
+    expect(screen.queryByTestId("ssh-hostkey-confirmation")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "确认推送配置文件" }),
+    ).toBeDisabled();
   });
 
   describe.each(["ssh", "wsl"] as const)("%s preview", (transport) => {
@@ -1618,9 +1796,7 @@ describe("WorkspaceTransferDialog #495 passphrase lock sync", () => {
       ),
     );
 
-    await user.click(
-      screen.getByRole("button", { name: "重新打开环境迁移" }),
-    );
+    await user.click(screen.getByRole("button", { name: "重新打开环境迁移" }));
     const dialog = await screen.findByRole("dialog");
     const reopenedPassphrase =
       within(dialog).getByPlaceholderText("输入导出时设置的迁移口令");
