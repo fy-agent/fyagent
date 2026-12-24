@@ -256,10 +256,14 @@ fn build_base_ssh_command(
         "-T",
     ]);
     if let Some(kh_path) = pinned_known_hosts {
+        #[cfg(target_os = "macos")]
+        let global_kh = "GlobalKnownHostsFile=/dev/null";
+        #[cfg(target_os = "windows")]
+        let global_kh = "GlobalKnownHostsFile=none";
         cmd.arg("-o")
             .arg(format_ssh_config_path_option("UserKnownHostsFile", kh_path))
             .arg("-o")
-            .arg("GlobalKnownHostsFile=none");
+            .arg(global_kh);
     }
     if let Some(port) = target.port {
         cmd.arg("-p").arg(port.to_string());
@@ -1644,6 +1648,7 @@ mod tests {
                  HostKey {}\n\
                  AuthorizedKeysFile {}\n\
                  PidFile none\n\
+                 MaxStartups 64:30:100\n\
                  StrictModes no\n\
                  UsePAM no\n\
                  PasswordAuthentication no\n\
@@ -1807,7 +1812,16 @@ mod tests {
             Some(&good_confirm),
         )
         .expect("confirmed apply ssh push");
-        assert!(applied.ok, "apply failed: {:?}", applied);
+        if !applied.ok {
+            let probe_keys =
+                match probe_ssh_host_key_with_runner(&target, &local_home, &SystemHostKeyRunner) {
+                    HostKeyProbeDetail::UnknownFirstTime { keys, .. } => keys,
+                    _ => Vec::new(),
+                };
+            let tmp_kh = write_private_temp_known_hosts(&probe_keys).ok();
+            let diag = run_ssh_stdin(&target, "true", tmp_kh.as_ref().map(|t| t.path()));
+            panic!("apply failed: {:?} | ssh diag: {:?}", applied, diag);
+        }
         assert_eq!(applied.outcomes.len(), 3);
         assert_eq!(applied.outcomes[0].action, "updated");
         assert_eq!(applied.outcomes[1].action, "created");
