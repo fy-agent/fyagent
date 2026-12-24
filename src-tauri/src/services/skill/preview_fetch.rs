@@ -9,6 +9,8 @@ use url::Url;
 pub(super) const PREVIEW_TIMEOUT: Duration = Duration::from_secs(8);
 pub(super) const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 pub(super) const MAX_TREE_PREVIEW_BYTES: usize = 1024 * 1024;
+pub(super) const MARKETPLACE_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const MAX_MARKETPLACE_SEARCH_BYTES: usize = 2 * 1024 * 1024;
 
 pub(super) async fn fetch(url: Url) -> Result<Vec<u8>, String> {
     fetch_bounded(url, MAX_PREVIEW_BYTES, false).await
@@ -26,6 +28,76 @@ pub(super) async fn fetch_skillhub_file(url: Url) -> Result<Vec<u8>, String> {
         return Err("Unsupported preview URL".into());
     }
     fetch_bounded(url, MAX_PREVIEW_BYTES, true).await
+}
+
+/// Hardened JSON search transport for Skill marketplace APIs (skills.sh, SkillHub).
+/// Enforces HTTPS:443, public DNS validation (including explicit `socks5://`),
+/// no redirects, and a bounded streaming byte read before JSON decoding.
+pub(super) async fn fetch_marketplace_json(
+    url: Url,
+    expected_host: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    if !has_safe_https_origin(&url) || url.host_str() != Some(expected_host) {
+        return Err("Unsupported marketplace URL".into());
+    }
+    tokio::time::timeout(timeout, async {
+        let proxy_mode = current_preview_proxy_mode()?;
+        let response =
+            send_once_with_ua(url, expected_host, &proxy_mode, "FyAgent-Skill-Marketplace").await?;
+        read_response(response, max_bytes).await
+    })
+    .await
+    .map_err(|_| "Marketplace request timed out".to_string())?
+}
+
+/// Hardened archive download transport for SkillHub and GitHub ZIP downloads.
+/// Enforces HTTPS:443, public DNS validation (including explicit `socks5://`),
+/// no arbitrary redirects (at most one allowlisted HTTPS:443 hop with DNS
+/// re-validation), and a bounded streaming byte read.
+pub(super) async fn fetch_archive(
+    url: Url,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<(StatusCode, Vec<u8>), String> {
+    let initial_host = archive_initial_host(&url)?.to_owned();
+    tokio::time::timeout(timeout, async {
+        let proxy_mode = current_preview_proxy_mode()?;
+        let response = send_once_with_ua(
+            url.clone(),
+            &initial_host,
+            &proxy_mode,
+            "FyAgent-Skill-Installer",
+        )
+        .await?;
+
+        let final_response = if is_redirect_status(response.status()) {
+            let redirect_url = resolve_archive_redirect(&url, &response)?;
+            let redirect_host = redirect_url
+                .host_str()
+                .ok_or_else(|| "Unsupported archive redirect URL".to_string())?
+                .to_owned();
+            send_once_with_ua(
+                redirect_url,
+                &redirect_host,
+                &proxy_mode,
+                "FyAgent-Skill-Installer",
+            )
+            .await?
+        } else {
+            response
+        };
+
+        let status = final_response.status();
+        if status != StatusCode::OK {
+            return Ok((status, Vec::new()));
+        }
+        let bytes = read_response(final_response, max_bytes).await?;
+        Ok((status, bytes))
+    })
+    .await
+    .map_err(|_| "Archive download timed out".to_string())?
 }
 
 async fn fetch_bounded(
@@ -100,7 +172,16 @@ async fn send_once(
     host: &str,
     proxy_mode: &PreviewProxyMode,
 ) -> Result<Response, String> {
-    let client = build_preview_client(host, proxy_mode)?;
+    send_once_with_ua(url, host, proxy_mode, "FyAgent-Skill-Preview").await
+}
+
+async fn send_once_with_ua(
+    url: Url,
+    host: &str,
+    proxy_mode: &PreviewProxyMode,
+    user_agent: &str,
+) -> Result<Response, String> {
+    let client = build_preview_client_with_ua(host, proxy_mode, user_agent)?;
     client
         .get(url)
         .header(header::ACCEPT_ENCODING, "identity")
@@ -121,7 +202,16 @@ fn validated_proxy_url(raw: &str) -> Result<&str, &'static str> {
     Ok(raw)
 }
 
+#[cfg(test)]
 fn build_preview_client(host: &str, proxy_mode: &PreviewProxyMode) -> Result<Client, String> {
+    build_preview_client_with_ua(host, proxy_mode, "FyAgent-Skill-Preview")
+}
+
+fn build_preview_client_with_ua(
+    host: &str,
+    proxy_mode: &PreviewProxyMode,
+    user_agent: &str,
+) -> Result<Client, String> {
     let mut builder = Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -129,12 +219,17 @@ fn build_preview_client(host: &str, proxy_mode: &PreviewProxyMode) -> Result<Cli
         .no_brotli()
         .no_deflate()
         .no_zstd()
-        .user_agent("FyAgent-Skill-Preview");
+        .user_agent(user_agent)
+        // Always mount PreviewDnsResolver so explicit `socks5://` (which resolves target
+        // hostnames locally in reqwest via `set_socks_resolver`) cannot bypass
+        // approve_addresses(). Proxy hostnames differ from `target_host`, so local
+        // proxies remain reachable.
+        .dns_resolver(Arc::new(PreviewDnsResolver {
+            target_host: host.to_owned(),
+        }));
 
     match proxy_mode {
         PreviewProxyMode::Explicit(raw_proxy) => {
-            // Explicit global proxy resolves DNS remotely; keep strict HTTPS origin, no-redirect,
-            // timeout, and byte-cap guarantees on every request.
             let proxy_url = validated_proxy_url(raw_proxy)?;
             let proxy = reqwest::Proxy::https(proxy_url)
                 .map_err(|_| "Preview proxy configuration is invalid")?;
@@ -144,16 +239,9 @@ fn build_preview_client(host: &str, proxy_mode: &PreviewProxyMode) -> Result<Cli
             // Honor OS/env system proxy (excluding FyAgent's own loopback port, filtered upstream
             // into Direct). Any direct connection (no system proxy or NO_PROXY/ProxyOverride bypass)
             // still resolves through PreviewDnsResolver so approve_addresses guards direct targets.
-            builder = builder.dns_resolver(Arc::new(PreviewDnsResolver {
-                target_host: host.to_owned(),
-            }));
         }
         PreviewProxyMode::Direct => {
-            builder = builder
-                .no_proxy()
-                .dns_resolver(Arc::new(PreviewDnsResolver {
-                    target_host: host.to_owned(),
-                }));
+            builder = builder.no_proxy();
         }
     }
 
@@ -260,6 +348,57 @@ fn is_skillhub_cos_host(host: &str) -> bool {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     };
     is_valid_label(bucket_suffix) && (cos_scope == "accelerate" || is_valid_label(cos_scope))
+}
+
+pub(super) fn is_skillhub_download_request(url: &Url) -> bool {
+    has_safe_https_origin(url)
+        && url.host_str() == Some("api.skillhub.cn")
+        && url.path() == "/api/v1/download"
+}
+
+fn is_github_archive_request(url: &Url) -> bool {
+    if !has_safe_https_origin(url) || url.host_str() != Some("github.com") {
+        return false;
+    }
+    let Some(mut segments) = url.path_segments() else {
+        return false;
+    };
+    matches!(
+        (segments.next(), segments.next(), segments.next()),
+        (Some(owner), Some(repo), Some("archive")) if !owner.is_empty() && !repo.is_empty()
+    )
+}
+
+fn archive_initial_host(url: &Url) -> Result<&str, &'static str> {
+    if is_skillhub_download_request(url) {
+        Ok("api.skillhub.cn")
+    } else if is_github_archive_request(url) {
+        Ok("github.com")
+    } else {
+        Err("Unsupported archive download URL")
+    }
+}
+
+fn resolve_archive_redirect(request_url: &Url, response: &Response) -> Result<Url, String> {
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| "Missing archive redirect location".to_string())?;
+    let redirect_url = Url::parse(location).map_err(|_| "Unsupported archive redirect URL")?;
+    if !has_safe_https_origin(&redirect_url) {
+        return Err("Unsupported archive redirect URL".to_string());
+    }
+    if is_skillhub_download_request(request_url) {
+        skillhub_cos_host(&redirect_url)?;
+        return Ok(redirect_url);
+    }
+    if is_github_archive_request(request_url)
+        && redirect_url.host_str() == Some("codeload.github.com")
+    {
+        return Ok(redirect_url);
+    }
+    Err("Unsupported archive redirect URL".to_string())
 }
 
 fn skillhub_cos_host(url: &Url) -> Result<&str, &'static str> {
@@ -545,6 +684,145 @@ mod tests {
             let rejected = SocketAddr::new(ip.parse().unwrap(), 443);
             assert!(approve_addresses(&[public, rejected]).is_err(), "{ip}");
         }
+    }
+
+    #[test]
+    fn archive_redirect_allows_only_documented_single_https_hop() {
+        let skillhub_url =
+            Url::parse("https://api.skillhub.cn/api/v1/download?slug=frontend-design").unwrap();
+        let github_url =
+            Url::parse("https://github.com/acme/demo/archive/refs/heads/main.zip").unwrap();
+
+        assert_eq!(
+            archive_initial_host(&skillhub_url).unwrap(),
+            "api.skillhub.cn"
+        );
+        assert_eq!(archive_initial_host(&github_url).unwrap(), "github.com");
+
+        for bad_initial in [
+            "http://api.skillhub.cn/api/v1/download?slug=demo",
+            "https://api.skillhub.cn:8443/api/v1/download?slug=demo",
+            "https://api.skillhub.cn/api/skills",
+            "http://github.com/acme/demo/archive/main.zip",
+            "https://127.0.0.1/archive.zip",
+            "https://evil.example.com/archive.zip",
+        ] {
+            assert!(
+                archive_initial_host(&Url::parse(bad_initial).unwrap()).is_err(),
+                "{bad_initial}"
+            );
+        }
+
+        // Valid SkillHub COS redirect.
+        let ok_cos: Response = http::Response::builder()
+            .status(302)
+            .header(
+                header::LOCATION,
+                "https://skillhub-1388575217.cos.accelerate.myqcloud.com/skills/frontend-design.zip?sign=abc",
+            )
+            .body(reqwest::Body::from(""))
+            .unwrap()
+            .into();
+        assert!(resolve_archive_redirect(&skillhub_url, &ok_cos).is_ok());
+
+        // Valid GitHub codeload redirect.
+        let ok_codeload: Response = http::Response::builder()
+            .status(302)
+            .header(
+                header::LOCATION,
+                "https://codeload.github.com/acme/demo/zip/refs/heads/main",
+            )
+            .body(reqwest::Body::from(""))
+            .unwrap()
+            .into();
+        assert!(resolve_archive_redirect(&github_url, &ok_codeload).is_ok());
+
+        // Reject HTTP downgrade, loopback/private, wrong-host, non-443, and cross-allowlist redirects.
+        for bad_loc in [
+            "http://skillhub-1388575217.cos.accelerate.myqcloud.com/skills/demo.zip",
+            "http://codeload.github.com/acme/demo/zip/refs/heads/main",
+            "https://127.0.0.1/demo.zip",
+            "https://[::1]/demo.zip",
+            "https://169.254.169.254/latest/meta-data",
+            "https://evil.example.com/demo.zip",
+            "https://skillhub-1388575217.cos.accelerate.myqcloud.com:8443/demo.zip",
+            "https://codeload.github.com/acme/demo/zip/refs/heads/main",
+        ] {
+            let resp: Response = http::Response::builder()
+                .status(302)
+                .header(header::LOCATION, bad_loc)
+                .body(reqwest::Body::from(""))
+                .unwrap()
+                .into();
+            assert!(
+                resolve_archive_redirect(&skillhub_url, &resp).is_err(),
+                "skillhub must reject {bad_loc}"
+            );
+        }
+
+        let cross_resp: Response = http::Response::builder()
+            .status(302)
+            .header(
+                header::LOCATION,
+                "https://skillhub-1388575217.cos.accelerate.myqcloud.com/demo.zip",
+            )
+            .body(reqwest::Body::from(""))
+            .unwrap()
+            .into();
+        assert!(resolve_archive_redirect(&github_url, &cross_resp).is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_socks5_proxy_cannot_bypass_public_dns_validation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let proxy_url = format!("socks5://{addr}");
+        let client = build_preview_client("localhost", &PreviewProxyMode::Explicit(proxy_url))
+            .expect("client builds");
+        let accept = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_millis(250), listener.accept()).await
+        });
+
+        let err = client
+            .get("https://localhost/api/skills")
+            .send()
+            .await
+            .expect_err("explicit socks5 must fail closed on loopback target DNS");
+        assert!(err.is_connect(), "expected DNS connect failure, got {err}");
+        assert!(
+            accept.await.unwrap().is_err(),
+            "SOCKS5 listener must never receive a handshake for blocked loopback target"
+        );
+    }
+
+    #[tokio::test]
+    async fn marketplace_json_enforces_origin_redirect_and_size_caps() {
+        assert!(fetch_marketplace_json(
+            Url::parse("http://skills.sh/api/search?q=test").unwrap(),
+            "skills.sh",
+            MAX_MARKETPLACE_SEARCH_BYTES,
+            MARKETPLACE_SEARCH_TIMEOUT,
+        )
+        .await
+        .is_err());
+        assert!(fetch_marketplace_json(
+            Url::parse("https://evil.example.com/api/search?q=test").unwrap(),
+            "skills.sh",
+            MAX_MARKETPLACE_SEARCH_BYTES,
+            MARKETPLACE_SEARCH_TIMEOUT,
+        )
+        .await
+        .is_err());
+        let oversized = http::Response::new(reqwest::Body::from(vec![
+            b' ';
+            MAX_MARKETPLACE_SEARCH_BYTES
+                + 1
+        ]));
+        assert!(
+            read_response(oversized.into(), MAX_MARKETPLACE_SEARCH_BYTES)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

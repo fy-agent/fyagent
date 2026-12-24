@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/backend/skill-management.md", "reason": "Verify all Skill install, ZIP, and Pack isolation invariants."}
+{"file": ".trellis/spec/backend/security-review.md", "reason": "Verify SSRF, redirect, DNS, and Windows filename security checks."}
