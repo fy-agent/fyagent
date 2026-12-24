@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/modular-boundaries.md", "reason": "Rust owns SSH subprocess execution, known_hosts checks, and secrets."}
+{"file": ".trellis/spec/backend/security-review.md", "reason": "Strict argument handling, no shell injection, no secret leakage."}
+{"file": ".trellis/spec/frontend/user-facing-copy.md", "reason": "Simplified Chinese task-oriented copy for SSH fingerprint confirmation."}
+{"file": ".trellis/spec/frontend/type-safety.md", "reason": "Closed discriminated DTOs across Tauri IPC boundary."}
