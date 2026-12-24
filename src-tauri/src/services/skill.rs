@@ -8518,7 +8518,10 @@ mod tests {
         assert_eq!(installed.len(), 2);
         let rows = db.get_all_installed_skills().unwrap();
         assert_eq!(rows.len(), 2);
-        assert!(rows.contains_key("skillhub:my-bundle:alpha"));
+        // Directory traversal order differs across NTFS/APFS, so either `alpha` or `ALPHA` may win.
+        assert!(rows
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case("skillhub:my-bundle:alpha")));
         assert!(rows.contains_key("skillhub:my-bundle:beta"));
 
         // 3. Root SKILL.md without `name:` falls back to provenance slug rather than temp ZIP stem.

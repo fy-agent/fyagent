@@ -416,7 +416,12 @@ mod tests {
     #[serial_test::serial]
     fn pack_import_replaces_managed_symlink_on_copy_only_target_and_unlinks_disabled_target() {
         let temp = tempfile::tempdir().unwrap();
-        let _home = PackHomeGuard::set(temp.path());
+        // macOS temp dirs live under `/var` (-> `/private/var`), which triggers the ancestor symlink guard.
+        #[cfg(target_os = "macos")]
+        let home = temp.path().canonicalize().unwrap();
+        #[cfg(target_os = "windows")]
+        let home = temp.path().to_path_buf();
+        let _home = PackHomeGuard::set(&home);
         let db = crate::database::Database::memory().unwrap();
         let root = SkillService::get_ssot_dir().unwrap();
         let directory = "pack-link-skill";
