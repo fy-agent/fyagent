@@ -63,6 +63,10 @@ const CI_POLICY_FILES = new Set([
 ]);
 
 const RELEASE_CONTROL_FILES = new Set([
+  ".github/workflows/_reusable-build-macos.yml",
+  ".github/workflows/_reusable-build-windows.yml",
+  ".github/workflows/_reusable-publish.yml",
+  ".github/workflows/_reusable-verify-sign.yml",
   ".github/workflows/release.yml",
   ".github/workflows/windows-installer-lifecycle.yml",
   ".github/workflows/windows-offline-sign-return.yml",

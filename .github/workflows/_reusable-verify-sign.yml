@@ -1,0 +1,536 @@
+name: Reusable Windows Verification and Sealing
+
+on:
+  workflow_call:
+    inputs:
+      app_version:
+        required: true
+        type: string
+      release_tag:
+        required: true
+        type: string
+      source_sha:
+        required: true
+        type: string
+      workflow_sha:
+        required: true
+        type: string
+      release_mode:
+        required: true
+        type: string
+      repair:
+        required: true
+        type: string
+      windows_signing_rehearsal:
+        required: true
+        type: string
+      windows_byte_source:
+        required: true
+        type: string
+      generated_at:
+        required: true
+        type: string
+      ci_run_id:
+        required: false
+        type: string
+      ci_run_attempt:
+        required: false
+        type: string
+      pinned_artifact_id:
+        required: false
+        type: string
+      eligibility_result:
+        required: true
+        type: string
+      build_macos_result:
+        required: true
+        type: string
+      windows_build_result:
+        required: true
+        type: string
+      build_windows_result:
+        required: false
+        type: string
+      admit_offline_result:
+        required: false
+        type: string
+      pin_result:
+        required: true
+        type: string
+      sign_windows_result:
+        required: true
+        type: string
+    outputs:
+      verify_assets_result:
+        description: "Set to success when verify-assets completed; empty when skipped."
+        value: ${{ jobs['verify-assets'].outputs.status }}
+
+permissions:
+  contents: read
+
+jobs:
+  prove-windows-preflight:
+    name: Windows ${{ matrix.architecture }} unsigned preflight sealing
+    if: "${{ !cancelled() && inputs.eligibility_result == 'success' && inputs.pin_result == 'success' && inputs.release_mode == 'preflight' && inputs.windows_signing_rehearsal != 'true' && inputs.windows_byte_source == 'rebuild' && github.event_name == 'workflow_dispatch' }}"
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target_group: windows-x64
+            architecture: x64
+          - runner: windows-11-vs2026-arm
+            target_group: windows-arm64
+            architecture: arm64
+    env:
+      APP_VERSION: ${{ inputs.app_version }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+    steps:
+      - name: Checkout immutable preflight boundary
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source_sha }}
+
+      - name: Setup exact preflight Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+
+      - name: Verify clean native preflight runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedRunnerArch = if ('${{ matrix.architecture }}' -eq 'arm64') { 'ARM64' } else { 'X64' }
+          if ($env:RUNNER_ARCH -cne $expectedRunnerArch) {
+            throw "Windows preflight runner architecture $env:RUNNER_ARCH is not native $expectedRunnerArch"
+          }
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA) {
+            throw 'Windows preflight checkout is not the frozen source SHA'
+          }
+          $declaredNodeVersion = (Get-Content -LiteralPath .node-version -Raw).Trim()
+          $actualNodeVersion = (node --version).TrimStart('v')
+          if ($actualNodeVersion -cne $declaredNodeVersion -or $actualNodeVersion -cne '24.19.0') {
+            throw "Windows preflight Node.js drift: declared=$declaredNodeVersion actual=$actualNodeVersion"
+          }
+
+      - name: Download immutable pre-signer build inputs for preflight
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ inputs.pinned_artifact_id }}
+          path: trusted-build-inputs
+
+      - name: Verify immutable pre-signer build inputs for preflight
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/release/pin-release-build-inputs.mjs verify `
+            trusted-build-inputs $env:APP_VERSION $env:SOURCE_SHA
+          if ($LASTEXITCODE -ne 0) {
+            throw "Pinned release build input verification failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Admit exact raw Windows preflight candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedName = "FyAgent-$env:APP_VERSION-Windows-${{ matrix.architecture }}-setup.exe"
+          $entries = @(Get-ChildItem -LiteralPath 'trusted-build-inputs/raw-${{ matrix.target_group }}' -Force)
+          if ($entries.Count -ne 1 -or -not ($entries[0] -is [IO.FileInfo])) {
+            throw "Expected exactly one downloaded raw Windows candidate, found $($entries.Count)"
+          }
+          $candidate = $entries[0]
+          $candidateIsInvalid = (
+            $candidate.Name -cne $expectedName -or
+            $candidate.Length -le 0 -or
+            ($candidate.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
+          )
+          if ($candidateIsInvalid) {
+            throw 'Downloaded raw Windows candidate is not the exact expected regular file'
+          }
+          New-Item -ItemType Directory -Force release-assets, signing-fragments | Out-Null
+          $assetPath = Join-Path release-assets $expectedName
+          Copy-Item -LiteralPath $candidate.FullName -Destination $assetPath
+          "FYAGENT_WINDOWS_ASSET=$assetPath" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "FYAGENT_WINDOWS_SIGNING_FRAGMENT=signing-fragments/windows-signing-${{ matrix.architecture }}.json" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Prove unsigned preflight Windows setup executable
+        shell: pwsh
+        env:
+          FYAGENT_WINDOWS_SIGNING_MODE: unsigned
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/release/windows-signing.mjs asset `
+            --asset $env:FYAGENT_WINDOWS_ASSET `
+            --architecture '${{ matrix.architecture }}' `
+            --version $env:APP_VERSION `
+            --source-sha $env:SOURCE_SHA `
+            --output $env:FYAGENT_WINDOWS_SIGNING_FRAGMENT
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows unsigned preflight evidence failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Validate unsigned Windows preflight output before immutable upload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $assetItem = Get-Item -LiteralPath $env:FYAGENT_WINDOWS_ASSET -Force
+          $fragmentItem = Get-Item -LiteralPath $env:FYAGENT_WINDOWS_SIGNING_FRAGMENT -Force
+          if (-not ($assetItem -is [IO.FileInfo]) -or
+              ($assetItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+              $assetItem.Length -le 0 -or
+              -not ($fragmentItem -is [IO.FileInfo]) -or
+              ($fragmentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+              $fragmentItem.Length -le 0) {
+            throw 'Windows preflight output is not an exact pair of non-empty regular files'
+          }
+          $fragment = Get-Content -LiteralPath $fragmentItem.FullName -Raw | ConvertFrom-Json -Depth 8
+          $expectedAssetName = "FyAgent-$env:APP_VERSION-Windows-${{ matrix.architecture }}-setup.exe"
+          $assetSha256 = (Get-FileHash -LiteralPath $assetItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($fragment.schema -cne 'fyagent-windows-signing-asset/v1' -or
+              $fragment.version -cne $env:APP_VERSION -or
+              $fragment.sourceSha -cne $env:SOURCE_SHA -or
+              $fragment.mode -cne 'unsigned' -or
+              $fragment.asset.name -cne $expectedAssetName -or
+              $fragment.asset.architecture -cne '${{ matrix.architecture }}' -or
+              [int64]$fragment.asset.sizeBytes -ne $assetItem.Length -or
+              $fragment.asset.sha256 -cne $assetSha256 -or
+              $fragment.asset.signature.status -cne 'NotSigned' -or
+              $null -ne $fragment.asset.signature.publisher -or
+              $null -ne $fragment.asset.signature.signerCertificate -or
+              $null -ne $fragment.asset.signature.timestampCertificate) {
+            throw 'Windows preflight output is not strictly unsigned and byte-bound'
+          }
+
+      - name: Upload sealed Windows preflight installer
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: installers-${{ matrix.target_group }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload sealed Windows preflight signing fragment
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: signing-${{ matrix.target_group }}
+          path: signing-fragments/*
+          if-no-files-found: error
+          retention-days: 7
+
+  seal-windows-formal:
+    name: Windows ${{ matrix.architecture }} fresh formal verification and sealing
+    if: "${{ !cancelled() && inputs.eligibility_result == 'success' && inputs.pin_result == 'success' && inputs.sign_windows_result == 'success' && ((inputs.release_mode == 'formal' && inputs.windows_byte_source != 'offline-sealed' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'preflight' && inputs.windows_signing_rehearsal == 'true' && inputs.windows_byte_source == 'rebuild')) }}"
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target_group: windows-x64
+            architecture: x64
+          - runner: windows-11-vs2026-arm
+            target_group: windows-arm64
+            architecture: arm64
+    env:
+      APP_VERSION: ${{ inputs.app_version }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      WINDOWS_SIGNING_REHEARSAL: ${{ inputs.windows_signing_rehearsal }}
+      PUBLIC_SIGNING_MODE: ${{ vars.FYAGENT_WINDOWS_SIGNING_MODE }}
+      PUBLIC_SIGNER_BACKEND: ${{ vars.FYAGENT_WINDOWS_SIGNER_BACKEND }}
+      PUBLIC_EXPECTED_PUBLISHER: ${{ vars.FYAGENT_WINDOWS_SIGN_EXPECTED_PUBLISHER }}
+      PUBLIC_EXPECTED_CERTIFICATE_SHA256: ${{ vars.FYAGENT_WINDOWS_SIGN_EXPECTED_CERTIFICATE_SHA256 }}
+    steps:
+      - name: Checkout immutable formal verification boundary
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source_sha }}
+
+      - name: Setup exact formal verification Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+
+      - name: Verify fresh native formal sealer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedRunnerArch = if ('${{ matrix.architecture }}' -eq 'arm64') { 'ARM64' } else { 'X64' }
+          if ($env:RUNNER_ARCH -cne $expectedRunnerArch) {
+            throw "Windows formal sealer architecture $env:RUNNER_ARCH is not native $expectedRunnerArch"
+          }
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA) {
+            throw 'Windows formal sealer checkout is not the frozen source SHA'
+          }
+          $declaredNodeVersion = (Get-Content -LiteralPath .node-version -Raw).Trim()
+          $actualNodeVersion = (node --version).TrimStart('v')
+          if ($actualNodeVersion -cne $declaredNodeVersion -or $actualNodeVersion -cne '24.19.0') {
+            throw "Windows formal sealer Node.js drift: declared=$declaredNodeVersion actual=$actualNodeVersion"
+          }
+
+      - name: Download immutable pre-signer build inputs for independent verification
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ inputs.pinned_artifact_id }}
+          path: trusted-build-inputs
+
+      - name: Verify immutable pre-signer build inputs independently
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/release/pin-release-build-inputs.mjs verify `
+            trusted-build-inputs $env:APP_VERSION $env:SOURCE_SHA
+          if ($LASTEXITCODE -ne 0) {
+            throw "Pinned release build input verification failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Download untrusted formal Windows candidate
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: formal-candidate-${{ matrix.target_group }}
+          path: formal-verification/candidate
+
+      - name: Admit exact raw and formal candidate pair
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedName = "FyAgent-$env:APP_VERSION-Windows-${{ matrix.architecture }}-setup.exe"
+          $rawEntries = @(Get-ChildItem -LiteralPath 'trusted-build-inputs/raw-${{ matrix.target_group }}' -Force)
+          $candidateEntries = @(Get-ChildItem -LiteralPath formal-verification/candidate -Force)
+          foreach ($entries in @($rawEntries, $candidateEntries)) {
+            if ($entries.Count -ne 1 -or
+                -not ($entries[0] -is [IO.FileInfo]) -or
+                $entries[0].Name -cne $expectedName -or
+                ($entries[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+                $entries[0].Length -le 0) {
+              throw 'Formal verification input is not the exact expected regular file'
+            }
+          }
+          New-Item -ItemType Directory -Force release-assets, signing-fragments | Out-Null
+          $finalAsset = Join-Path release-assets $expectedName
+          Copy-Item -LiteralPath $candidateEntries[0].FullName -Destination $finalAsset
+          "FYAGENT_WINDOWS_RAW_ASSET=$($rawEntries[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "FYAGENT_WINDOWS_FINAL_ASSET=$finalAsset" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "FYAGENT_WINDOWS_SIGNING_FRAGMENT=signing-fragments/windows-signing-${{ matrix.architecture }}.json" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Independently verify and seal formal Windows candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commonArguments = @(
+            'scripts/release/windows-signing.mjs',
+            'verify-sealed',
+            '--raw', $env:FYAGENT_WINDOWS_RAW_ASSET,
+            '--candidate', $env:FYAGENT_WINDOWS_FINAL_ASSET,
+            '--architecture', '${{ matrix.architecture }}',
+            '--version', $env:APP_VERSION,
+            '--source-sha', $env:SOURCE_SHA,
+            '--output', $env:FYAGENT_WINDOWS_SIGNING_FRAGMENT
+          )
+          if ($env:WINDOWS_SIGNING_REHEARSAL -ceq 'true') {
+            $env:PUBLIC_SIGNING_MODE = 'provider'
+          }
+          if ($env:WINDOWS_SIGNING_REHEARSAL -ceq 'true' -and $env:PUBLIC_SIGNER_BACKEND -cne 'digicert-keylocker') {
+            $policy = Get-Content -LiteralPath 'docs/release/windows-offline-signing-policy.json' -Raw | ConvertFrom-Json
+            if ($policy.schema -cne 'fyagent-windows-offline-signing-policy/v1') {
+              throw 'Signed preflight requires the pinned signing policy.'
+            }
+            $env:PUBLIC_EXPECTED_PUBLISHER = $policy.publisher
+            $env:PUBLIC_EXPECTED_CERTIFICATE_SHA256 = $policy.certificateSha256
+          }
+          if ($env:PUBLIC_SIGNING_MODE -cne 'provider' -or
+              [string]$env:PUBLIC_EXPECTED_PUBLISHER -ceq '' -or
+              [string]$env:PUBLIC_EXPECTED_CERTIFICATE_SHA256 -ceq '') {
+            throw 'Formal Windows verification requires a configured signing provider and certificate policy.'
+          }
+          & node @commonArguments `
+            --mode provider `
+            --expected-publisher $env:PUBLIC_EXPECTED_PUBLISHER `
+            --expected-certificate-sha256 $env:PUBLIC_EXPECTED_CERTIFICATE_SHA256
+          if ($LASTEXITCODE -ne 0) {
+            throw "Independent Windows formal verification failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Upload independently sealed final Windows installer
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: installers-${{ matrix.target_group }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload independently generated Windows signing fragment
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: signing-${{ matrix.target_group }}
+          path: signing-fragments/*
+          if-no-files-found: error
+          retention-days: 7
+
+  verify-assets:
+    name: Verify exact installers and generate evidence
+    if: ${{ always() && inputs.eligibility_result == 'success' && inputs.build_macos_result == 'success' && inputs.windows_build_result == 'success' && inputs.pin_result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.release_mode == 'preflight' && inputs.windows_signing_rehearsal != 'true' && inputs.windows_byte_source == 'rebuild' && inputs.build_windows_result == 'success' && inputs.admit_offline_result == '' && needs['prove-windows-preflight'].result == 'success' && inputs.sign_windows_result == 'skipped' && needs['seal-windows-formal'].result == 'skipped') || ((((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && inputs.release_mode == 'formal') || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'preflight' && inputs.windows_signing_rehearsal == 'true')) && inputs.windows_byte_source == 'rebuild' && inputs.build_windows_result == 'success' && inputs.admit_offline_result == '' && needs['prove-windows-preflight'].result == 'skipped' && inputs.sign_windows_result == 'success' && needs['seal-windows-formal'].result == 'success') || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && inputs.release_mode == 'formal' && inputs.windows_byte_source == 'offline-sealed' && inputs.build_windows_result == '' && inputs.admit_offline_result == 'success' && needs['prove-windows-preflight'].result == 'skipped' && inputs.sign_windows_result == 'skipped' && needs['seal-windows-formal'].result == 'skipped')) }}
+    needs: [prove-windows-preflight, seal-windows-formal]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      status: ${{ steps.job-status.outputs.status }}
+    env:
+      APP_VERSION: ${{ inputs.app_version }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      TRUSTED_WORKFLOW_SHA: ${{ inputs.workflow_sha }}
+      RELEASE_MODE: ${{ inputs.release_mode }}
+      WINDOWS_SIGNING_REHEARSAL: ${{ inputs.windows_signing_rehearsal }}
+      GENERATED_AT: ${{ inputs.generated_at }}
+      EXPECTED_CI_RUN_ID: ${{ inputs.ci_run_id }}
+      EXPECTED_CI_RUN_ATTEMPT: ${{ inputs.ci_run_attempt }}
+      WINDOWS_BYTE_SOURCE: ${{ inputs.windows_byte_source }}
+      FYAGENT_FORMAL_REPAIR: ${{ inputs.repair }}
+    steps:
+      - name: Checkout evidence generators
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ inputs.workflow_sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+
+      - name: Download immutable pre-signer build inputs by artifact ID
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ inputs.pinned_artifact_id }}
+          path: trusted-build-inputs
+
+      - name: Verify and stage immutable pre-signer build inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/release/pin-release-build-inputs.mjs verify \
+            trusted-build-inputs "$APP_VERSION" "$SOURCE_SHA"
+          mkdir downloaded-installers downloaded-metadata
+          cp -R trusted-build-inputs/installers-* downloaded-installers/
+          cp -R trusted-build-inputs/metadata-* downloaded-metadata/
+
+      - name: Download sealed Windows installers
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: installers-windows-*
+          path: downloaded-installers
+
+      - name: Download private Windows signing fragments
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: signing-*
+          path: downloaded-signing
+
+      - name: Download offline admission proof
+        if: inputs.windows_byte_source == 'offline-sealed'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: windows-offline-admission-proof
+          path: admission-proof
+
+      - name: Verify exact three installers and generate three machine-readable subjects
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$FYAGENT_FORMAL_REPAIR" = true ]; then
+            [ "$RELEASE_MODE" = formal ]
+            [ "$GITHUB_WORKFLOW_REF" = "fy-agent/fyagent/.github/workflows/release.yml@refs/heads/main" ]
+            [ "$TRUSTED_WORKFLOW_SHA" = "$GITHUB_WORKFLOW_SHA" ]
+            [ "$TRUSTED_WORKFLOW_SHA" != "$SOURCE_SHA" ]
+          elif [ "$RELEASE_MODE" = formal ]; then
+            [ "$GITHUB_WORKFLOW_REF" = "fy-agent/fyagent/.github/workflows/release.yml@refs/tags/$RELEASE_TAG" ]
+            [ "$TRUSTED_WORKFLOW_SHA" = "$SOURCE_SHA" ]
+          fi
+          node scripts/release/collect-workflow-artifacts.mjs \
+            installers downloaded-installers installers "$APP_VERSION"
+          node scripts/release/collect-workflow-artifacts.mjs \
+            metadata downloaded-metadata platform-metadata "$APP_VERSION"
+          node scripts/release/collect-workflow-artifacts.mjs \
+            signing downloaded-signing signing-fragments "$APP_VERSION"
+          node scripts/release/verify-release-files.mjs installers installers "$APP_VERSION"
+          node scripts/release/verify-windows-setup-icon.mjs "installers/FyAgent-$APP_VERSION-Windows-x64-setup.exe" src-tauri/icons/icon.ico
+          node scripts/release/verify-windows-setup-icon.mjs "installers/FyAgent-$APP_VERSION-Windows-arm64-setup.exe" src-tauri/icons/icon.ico
+          mkdir verified-subjects
+          cp installers/* verified-subjects/
+          case "$WINDOWS_BYTE_SOURCE" in
+            rebuild)
+              node scripts/release/windows-signing.mjs aggregate \
+                --x64-status signing-fragments/windows-signing-x64.json \
+                --arm64-status signing-fragments/windows-signing-arm64.json \
+                --assets-directory installers \
+                --version "$APP_VERSION" \
+                --source-sha "$SOURCE_SHA" \
+                --output verified-subjects/signing-status.json
+              if [ "$RELEASE_MODE" = formal ] || [ "$WINDOWS_SIGNING_REHEARSAL" = true ]; then
+                jq -e '.mode == "signed" and all(.assets[]; .signature.status == "Valid")' \
+                  verified-subjects/signing-status.json >/dev/null
+              fi
+              node scripts/release/generate-build-metadata.mjs \
+                platform-metadata "$APP_VERSION" "$RELEASE_TAG" "$SOURCE_SHA" \
+                "$GITHUB_REPOSITORY" "$GITHUB_REPOSITORY_ID" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+                "$GITHUB_EVENT_NAME" "$RELEASE_MODE" "$GITHUB_WORKFLOW_REF" \
+                "$TRUSTED_WORKFLOW_SHA" \
+                "$EXPECTED_CI_RUN_ID" "$EXPECTED_CI_RUN_ATTEMPT" "$GENERATED_AT" \
+                verified-subjects/build-metadata.json
+              ;;
+            offline-sealed)
+              test -f admission-proof/admission-proof.json
+              artifact_source="$(node -p 'JSON.parse(require("fs").readFileSync("admission-proof/admission-proof.json","utf8")).artifactSourceSha')"
+              node scripts/release/windows-signing.mjs aggregate \
+                --x64-status signing-fragments/windows-signing-x64.json \
+                --arm64-status signing-fragments/windows-signing-arm64.json \
+                --assets-directory installers \
+                --version "$APP_VERSION" \
+                --source-sha "$artifact_source" \
+                --output artifact-signing-status.json
+              node scripts/release/windows-formal-offline-admission.mjs bind-status \
+                --status artifact-signing-status.json \
+                --proof admission-proof/admission-proof.json \
+                --output verified-subjects/signing-status.json
+              FYAGENT_WINDOWS_OFFLINE_PROOF=admission-proof/admission-proof.json \
+                node scripts/release/generate-build-metadata.mjs \
+                platform-metadata "$APP_VERSION" "$RELEASE_TAG" "$SOURCE_SHA" \
+                "$GITHUB_REPOSITORY" "$GITHUB_REPOSITORY_ID" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+                "$GITHUB_EVENT_NAME" "$RELEASE_MODE" "$GITHUB_WORKFLOW_REF" \
+                "$TRUSTED_WORKFLOW_SHA" \
+                "$EXPECTED_CI_RUN_ID" "$EXPECTED_CI_RUN_ATTEMPT" "$GENERATED_AT" \
+                verified-subjects/build-metadata.json
+              ;;
+            *)
+              echo "Unsupported Windows byte source: $WINDOWS_BYTE_SOURCE" >&2
+              exit 1
+              ;;
+          esac
+          node scripts/generate-download-manifest.mjs \
+            installers "$APP_VERSION" "$RELEASE_TAG" "$SOURCE_SHA" \
+            'https://github.com/fy-agent/fyagent/releases/download' "$GENERATED_AT" \
+            verified-subjects/download-manifest.json
+          node scripts/release/verify-release-files.mjs subjects verified-subjects "$APP_VERSION"
+
+      - name: Upload the exact six attestation subjects
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: verified-attestation-subjects
+          path: verified-subjects/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Record job completion status
+        id: job-status
+        shell: bash
+        run: |
+          printf 'status=success\n' >> "$GITHUB_OUTPUT"

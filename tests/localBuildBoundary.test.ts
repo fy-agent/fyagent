@@ -531,7 +531,15 @@ describe("local build boundary", () => {
   });
 
   it("retains native release targets for all three platform groups", () => {
-    const release = read(".github/workflows/release.yml");
+    const releaseEntry = read(".github/workflows/release.yml");
+    const reusableRefs = [
+      ...releaseEntry.matchAll(
+        /^\s+uses:\s+\.\/(\.github\/workflows\/_reusable-[a-z0-9-]+\.yml)\s*$/gmu,
+      ),
+    ].map((match) => match[1]);
+    const release = [releaseEntry, ...reusableRefs.map((ref) => read(ref))].join(
+      "\n",
+    );
     for (const contract of [
       "runner: windows-2025",
       "target_group: windows-x64",

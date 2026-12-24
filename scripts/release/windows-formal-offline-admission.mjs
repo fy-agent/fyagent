@@ -29,6 +29,10 @@ export const OFFLINE_RETURN_WORKFLOW_PATH =
 // Native build jobs do not execute these paths. release.yml is further pinned:
 // its product build jobs must stay byte-identical except the admission gate.
 export const WORKFLOW_ONLY_PATHS = Object.freeze([
+  ".github/workflows/_reusable-build-macos.yml",
+  ".github/workflows/_reusable-build-windows.yml",
+  ".github/workflows/_reusable-publish.yml",
+  ".github/workflows/_reusable-verify-sign.yml",
   ".github/workflows/release.yml",
   ".trellis/spec/backend/github-release-workflow.md",
   "docs/fyagent/development/ci-release/release.md",
@@ -337,6 +341,69 @@ function assertWorkflowOnlyDiff(diffStatusText) {
     }
   }
   return [...new Set(paths)].sort((left, right) => left.localeCompare(right, "en"));
+}
+
+const LOCAL_REUSABLE_WORKFLOW_REF =
+  /^\s+uses:\s+(\.\/\.github\/workflows\/_reusable-[a-z0-9-]+\.yml)\s*$/gmu;
+
+export function resolveReleaseWorkflowText(workflowPath) {
+  const entryPath = path.resolve(workflowPath);
+  const entryText = readTextFile(entryPath, "release workflow");
+  const normalizedEntry = entryText.replace(/\r\n/gu, "\n");
+  const refs = [
+    ...normalizedEntry.matchAll(LOCAL_REUSABLE_WORKFLOW_REF),
+  ].map((match) => match[1]);
+  if (refs.length === 0) return entryText;
+
+  // Entry lives at <repo>/.github/workflows/<name>.yml
+  const repoRoot = path.resolve(path.dirname(entryPath), "..", "..");
+  const workflowsRoot = path.join(repoRoot, ".github", "workflows");
+  const visited = new Set([path.basename(entryPath)]);
+  const implementationJobBlocks = [];
+
+  const collectJobs = (source) => {
+    const jobsMarker = "\njobs:\n";
+    const jobsStart = source.indexOf(jobsMarker);
+    assert(jobsStart >= 0, "Release workflow is missing jobs mapping");
+    const jobsBody = source.slice(jobsStart + jobsMarker.length);
+    const lines = jobsBody.split("\n");
+    const starts = [];
+    for (let index = 0; index < lines.length; index += 1) {
+      if (/^  [A-Za-z0-9_-]+:\s*$/u.test(lines[index])) {
+        starts.push(index);
+      }
+    }
+    for (let i = 0; i < starts.length; i += 1) {
+      const startLine = starts[i];
+      const endLine = i + 1 < starts.length ? starts[i + 1] : lines.length;
+      const block = lines.slice(startLine, endLine).join("\n").trimEnd();
+      if (/^    uses:\s+\.\/\.github\/workflows\//mu.test(block)) continue;
+      implementationJobBlocks.push(block);
+    }
+  };
+
+  collectJobs(normalizedEntry);
+  const queue = [...refs];
+  while (queue.length > 0) {
+    const ref = queue.shift();
+    const targetPath = path.resolve(repoRoot, ref);
+    const relativeToWorkflows = path.relative(workflowsRoot, targetPath);
+    assert(
+      relativeToWorkflows &&
+        !relativeToWorkflows.startsWith("..") &&
+        !path.isAbsolute(relativeToWorkflows) &&
+        /^_reusable-[a-z0-9-]+\.yml$/u.test(relativeToWorkflows),
+      `Invalid local reusable workflow reference: ${ref}`,
+    );
+    if (visited.has(relativeToWorkflows)) continue;
+    visited.add(relativeToWorkflows);
+    const reusableText = readTextFile(targetPath, ref).replace(/\r\n/gu, "\n");
+    collectJobs(reusableText);
+    for (const nested of reusableText.matchAll(LOCAL_REUSABLE_WORKFLOW_REF)) {
+      queue.push(nested[1]);
+    }
+  }
+  return `name: Release\n\njobs:\n${implementationJobBlocks.join("\n")}\n`;
 }
 
 export function extractWorkflowJob(workflowText, name) {
@@ -896,13 +963,11 @@ function runCli(args = process.argv.slice(2)) {
       artifactLsTree: readTextFile(optionValue(options, "--artifact-tree"), "artifact tree"),
       releaseLsTree: readTextFile(optionValue(options, "--release-tree"), "release tree"),
       diffStatus: readTextFile(optionValue(options, "--diff"), "release diff"),
-      artifactWorkflow: readTextFile(
+      artifactWorkflow: resolveReleaseWorkflowText(
         optionValue(options, "--artifact-workflow"),
-        "artifact workflow",
       ),
-      releaseWorkflow: readTextFile(
+      releaseWorkflow: resolveReleaseWorkflowText(
         optionValue(options, "--release-workflow"),
-        "release workflow",
       ),
       preflightRun: readJsonFile(optionValue(options, "--preflight-run"), "preflight run"),
       offlineRun: readJsonFile(optionValue(options, "--offline-run"), "offline run"),
@@ -948,13 +1013,11 @@ function runCli(args = process.argv.slice(2)) {
       artifactLsTree: readTextFile(optionValue(options, "--artifact-tree"), "artifact tree"),
       releaseLsTree: readTextFile(optionValue(options, "--release-tree"), "release tree"),
       diffStatus: readTextFile(optionValue(options, "--diff"), "release diff"),
-      artifactWorkflow: readTextFile(
+      artifactWorkflow: resolveReleaseWorkflowText(
         optionValue(options, "--artifact-workflow"),
-        "artifact workflow",
       ),
-      releaseWorkflow: readTextFile(
+      releaseWorkflow: resolveReleaseWorkflowText(
         optionValue(options, "--release-workflow"),
-        "release workflow",
       ),
       preflightRun: readJsonFile(optionValue(options, "--preflight-run"), "preflight run"),
       offlineRun: readJsonFile(optionValue(options, "--offline-run"), "offline run"),

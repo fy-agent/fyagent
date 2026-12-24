@@ -29,6 +29,7 @@ import {
   productTreeHash,
   proveFormalOfflineAdmission,
   readFormalOfflineAdmissionManifest,
+  resolveReleaseWorkflowText,
   type FormalOfflineAdmissionInput,
   type FormalOfflineAdmissionProof,
   stageMetadataForAggregate,
@@ -42,7 +43,7 @@ const ARTIFACT_SOURCE = "4f5e0543bae400e0c4447c10c164cd7e285f01df";
 const TAGGED_RELEASE = "b581222135e3db66e0e6e3fdba908662bc60dcda";
 const RELEASE_SOURCE = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const PRODUCT_JOB_FINGERPRINT =
-  "4a6cf3408ee3c566dc918fc6b82cab83f7dcbcd6632cf3fed0526a65b6d3ce1e";
+  "21b2c0daf1b85e289ace76296a2e2417830cced9afcf32745cd0fb3d0d542daa";
 const BLOB = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 function sha256(bytes: Buffer): string {
@@ -325,9 +326,8 @@ describe("formal offline Windows admission", () => {
     expect(() => productTreeHash(quotedTree)).toThrow(
       /git ls-tree path must be unquoted/,
     );
-    expect(productJobFingerprint(readFileSync(
+    expect(productJobFingerprint(resolveReleaseWorkflowText(
       path.join(ROOT, ".github/workflows/release.yml"),
-      "utf8",
     ))).toBe(PRODUCT_JOB_FINGERPRINT);
   });
 

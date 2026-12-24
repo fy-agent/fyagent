@@ -1,0 +1,601 @@
+name: Reusable Windows Build
+
+on:
+  workflow_call:
+    inputs:
+      app_version:
+        required: true
+        type: string
+      release_tag:
+        required: true
+        type: string
+      source_sha:
+        required: true
+        type: string
+      release_mode:
+        required: true
+        type: string
+      windows_byte_source:
+        required: true
+        type: string
+      ci_run_id:
+        required: false
+        type: string
+      ci_run_attempt:
+        required: false
+        type: string
+    outputs:
+      build_windows_result:
+        description: "Set to success when build-windows completed; empty when skipped."
+        value: ${{ jobs['build-windows'].outputs.status }}
+      admit_offline_result:
+        description: "Set to success when admit-offline-windows-formal completed; empty when skipped."
+        value: ${{ jobs['admit-offline-windows-formal'].outputs.status }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Windows ${{ matrix.architecture }} NSIS installer
+    if: inputs.windows_byte_source != 'offline-sealed'
+    permissions:
+      contents: read
+    outputs:
+      status: ${{ steps.job-status.outputs.status }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target_group: windows-x64
+            architecture: x64
+            rust_target: x86_64-pc-windows-msvc
+          - runner: windows-11-vs2026-arm
+            target_group: windows-arm64
+            architecture: arm64
+            rust_target: aarch64-pc-windows-msvc
+    env:
+      APP_VERSION: ${{ inputs.app_version }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      RELEASE_MODE: ${{ inputs.release_mode }}
+      EXPECTED_CI_RUN_ID: ${{ inputs.ci_run_id }}
+      EXPECTED_CI_RUN_ATTEMPT: ${{ inputs.ci_run_attempt }}
+    steps:
+      - name: Checkout immutable source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source_sha }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+        with:
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          toolchain: 1.97.1
+          target: ${{ matrix.rust_target }}
+          cache: false
+
+      - name: Verify native runner and frozen toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedRunnerArch = if ('${{ matrix.architecture }}' -eq 'arm64') { 'ARM64' } else { 'X64' }
+          if ($env:RUNNER_ARCH -cne $expectedRunnerArch) {
+            throw "Windows runner architecture $env:RUNNER_ARCH is not native $expectedRunnerArch"
+          }
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA) {
+            throw 'Windows checkout is not the frozen source SHA'
+          }
+          pnpm run version:check -- --tag $env:RELEASE_TAG
+          $nodeVersion = node --version
+          $pnpmVersion = pnpm --version
+          $rustVersion = rustc --version
+          if ($nodeVersion -cne 'v24.19.0' -or $pnpmVersion -cne '10.12.3' -or
+              -not $rustVersion.StartsWith('rustc 1.97.1 ', [StringComparison]::Ordinal)) {
+            throw "Toolchain drift: node=$nodeVersion pnpm=$pnpmVersion rustc=$rustVersion"
+          }
+          "ACTUAL_NODE_VERSION=$nodeVersion" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "ACTUAL_PNPM_VERSION=$pnpmVersion" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "ACTUAL_RUST_VERSION=$rustVersion" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configure native LLVM on Windows ARM64
+        if: matrix.architecture == 'arm64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin 'clang.exe') -PathType Leaf)) {
+            throw "Native LLVM was not found at $llvmBin"
+          }
+          "LIBCLANG_PATH=$llvmBin" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CLANG_PATH=$(Join-Path $llvmBin 'clang.exe')" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          $llvmBin | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Install locked frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify Windows NSIS source contract before build
+        run: node scripts/release/verify-windows-nsis-contract.mjs
+
+      - name: Build Windows application executable
+        shell: pwsh
+        env:
+          FYAGENT_WINDOWS_MANIFEST: release
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ('${{ matrix.architecture }}' -eq 'arm64') {
+            pnpm tauri build --target '${{ matrix.rust_target }}' --no-bundle
+            $targetRoot = 'src-tauri/target/${{ matrix.rust_target }}/release'
+          } else {
+            pnpm tauri build --no-bundle
+            $targetRoot = 'src-tauri/target/release'
+          }
+          $exePath = Join-Path $targetRoot 'fyagent.exe'
+          if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "Windows release executable not found: $exePath"
+          }
+          "FYAGENT_WINDOWS_TARGET_ROOT=$targetRoot" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "FYAGENT_WINDOWS_EXE=$exePath" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Verify elevated release manifest before NSIS bundle
+        shell: pwsh
+        run: |
+          ./scripts/release/verify-windows-release-manifest.ps1 `
+            -ExePath $env:FYAGENT_WINDOWS_EXE `
+            -AppVersion $env:APP_VERSION `
+            -Architecture '${{ matrix.architecture }}' `
+            -Phase before-nsis-bundle
+
+      - name: Bundle Windows NSIS setup executable
+        shell: pwsh
+        env:
+          FYAGENT_WINDOWS_MANIFEST: release
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ('${{ matrix.architecture }}' -eq 'arm64') {
+            pnpm tauri bundle --target '${{ matrix.rust_target }}' --bundles nsis --verbose
+            $bundleExitCode = $LASTEXITCODE
+          } else {
+            pnpm tauri bundle --bundles nsis --verbose
+            $bundleExitCode = $LASTEXITCODE
+          }
+          if ($bundleExitCode -ne 0) {
+            throw "Tauri NSIS bundle failed with exit code $bundleExitCode"
+          }
+          $setups = @(
+            Get-ChildItem -Path (Join-Path $env:FYAGENT_WINDOWS_TARGET_ROOT 'bundle/nsis') `
+              -Recurse -Filter *.exe -File -ErrorAction Stop
+          )
+          if ($setups.Count -ne 1) {
+            throw "Expected exactly one raw Windows NSIS setup executable, found $($setups.Count)"
+          }
+          "FYAGENT_WINDOWS_RAW_SETUP=$($setups[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Re-verify elevated application manifest after NSIS bundle
+        shell: pwsh
+        run: |
+          ./scripts/release/verify-windows-release-manifest.ps1 `
+            -ExePath $env:FYAGENT_WINDOWS_EXE `
+            -AppVersion $env:APP_VERSION `
+            -Architecture '${{ matrix.architecture }}' `
+            -Phase after-nsis-bundle
+
+      - name: Re-verify Windows NSIS source contract after bundle
+        run: node scripts/release/verify-windows-nsis-contract.mjs
+
+      - name: Normalize exact unsigned Windows candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force raw-windows-candidate | Out-Null
+          $assetName = "FyAgent-$env:APP_VERSION-Windows-${{ matrix.architecture }}-setup.exe"
+          $assetPath = Join-Path raw-windows-candidate $assetName
+          Copy-Item -LiteralPath $env:FYAGENT_WINDOWS_RAW_SETUP -Destination $assetPath
+          $entries = @(Get-ChildItem -LiteralPath raw-windows-candidate -Force)
+          if ($entries.Count -ne 1 -or -not ($entries[0] -is [IO.FileInfo])) {
+            throw "Expected exactly one normalized raw Windows candidate, found $($entries.Count)"
+          }
+          if (($entries[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+              $entries[0].Length -le 0 -or $entries[0].Name -cne $assetName) {
+            throw 'Normalized raw Windows candidate is not the exact expected regular file'
+          }
+          "FYAGENT_WINDOWS_RAW_ASSET=$assetPath" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Verify raw Windows setup embeds the canonical FyAgent icon
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/release/verify-windows-setup-icon.mjs `
+            $env:FYAGENT_WINDOWS_RAW_ASSET `
+            src-tauri/icons/icon.ico
+          if ($LASTEXITCODE -ne 0) {
+            throw "Raw Windows setup icon verification failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Prove raw Windows candidate is strictly unsigned
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidenceJson = & ./scripts/release/windows-signing-evidence.ps1 `
+            -ArtifactPath $env:FYAGENT_WINDOWS_RAW_ASSET
+          $evidence = $evidenceJson | ConvertFrom-Json -Depth 6
+          if ($evidence.schema -cne 'fyagent-authenticode-evidence/v1' -or
+              $evidence.status -cne 'NotSigned' -or
+              $null -ne $evidence.publisher -or
+              $null -ne $evidence.signerCertificate -or
+              $null -ne $evidence.timestampCertificate) {
+            throw 'Raw Windows candidate is not strictly Authenticode-unsigned'
+          }
+
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $env:FYAGENT_WINDOWS_RAW_ASSET).Path)
+          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) {
+            throw 'Raw Windows candidate does not contain a valid DOS header'
+          }
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ($peOffset -lt 0 -or $peOffset + 26 -gt $bytes.Length -or
+              [BitConverter]::ToUInt32($bytes, $peOffset) -ne 0x00004550) {
+            throw 'Raw Windows candidate does not contain a valid PE header'
+          }
+          $optionalHeaderSize = [BitConverter]::ToUInt16($bytes, $peOffset + 20)
+          $optionalHeaderOffset = $peOffset + 24
+          if ($optionalHeaderOffset + $optionalHeaderSize -gt $bytes.Length) {
+            throw 'Raw Windows candidate optional header is truncated'
+          }
+          $optionalMagic = [BitConverter]::ToUInt16($bytes, $optionalHeaderOffset)
+          switch ($optionalMagic) {
+            0x010b {
+              $numberOfDirectoriesOffset = $optionalHeaderOffset + 92
+              $dataDirectoryOffset = $optionalHeaderOffset + 96
+            }
+            0x020b {
+              $numberOfDirectoriesOffset = $optionalHeaderOffset + 108
+              $dataDirectoryOffset = $optionalHeaderOffset + 112
+            }
+            default { throw 'Raw Windows candidate has an unsupported PE optional header' }
+          }
+          $securityDirectoryOffset = $dataDirectoryOffset + (4 * 8)
+          if ($numberOfDirectoriesOffset + 4 -gt $optionalHeaderOffset + $optionalHeaderSize -or
+              [BitConverter]::ToUInt32($bytes, $numberOfDirectoriesOffset) -lt 5 -or
+              $securityDirectoryOffset + 8 -gt $optionalHeaderOffset + $optionalHeaderSize) {
+            throw 'Raw Windows candidate does not expose the PE security directory'
+          }
+          if ([BitConverter]::ToUInt32($bytes, $securityDirectoryOffset) -ne 0 -or
+              [BitConverter]::ToUInt32($bytes, $securityDirectoryOffset + 4) -ne 0) {
+            throw 'Raw Windows candidate PE security directory is not empty'
+          }
+
+      - name: Record Windows build metadata
+        shell: pwsh
+        env:
+          TARGET_GROUP: ${{ matrix.target_group }}
+          TARGET_PLATFORM: windows
+          TARGET_ARCHITECTURE: ${{ matrix.architecture }}
+          REQUESTED_RUNNER_LABEL: ${{ matrix.runner }}
+          ACTUAL_RUNNER_OS: ${{ runner.os }}
+          ACTUAL_RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nativeToolchainOutput = @(& node scripts/tasks/windows-msvc-env.mjs --json 2>&1)
+          $nativeToolchainExitCode = $LASTEXITCODE
+          $nativeToolchainJson = $nativeToolchainOutput -join "`n"
+          if ($nativeToolchainExitCode -ne 0) {
+            throw "Windows native toolchain inspection failed: $nativeToolchainJson"
+          }
+          $nativeToolchain = $nativeToolchainJson | ConvertFrom-Json
+          if ([string]$nativeToolchain.visualStudio -eq '' -or [string]$nativeToolchain.msvc -eq '') {
+            throw 'Windows native toolchain inspection returned incomplete version facts'
+          }
+          $env:ACTUAL_VISUAL_STUDIO_VERSION = [string]$nativeToolchain.visualStudio
+          $env:ACTUAL_MSVC_VERSION = [string]$nativeToolchain.msvc
+          New-Item -ItemType Directory -Force platform-metadata | Out-Null
+          node scripts/release/write-platform-metadata.mjs "platform-metadata/${{ matrix.target_group }}.json"
+
+      - name: Upload private unsigned Windows candidate
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: raw-${{ matrix.target_group }}
+          path: raw-windows-candidate/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Windows build metadata
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: metadata-${{ matrix.target_group }}
+          path: platform-metadata/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Record job completion status
+        id: job-status
+        shell: bash
+        run: |
+          printf 'status=success\n' >> "$GITHUB_OUTPUT"
+
+  admit-offline-windows-formal:
+    name: Admit sealed offline Windows installers
+    if: inputs.release_mode == 'formal' && inputs.windows_byte_source == 'offline-sealed' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    outputs:
+      status: ${{ steps.job-status.outputs.status }}
+    runs-on: windows-2025
+    permissions:
+      actions: read
+      contents: read
+    env:
+      APP_VERSION: ${{ inputs.app_version }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+    steps:
+      - name: Checkout formal release with artifact history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ inputs.source_sha }}
+
+      - name: Setup exact admission Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+
+      - name: Read the pinned offline admission
+        id: admission
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(node --version)" = "v$(tr -d '\r\n' < .node-version)"
+          node scripts/release/windows-formal-offline-admission.mjs print-dispatch \
+            --manifest docs/release/windows-formal-offline-admission.json \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Require pinned run attempts to still be current
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFLIGHT_RUN_ID: ${{ steps.admission.outputs.preflight_run_id }}
+          PREFLIGHT_RUN_ATTEMPT: ${{ steps.admission.outputs.preflight_run_attempt }}
+          OFFLINE_RUN_ID: ${{ steps.admission.outputs.offline_run_id }}
+          OFFLINE_RUN_ATTEMPT: ${{ steps.admission.outputs.offline_run_attempt }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/fy-agent/fyagent/actions/runs/${PREFLIGHT_RUN_ID}" --jq .run_attempt)" = "$PREFLIGHT_RUN_ATTEMPT"
+          test "$(gh api "repos/fy-agent/fyagent/actions/runs/${OFFLINE_RUN_ID}" --jq .run_attempt)" = "$OFFLINE_RUN_ATTEMPT"
+
+      - name: Download admitted raw x64 installer
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: raw-windows-x64
+          path: admitted-raw/x64
+          run-id: ${{ steps.admission.outputs.preflight_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download admitted raw arm64 installer
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: raw-windows-arm64
+          path: admitted-raw/arm64
+          run-id: ${{ steps.admission.outputs.preflight_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download admitted x64 build metadata
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: metadata-windows-x64
+          path: admitted-metadata/x64
+          run-id: ${{ steps.admission.outputs.preflight_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download admitted arm64 build metadata
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: metadata-windows-arm64
+          path: admitted-metadata/arm64
+          run-id: ${{ steps.admission.outputs.preflight_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download sealed offline Windows installers
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: offline-sealed-windows
+          path: admitted-sealed
+          run-id: ${{ steps.admission.outputs.offline_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Prove the sealed bytes match this release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SOURCE_SHA: ${{ steps.admission.outputs.artifact_source_sha }}
+          PREFLIGHT_RUN_ID: ${{ steps.admission.outputs.preflight_run_id }}
+          PREFLIGHT_RUN_ATTEMPT: ${{ steps.admission.outputs.preflight_run_attempt }}
+          OFFLINE_RUN_ID: ${{ steps.admission.outputs.offline_run_id }}
+          OFFLINE_RUN_ATTEMPT: ${{ steps.admission.outputs.offline_run_attempt }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          if git merge-base --is-ancestor "$ARTIFACT_SOURCE_SHA" HEAD; then
+            ancestor=true
+          else
+            ancestor=false
+          fi
+          git -c core.quotePath=false ls-tree -r "$ARTIFACT_SOURCE_SHA" > artifact-tree.txt
+          git -c core.quotePath=false ls-tree -r HEAD > release-tree.txt
+          git -c core.quotePath=false diff --name-status --find-renames "$ARTIFACT_SOURCE_SHA" HEAD > release.diff
+          git show "$ARTIFACT_SOURCE_SHA:.github/workflows/release.yml" > artifact-workflow.yml
+          gh api "repos/fy-agent/fyagent/actions/runs/${PREFLIGHT_RUN_ID}/attempts/${PREFLIGHT_RUN_ATTEMPT}" > preflight-run.json
+          gh api "repos/fy-agent/fyagent/actions/runs/${OFFLINE_RUN_ID}/attempts/${OFFLINE_RUN_ATTEMPT}" > offline-run.json
+          raw_x64="admitted-raw/x64/FyAgent-${APP_VERSION}-Windows-x64-setup.exe"
+          raw_arm64="admitted-raw/arm64/FyAgent-${APP_VERSION}-Windows-arm64-setup.exe"
+          signed_x64="admitted-sealed/sealed-assets/FyAgent-${APP_VERSION}-Windows-x64-setup.exe"
+          signed_arm64="admitted-sealed/sealed-assets/FyAgent-${APP_VERSION}-Windows-arm64-setup.exe"
+          test -f "$raw_x64"
+          test -f "$raw_arm64"
+          test -f "$signed_x64"
+          test -f "$signed_arm64"
+          test -f admitted-sealed/offline-binding.json
+          test -f admitted-metadata/x64/windows-x64.json
+          test -f admitted-metadata/arm64/windows-arm64.json
+          mkdir -p admitted-metadata/pair
+          cp admitted-metadata/x64/windows-x64.json admitted-metadata/pair/windows-x64.json
+          cp admitted-metadata/arm64/windows-arm64.json admitted-metadata/pair/windows-arm64.json
+          node scripts/release/windows-formal-offline-admission.mjs prove \
+            --manifest docs/release/windows-formal-offline-admission.json \
+            --policy docs/release/windows-offline-signing-policy.json \
+            --release-sha "$SOURCE_SHA" \
+            --ancestor "$ancestor" \
+            --artifact-tree artifact-tree.txt \
+            --release-tree release-tree.txt \
+            --diff release.diff \
+            --artifact-workflow artifact-workflow.yml \
+            --release-workflow .github/workflows/release.yml \
+            --preflight-run preflight-run.json \
+            --offline-run offline-run.json \
+            --binding admitted-sealed/offline-binding.json \
+            --raw-x64 "$raw_x64" \
+            --raw-arm64 "$raw_arm64" \
+            --signed-x64 "$signed_x64" \
+            --signed-arm64 "$signed_arm64" \
+            --output admission-proof.json
+          node scripts/release/windows-formal-offline-admission.mjs assert-metadata \
+            --metadata admitted-metadata/pair \
+            --proof admission-proof.json
+          mkdir -p \
+            upload/raw-windows-x64 \
+            upload/raw-windows-arm64 \
+            upload/metadata-windows-x64 \
+            upload/metadata-windows-arm64 \
+            upload/installers-windows-x64 \
+            upload/installers-windows-arm64 \
+            upload/proof
+          cp "$raw_x64" upload/raw-windows-x64/
+          cp "$raw_arm64" upload/raw-windows-arm64/
+          cp admitted-metadata/pair/windows-x64.json upload/metadata-windows-x64/
+          cp admitted-metadata/pair/windows-arm64.json upload/metadata-windows-arm64/
+          cp "$signed_x64" upload/installers-windows-x64/
+          cp "$signed_arm64" upload/installers-windows-arm64/
+          cp admission-proof.json upload/proof/admission-proof.json
+
+      - name: Independently seal the admitted installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p 'JSON.parse(require("fs").readFileSync("admission-proof.json","utf8")).version')"
+          source_sha="$(node -p 'JSON.parse(require("fs").readFileSync("admission-proof.json","utf8")).artifactSourceSha')"
+          publisher="$(node -p 'JSON.parse(require("fs").readFileSync("admission-proof.json","utf8")).publisher')"
+          certificate="$(node -p 'JSON.parse(require("fs").readFileSync("admission-proof.json","utf8")).certificateSha256')"
+          mkdir -p signing-fragments
+          node scripts/release/windows-signing.mjs verify-sealed \
+            --raw "admitted-raw/x64/FyAgent-${version}-Windows-x64-setup.exe" \
+            --candidate "admitted-sealed/sealed-assets/FyAgent-${version}-Windows-x64-setup.exe" \
+            --architecture x64 \
+            --version "$version" \
+            --source-sha "$source_sha" \
+            --mode provider \
+            --expected-publisher "$publisher" \
+            --expected-certificate-sha256 "$certificate" \
+            --output signing-fragments/windows-signing-x64.json
+          node scripts/release/windows-signing.mjs verify-sealed \
+            --raw "admitted-raw/arm64/FyAgent-${version}-Windows-arm64-setup.exe" \
+            --candidate "admitted-sealed/sealed-assets/FyAgent-${version}-Windows-arm64-setup.exe" \
+            --architecture arm64 \
+            --version "$version" \
+            --source-sha "$source_sha" \
+            --mode provider \
+            --expected-publisher "$publisher" \
+            --expected-certificate-sha256 "$certificate" \
+            --output signing-fragments/windows-signing-arm64.json
+          mkdir -p upload/signing-windows-x64 upload/signing-windows-arm64
+          cp signing-fragments/windows-signing-x64.json upload/signing-windows-x64/
+          cp signing-fragments/windows-signing-arm64.json upload/signing-windows-arm64/
+
+      - name: Upload admitted raw x64 installer
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: raw-windows-x64
+          path: upload/raw-windows-x64/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload admitted raw arm64 installer
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: raw-windows-arm64
+          path: upload/raw-windows-arm64/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload admitted Windows metadata
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: metadata-windows-x64
+          path: upload/metadata-windows-x64/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload admitted Windows arm64 metadata
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: metadata-windows-arm64
+          path: upload/metadata-windows-arm64/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload admitted signed x64 installer
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: installers-windows-x64
+          path: upload/installers-windows-x64/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload admitted signed arm64 installer
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: installers-windows-arm64
+          path: upload/installers-windows-arm64/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload admitted Windows signing fragments
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: signing-windows-x64
+          path: upload/signing-windows-x64/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload admitted Windows arm64 signing fragment
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: signing-windows-arm64
+          path: upload/signing-windows-arm64/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload offline admission proof
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-offline-admission-proof
+          path: upload/proof/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Record job completion status
+        id: job-status
+        shell: bash
+        run: |
+          printf 'status=success\n' >> "$GITHUB_OUTPUT"

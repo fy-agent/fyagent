@@ -14,7 +14,8 @@ import {
 import * as pinnedInputsModule from "../scripts/release/pin-release-build-inputs.mjs";
 
 const ROOT = path.resolve(__dirname, "..");
-const RELEASE_WORKFLOW = path.join(ROOT, ".github", "workflows", "release.yml");
+const WORKFLOWS_DIR = path.join(ROOT, ".github", "workflows");
+const RELEASE_WORKFLOW = path.join(WORKFLOWS_DIR, "release.yml");
 const CI_WORKFLOW = path.join(ROOT, ".github", "workflows", "ci.yml");
 const CARGO_TOML = path.join(ROOT, "src-tauri", "Cargo.toml");
 const TAURI_CONFIG = path.join(ROOT, "src-tauri", "tauri.conf.json");
@@ -254,12 +255,313 @@ function resolveNotaryFixturePython(): string {
   return executable;
 }
 
-function workflowJobBlock(source: string, job: string, nextJob: string) {
-  const start = source.indexOf(`\n  ${job}:\n`);
-  const end = source.indexOf(`\n  ${nextJob}:\n`);
-  expect(start, job).toBeGreaterThanOrEqual(0);
-  expect(end, nextJob).toBeGreaterThan(start);
-  return source.slice(start, end);
+type WorkflowFile = {
+  name: string;
+  source: string;
+};
+
+type ReleaseWorkflowGraph = {
+  entry: WorkflowFile;
+  reusables: Map<string, WorkflowFile>;
+  files: WorkflowFile[];
+  combined: string;
+};
+
+const LOCAL_REUSABLE_REF = /^\.\/\.github\/workflows\/(_reusable-[a-z0-9-]+\.yml)$/u;
+const SECRET_PERMISSION_LEVELS = new Map<string, number>([
+  ["none", 0],
+  ["read", 1],
+  ["write", 2],
+]);
+
+function extractYamlTopLevelSection(source: string, key: string): string {
+  const marker = `\n${key}:\n`;
+  const start = source.startsWith(`${key}:\n`) ? 0 : source.indexOf(marker);
+  if (start < 0) return "";
+  const bodyStart = start === 0 ? key.length + 2 : start + marker.length;
+  const remainder = source.slice(bodyStart);
+  const next = remainder.search(/^[A-Za-z][A-Za-z0-9_-]*:/mu);
+  return next < 0 ? remainder : remainder.slice(0, next);
+}
+
+function extractDirectJobEntries(
+  source: string,
+): Array<{ id: string; block: string }> {
+  const jobsStart = source.indexOf("\njobs:\n");
+  if (jobsStart < 0) {
+    throw new Error("workflow has no jobs mapping");
+  }
+  const lines = source.slice(jobsStart + "\njobs:\n".length).split("\n");
+  const starts: Array<{ id: string; lineIndex: number }> = [];
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!/^  \S/u.test(line) || /^  #/u.test(line)) continue;
+    const match =
+      /^  (?:(?<plain>[A-Za-z_][A-Za-z0-9_-]*)|'(?<single>[A-Za-z_][A-Za-z0-9_-]*)'|"(?<double>[A-Za-z_][A-Za-z0-9_-]*)"):$/u.exec(
+        line,
+      );
+    if (!match) {
+      throw new Error(`unsupported Release job key syntax: ${line.trim()}`);
+    }
+    starts.push({
+      id: String(
+        match.groups?.plain ?? match.groups?.single ?? match.groups?.double,
+      ),
+      lineIndex: index,
+    });
+  }
+
+  return starts.map((entry, index) => {
+    const endLine =
+      index + 1 < starts.length ? starts[index + 1].lineIndex : lines.length;
+    return {
+      id: entry.id,
+      block: `\n${lines.slice(entry.lineIndex, endLine).join("\n")}`,
+    };
+  });
+}
+
+function parseWorkflowPermissions(block: string): Map<string, string> {
+  const perms = new Map<string, string>();
+  const match = /^(?:permissions:|    permissions:)\n((?:(?:  |      )[a-z-]+:\s*(?:read|write|none)\n?)+)/mu.exec(
+    block,
+  );
+  if (!match) return perms;
+  for (const line of match[1].trimEnd().split("\n")) {
+    const entry = /^\s+([a-z-]+):\s*(read|write|none)\s*$/u.exec(line);
+    if (entry) perms.set(entry[1], entry[2]);
+  }
+  return perms;
+}
+
+function parseWorkflowCallBlock(
+  source: string,
+  section: "inputs" | "outputs" | "secrets",
+): string[] {
+  const onSection = extractYamlTopLevelSection(source, "on");
+  const callMatch = /^  workflow_call:\n([\s\S]*)$/mu.exec(onSection);
+  if (!callMatch) return [];
+  const callBody = callMatch[1];
+  const sectionMatch = new RegExp(
+    `^    ${section}:\\n((?:(?: {6,}.*|\\s*)\\n?)*)`,
+    "mu",
+  ).exec(callBody);
+  if (!sectionMatch) return [];
+  const names: string[] = [];
+  for (const line of sectionMatch[1].split("\n")) {
+    const key = /^ {6}([A-Za-z_][A-Za-z0-9_-]*):\s*(?:$|\S)/u.exec(line);
+    if (key) names.push(key[1]);
+    if (/^ {4}[a-z]/u.test(line)) break;
+  }
+  return names;
+}
+
+function parseCallerSecrets(jobBlock: string): {
+  inherits: boolean;
+  names: string[];
+} {
+  if (/^\s+secrets:\s*inherit\b/mu.test(jobBlock)) {
+    return { inherits: true, names: [] };
+  }
+  const match = /^    secrets:\n((?: {6,}.*\n?)*)/mu.exec(jobBlock);
+  if (!match) return { inherits: false, names: [] };
+  const names: string[] = [];
+  for (const line of match[1].split("\n")) {
+    const entry = /^ {6}([A-Za-z_][A-Za-z0-9_-]*):/u.exec(line);
+    if (entry) names.push(entry[1]);
+    if (/^ {4}[a-z]/u.test(line)) break;
+  }
+  return { inherits: false, names };
+}
+
+function loadReleaseWorkflowGraph(
+  entryPath = RELEASE_WORKFLOW,
+): ReleaseWorkflowGraph {
+  const workflowsDir = path.dirname(entryPath);
+  const entrySource = read(entryPath);
+  const entry: WorkflowFile = {
+    name: path.basename(entryPath),
+    source: entrySource,
+  };
+  const reusables = new Map<string, WorkflowFile>();
+  const visiting = new Set<string>([entry.name]);
+
+  const visit = (file: WorkflowFile) => {
+    for (const job of extractDirectJobEntries(file.source)) {
+      const usesMatch = /^    uses:\s+(\S+)\s*$/mu.exec(job.block);
+      if (!usesMatch) continue;
+      const target = usesMatch[1];
+      if (!target.startsWith("./")) {
+        throw new Error(`unexpected reusable workflow reference: ${target}`);
+      }
+      const localMatch = LOCAL_REUSABLE_REF.exec(target);
+      if (!localMatch) {
+        throw new Error(`invalid local reusable workflow path: ${target}`);
+      }
+      const reusableName = localMatch[1];
+      if (visiting.has(reusableName)) {
+        throw new Error(`cycle detected in reusable workflows: ${reusableName}`);
+      }
+      if (!reusables.has(reusableName)) {
+        const reusablePath = path.join(workflowsDir, reusableName);
+        if (!fs.existsSync(reusablePath)) {
+          throw new Error(`missing local reusable workflow: ${target}`);
+        }
+        const reusableFile: WorkflowFile = {
+          name: reusableName,
+          source: read(reusablePath),
+        };
+        reusables.set(reusableName, reusableFile);
+        visiting.add(reusableName);
+        visit(reusableFile);
+        visiting.delete(reusableName);
+      }
+    }
+  };
+
+  visit(entry);
+  const files = [entry, ...reusables.values()];
+  return {
+    entry,
+    reusables,
+    files,
+    combined: files.map((file) => file.source).join("\n"),
+  };
+}
+
+function expandWorkflowJobs(workflowOrGraph: string | ReleaseWorkflowGraph): Array<{
+  id: string;
+  block: string;
+  file: string;
+}> {
+  if (typeof workflowOrGraph === "string") {
+    return extractDirectJobEntries(workflowOrGraph).map((entry) => ({
+      ...entry,
+      file: "release.yml",
+    }));
+  }
+  const jobs: Array<{ id: string; block: string; file: string }> = [];
+  for (const file of workflowOrGraph.files) {
+    for (const entry of extractDirectJobEntries(file.source)) {
+      if (/^    uses:\s+\.\/\.github\/workflows\//mu.test(entry.block)) {
+        continue;
+      }
+      jobs.push({ id: entry.id, block: entry.block, file: file.name });
+    }
+  }
+  return jobs;
+}
+
+function workflowJobBlock(
+  sourceOrGraph: string | ReleaseWorkflowGraph,
+  job: string,
+  _nextJob?: string,
+): string {
+  const matches = expandWorkflowJobs(sourceOrGraph).filter(
+    (entry) => entry.id === job,
+  );
+  expect(matches.length, `job ${job}`).toBe(1);
+  return matches[0].block;
+}
+
+function assertReusableWorkflowCallGraph(graph: ReleaseWorkflowGraph) {
+  const onDiskReusables = fs
+    .readdirSync(WORKFLOWS_DIR)
+    .filter((name) => /^_reusable-.*\.yml$/u.test(name))
+    .sort();
+  expect([...graph.reusables.keys()].sort()).toEqual(onDiskReusables);
+
+  for (const file of graph.files) {
+    expect(file.source, `${file.name} secrets: inherit`).not.toMatch(
+      /^\s*secrets:\s*inherit\b/mu,
+    );
+  }
+
+  const defaultPerms = parseWorkflowPermissions(
+    extractYamlTopLevelSection(graph.entry.source, "permissions"),
+  );
+  const entryJobs = extractDirectJobEntries(graph.entry.source);
+  for (const caller of entryJobs) {
+    const usesMatch = /^    uses:\s+(\S+)\s*$/mu.exec(caller.block);
+    if (!usesMatch) continue;
+    const localMatch = LOCAL_REUSABLE_REF.exec(usesMatch[1]);
+    expect(localMatch, `caller ${caller.id} uses`).not.toBeNull();
+    const reusableName = localMatch![1];
+    const reusable = graph.reusables.get(reusableName);
+    expect(reusable, reusableName).toBeDefined();
+
+    // Exact explicit secret matching (zero unused, zero undeclared, zero inherit).
+    const declaredSecrets = parseWorkflowCallBlock(
+      reusable!.source,
+      "secrets",
+    ).sort();
+    const callerSecrets = parseCallerSecrets(caller.block);
+    expect(callerSecrets.inherits, `${caller.id} inherits secrets`).toBe(false);
+    expect([...callerSecrets.names].sort(), `${caller.id} secret mapping`).toEqual(
+      declaredSecrets,
+    );
+    for (const secretName of declaredSecrets) {
+      expect(
+        reusable!.source,
+        `${reusableName} references ${secretName}`,
+      ).toContain(`secrets.${secretName}`);
+    }
+
+    // Enforce least-privilege secret isolation per reusable workflow.
+    if (reusableName === "_reusable-build-macos.yml") {
+      expect(declaredSecrets).toEqual([
+        "FYAGENT_APPLE_APP_SPECIFIC_PASSWORD",
+        "FYAGENT_APPLE_CERTIFICATE_P12_BASE64",
+        "FYAGENT_APPLE_CERTIFICATE_PASSWORD",
+        "FYAGENT_APPLE_ID",
+      ]);
+    } else {
+      expect(declaredSecrets, `${reusableName} must carry zero secrets`).toEqual(
+        [],
+      );
+      expect(reusable!.source, `${reusableName} must not reference secrets`).not.toContain(
+        "${{ secrets.",
+      );
+    }
+
+    // Caller permissions must cover every permission requested inside called jobs.
+    const callerPerms = new Map(defaultPerms);
+    for (const [k, v] of parseWorkflowPermissions(caller.block)) {
+      callerPerms.set(k, v);
+    }
+    const reusableDefaultPerms = parseWorkflowPermissions(
+      extractYamlTopLevelSection(reusable!.source, "permissions"),
+    );
+    for (const innerJob of extractDirectJobEntries(reusable!.source)) {
+      const innerPerms = new Map(reusableDefaultPerms);
+      for (const [k, v] of parseWorkflowPermissions(innerJob.block)) {
+        innerPerms.set(k, v);
+      }
+      for (const [scope, level] of innerPerms) {
+        const callerLevel = callerPerms.get(scope) ?? "none";
+        expect(
+          SECRET_PERMISSION_LEVELS.get(callerLevel) ?? -1,
+          `${caller.id} permission ${scope} >= ${reusableName}/${innerJob.id}`,
+        ).toBeGreaterThanOrEqual(SECRET_PERMISSION_LEVELS.get(level) ?? 99);
+      }
+    }
+
+    // Every downstream output consumed from this caller job must be declared.
+    const declaredOutputs = new Set(
+      parseWorkflowCallBlock(reusable!.source, "outputs"),
+    );
+    const outputRefPattern = new RegExp(
+      `needs(?:\\.${caller.id}|\\['${caller.id}'\\])\\.outputs\\.([a-z0-9_-]+)`,
+      "gu",
+    );
+    for (const match of graph.entry.source.matchAll(outputRefPattern)) {
+      expect(
+        declaredOutputs.has(match[1]),
+        `${reusableName} must declare output ${match[1]}`,
+      ).toBe(true);
+    }
+  }
 }
 
 function namedStepBlock(source: string, name: string) {
@@ -356,7 +658,7 @@ const WINDOWS_RELEASE_MATRIX_CONTRACTS = [
 ] as const satisfies readonly WindowsReleaseMatrixContract[];
 
 function windowsReleaseMatrixRows(
-  source: string,
+  source: string | ReleaseWorkflowGraph,
   contract: WindowsReleaseMatrixContract,
 ): Array<Record<string, string>> {
   const job = workflowJobBlock(source, contract.job, contract.nextJob);
@@ -393,7 +695,9 @@ function windowsReleaseMatrixRows(
   return rows;
 }
 
-function assertExactWindowsReleaseMatrices(source: string): void {
+function assertExactWindowsReleaseMatrices(
+  source: string | ReleaseWorkflowGraph,
+): void {
   for (const contract of WINDOWS_RELEASE_MATRIX_CONTRACTS) {
     expect(windowsReleaseMatrixRows(source, contract), contract.job).toEqual(
       contract.rows,
@@ -402,14 +706,82 @@ function assertExactWindowsReleaseMatrices(source: string): void {
 }
 
 function mutateReleaseJob(
-  source: string,
+  source: string | ReleaseWorkflowGraph,
   contract: WindowsReleaseMatrixContract,
   mutate: (job: string) => string,
-): string {
+): string | ReleaseWorkflowGraph {
   const job = workflowJobBlock(source, contract.job, contract.nextJob);
   const mutated = mutate(job);
   expect(mutated, `${contract.job} mutation`).not.toBe(job);
-  return source.replace(job, () => mutated);
+  if (typeof source === "string") {
+    return source.replace(job, () => mutated);
+  }
+  const files = source.files.map((file) =>
+    file.source.includes(job)
+      ? { ...file, source: file.source.replace(job, () => mutated) }
+      : file,
+  );
+  const reusables = new Map<string, WorkflowFile>();
+  for (const file of files.slice(1)) {
+    reusables.set(file.name, file);
+  }
+  return {
+    entry: files[0],
+    reusables,
+    files,
+    combined: files.map((file) => file.source).join("\n"),
+  };
+}
+
+function replaceInJob(
+  graph: ReleaseWorkflowGraph,
+  jobId: string,
+  target: string,
+  replacement: string,
+): ReleaseWorkflowGraph {
+  const jobBlock = workflowJobBlock(graph, jobId);
+  expect(jobBlock, `${jobId} contains target`).toContain(target);
+  const mutatedJob = jobBlock.replace(target, replacement);
+  const files = graph.files.map((file) =>
+    file.source.includes(jobBlock)
+      ? { ...file, source: file.source.replace(jobBlock, () => mutatedJob) }
+      : file,
+  );
+  const reusables = new Map<string, WorkflowFile>();
+  for (const file of files.slice(1)) {
+    reusables.set(file.name, file);
+  }
+  return {
+    entry: files[0],
+    reusables,
+    files,
+    combined: files.map((file) => file.source).join("\n"),
+  };
+}
+
+function replaceInGraph(
+  graph: ReleaseWorkflowGraph,
+  target: string,
+  replacement: string,
+): ReleaseWorkflowGraph {
+  let replaced = false;
+  const files = graph.files.map((file) => {
+    if (!replaced && file.source.includes(target)) {
+      replaced = true;
+      return { ...file, source: file.source.replace(target, replacement) };
+    }
+    return file;
+  });
+  const reusables = new Map<string, WorkflowFile>();
+  for (const file of files.slice(1)) {
+    reusables.set(file.name, file);
+  }
+  return {
+    entry: files[0],
+    reusables,
+    files,
+    combined: files.map((file) => file.source).join("\n"),
+  };
 }
 
 function swapFirstPair(source: string, left: string, right: string): string {
@@ -437,11 +809,24 @@ const EXPECTED_RELEASE_JOB_IDS = [
 const ATTEST_JOB_IF_LINE = "    if: ${{ !cancelled() }}";
 const PUBLISH_JOB_IF_LINE =
   "    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.eligibility.result == 'success' && needs.eligibility.outputs.release_mode == 'formal' && needs.attest.result == 'success' }}";
+const REUSABLE_PUBLISH_JOB_IF_LINE =
+  "    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && inputs.eligibility_result == 'success' && inputs.release_mode == 'formal' && needs.attest.result == 'success' }}";
 const ATTEST_PREREQUISITE_STEP = `      - name: Require successful attestation prerequisites
         shell: bash
         env:
           ELIGIBILITY_RESULT: \${{ needs.eligibility.result }}
           VERIFY_ASSETS_RESULT: \${{ needs['verify-assets'].result }}
+        run: |
+          set -euo pipefail
+          if [ "$ELIGIBILITY_RESULT" != "success" ] || [ "$VERIFY_ASSETS_RESULT" != "success" ]; then
+            echo "Attestation prerequisites were not successful: eligibility=$ELIGIBILITY_RESULT verify-assets=$VERIFY_ASSETS_RESULT" >&2
+            exit 1
+          fi`;
+const REUSABLE_ATTEST_PREREQUISITE_STEP = `      - name: Require successful attestation prerequisites
+        shell: bash
+        env:
+          ELIGIBILITY_RESULT: \${{ inputs.eligibility_result }}
+          VERIFY_ASSETS_RESULT: \${{ inputs.verify_assets_result }}
         run: |
           set -euo pipefail
           if [ "$ELIGIBILITY_RESULT" != "success" ] || [ "$VERIFY_ASSETS_RESULT" != "success" ]; then
@@ -491,16 +876,28 @@ function releaseTailGateOutcome(input: ReleaseTailGateInput) {
   return { attestResult, attestRuns, publishRuns };
 }
 
-function assertReleaseTailStatusGates(workflow: string) {
-  const attest = workflowJobBlock(workflow, "attest", "publish");
-  const publish = workflow.slice(workflow.indexOf("\n  publish:\n"));
+function assertReleaseTailStatusGates(
+  workflow: string | ReleaseWorkflowGraph,
+) {
+  const isModular =
+    typeof workflow !== "string" &&
+    workflow.reusables.has("_reusable-publish.yml");
+  const attest = workflowJobBlock(workflow, "attest");
+  const publish = workflowJobBlock(workflow, "publish");
+
+  const expectedPublishIf = isModular
+    ? REUSABLE_PUBLISH_JOB_IF_LINE
+    : PUBLISH_JOB_IF_LINE;
+  const expectedPrerequisiteStep = isModular
+    ? REUSABLE_ATTEST_PREREQUISITE_STEP
+    : ATTEST_PREREQUISITE_STEP;
 
   const exactLineCount = (block: string, line: string) =>
     block.split("\n").filter((candidate) => candidate === line).length;
   if (exactLineCount(attest, ATTEST_JOB_IF_LINE) !== 1) {
     throw new Error("attest must have exactly one explicit !cancelled() gate");
   }
-  if (exactLineCount(publish, PUBLISH_JOB_IF_LINE) !== 1) {
+  if (exactLineCount(publish, expectedPublishIf) !== 1) {
     throw new Error(
       "publish must bind !cancelled(), a supported formal event, eligibility success, and attestation success",
     );
@@ -517,19 +914,19 @@ function assertReleaseTailStatusGates(workflow: string) {
       "attest must fail closed on direct needs in its first step",
     );
   }
-  if (!attest.includes(ATTEST_PREREQUISITE_STEP)) {
+  if (!attest.includes(expectedPrerequisiteStep)) {
     throw new Error(
       "attest prerequisite step must require eligibility and verify-assets success",
     );
   }
 }
 
-function assertWindowsSetupIconGates(workflow: string) {
-  const windowsBuild = workflowJobBlock(
-    workflow,
-    "build-windows",
-    "prove-windows-preflight",
-  );
+function assertWindowsSetupIconGates(
+  workflow: string | ReleaseWorkflowGraph,
+) {
+  const combined =
+    typeof workflow === "string" ? workflow : workflow.combined;
+  const windowsBuild = workflowJobBlock(workflow, "build-windows");
   const rawIconGate = namedStepBlock(
     windowsBuild,
     "Verify raw Windows setup embeds the canonical FyAgent icon",
@@ -540,7 +937,7 @@ function assertWindowsSetupIconGates(workflow: string) {
     );
   }
 
-  const verify = workflowJobBlock(workflow, "verify-assets", "attest");
+  const verify = workflowJobBlock(workflow, "verify-assets");
   const aggregate = namedStepBlock(
     verify,
     "Verify exact three installers and generate three machine-readable subjects",
@@ -561,7 +958,7 @@ function assertWindowsSetupIconGates(workflow: string) {
     );
   }
   if (
-    (workflow.match(/scripts\/release\/verify-windows-setup-icon\.mjs/gu) ?? [])
+    (combined.match(/scripts\/release\/verify-windows-setup-icon\.mjs/gu) ?? [])
       .length !== 3
   ) {
     throw new Error(
@@ -685,9 +1082,22 @@ function releaseWorkflowRunScripts(workflow: string): string[] {
   return scripts;
 }
 
-function assertReleaseWorkflowDoesNotExecuteInstallers(workflow: string) {
-  const jobIds = releaseWorkflowJobIds(workflow);
-  if (JSON.stringify(jobIds) !== JSON.stringify(EXPECTED_RELEASE_JOB_IDS)) {
+function assertReleaseWorkflowDoesNotExecuteInstallers(
+  workflowOrGraph: string | ReleaseWorkflowGraph,
+) {
+  const files =
+    typeof workflowOrGraph === "string"
+      ? [{ name: "release.yml", source: workflowOrGraph }]
+      : workflowOrGraph.files;
+  const combined =
+    typeof workflowOrGraph === "string"
+      ? workflowOrGraph
+      : workflowOrGraph.combined;
+  const jobIds = expandWorkflowJobs(workflowOrGraph).map((entry) => entry.id);
+  if (
+    JSON.stringify([...jobIds].sort()) !==
+    JSON.stringify([...EXPECTED_RELEASE_JOB_IDS].sort())
+  ) {
     throw new Error(`unexpected Release job topology: ${jobIds.join(", ")}`);
   }
 
@@ -720,28 +1130,30 @@ function assertReleaseWorkflowDoesNotExecuteInstallers(workflow: string) {
     },
   ];
 
-  for (const script of releaseWorkflowRunScripts(workflow)) {
-    for (const line of script.split("\n")) {
-      for (const { name, pattern } of forbiddenRunScriptLaunches) {
-        if (pattern.test(line)) {
+  for (const file of files) {
+    for (const script of releaseWorkflowRunScripts(file.source)) {
+      for (const line of script.split("\n")) {
+        for (const { name, pattern } of forbiddenRunScriptLaunches) {
+          if (pattern.test(line)) {
+            throw new Error(
+              `Release workflow must not execute installers via ${name}: ${line.trim()}`,
+            );
+          }
+        }
+
+        if (
+          /(^|[=\s])&\s+/u.test(line) &&
+          !allowedPowerShellCallOperators.some((pattern) => pattern.test(line))
+        ) {
           throw new Error(
-            `Release workflow must not execute installers via ${name}: ${line.trim()}`,
+            `Release workflow contains a non-allowlisted PowerShell call operator: ${line.trim()}`,
           );
         }
-      }
-
-      if (
-        /(^|[=\s])&\s+/u.test(line) &&
-        !allowedPowerShellCallOperators.some((pattern) => pattern.test(line))
-      ) {
-        throw new Error(
-          `Release workflow contains a non-allowlisted PowerShell call operator: ${line.trim()}`,
-        );
       }
     }
   }
 
-  if (/verify-windows-nsis-lifecycle\.ps1/iu.test(workflow)) {
+  if (/verify-windows-nsis-lifecycle\.ps1/iu.test(combined)) {
     throw new Error(
       "Release workflow must not reference the Windows lifecycle diagnostic",
     );
@@ -1423,11 +1835,18 @@ afterAll(() => {
 });
 
 describe("FyAgent release workflow", () => {
-  const source = read(RELEASE_WORKFLOW);
+  const graph = loadReleaseWorkflowGraph();
+  const entrySource = graph.entry.source;
+  const source = graph.combined;
+  const isModular = graph.reusables.size > 0;
   const platformMetadataWriter = read(PLATFORM_METADATA_WRITER);
   const releaseContract = read(RELEASE_CONTRACT);
   const releaseContractTypes = read(RELEASE_CONTRACT_TYPES);
   const windowsManifestVerifier = read(WINDOWS_MANIFEST_VERIFIER);
+
+  it("enforces local reusable workflow call-graph integrity and least privilege", () => {
+    expect(() => assertReusableWorkflowCallGraph(graph)).not.toThrow();
+  });
 
   it("waits for app acceptance before packaging its ticket and notarizes the final container", () => {
     const result = runMacNotarization("accepted");
@@ -1570,7 +1989,7 @@ describe("FyAgent release workflow", () => {
   });
 
   it("supports trusted-main preflight and tag-bound formal dispatch without weakening stable tag routing", () => {
-    const trigger = source.slice(0, source.indexOf("\npermissions:"));
+    const trigger = entrySource.slice(0, entrySource.indexOf("\npermissions:"));
     expect(trigger).toContain('      - "v*.*.*"');
     expect(trigger).not.toContain('      - "v*"');
     expect(trigger).not.toMatch(/^\s+- ["']v\d+\.\d+\.\d+["']\s*$/mu);
@@ -1590,7 +2009,9 @@ describe("FyAgent release workflow", () => {
     expect(trigger).toContain("        required: false");
     expect(source).toContain("release_mode='preflight'");
     expect(source).toContain("release_mode='formal'");
-    expect(source).toContain(PUBLISH_JOB_IF_LINE);
+    expect(source).toContain(
+      isModular ? REUSABLE_PUBLISH_JOB_IF_LINE : PUBLISH_JOB_IF_LINE,
+    );
     expect(source).toContain(
       "workflow_dispatch formal source_sha must be empty; the selected tag ref is authoritative",
     );
@@ -1598,7 +2019,7 @@ describe("FyAgent release workflow", () => {
     expect(source).toContain(
       '[ "$GITHUB_WORKFLOW_REF" = "${expected_workflow_ref_prefix}refs/tags/$GITHUB_REF_NAME" ]',
     );
-    expect(source).toContain(
+    expect(entrySource).toContain(
       "group: release-${{ github.event_name == 'push' && 'formal' || (inputs.mode == 'formal-repair' && 'formal' || inputs.mode) }}-${{ (github.event_name == 'push' || inputs.mode == 'formal') && github.ref_name || (inputs.mode == 'formal-repair' && inputs.release_tag || inputs.source_sha) }}",
     );
     expect(source).not.toContain("gh release create");
@@ -1607,11 +2028,7 @@ describe("FyAgent release workflow", () => {
   });
 
   it("signs only the exact protected main revision during rehearsal and cannot publish it", () => {
-    const eligibility = workflowJobBlock(
-      source,
-      "eligibility",
-      "build-windows",
-    );
+    const eligibility = workflowJobBlock(graph, "eligibility");
     const request = namedStepBlock(
       eligibility,
       "Validate the untrusted request envelope before checkout",
@@ -1637,83 +2054,93 @@ describe("FyAgent release workflow", () => {
     expect(contract).toContain(
       "DigiCert cloud signing requires protected main or a protected release tag.",
     );
-    const signer = workflowJobBlock(
-      source,
-      "sign-windows-formal",
-      "seal-windows-formal",
-    );
+    const signer = workflowJobBlock(graph, "sign-windows-formal");
     expect(signer).toContain(
       "Signed preflight requires the pinned Certum key on the dedicated signing runner.",
     );
-    const sealer = workflowJobBlock(
-      source,
-      "seal-windows-formal",
-      "admit-offline-windows-formal",
-    );
+    const sealer = workflowJobBlock(graph, "seal-windows-formal");
     expect(sealer).toContain("$env:PUBLIC_SIGNING_MODE = \'provider\'");
-    const verify = workflowJobBlock(source, "verify-assets", "attest");
+    const verify = workflowJobBlock(graph, "verify-assets");
     expect(verify).toContain(
       '.mode == "signed" and all(.assets[]; .signature.status == "Valid")',
     );
     expect(verify).toContain(
       'if [ "$RELEASE_MODE" = formal ] || [ "$WINDOWS_SIGNING_REHEARSAL" = true ]; then',
     );
-    const publish = source.slice(source.indexOf("\n  publish:\n"));
+    const publish = workflowJobBlock(graph, "publish");
     expect(publish.match(/\.mode == "signed" and/gu)).toHaveLength(2);
     expect(publish).not.toContain('.mode == "unsigned"');
-    expect(publish).toContain(PUBLISH_JOB_IF_LINE);
+    expect(publish).toContain(
+      isModular ? REUSABLE_PUBLISH_JOB_IF_LINE : PUBLISH_JOB_IF_LINE,
+    );
     expect(publish).not.toContain("signed-preflight");
   });
 
   it("makes attestation and formal publication status propagation explicit and fail-closed", () => {
-    expect(() => assertReleaseTailStatusGates(source)).not.toThrow();
+    expect(() => assertReleaseTailStatusGates(graph)).not.toThrow();
+
+    const publishIfLine = isModular
+      ? REUSABLE_PUBLISH_JOB_IF_LINE
+      : PUBLISH_JOB_IF_LINE;
+    const verifyAssetsEnv = isModular
+      ? "          VERIFY_ASSETS_RESULT: ${{ inputs.verify_assets_result }}"
+      : "          VERIFY_ASSETS_RESULT: ${{ needs['verify-assets'].result }}";
+    const eligibilitySuccessToken = isModular
+      ? "inputs.eligibility_result == 'success' && "
+      : "needs.eligibility.result == 'success' && ";
 
     const mutations = [
       {
         name: "implicit attest success propagation",
-        workflow: source.replace(
+        workflow: replaceInJob(
+          graph,
+          "attest",
           ATTEST_JOB_IF_LINE,
           "    if: ${{ success() }}",
         ),
       },
       {
         name: "missing verify-assets direct-needs result",
-        workflow: source.replace(
-          "          VERIFY_ASSETS_RESULT: ${{ needs['verify-assets'].result }}",
+        workflow: replaceInJob(
+          graph,
+          "attest",
+          verifyAssetsEnv,
           '          VERIFY_ASSETS_RESULT: "success"',
         ),
       },
       {
         name: "publish without an explicit status function",
-        workflow: source.replace(
-          PUBLISH_JOB_IF_LINE,
-          PUBLISH_JOB_IF_LINE.replace("!cancelled() && ", ""),
+        workflow: replaceInJob(
+          graph,
+          "publish",
+          publishIfLine,
+          publishIfLine.replace("!cancelled() && ", ""),
         ),
       },
       {
         name: "publish without eligibility success",
-        workflow: source.replace(
-          PUBLISH_JOB_IF_LINE,
-          PUBLISH_JOB_IF_LINE.replace(
-            "needs.eligibility.result == 'success' && ",
-            "",
-          ),
+        workflow: replaceInJob(
+          graph,
+          "publish",
+          publishIfLine,
+          publishIfLine.replace(eligibilitySuccessToken, ""),
         ),
       },
       {
         name: "publish without attestation success",
-        workflow: source.replace(
-          PUBLISH_JOB_IF_LINE,
-          PUBLISH_JOB_IF_LINE.replace(
-            " && needs.attest.result == 'success'",
-            "",
-          ),
+        workflow: replaceInJob(
+          graph,
+          "publish",
+          publishIfLine,
+          publishIfLine.replace(" && needs.attest.result == 'success'", ""),
         ),
       },
     ];
 
     for (const mutation of mutations) {
-      expect(mutation.workflow, mutation.name).not.toBe(source);
+      expect(mutation.workflow.combined, mutation.name).not.toBe(
+        graph.combined,
+      );
       expect(
         () => assertReleaseTailStatusGates(mutation.workflow),
         mutation.name,
@@ -1881,6 +2308,7 @@ describe("FyAgent release workflow", () => {
     );
     expect(actionRefs.length).toBeGreaterThan(0);
     for (const reference of actionRefs) {
+      if (LOCAL_REUSABLE_REF.test(reference)) continue;
       expect(reference).toMatch(/^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/);
     }
     for (const runner of [
@@ -1891,21 +2319,18 @@ describe("FyAgent release workflow", () => {
     ]) {
       expect(source).toContain(runner);
     }
-    for (const [job, nextJob] of [
-      ["eligibility", "build-windows"],
-      ["pin-release-build-inputs", "verify-assets"],
-      ["verify-assets", "attest"],
-      ["attest", "publish"],
+    for (const job of [
+      "eligibility",
+      "pin-release-build-inputs",
+      "verify-assets",
+      "attest",
+      "publish",
     ] as const) {
       expectExactLine(
-        workflowJobBlock(source, job, nextJob),
+        workflowJobBlock(graph, job),
         "    runs-on: ubuntu-24.04",
       );
     }
-    expectExactLine(
-      source.slice(source.indexOf("\n  publish:\n")),
-      "    runs-on: ubuntu-24.04",
-    );
     expect(source).not.toContain("windows-2022");
     expect(source).not.toMatch(/runs-on:\s*[^\n]*-latest/);
     expect(source).not.toMatch(
@@ -1920,12 +2345,12 @@ describe("FyAgent release workflow", () => {
   });
 
   it("freezes every Windows release matrix as an exact native target mapping", () => {
-    expect(() => assertExactWindowsReleaseMatrices(source)).not.toThrow();
+    expect(() => assertExactWindowsReleaseMatrices(graph)).not.toThrow();
 
     const mutations = WINDOWS_RELEASE_MATRIX_CONTRACTS.flatMap((contract) => [
       {
         name: `${contract.job} runner swap`,
-        workflow: mutateReleaseJob(source, contract, (job) => {
+        workflow: mutateReleaseJob(graph, contract, (job) => {
           const [first, second] = contract.rows;
           if ("runner" in first && "runner" in second) {
             return swapFirstPair(job, first.runner, second.runner);
@@ -1938,7 +2363,7 @@ describe("FyAgent release workflow", () => {
       },
       {
         name: `${contract.job} extra matrix row`,
-        workflow: mutateReleaseJob(source, contract, (job) => {
+        workflow: mutateReleaseJob(graph, contract, (job) => {
           const row = contract.rows[0];
           const rustTarget =
             "rust_target" in row
@@ -1952,7 +2377,7 @@ describe("FyAgent release workflow", () => {
       },
       {
         name: `${contract.job} target group swap`,
-        workflow: mutateReleaseJob(source, contract, (job) =>
+        workflow: mutateReleaseJob(graph, contract, (job) =>
           swapFirstPair(job, "windows-x64", "windows-arm64"),
         ),
       },
@@ -1969,19 +2394,11 @@ describe("FyAgent release workflow", () => {
   it("bootstraps native jobs without implicit tools, broad Git trust, or release caches", () => {
     const nativeJobs = [
       {
-        block: workflowJobBlock(
-          source,
-          "build-windows",
-          "prove-windows-preflight",
-        ),
+        block: workflowJobBlock(graph, "build-windows"),
         rustStep: "Setup Rust",
       },
       {
-        block: workflowJobBlock(
-          source,
-          "build-macos",
-          "pin-release-build-inputs",
-        ),
+        block: workflowJobBlock(graph, "build-macos"),
         rustStep: "Setup Rust with both universal targets",
       },
     ];
@@ -2015,24 +2432,35 @@ describe("FyAgent release workflow", () => {
   });
 
   it("uses read-only defaults and isolates attestation and publication writes", () => {
-    expect(source).toContain("permissions:\n  contents: read");
+    expect(entrySource).toContain("permissions:\n  contents: read");
     expect(source.match(/^    environment: windows-code-signing$/gmu)).toHaveLength(1);
     expect(source.match(/^    environment:/gmu)).toHaveLength(1);
-    expect(source).toContain("artifact-metadata: write");
-    expect(source).toContain("attestations: write");
-    expect(source).toContain("id-token: write");
-    const publish = source.slice(source.indexOf("\n  publish:\n"));
+    const attest = workflowJobBlock(graph, "attest");
+    expect(attest).toContain("artifact-metadata: write");
+    expect(attest).toContain("attestations: write");
+    expect(attest).toContain("id-token: write");
+    expect(attest).not.toContain("contents: write");
+    const publish = workflowJobBlock(graph, "publish");
     expect(publish).toContain("contents: write");
-    expect(source.slice(0, source.indexOf("\n  publish:\n"))).not.toContain(
-      "contents: write",
-    );
+    for (const job of expandWorkflowJobs(graph)) {
+      if (job.id === "publish") continue;
+      expect(job.block, `job ${job.id} must not grant contents: write`).not.toContain(
+        "contents: write",
+      );
+    }
+    if (isModular) {
+      expect(entrySource.slice(0, entrySource.indexOf("\n  publish:\n"))).not.toContain(
+        "contents: write",
+      );
+    } else {
+      expect(entrySource.slice(0, entrySource.indexOf("\n  publish:\n"))).not.toContain(
+        "contents: write",
+      );
+    }
   });
 
   it("binds the formal tag and trusted-main preflight through the repository-owned verifier", () => {
-    const eligibility = source.slice(
-      source.indexOf("\n  eligibility:\n"),
-      source.indexOf("\n  build-windows:\n"),
-    );
+    const eligibility = workflowJobBlock(graph, "eligibility");
     expect(eligibility).toContain("expected_repository='fy-agent/fyagent'");
     expect(eligibility).toContain("expected_repository_id='1313497021'");
     expect(eligibility).toContain("GITHUB_WORKFLOW_REF");
@@ -2111,11 +2539,11 @@ describe("FyAgent release workflow", () => {
 
   it("records source-explicit runner metadata for all three targets", () => {
     const windowsMetadataStep = namedStepBlock(
-      workflowJobBlock(source, "build-windows", "prove-windows-preflight"),
+      workflowJobBlock(graph, "build-windows"),
       "Record Windows build metadata",
     );
     const macosMetadataStep = namedStepBlock(
-      workflowJobBlock(source, "build-macos", "pin-release-build-inputs"),
+      workflowJobBlock(graph, "build-macos"),
       "Record macOS build metadata",
     );
     for (const step of [windowsMetadataStep, macosMetadataStep]) {
@@ -2159,11 +2587,7 @@ describe("FyAgent release workflow", () => {
   });
 
   it("isolates raw NSIS builds from signing credentials and lifecycle execution", () => {
-    const windowsBuild = workflowJobBlock(
-      source,
-      "build-windows",
-      "prove-windows-preflight",
-    );
+    const windowsBuild = workflowJobBlock(graph, "build-windows");
     expect(windowsBuild).toContain("runner: windows-2025");
     expect(windowsBuild).toContain("target_group: windows-x64");
     expect(windowsBuild).toContain("rust_target: x86_64-pc-windows-msvc");
@@ -2237,32 +2661,37 @@ describe("FyAgent release workflow", () => {
   });
 
   it("proves canonical FyAgent PE icon resources in raw and sealed Windows setups", () => {
-    expect(() => assertWindowsSetupIconGates(source)).not.toThrow();
+    expect(() => assertWindowsSetupIconGates(graph)).not.toThrow();
 
     const mutations = [
-      source.replace(
+      replaceInGraph(
+        graph,
         "node scripts/release/verify-windows-setup-icon.mjs `",
         "node scripts/release/windows-signing.mjs `",
       ),
-      source.replace(
+      replaceInGraph(
+        graph,
         '"installers/FyAgent-$APP_VERSION-Windows-x64-setup.exe"',
         '"installers/FyAgent-$APP_VERSION-Windows-x86-setup.exe"',
       ),
-      source.replace(
+      replaceInGraph(
+        graph,
         "            src-tauri/icons/icon.ico\n          if ($LASTEXITCODE -ne 0)",
         "            src-tauri/icons/32x32.png\n          if ($LASTEXITCODE -ne 0)",
       ),
-      source.replace(
+      replaceInGraph(
+        graph,
         "            src-tauri/icons/icon.ico\n          if ($LASTEXITCODE -ne 0)",
         "            src-tauri/icons/icon.ico\n          $global:LASTEXITCODE = 0\n          if ($LASTEXITCODE -ne 0)",
       ),
-      source.replace(
+      replaceInGraph(
+        graph,
         SEALED_WINDOWS_SETUP_ICON_GATE_LINES[0],
         `${SEALED_WINDOWS_SETUP_ICON_GATE_LINES[0]} || true`,
       ),
     ];
     for (const mutation of mutations) {
-      expect(mutation).not.toBe(source);
+      expect(mutation.combined).not.toBe(graph.combined);
       expect(() => assertWindowsSetupIconGates(mutation)).toThrow(
         /canonical PE icon gate|exactly three times/u,
       );
@@ -2270,19 +2699,28 @@ describe("FyAgent release workflow", () => {
   });
 
   it("seals unsigned preflight assets in a job whose payload has no signer secrets", () => {
-    const preflight = workflowJobBlock(
-      source,
-      "prove-windows-preflight",
-      "sign-windows-formal",
-    );
-    expectExactLine(
-      preflight,
-      "    if: \"${{ !cancelled() && needs.eligibility.result == 'success' && needs['pin-release-build-inputs'].result == 'success' && needs.eligibility.outputs.release_mode == 'preflight' && needs.eligibility.outputs.windows_signing_rehearsal != 'true' && needs.eligibility.outputs.windows_byte_source == 'rebuild' && github.event_name == 'workflow_dispatch' }}\"",
-    );
-    expectExactLine(
-      preflight,
-      "    needs: [eligibility, pin-release-build-inputs]",
-    );
+    const preflight = workflowJobBlock(graph, "prove-windows-preflight");
+    if (isModular) {
+      expectExactLine(
+        preflight,
+        "    if: \"${{ !cancelled() && inputs.eligibility_result == 'success' && inputs.pin_result == 'success' && inputs.release_mode == 'preflight' && inputs.windows_signing_rehearsal != 'true' && inputs.windows_byte_source == 'rebuild' && github.event_name == 'workflow_dispatch' }}\"",
+      );
+      expect(preflight).toContain(
+        "artifact-ids: ${{ inputs.pinned_artifact_id }}",
+      );
+    } else {
+      expectExactLine(
+        preflight,
+        "    if: \"${{ !cancelled() && needs.eligibility.result == 'success' && needs['pin-release-build-inputs'].result == 'success' && needs.eligibility.outputs.release_mode == 'preflight' && needs.eligibility.outputs.windows_signing_rehearsal != 'true' && needs.eligibility.outputs.windows_byte_source == 'rebuild' && github.event_name == 'workflow_dispatch' }}\"",
+      );
+      expectExactLine(
+        preflight,
+        "    needs: [eligibility, pin-release-build-inputs]",
+      );
+      expect(preflight).toContain(
+        "artifact-ids: ${{ needs['pin-release-build-inputs'].outputs.artifact_id }}",
+      );
+    }
     expect(preflight).toContain("runner: windows-2025");
     expect(preflight).toContain("runner: windows-11-vs2026-arm");
     expect(preflight).toContain("permissions:\n      contents: read");
@@ -2296,9 +2734,6 @@ describe("FyAgent release workflow", () => {
     expect(preflight).not.toContain("pnpm install");
     expect(preflight).not.toMatch(/\bcargo\b/iu);
     expect(preflight).not.toContain("pnpm tauri");
-    expect(preflight).toContain(
-      "artifact-ids: ${{ needs['pin-release-build-inputs'].outputs.artifact_id }}",
-    );
     expect(preflight).not.toContain("name: raw-${{ matrix.target_group }}");
     expect(preflight).toContain("pin-release-build-inputs.mjs verify");
 
@@ -2340,11 +2775,7 @@ describe("FyAgent release workflow", () => {
   });
 
   it("limits the secret-bearing formal producer to one untrusted candidate artifact", () => {
-    const formal = workflowJobBlock(
-      source,
-      "sign-windows-formal",
-      "seal-windows-formal",
-    );
+    const formal = workflowJobBlock(graph, "sign-windows-formal");
     expectExactLine(
       formal,
       "    if: \"${{ !cancelled() && needs.eligibility.result == 'success' && needs['pin-release-build-inputs'].result == 'success' && ((needs.eligibility.outputs.release_mode == 'formal' && needs.eligibility.outputs.windows_byte_source != 'offline-sealed' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || (github.event_name == 'workflow_dispatch' && needs.eligibility.outputs.release_mode == 'preflight' && needs.eligibility.outputs.windows_signing_rehearsal == 'true' && needs.eligibility.outputs.windows_byte_source == 'rebuild')) }}\"",
@@ -2421,19 +2852,28 @@ describe("FyAgent release workflow", () => {
   });
 
   it("verifies and seals formal bytes on a fresh no-secret native runner", () => {
-    const sealer = workflowJobBlock(
-      source,
-      "seal-windows-formal",
-      "admit-offline-windows-formal",
-    );
-    expectExactLine(
-      sealer,
-      "    if: \"${{ !cancelled() && needs.eligibility.result == 'success' && needs['pin-release-build-inputs'].result == 'success' && needs['sign-windows-formal'].result == 'success' && ((needs.eligibility.outputs.release_mode == 'formal' && needs.eligibility.outputs.windows_byte_source != 'offline-sealed' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || (github.event_name == 'workflow_dispatch' && needs.eligibility.outputs.release_mode == 'preflight' && needs.eligibility.outputs.windows_signing_rehearsal == 'true' && needs.eligibility.outputs.windows_byte_source == 'rebuild')) }}\"",
-    );
-    expectExactLine(
-      sealer,
-      "    needs: [eligibility, pin-release-build-inputs, sign-windows-formal]",
-    );
+    const sealer = workflowJobBlock(graph, "seal-windows-formal");
+    if (isModular) {
+      expectExactLine(
+        sealer,
+        "    if: \"${{ !cancelled() && inputs.eligibility_result == 'success' && inputs.pin_result == 'success' && inputs.sign_windows_result == 'success' && ((inputs.release_mode == 'formal' && inputs.windows_byte_source != 'offline-sealed' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'preflight' && inputs.windows_signing_rehearsal == 'true' && inputs.windows_byte_source == 'rebuild')) }}\"",
+      );
+      expect(sealer).toContain(
+        "artifact-ids: ${{ inputs.pinned_artifact_id }}",
+      );
+    } else {
+      expectExactLine(
+        sealer,
+        "    if: \"${{ !cancelled() && needs.eligibility.result == 'success' && needs['pin-release-build-inputs'].result == 'success' && needs['sign-windows-formal'].result == 'success' && ((needs.eligibility.outputs.release_mode == 'formal' && needs.eligibility.outputs.windows_byte_source != 'offline-sealed' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || (github.event_name == 'workflow_dispatch' && needs.eligibility.outputs.release_mode == 'preflight' && needs.eligibility.outputs.windows_signing_rehearsal == 'true' && needs.eligibility.outputs.windows_byte_source == 'rebuild')) }}\"",
+      );
+      expectExactLine(
+        sealer,
+        "    needs: [eligibility, pin-release-build-inputs, sign-windows-formal]",
+      );
+      expect(sealer).toContain(
+        "artifact-ids: ${{ needs['pin-release-build-inputs'].outputs.artifact_id }}",
+      );
+    }
     expect(sealer).toContain("runner: windows-2025");
     expect(sealer).toContain("runner: windows-11-vs2026-arm");
     expect(sealer).toContain("permissions:\n      contents: read");
@@ -2448,9 +2888,6 @@ describe("FyAgent release workflow", () => {
     expect(sealer).not.toContain("pnpm install");
     expect(sealer).not.toMatch(/\bcargo\b/iu);
     expect(sealer).not.toContain("pnpm tauri");
-    expect(sealer).toContain(
-      "artifact-ids: ${{ needs['pin-release-build-inputs'].outputs.artifact_id }}",
-    );
     expect(sealer).not.toContain("name: raw-${{ matrix.target_group }}");
     expect(sealer).toContain("pin-release-build-inputs.mjs verify");
     expect(sealer).toContain(
@@ -2475,11 +2912,7 @@ describe("FyAgent release workflow", () => {
   });
 
   it("uses service credentials only on the DigiCert signer and keeps verification independent", () => {
-    const signer = workflowJobBlock(
-      source,
-      "sign-windows-formal",
-      "seal-windows-formal",
-    );
+    const signer = workflowJobBlock(graph, "sign-windows-formal");
     expect(signer).toContain("environment: windows-code-signing");
     const cloud = namedStepBlock(
       signer,
@@ -2495,30 +2928,40 @@ describe("FyAgent release workflow", () => {
     expect(cloud).toContain("timestamp: true");
     expect(cloud).toContain("zero-exit-code-on-failure: false");
     expect(signer).toContain("Remove DigiCert client authentication file");
-    const sealer = workflowJobBlock(
-      source,
-      "seal-windows-formal",
-      "admit-offline-windows-formal",
-    );
+    const sealer = workflowJobBlock(graph, "seal-windows-formal");
     expect(sealer).not.toContain("secrets.SM_");
     expect(sealer).toContain("$env:PUBLIC_SIGNER_BACKEND -cne 'digicert-keylocker'");
   });
 
   it("routes successful builds and Windows sealing directly into asset verification without installer execution", () => {
     expect(() =>
-      assertReleaseWorkflowDoesNotExecuteInstallers(source),
+      assertReleaseWorkflowDoesNotExecuteInstallers(graph),
     ).not.toThrow();
-    const verify = workflowJobBlock(source, "verify-assets", "attest");
-    expectExactLine(
-      verify,
-      "    if: ${{ always() && needs.eligibility.result == 'success' && needs['build-macos'].result == 'success' && needs['pin-release-build-inputs'].result == 'success' && ((github.event_name == 'workflow_dispatch' && needs.eligibility.outputs.release_mode == 'preflight' && needs.eligibility.outputs.windows_signing_rehearsal != 'true' && needs.eligibility.outputs.windows_byte_source == 'rebuild' && needs['build-windows'].result == 'success' && needs['prove-windows-preflight'].result == 'success' && needs['sign-windows-formal'].result == 'skipped' && needs['seal-windows-formal'].result == 'skipped' && needs['admit-offline-windows-formal'].result == 'skipped') || ((((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.eligibility.outputs.release_mode == 'formal') || (github.event_name == 'workflow_dispatch' && needs.eligibility.outputs.release_mode == 'preflight' && needs.eligibility.outputs.windows_signing_rehearsal == 'true')) && needs.eligibility.outputs.windows_byte_source == 'rebuild' && needs['build-windows'].result == 'success' && needs['prove-windows-preflight'].result == 'skipped' && needs['sign-windows-formal'].result == 'success' && needs['seal-windows-formal'].result == 'success' && needs['admit-offline-windows-formal'].result == 'skipped') || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.eligibility.outputs.release_mode == 'formal' && needs.eligibility.outputs.windows_byte_source == 'offline-sealed' && needs['build-windows'].result == 'skipped' && needs['prove-windows-preflight'].result == 'skipped' && needs['sign-windows-formal'].result == 'skipped' && needs['seal-windows-formal'].result == 'skipped' && needs['admit-offline-windows-formal'].result == 'success')) }}",
-    );
-    expect(verify).toContain(
-      "    needs:\n      [\n        eligibility,\n        build-windows,\n        build-macos,\n        pin-release-build-inputs,\n        prove-windows-preflight,\n        sign-windows-formal,\n        seal-windows-formal,\n        admit-offline-windows-formal,\n      ]",
-    );
-    expect(verify).toContain(
-      "artifact-ids: ${{ needs['pin-release-build-inputs'].outputs.artifact_id }}",
-    );
+    const verify = workflowJobBlock(graph, "verify-assets");
+    if (isModular) {
+      expectExactLine(
+        verify,
+        "    if: ${{ always() && inputs.eligibility_result == 'success' && inputs.build_macos_result == 'success' && inputs.windows_build_result == 'success' && inputs.pin_result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.release_mode == 'preflight' && inputs.windows_signing_rehearsal != 'true' && inputs.windows_byte_source == 'rebuild' && inputs.build_windows_result == 'success' && inputs.admit_offline_result == '' && needs['prove-windows-preflight'].result == 'success' && inputs.sign_windows_result == 'skipped' && needs['seal-windows-formal'].result == 'skipped') || ((((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && inputs.release_mode == 'formal') || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'preflight' && inputs.windows_signing_rehearsal == 'true')) && inputs.windows_byte_source == 'rebuild' && inputs.build_windows_result == 'success' && inputs.admit_offline_result == '' && needs['prove-windows-preflight'].result == 'skipped' && inputs.sign_windows_result == 'success' && needs['seal-windows-formal'].result == 'success') || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && inputs.release_mode == 'formal' && inputs.windows_byte_source == 'offline-sealed' && inputs.build_windows_result == '' && inputs.admit_offline_result == 'success' && needs['prove-windows-preflight'].result == 'skipped' && inputs.sign_windows_result == 'skipped' && needs['seal-windows-formal'].result == 'skipped')) }}",
+      );
+      expectExactLine(
+        verify,
+        "    needs: [prove-windows-preflight, seal-windows-formal]",
+      );
+      expect(verify).toContain(
+        "artifact-ids: ${{ inputs.pinned_artifact_id }}",
+      );
+    } else {
+      expectExactLine(
+        verify,
+        "    if: ${{ always() && needs.eligibility.result == 'success' && needs['build-macos'].result == 'success' && needs['pin-release-build-inputs'].result == 'success' && ((github.event_name == 'workflow_dispatch' && needs.eligibility.outputs.release_mode == 'preflight' && needs.eligibility.outputs.windows_signing_rehearsal != 'true' && needs.eligibility.outputs.windows_byte_source == 'rebuild' && needs['build-windows'].result == 'success' && needs['prove-windows-preflight'].result == 'success' && needs['sign-windows-formal'].result == 'skipped' && needs['seal-windows-formal'].result == 'skipped' && needs['admit-offline-windows-formal'].result == 'skipped') || ((((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.eligibility.outputs.release_mode == 'formal') || (github.event_name == 'workflow_dispatch' && needs.eligibility.outputs.release_mode == 'preflight' && needs.eligibility.outputs.windows_signing_rehearsal == 'true')) && needs.eligibility.outputs.windows_byte_source == 'rebuild' && needs['build-windows'].result == 'success' && needs['prove-windows-preflight'].result == 'skipped' && needs['sign-windows-formal'].result == 'success' && needs['seal-windows-formal'].result == 'success' && needs['admit-offline-windows-formal'].result == 'skipped') || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.eligibility.outputs.release_mode == 'formal' && needs.eligibility.outputs.windows_byte_source == 'offline-sealed' && needs['build-windows'].result == 'skipped' && needs['prove-windows-preflight'].result == 'skipped' && needs['sign-windows-formal'].result == 'skipped' && needs['seal-windows-formal'].result == 'skipped' && needs['admit-offline-windows-formal'].result == 'success')) }}",
+      );
+      expect(verify).toContain(
+        "    needs:\n      [\n        eligibility,\n        build-windows,\n        build-macos,\n        pin-release-build-inputs,\n        prove-windows-preflight,\n        sign-windows-formal,\n        seal-windows-formal,\n        admit-offline-windows-formal,\n      ]",
+      );
+      expect(verify).toContain(
+        "artifact-ids: ${{ needs['pin-release-build-inputs'].outputs.artifact_id }}",
+      );
+    }
     expect(verify).toContain("pattern: installers-windows-*");
     expect(verify).toContain("pattern: signing-*");
     expect(verify).toContain("windows-signing.mjs aggregate");
@@ -2542,7 +2985,8 @@ jobs:
   it.each(["_Windows_SMOKE", "'_Windows_SMOKE'", '"_Windows_SMOKE"'])(
     "rejects an extra legal Actions job key %s independently of its behavior",
     (jobKey) => {
-      const mutated = source.replace(
+      const mutated = replaceInGraph(
+        graph,
         "\n  verify-assets:\n",
         `
   ${jobKey}:
@@ -2554,7 +2998,7 @@ jobs:
   verify-assets:
 `,
       );
-      expect(mutated).not.toBe(source);
+      expect(mutated.combined).not.toBe(graph.combined);
       expect(() =>
         assertReleaseWorkflowDoesNotExecuteInstallers(mutated),
       ).toThrow(/unexpected Release job topology:.*_Windows_SMOKE/u);
@@ -2562,7 +3006,8 @@ jobs:
   );
 
   it("fails closed on an escaped YAML spelling of a legal Actions job ID", () => {
-    const mutated = source.replace(
+    const mutated = replaceInGraph(
+      graph,
       "\n  verify-assets:\n",
       `
   "\\x5fWindows_SMOKE":
@@ -2573,8 +3018,8 @@ jobs:
   verify-assets:
 `,
     );
-    expect(mutated).not.toBe(source);
-    expect(() => releaseWorkflowJobIds(mutated)).toThrow(
+    expect(mutated.combined).not.toBe(graph.combined);
+    expect(() => expandWorkflowJobs(mutated)).toThrow(
       /unsupported Release job key syntax/u,
     );
   });
@@ -2585,12 +3030,15 @@ jobs:
         shell: pwsh
         "\\x72un": '.\\release-assets\\FyAgent-smoke-setup.exe /S'
 `;
-    const mutated = source.replace(
+    const mutated = replaceInGraph(
+      graph,
       "\n      - name: Checkout immutable formal verification boundary\n",
       `${step}\n      - name: Checkout immutable formal verification boundary\n`,
     );
-    expect(mutated).not.toBe(source);
-    expect(releaseWorkflowJobIds(mutated)).toEqual(EXPECTED_RELEASE_JOB_IDS);
+    expect(mutated.combined).not.toBe(graph.combined);
+    expect(
+      [...expandWorkflowJobs(mutated).map((entry) => entry.id)].sort(),
+    ).toEqual([...EXPECTED_RELEASE_JOB_IDS].sort());
     expect(() =>
       assertReleaseWorkflowDoesNotExecuteInstallers(mutated),
     ).toThrow(/unsupported Release direct mapping key syntax/u);
@@ -2602,12 +3050,15 @@ jobs:
       "      - { run: .\\release-assets\\FyAgent-smoke-setup.exe /S }",
     ];
     for (const sequenceItem of sequenceItems) {
-      const mutated = source.replace(
+      const mutated = replaceInGraph(
+        graph,
         "\n      - name: Checkout immutable formal verification boundary\n",
         `\n${sequenceItem}\n\n      - name: Checkout immutable formal verification boundary\n`,
       );
-      expect(mutated).not.toBe(source);
-      expect(releaseWorkflowJobIds(mutated)).toEqual(EXPECTED_RELEASE_JOB_IDS);
+      expect(mutated.combined).not.toBe(graph.combined);
+      expect(
+        [...expandWorkflowJobs(mutated).map((entry) => entry.id)].sort(),
+      ).toEqual([...EXPECTED_RELEASE_JOB_IDS].sort());
       expect(() =>
         assertReleaseWorkflowDoesNotExecuteInstallers(mutated),
       ).toThrow(/unsupported Release step sequence item syntax/u);
@@ -2622,12 +3073,15 @@ jobs:
         shell: pwsh
         run: ${quote}.\\release-assets\\FyAgent-smoke-setup.exe /S${quote}
 `;
-      const mutated = source.replace(
+      const mutated = replaceInGraph(
+        graph,
         "\n      - name: Checkout immutable formal verification boundary\n",
         `${step}\n      - name: Checkout immutable formal verification boundary\n`,
       );
-      expect(mutated).not.toBe(source);
-      expect(releaseWorkflowJobIds(mutated)).toEqual(EXPECTED_RELEASE_JOB_IDS);
+      expect(mutated.combined).not.toBe(graph.combined);
+      expect(
+        [...expandWorkflowJobs(mutated).map((entry) => entry.id)].sort(),
+      ).toEqual([...EXPECTED_RELEASE_JOB_IDS].sort());
       expect(() =>
         assertReleaseWorkflowDoesNotExecuteInstallers(mutated),
       ).toThrow(/unsupported Release inline run scalar/u);
@@ -2671,12 +3125,15 @@ jobs:
         ${runHeader}
           ${script}
 `;
-      const mutated = source.replace(
+      const mutated = replaceInGraph(
+        graph,
         "\n      - name: Checkout immutable formal verification boundary\n",
         `${step}\n      - name: Checkout immutable formal verification boundary\n`,
       );
-      expect(mutated).not.toBe(source);
-      expect(releaseWorkflowJobIds(mutated)).toEqual(EXPECTED_RELEASE_JOB_IDS);
+      expect(mutated.combined).not.toBe(graph.combined);
+      expect(
+        [...expandWorkflowJobs(mutated).map((entry) => entry.id)].sort(),
+      ).toEqual([...EXPECTED_RELEASE_JOB_IDS].sort());
       expect(() =>
         assertReleaseWorkflowDoesNotExecuteInstallers(mutated),
       ).toThrow(expectedError);
@@ -2684,15 +3141,18 @@ jobs:
   );
 
   it("pins all build outputs before the provider receives an artifact token", () => {
-    const pin = workflowJobBlock(
-      source,
-      "pin-release-build-inputs",
-      "verify-assets",
-    );
-    expectExactLine(
-      pin,
-      "    needs: [eligibility, build-windows, build-macos, admit-offline-windows-formal]",
-    );
+    const pin = workflowJobBlock(graph, "pin-release-build-inputs");
+    if (isModular) {
+      expectExactLine(
+        pin,
+        "    needs: [eligibility, windows-build, build-macos]",
+      );
+    } else {
+      expectExactLine(
+        pin,
+        "    needs: [eligibility, build-windows, build-macos, admit-offline-windows-formal]",
+      );
+    }
     expectExactLine(pin, "    runs-on: ubuntu-24.04");
     expect(pin).toContain(
       "artifact_id: ${{ steps.upload.outputs.artifact-id }}",
@@ -2713,21 +3173,16 @@ jobs:
     expect(pin).not.toContain("${{ secrets.");
     expect(pin).not.toContain("SIGNER_");
 
-    const formal = workflowJobBlock(
-      source,
-      "sign-windows-formal",
-      "seal-windows-formal",
-    );
-    expect(source.indexOf("\n  pin-release-build-inputs:\n")).toBeLessThan(
-      source.indexOf("\n  verify-assets:\n"),
-    );
+    const formal = workflowJobBlock(graph, "sign-windows-formal");
     expect(formal).toContain("pin-release-build-inputs");
   });
 
   it("aggregates signing evidence and attests six subjects into seven attachments", () => {
-    const verify = workflowJobBlock(source, "verify-assets", "attest");
+    const verify = workflowJobBlock(graph, "verify-assets");
     expect(verify).toContain(
-      "artifact-ids: ${{ needs['pin-release-build-inputs'].outputs.artifact_id }}",
+      isModular
+        ? "artifact-ids: ${{ inputs.pinned_artifact_id }}"
+        : "artifact-ids: ${{ needs['pin-release-build-inputs'].outputs.artifact_id }}",
     );
     expect(verify).toContain("pin-release-build-inputs.mjs verify");
     expect(verify).toContain("pattern: installers-windows-*");
@@ -2746,8 +3201,10 @@ jobs:
     expect(verify).toContain("--output verified-subjects/signing-status.json");
     expect(verify).toContain("Upload the exact six attestation subjects");
 
-    const attest = workflowJobBlock(source, "attest", "publish");
-    expectExactLine(attest, "    needs: [eligibility, verify-assets]");
+    const attest = workflowJobBlock(graph, "attest");
+    if (!isModular) {
+      expectExactLine(attest, "    needs: [eligibility, verify-assets]");
+    }
     expectExactLine(attest, "    runs-on: ubuntu-24.04");
     expect(attest).toContain(
       "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6",
@@ -2757,8 +3214,11 @@ jobs:
     expect(attest).toContain("exact seven Release attachments");
     expect(attest).toContain("prepare-release-publication.mjs assemble");
 
-    const publish = source.slice(source.indexOf("\n  publish:\n"));
-    expectExactLine(publish, "    needs: [eligibility, attest]");
+    const publish = workflowJobBlock(graph, "publish");
+    expectExactLine(
+      publish,
+      isModular ? "    needs: [attest]" : "    needs: [eligibility, attest]",
+    );
     expectExactLine(publish, "    runs-on: ubuntu-24.04");
     expect(publish).toContain("fyagent-windows-signing-status/v1");
     expect(publish).toContain("## Windows installer signing status");
@@ -2774,10 +3234,7 @@ jobs:
   });
 
   it("seals the universal macOS app with Developer ID and notarizes the DMG", () => {
-    const macJob = source.slice(
-      source.indexOf("\n  build-macos:\n"),
-      source.indexOf("\n  pin-release-build-inputs:\n"),
-    );
+    const macJob = workflowJobBlock(graph, "build-macos");
     const macSignedAppVerifier = read(MACOS_SIGNED_APP_VERIFIER);
     const macSignedDmgVerifier = read(MACOS_SIGNED_DMG_VERIFIER);
     const macDeveloperId = read(MACOS_DEVELOPER_ID);
@@ -2923,11 +3380,15 @@ jobs:
     expect(macJob.match(/\$\{\{ secrets\.FYAGENT_APPLE_/gu)).toHaveLength(4);
     expectExactLine(
       namedStepBlock(macJob, "Seal and verify the Developer ID app"),
-      "        if: needs.eligibility.outputs.release_mode == 'formal'",
+      isModular
+        ? "        if: inputs.release_mode == 'formal'"
+        : "        if: needs.eligibility.outputs.release_mode == 'formal'",
     );
     expectExactLine(
       namedStepBlock(macJob, "Create and notarize the styled Developer ID DMG"),
-      "        if: needs.eligibility.outputs.release_mode == 'formal'",
+      isModular
+        ? "        if: inputs.release_mode == 'formal'"
+        : "        if: needs.eligibility.outputs.release_mode == 'formal'",
     );
     expect(macDeveloperId).toContain("notarytool");
     expect(macDeveloperId).toContain("notarytool submit");
@@ -3128,18 +3589,16 @@ jobs:
   });
 
   it("keeps macOS preflight packaging secret-free and separate from formal signing", () => {
-    const macJob = workflowJobBlock(
-      source,
-      "build-macos",
-      "pin-release-build-inputs",
-    );
+    const macJob = workflowJobBlock(graph, "build-macos");
     const preflight = namedStepBlock(
       macJob,
       "Package secret-free macOS preflight DMG",
     );
     expectExactLine(
       preflight,
-      "        if: needs.eligibility.outputs.release_mode == 'preflight'",
+      isModular
+        ? "        if: inputs.release_mode == 'preflight'"
+        : "        if: needs.eligibility.outputs.release_mode == 'preflight'",
     );
     expect(preflight).toContain("scripts/release/create-macos-dmg.sh");
     expect(preflight).not.toContain("${{ secrets.");
@@ -3413,7 +3872,7 @@ jobs:
   });
 
   it("recovers only an owned failed draft, then publishes once through a fresh verified transaction", () => {
-    const publish = source.slice(source.indexOf("\n  publish:\n"));
+    const publish = workflowJobBlock(graph, "publish");
     expect(publish).toContain("releases?per_page=100");
     expect(publish).toContain(
       "A published Release already exists for $RELEASE_TAG; published versions are immutable",
@@ -3490,7 +3949,7 @@ jobs:
   });
 
   it("checks out the immutable formal source at the publish root before the repair workflow directory", () => {
-    const publish = source.slice(source.indexOf("\n  publish:\n"));
+    const publish = workflowJobBlock(graph, "publish");
     const sourceStep = namedStepBlock(
       publish,
       "Checkout immutable formal source",
@@ -3505,9 +3964,16 @@ jobs:
     const repairAt = publish.indexOf(
       "\n      - name: Checkout repair eligibility scripts\n",
     );
-    const rootSourceRef = publish.indexOf(
-      "\n          ref: ${{ needs.eligibility.outputs.source_sha }}\n",
-    );
+    const expectedSourceRef = isModular
+      ? "\n          ref: ${{ inputs.source_sha }}\n"
+      : "\n          ref: ${{ needs.eligibility.outputs.source_sha }}\n";
+    const expectedWorkflowRef = isModular
+      ? "ref: ${{ inputs.workflow_sha }}"
+      : "ref: ${{ needs.eligibility.outputs.workflow_sha }}";
+    const expectedRepairIf = isModular
+      ? "if: inputs.repair == 'true'"
+      : "if: needs.eligibility.outputs.repair == 'true'";
+    const rootSourceRef = publish.indexOf(expectedSourceRef);
     const repairPath = publish.indexOf("\n          path: repair-workflow\n");
 
     expect(sourceAt).toBeGreaterThanOrEqual(0);
@@ -3521,22 +3987,16 @@ jobs:
     expect(sourceStep).toContain("fetch-depth: 0");
     expect(sourceStep).toContain("fetch-tags: true");
     expect(sourceStep).toContain("persist-credentials: false");
-    expect(sourceStep).toContain(
-      "ref: ${{ needs.eligibility.outputs.source_sha }}",
-    );
+    expect(sourceStep).toContain(expectedSourceRef.trim());
     expect(sourceStep).not.toMatch(/\n\s+path:/);
     expect(sourceStep).not.toContain("clean:");
 
-    expect(repairStep).toContain(
-      "if: needs.eligibility.outputs.repair == 'true'",
-    );
+    expect(repairStep).toContain(expectedRepairIf);
     expect(repairStep).toContain("fetch-depth: 0");
     expect(repairStep).toContain("fetch-tags: true");
     expect(repairStep).toContain("persist-credentials: false");
     expect(repairStep).toContain("path: repair-workflow");
-    expect(repairStep).toContain(
-      "ref: ${{ needs.eligibility.outputs.workflow_sha }}",
-    );
+    expect(repairStep).toContain(expectedWorkflowRef);
     expect(repairStep).not.toContain("clean:");
 
     expect(publish).toContain(
@@ -3551,8 +4011,10 @@ jobs:
   });
 
   it("rechecks the exact frozen remote eligibility before publication starts and immediately before the final PATCH", () => {
-    const publish = source.slice(source.indexOf("\n  publish:\n"));
-    expect(publish).toContain(PUBLISH_JOB_IF_LINE);
+    const publish = workflowJobBlock(graph, "publish");
+    expect(publish).toContain(
+      isModular ? REUSABLE_PUBLISH_JOB_IF_LINE : PUBLISH_JOB_IF_LINE,
+    );
     expect(publish).toContain(
       "permissions:\n      actions: read\n      checks: read\n      contents: write",
     );
@@ -3640,7 +4102,7 @@ describe("FyAgent Windows NSIS, elevation, signing, and manual diagnostics", () 
   const lifecycle = read(NSIS_LIFECYCLE);
   const signing = read(WINDOWS_SIGNING);
   const signingEvidence = read(WINDOWS_SIGNING_EVIDENCE);
-  const releaseWorkflow = read(RELEASE_WORKFLOW);
+  const releaseWorkflow = loadReleaseWorkflowGraph().combined;
   const buildRs = read(BUILD_RS);
   const testManifest = read(TEST_MANIFEST);
   const releaseManifest = read(RELEASE_MANIFEST);

@@ -72,6 +72,8 @@ export function productTreeHash(lsTreeText: string): string;
 
 export function productJobFingerprint(workflowText: string): string;
 
+export function resolveReleaseWorkflowText(workflowPath: string): string;
+
 export function assertProductJobsPreserved(
   artifactWorkflow: string,
   releaseWorkflow: string,

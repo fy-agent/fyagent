@@ -2,7 +2,11 @@
 
 ## 1. Scope and release authority
 
-This contract owns `.github/workflows/release.yml`, the repository release
+This contract owns `.github/workflows/release.yml` and its four local reusable
+workflows (`.github/workflows/_reusable-build-windows.yml`,
+`.github/workflows/_reusable-build-macos.yml`,
+`.github/workflows/_reusable-verify-sign.yml`, and
+`.github/workflows/_reusable-publish.yml`), the repository release
 helpers under `scripts/release/`, their fixture suites, and the transaction
 that may publish a FyAgent GitHub Release. Read it before changing release
 events, eligibility, native runners, signer configuration, artifact ownership,
@@ -296,6 +300,30 @@ packages an installer. That narrow representation gate does not create a
 second application version.
 
 ## 4. Job and trust topology
+
+`.github/workflows/release.yml` is the thin orchestrator owning triggers,
+concurrency, `eligibility`, `pin-release-build-inputs`, and
+`sign-windows-formal` (kept directly in the entrypoint so
+`environment: windows-code-signing` environment secrets resolve natively without
+`secrets: inherit`). It delegates all other stages via local
+`workflow_call` without `secrets: inherit`:
+
+- `.github/workflows/_reusable-build-windows.yml` — `build-windows` and
+  `admit-offline-windows-formal` (zero secrets);
+- `.github/workflows/_reusable-build-macos.yml` — `build-macos` (explicitly
+  receives only the four `FYAGENT_APPLE_*` secrets);
+- `.github/workflows/_reusable-verify-sign.yml` — `prove-windows-preflight`,
+  `seal-windows-formal`, and `verify-assets` (zero secrets);
+- `.github/workflows/_reusable-publish.yml` — `attest` and `publish` (zero
+  signing secrets; `attest` has no `contents: write`, `publish` alone has
+  `contents: write`).
+
+`tests/releaseWorkflow.test.ts` and
+`scripts/release/windows-formal-offline-admission.mjs`
+(`resolveReleaseWorkflowText`) load `release.yml` plus every referenced local
+`./.github/workflows/_reusable-*.yml` file fail-closed so topology, secret
+isolation, permission bounds, output declarations, action pinning, and product
+job invariants apply across the full call graph.
 
 ```text
 eligibility
