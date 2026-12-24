@@ -137,13 +137,13 @@ impl Step {
         Ok(serde_json::to_value(skill)? == *expected)
     }
 
-    fn owns_tree(&self, path: &Resource, tree: &Tree, input: Option<&String>) -> Result<bool> {
+    fn owns_tree(&self, planned_link: bool, tree: &Tree, input: Option<&String>) -> Result<bool> {
         if !self.enabled {
             return Ok(matches!(tree, Tree::Missing));
         }
         Ok(match tree {
             Tree::Missing | Tree::ProjectionAlias(_) => false,
-            Tree::ProjectionLink => path.target.is_some_and(|app| !app.requires_copy()),
+            Tree::ProjectionLink => planned_link,
             Tree::Directory(_) => tree.content_digest()?.as_ref() == input,
         })
     }
@@ -839,9 +839,11 @@ fn project_locked(
     )?;
     draft.add_affected_paths(&[database_path()]);
     let db_identity = crate::services::change_snapshot::business_database_identity(db)?;
+    // Freeze the method for the entire batch, including crash recovery evidence.
+    let sync_method = SkillService::get_sync_method();
     let planned_projection_links: Vec<usize> = steps
         .iter()
-        .filter(|step| step.enabled)
+        .filter(|step| step.enabled && sync_method == super::SyncMethod::Symlink)
         .flat_map(|step| step.paths.iter().copied())
         .filter(|&index| {
             selection.paths[index]
@@ -906,6 +908,7 @@ fn project_locked(
                 &step.target,
                 step.enabled,
                 false,
+                sync_method,
                 || {
                     for &index in &step.paths {
                         let path = &selection.paths[index];
@@ -913,7 +916,7 @@ fn project_locked(
                         ensure!(
                             (step.enabled && tree == before.trees[index])
                                 || step.owns_tree(
-                                    path,
+                                    planned_projection_links.contains(&index),
                                     &tree,
                                     inputs.get(row.directory.as_str())
                                 )?,
@@ -1018,12 +1021,7 @@ fn project_locked(
                     let owned = if let Some(postimage) = &trees[index] {
                         current == *postimage
                     } else {
-                        !current.is_projection_link()
-                            && step.owns_tree(
-                                path,
-                                &current,
-                                inputs.get(path.directory.as_str()),
-                            )?
+                        step.owns_tree(false, &current, inputs.get(path.directory.as_str()))?
                     };
                     ensure!(owned, "Skill 目录已被外部修改");
                     path.restore(&before.trees[index], &current)?;

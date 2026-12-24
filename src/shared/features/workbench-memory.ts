@@ -4,11 +4,23 @@ export const WORKBENCH_MEMORY_MAX_TEXT_CHARS = 4000 as const;
 export const WORKBENCH_MEMORY_MAX_RULE_KEY_CHARS = 80 as const;
 export const WORKBENCH_MEMORY_DIRECT_AGENT_ID: AgentCatalogId = "codex";
 
+const MEMORY_PROPOSALS = ["lead", "check"] as const;
+type MemoryProposal = (typeof MEMORY_PROPOSALS)[number];
+export const MEMORY_PROPOSAL_TEXT: Readonly<Record<MemoryProposal, string>> = {
+  lead: "开头先给出是否建议合作的判断。",
+  check: "单列没有官方依据的优惠。",
+};
+
 export const WORKBENCH_MEMORY_SCOPES = ["project", "personal"] as const;
 export type MemoryScope = (typeof WORKBENCH_MEMORY_SCOPES)[number];
 
-export const WORKBENCH_MEMORY_ORIGINS = ["manual", "repository"] as const;
+export const WORKBENCH_MEMORY_ORIGINS = [
+  "manual",
+  "repository",
+  "conversation",
+] as const;
 export type MemoryOrigin = (typeof WORKBENCH_MEMORY_ORIGINS)[number];
+export const CODEX_CONVERSATION_LOCATOR = "Codex 本人发言";
 
 export const WORKBENCH_MEMORY_MAX_LOCATOR_CHARS = 256 as const;
 
@@ -37,6 +49,8 @@ export interface Capture {
   capturedAtMs: number;
   confidence: "unknown";
   reviewDue: boolean;
+  proposal?: MemoryProposal;
+  proposalSource?: string;
 }
 
 export interface Item {
@@ -53,9 +67,17 @@ export interface Item {
   ruleKey: string | null;
   paused: boolean;
   expired: boolean;
+  proposal?: MemoryProposal;
 }
 
 export type MemoryChange =
+  | {
+      kind: "adoptProposal";
+      id: string;
+      version: number;
+      proposal: MemoryProposal;
+      proposalSource: string;
+    }
   | {
       kind: "capture";
       text: string;
@@ -225,6 +247,25 @@ function isValidMemoryLocator(value: unknown): value is string {
   );
 }
 
+function isProposalSource(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    !/\s/u.test(value) &&
+    !hasUnsafeStringScalar(value) &&
+    !hasControlChar(value) &&
+    countUnicodeChars(value) <= 256
+  );
+}
+
+function permitsProposal(value: Record<string, unknown>): boolean {
+  return (
+    value.origin === "manual" ||
+    (value.origin === "conversation" &&
+      value.locator === CODEX_CONVERSATION_LOCATOR)
+  );
+}
+
 export function isLowercaseUuid(value: unknown): value is string {
   return typeof value === "string" && LOWERCASE_UUID_PATTERN.test(value);
 }
@@ -363,6 +404,13 @@ export function sanitizeWorkbenchMemoryScope(
 const UPDATE_REQUEST_KEYS = ["expectedRevision", "change"] as const;
 const CAPTURE_CHANGE_KEYS = ["kind", "text"] as const;
 const DISMISS_CHANGE_KEYS = ["kind", "id", "version"] as const;
+const ADOPT_CHANGE_KEYS = [
+  "kind",
+  "id",
+  "version",
+  "proposal",
+  "proposalSource",
+] as const;
 const CONFIRM_CHANGE_KEYS = [
   "kind",
   "id",
@@ -388,6 +436,27 @@ function sanitizeMemoryChange(
     return { ok: false, error: "unsafe_input" };
   }
   switch (value.kind) {
+    case "adoptProposal": {
+      if (
+        !hasExactOwnKeys(value, ADOPT_CHANGE_KEYS) ||
+        !isLowercaseUuid(value.id) ||
+        !isPositiveSafeInt(value.version) ||
+        !isOneOf(value.proposal, MEMORY_PROPOSALS) ||
+        !isProposalSource(value.proposalSource)
+      ) {
+        return { ok: false, error: "unsafe_input" };
+      }
+      return {
+        ok: true,
+        value: {
+          kind: "adoptProposal",
+          id: value.id,
+          version: value.version,
+          proposal: value.proposal,
+          proposalSource: value.proposalSource,
+        },
+      };
+    }
     case "capture": {
       if (!hasExactOwnKeys(value, CAPTURE_CHANGE_KEYS)) {
         return { ok: false, error: "unsafe_input" };
@@ -527,6 +596,12 @@ export function sanitizeWorkbenchMemoryUpdateRequest(
   }
   const change = sanitizeMemoryChange(request.change);
   if (!change.ok) return change;
+  if (
+    change.value.kind === "adoptProposal" &&
+    request.expectedRevision === null
+  ) {
+    return { ok: false, error: "unsafe_input" };
+  }
   return {
     ok: true,
     value: {
@@ -572,8 +647,24 @@ const ITEM_KEYS = [
 ] as const;
 
 function parseCapture(value: unknown): Capture | null {
-  if (!isPlainRecord(value) || !hasExactOwnKeys(value, CAPTURE_KEYS)) {
+  if (!isPlainRecord(value)) return null;
+  const { proposal, proposalSource } = value;
+  let suggestion: Pick<Capture, "proposal" | "proposalSource"> | undefined;
+  if (proposal === undefined) {
+    if (
+      value.origin === "conversation" ||
+      !hasExactOwnKeys(value, CAPTURE_KEYS)
+    )
+      return null;
+  } else if (
+    !hasExactOwnKeys(value, [...CAPTURE_KEYS, "proposal", "proposalSource"]) ||
+    !permitsProposal(value) ||
+    !isOneOf(proposal, MEMORY_PROPOSALS) ||
+    !isProposalSource(proposalSource)
+  ) {
     return null;
+  } else {
+    suggestion = { proposal, proposalSource };
   }
   if (
     !isLowercaseUuid(value.id) ||
@@ -599,11 +690,18 @@ function parseCapture(value: unknown): Capture | null {
     capturedAtMs: value.capturedAtMs,
     confidence: "unknown",
     reviewDue: value.reviewDue,
+    ...suggestion,
   };
 }
 
 function parseItem(value: unknown): Item | null {
-  if (!isPlainRecord(value) || !hasExactOwnKeys(value, ITEM_KEYS)) {
+  if (
+    !isPlainRecord(value) ||
+    !hasExactOwnKeys(
+      value,
+      value.proposal === undefined ? ITEM_KEYS : [...ITEM_KEYS, "proposal"],
+    )
+  ) {
     return null;
   }
   if (
@@ -647,6 +745,21 @@ function parseItem(value: unknown): Item | null {
   if (!allowedAgents) {
     return null;
   }
+  const { proposal } = value;
+  if (value.origin === "conversation" && proposal === undefined) return null;
+  if (
+    proposal !== undefined &&
+    (!isOneOf(proposal, MEMORY_PROPOSALS) ||
+      !permitsProposal(value) ||
+      value.text !== MEMORY_PROPOSAL_TEXT[proposal] ||
+      value.scope !== "project" ||
+      allowedAgents.length !== 1 ||
+      allowedAgents[0] !== WORKBENCH_MEMORY_DIRECT_AGENT_ID ||
+      value.expiresAtMs !== null ||
+      parsedRuleKey !== null)
+  ) {
+    return null;
+  }
   return {
     id: value.id,
     version: value.version,
@@ -661,13 +774,18 @@ function parseItem(value: unknown): Item | null {
     ruleKey: parsedRuleKey,
     paused: value.paused,
     expired: value.expired,
+    ...(proposal !== undefined ? { proposal } : {}),
   };
 }
 
 export function parseWorkbenchMemorySnapshot(
   value: unknown,
   expectedScope: string,
-  options: { readonly requireRevision: boolean },
+  options: {
+    readonly requireRevision: boolean;
+    readonly update?: WorkbenchMemoryUpdateRequest;
+    readonly priorCapture?: Capture;
+  },
 ): MemoryParseOutcome<WorkbenchMemorySnapshot, "invalid_result"> {
   if (
     !isPlainRecord(value) ||
@@ -760,6 +878,23 @@ export function parseWorkbenchMemorySnapshot(
     }
     seenIds.add(item.id);
     items.push(item);
+  }
+
+  // The update response is the native post-write readback. A valid snapshot
+  // alone cannot establish that the displayed proposal was actually adopted.
+  const change = options.update?.change;
+  if (change?.kind === "adoptProposal") {
+    const adopted = items.find((item) => item.id === change.id);
+    if (
+      revision === options.update?.expectedRevision ||
+      adopted?.proposal !== change.proposal ||
+      (options.priorCapture !== undefined &&
+        adopted.origin !== options.priorCapture.origin) ||
+      adopted.version !== change.version + 1 ||
+      adopted.paused
+    ) {
+      return { ok: false, error: "invalid_result" };
+    }
   }
 
   return {

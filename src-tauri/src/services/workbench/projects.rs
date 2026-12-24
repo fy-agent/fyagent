@@ -265,6 +265,15 @@ impl Workspace {
         Ok(book)
     }
 
+    pub(super) fn active_project_name(&self) -> Result<String> {
+        self.checked_project_book()?
+            .value
+            .projects
+            .into_iter()
+            .find(|row| row.id == self.id)
+            .map(|row| row.name)
+            .ok_or(Stale)
+    }
     fn read_state(&self) -> Result<State> {
         let book = self.checked_project_book()?;
         let index = book

@@ -1166,6 +1166,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(managed_auth_loopback)]
     async fn browser_callback_saves_codex_purpose_without_automatic_projection() {
         let issuer = spawn_issuer(0).await;
         let (service, dir) = service();
@@ -1242,6 +1243,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(managed_auth_loopback)]
     async fn reopen_browser_login_opens_official_page_again_without_leaking_url() {
         let issuer = spawn_issuer(0).await;
         let (service, _dir) = service();

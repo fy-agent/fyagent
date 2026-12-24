@@ -1,6 +1,116 @@
 //! Preserve separate application choices. A shared ID may be collapsed only
 //! when its definition and any overlapping metadata agree.
 use super::*;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde_json::Value;
+
+// Value keeps the last copy of a key. Replay only assignment maps from the
+// original input, leaving snippets and executable server settings opaque.
+#[derive(Clone, Copy)]
+enum Section {
+    Config,
+    Mcp,
+    Client,
+    LegacyServers,
+    UnifiedServers,
+    LegacyEntry,
+    UnifiedEntry,
+    Apps,
+    Leaf,
+}
+
+struct AssignmentKeys<'a>(Section, &'a Value);
+
+impl<'de> DeserializeSeed<'de> for AssignmentKeys<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, input: D) -> Result<(), D::Error> {
+        input.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for AssignmentKeys<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a map with unique tool assignments")
+    }
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        use Section::*;
+        let mut seen = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let next = match (self.0, key.as_str()) {
+                (Config, "mcp") => Mcp,
+                (Mcp, "servers") => UnifiedServers,
+                (Mcp, _) => Client,
+                (Client, "servers") => LegacyServers,
+                (Client, "environments") | (LegacyEntry, "enabled") => Leaf,
+                (LegacyServers, _) => LegacyEntry,
+                (UnifiedServers, _) => UnifiedEntry,
+                (UnifiedEntry, "apps") => Apps,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+            };
+            let child = &self.1[&key];
+            if !seen.insert(key) {
+                return Err(serde::de::Error::custom("duplicate tool assignment"));
+            }
+            match next {
+                Apps => {
+                    map.next_value::<McpApps>()?;
+                }
+                UnifiedEntry if !child.is_object() => {
+                    return Err(serde::de::Error::custom("expected a named tool definition"));
+                }
+                _ if !matches!(next, Leaf) && child.is_object() => {
+                    map.next_value_seed(AssignmentKeys(next, child))?;
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Check per-client records before Serde drops unknown McpRoot fields.
+/// Keep unrelated metadata and empty compatibility sections admissible.
+pub(super) fn check_targets(content: &str, config: &Value) -> Result<(), AppError> {
+    let Some(mcp) = config.get("mcp") else {
+        return Ok(());
+    };
+    // Serde can also decode structs from positional arrays. Only the keyed
+    // format preserves the client names needed for a safe migration.
+    let root = mcp.as_object().ok_or_else(|| {
+        AppError::Config("旧配置中的工具列表格式不完整，请在原版本里核对。".into())
+    })?;
+    for (key, entry) in root {
+        // The unified map can itself contain servers named "environments" or "servers".
+        if key == "servers" {
+            continue;
+        }
+        let nonempty = |field: &str| match entry.get(field) {
+            Some(Value::Object(records)) => !records.is_empty(),
+            Some(Value::Array(records)) => !records.is_empty(),
+            _ => false,
+        };
+        let known = serde_json::from_value::<AppType>(key.as_str().into()).is_ok();
+        if nonempty("environments")
+            || (nonempty("servers") && !known)
+            || (entry.is_array() && known)
+        {
+            return Err(AppError::Config(
+                "旧配置包含暂不支持的工具分配，请先在原版本里核对。".into(),
+            ));
+        }
+    }
+    AssignmentKeys(Section::Config, config)
+        .deserialize(&mut serde_json::Deserializer::from_str(content))
+        .map_err(|_| {
+            AppError::Config("旧配置中的工具分配有重复或无法识别的设置，请在原版本里核对。".into())
+        })
+}
 
 fn conflict() -> AppError {
     AppError::Config(

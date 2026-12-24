@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { AgentCatalogId } from "../../../shared/features/directory";
 import {
+  CODEX_CONVERSATION_LOCATOR,
+  MEMORY_PROPOSAL_TEXT,
   WORKBENCH_MEMORY_MAX_TEXT_CHARS,
   containsSuspectedSensitiveContent,
   countUnicodeChars,
@@ -86,6 +88,13 @@ interface ActiveRulesPreview {
 }
 
 const REQUEST_TIMEOUT_MS = 60_000;
+
+function memoryOriginDisplay(record: Capture | Item) {
+  if (record.origin === "conversation") {
+    return { label: CODEX_CONVERSATION_LOCATOR, tone: "accent" } as const;
+  }
+  return describeMemoryOrigin(record.origin, record.locator);
+}
 
 function WorkbenchMemoryWorkspace({
   port,
@@ -295,6 +304,11 @@ function WorkbenchMemoryWorkspace({
         if (requestEpochRef.current !== epoch || timedOut) return;
         const parsed = parseWorkbenchMemorySnapshot(raw, scope, {
           requireRevision: true,
+          update: request.value,
+          priorCapture:
+            change.kind === "adoptProposal"
+              ? snapshot.captures.find((capture) => capture.id === change.id)
+              : undefined,
         });
         if (!parsed.ok) {
           setVerificationRequired(true);
@@ -416,7 +430,18 @@ function WorkbenchMemoryWorkspace({
     );
   };
 
+  const handleAdoptProposal = (capture: Capture) => {
+    const { id, version, proposal, proposalSource } = capture;
+    if (!proposal || !proposalSource) return;
+    void runUpdate(
+      "正在保存这条要求…",
+      { kind: "adoptProposal", id, version, proposal, proposalSource },
+      "已保存这条要求。你可以在已确认记忆中暂停或撤回。",
+    );
+  };
+
   const handleConfirmCapture = (payload: ConfirmCapturePayload) => {
+    if (!confirmTarget || confirmTarget.origin === "conversation") return;
     setConfirmServerError(null);
     void runUpdate(
       "正在保存确认记忆…",
@@ -450,7 +475,9 @@ function WorkbenchMemoryWorkspace({
       nextPaused ? "正在暂停记忆…" : "正在恢复记忆…",
       { kind: "pause", id: item.id, version: item.version, paused: nextPaused },
       nextPaused
-        ? "已暂停这条记忆，并尝试自动清理对应规则文件中的该项受管区段（若文件断开或被手改会持续提示待清理）。"
+        ? item.proposal
+          ? "已暂停这条要求。"
+          : "已暂停这条记忆，并尝试自动清理对应规则文件中的该项受管区段（若文件断开或被手改会持续提示待清理）。"
         : "已恢复这条记忆。",
     );
   };
@@ -976,10 +1003,7 @@ function WorkbenchMemoryWorkspace({
         ) : (
           <div className="fy-wm-list">
             {captures.map((capture) => {
-              const originDisplay = describeMemoryOrigin(
-                capture.origin,
-                capture.locator,
-              );
+              const originDisplay = memoryOriginDisplay(capture);
               return (
                 <article key={capture.id} className="fy-wm-card">
                   <div className="fy-wm-card-head">
@@ -997,18 +1021,43 @@ function WorkbenchMemoryWorkspace({
                     </span>
                   </div>
                   <p className="fy-wm-card-text">{capture.text}</p>
+                  {capture.proposal ? (
+                    <p className="fy-wm-hint" id={`wm-proposal-${capture.id}`}>
+                      仅用于工作台中本项目的招商方案，限当前 Codex
+                      来源。下次会带入「{MEMORY_PROPOSAL_TEXT[capture.proposal]}
+                      」
+                    </p>
+                  ) : null}
                   <div className="fy-wm-card-actions">
-                    <Button
-                      className="fy-control-button-primary"
-                      dialogOriginRef={dialogOriginRef}
-                      disabled={writesLocked}
-                      onClick={() => {
-                        setConfirmServerError(null);
-                        setConfirmTarget(capture);
-                      }}
-                    >
-                      审核并确认
-                    </Button>
+                    {capture.proposal ? (
+                      <Button
+                        className="fy-control-button-primary"
+                        aria-describedby={`wm-proposal-${capture.id}`}
+                        disabled={writesLocked}
+                        onClick={() => handleAdoptProposal(capture)}
+                      >
+                        {capture.proposal === "lead"
+                          ? "以后这样写"
+                          : "以后这样检查"}
+                      </Button>
+                    ) : null}
+                    {capture.origin !== "conversation" ? (
+                      <Button
+                        className={
+                          capture.proposal
+                            ? undefined
+                            : "fy-control-button-primary"
+                        }
+                        dialogOriginRef={dialogOriginRef}
+                        disabled={writesLocked}
+                        onClick={() => {
+                          setConfirmServerError(null);
+                          setConfirmTarget(capture);
+                        }}
+                      >
+                        审核并确认
+                      </Button>
+                    ) : null}
                     <Button
                       disabled={writesLocked}
                       onClick={() => handleDismiss(capture)}
@@ -1039,10 +1088,7 @@ function WorkbenchMemoryWorkspace({
                 item.ruleKey !== null &&
                 (ruleKeyCounts.get(item.ruleKey) ?? 0) > 1;
               const canNarrow = !writesLocked && item.allowedAgents.length > 1;
-              const originDisplay = describeMemoryOrigin(
-                item.origin,
-                item.locator,
-              );
+              const originDisplay = memoryOriginDisplay(item);
               const eligibleRuleFiles =
                 rules && snapshot?.revision !== null
                   ? getEligibleRulesFilenames(item)
@@ -1090,6 +1136,12 @@ function WorkbenchMemoryWorkspace({
                   </div>
 
                   <p className="fy-wm-card-text">{item.text}</p>
+                  {item.proposal ? (
+                    <p className="fy-wm-hint">
+                      仅适用于工作台中本项目的招商方案，限采用时的 Codex
+                      来源。不会同步到规则文件。
+                    </p>
+                  ) : null}
 
                   <div className="fy-wm-agents-line">
                     <span className="fy-wm-meta">授权软件：</span>
@@ -1181,7 +1233,11 @@ function WorkbenchMemoryWorkspace({
         pending={isBusy}
         danger
         title="撤回这条记忆？"
-        description="撤回后工作台将停止使用、清理本地记录，并尝试自动清理已关联规则文件中的该项受管区段（若文件断开或被手改会持续提示待清理）。撤回不会删除已发送到外部软件的历史记录。"
+        description={
+          withdrawTarget?.proposal
+            ? "撤回后，工作台将停止带入这条要求。已经发给 Codex 的内容会保留在原对话中。"
+            : "撤回后工作台将停止使用、清理本地记录，并尝试自动清理已关联规则文件中的该项受管区段（若文件断开或被手改会持续提示待清理）。撤回不会删除已发送到外部软件的历史记录。"
+        }
         confirmLabel="确认撤回"
         onCancel={() => setWithdrawTarget(null)}
         onConfirm={handleWithdrawConfirm}

@@ -91,7 +91,7 @@
     ],
     [
       "src-tauri/src/app_config.rs",
-      "b3ac780dcc28283e90975d34b9170f167e7545086b3f3ed83eccdb9c088e6e5f"
+      "39027c7babf536abb2117ee3d8986af9dd65ae5dd5af9104f2e1b390b78cd801"
     ],
     [
       "src-tauri/src/app_store.rs",
@@ -171,7 +171,7 @@
     ],
     [
       "src-tauri/src/config.rs",
-      "03bea4904ac193a3d6c9caf66b37f3e4c9767d1ae7a2a78669ac896bd14149f7"
+      "2348fa3a0231c900781e309f3c1714438bc049280f781a7e145fc30cf1f3349e"
     ],
     [
       "src-tauri/src/config/legacy.rs",
@@ -219,7 +219,7 @@
     ],
     [
       "src-tauri/src/lib.rs",
-      "a14a3b07a7ae41ce978c14b4f3d4be4e7d5749b9f209252f8a6dc18f082f126e"
+      "b8d6660e714faef7a27bb98cdaa01805318a3ca9007b178bd193190dc87cdc51"
     ],
     [
       "src-tauri/src/lightweight.rs",
@@ -267,7 +267,7 @@
     ],
     [
       "src-tauri/src/omp_config/mod.rs",
-      "2a2739ad75a61e84fb555be981d544e523214c9cd02b8d538fbd6e503bcfc5fc"
+      "f83b053cfba605d3c548c59fcef31fbfdefa6c532c4444c23697493355704716"
     ],
     [
       "src-tauri/src/opencode_config.rs",
@@ -363,7 +363,7 @@
     ],
     [
       "src-tauri/src/services/managed_auth/providers/openai.rs",
-      "de41bcbd010fa789b04d0967fd67b1d94904af95f6747979a8bbe82bbccf92c6"
+      "eacfb2b9ebe730f8e2354f6df92c1f5c128fee05da0be5b5ce81a62b8f1c7976"
     ],
     [
       "src-tauri/src/services/managed_auth/subscription_tests.rs",
@@ -451,7 +451,7 @@
     ],
     [
       "src-tauri/src/services/skill.rs",
-      "942e4fe4f61fd44835e0bfb2fe4af5e980fb0edc9e0df62eae722caa87b567a4"
+      "3f9dd4fcb159c9909ca609aeebf75644eeb1a17c2709043614f968da83c009b3"
     ],
     [
       "src-tauri/src/services/skill/assignment_tree.rs",
@@ -459,11 +459,11 @@
     ],
     [
       "src-tauri/src/services/skill/assignment.rs",
-      "85f86b358d9e5ffe27848dd84efaf5723f545ce5fe9c450bbb7111a457ffb119"
+      "a5674e1b8bf3dcb27b25fde3b4b9410110871fd2cb02bef86dcd17980fe3cf21"
     ],
     [
       "src-tauri/src/services/skill/bulk_assignment/tests.rs",
-      "a9ff1ae7c5a101ef4c68589212cd0d0d345d05964e2138a0ca726c56ad18ce8d"
+      "d1448a0b75a3fa9562af83e3ec052b17e68ff0d7b07c3f5c7e5d1f3167ffa30f"
     ],
     [
       "src-tauri/src/services/skill/linked_paths_tests.rs",
@@ -527,7 +527,7 @@
     ],
     [
       "src-tauri/src/services/workbench.rs",
-      "2de4ed3c7afdbee06a0a2f8bfb478c0e941cd6b7bd9f462af08516f5e097c00e"
+      "70429b2a08b0645f0a7f93d3b03a7352e2d8745c047866058d43ad71c28d4512"
     ],
     [
       "src-tauri/src/services/workbench/memory/rules/tests.rs",
@@ -599,7 +599,7 @@
     ],
     [
       "src-tauri/src/settings.rs",
-      "8f09471ed82987fc0e7e9fbf7ceb934a056a5e1d15f28fb920033779fd84301f"
+      "f84bfd6af98244f73781772eb2e042c37a4cc4724517a05e799397a5d13c1577"
     ],
     [
       "src-tauri/src/tray.rs",
@@ -716,6 +716,26 @@
     [
       "src-tauri/user-helper/src/main.rs",
       "db936818fd317eba4c13cb0ef82d8ee5bc2da54b29c58b7775bf2268176ac63a"
+    ],
+    [
+      "src-tauri/windows/codex-probe/build.rs",
+      "d39c07cb69690fb33ef4421b525f09021ded96e0cd9bea57a05e366c7515c8da"
+    ],
+    [
+      "src-tauri/windows/codex-probe/Cargo.toml",
+      "7047857f0e651563b6369a8829de9c6772e2695d6b12b51ed1645497c51c9cee"
+    ],
+    [
+      "src-tauri/windows/codex-probe/src/event.rs",
+      "152436513cdfed0c14c58acba52aebada01c135d179714f3d8d3aefa4ba71af1"
+    ],
+    [
+      "src-tauri/windows/codex-probe/src/main.rs",
+      "5996d247ffdab48e6315220d8b8a59aeea956198e6576a827ba8d8ae4a194200"
+    ],
+    [
+      "src-tauri/windows/codex-probe/tests/protocol.rs",
+      "40f2225e16446dcc0ca54f23277d53a9d5cd062113c04cda88020e2f65f30e2c"
     ],
     [
       "tests/architecture/rustModuleBoundaries.test.ts",
