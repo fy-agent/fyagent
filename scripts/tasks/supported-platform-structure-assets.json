@@ -447,7 +447,7 @@
     ],
     [
       "src-tauri/src/services/session_usage_grokbuild.rs",
-      "725cc7acbdf1112044f8f3b13a96dc38d5d5454879d801734161091ea07a9091"
+      "144e40fc472ed13a05b9183b5c5ca0f2a2993abd9623f13ca75a2d7eefa0d7c3"
     ],
     [
       "src-tauri/src/services/skill.rs",
