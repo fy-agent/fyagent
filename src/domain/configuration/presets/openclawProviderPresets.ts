@@ -9,7 +9,95 @@ import type {
   OpenClawProviderConfig,
   OpenClawDefaultModel,
 } from "../types";
-import type { PresetTheme, TemplateValueConfig } from "./claudeProviderPresets";
+import type { TemplateValueConfig } from "./claudeProviderPresets";
+import {
+  a6ApiVendor,
+  aiCodeMirrorVendor,
+  aiCodeWithVendor,
+  aiCodingVendor,
+  aiGoCodeVendor,
+  aiHubMixVendor,
+  amuxVendor,
+  apiNebulaVendor,
+  apikeyFunFanVendor,
+  apikeyFunFluxaVendor,
+  atlasCloudVendor,
+  awsBedrockVendor,
+  baiLingVendor,
+  baiduQianfanTokenPlanVendor,
+  bytePlusVendor,
+  ccSubVendor,
+  cherryInVendor,
+  claudeCnVendor,
+  code0Vendor,
+  code9527Vendor,
+  compshareCodingPlanVendor,
+  compshareVendor,
+  crazyRouterVendor,
+  cubenceVendor,
+  deepSeekVendor,
+  dmxApiVendor,
+  eFlowCodeVendor,
+  eTokAiVendor,
+  fennoAiVendor,
+  jieKouAiVendor,
+  katCoderVendor,
+  kimiForCodingGlobalVendor,
+  kimiForCodingVendor,
+  kimiGlobalVendor,
+  kimiVendor,
+  longcatVendor,
+  micuVendor,
+  miniMaxEnVendor,
+  miniMaxVendor,
+  moarkVendor,
+  modelScopeVendor,
+  nekoCodeVendor,
+  novitaAiVendor,
+  nvidiaVendor,
+  openRouterVendor,
+  packyCodeVendor,
+  pipellmVendor,
+  ppioVendor,
+  qianwenTokenPlanVendor,
+  qianwenVendor,
+  qiniuVendor,
+  qwenCloudForCodingVendor,
+  qwenCloudTokenPlanVendor,
+  qwenCloudVendor,
+  rightCodeVendor,
+  runApiVendor,
+  shengsuanyunVendor,
+  siliconFlowEnVendor,
+  siliconFlowVendor,
+  soleApiVendor,
+  soshowVendor,
+  sssAiCodeVendor,
+  stepFunEnVendor,
+  stepFunVendor,
+  subRouterVendor,
+  sudoCodeChatVendor,
+  sudoCodeUsVendor,
+  teamoRouterVendor,
+  tencentTokenPlanEnterpriseLiteIntlVendor,
+  tencentTokenPlanEnterpriseLiteVendor,
+  tencentTokenPlanEnterpriseProIntlVendor,
+  tencentTokenPlanEnterpriseProVendor,
+  tencentTokenPlanIntlVendor,
+  tencentTokenPlanVendor,
+  theRouterVendor,
+  unity2AiVendor,
+  volcengineAgentPlanVendor,
+  volcengineCodingPlanVendor,
+  volcengineDoubaoVendor,
+  xiaomiMimoTokenPlanChinaVendor,
+  xiaomiMimoVendor,
+  zetaApiVendor,
+  zhipuGlmEnVendor,
+  zhipuGlmVendor,
+  withoutVendorFields,
+  type PresetTheme,
+} from "./vendorRegistry";
 import type { PresetFamilyFields } from "./presetFamilies";
 
 /** Suggested default model configuration for a preset */
@@ -98,11 +186,9 @@ export const openclawApiProtocols = [
 /**
  * OpenClaw provider presets list
  */
-export const openclawProviderPresets: OpenClawProviderPreset[] = [
+const buildOpenclawProviderPresets = (): OpenClawProviderPreset[] => [
   {
-    name: "Kimi",
-    websiteUrl: "https://platform.kimi.com/",
-    apiKeyUrl: "https://platform.kimi.com/console/api-keys",
+    ...kimiVendor,
     settingsConfig: {
       baseUrl: "https://api.moonshot.cn/v1",
       apiKey: "",
@@ -140,9 +226,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "kimi",
-    iconColor: "#6366F1",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -163,9 +246,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
   },
   // API 开放平台海外/Global 变体：platform.kimi.ai + api.moonshot.ai 端点
   {
-    name: "Kimi Global",
-    websiteUrl: "https://platform.kimi.ai",
-    apiKeyUrl: "https://platform.kimi.ai/console/api-keys",
+    ...kimiGlobalVendor,
     settingsConfig: {
       baseUrl: "https://api.moonshot.ai/v1",
       apiKey: "",
@@ -203,9 +284,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "kimi",
-    iconColor: "#6366F1",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -225,9 +303,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Kimi For Coding",
-    websiteUrl: "https://www.kimi.com/code/",
-    apiKeyUrl: "https://platform.kimi.com/console/api-keys",
+    ...kimiForCodingVendor,
     settingsConfig: {
       baseUrl: "https://api.kimi.com/coding/v1",
       apiKey: "",
@@ -241,9 +317,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "kimi",
-    iconColor: "#6366F1",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -264,9 +337,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
   },
   // 海外/Global 变体：kimi.ai/code + api.kimi.ai 端点，其余与国内版一致
   {
-    name: "Kimi For Coding Global",
-    websiteUrl: "https://www.kimi.ai/code",
-    apiKeyUrl: "https://www.kimi.ai/code",
+    ...kimiForCodingGlobalVendor,
     settingsConfig: {
       baseUrl: "https://api.kimi.ai/coding/v1",
       apiKey: "",
@@ -280,9 +351,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "kimi",
-    iconColor: "#6366F1",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -303,9 +371,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
   },
 
   {
-    name: "PackyCode",
-    websiteUrl: "https://www.packyapi.ai",
-    apiKeyUrl: "https://www.packyapi.ai/register",
+    ...packyCodeVendor,
     settingsConfig: {
       baseUrl: "https://www.packyapi.ai",
       apiKey: "",
@@ -343,8 +409,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "packycode",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -364,9 +428,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "ZetaAPI",
-    websiteUrl: "https://zetaapi.ai",
-    apiKeyUrl: "https://zetaapi.ai/",
+    ...zetaApiVendor,
     settingsConfig: {
       baseUrl: "https://api.zetaapi.ai/v1",
       apiKey: "",
@@ -379,8 +441,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "zetaapi",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -398,9 +458,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "APINebula",
-    websiteUrl: "https://apinebula.ai",
-    apiKeyUrl: "https://apinebula.ai/VjM74M",
+    ...apiNebulaVendor,
     settingsConfig: {
       baseUrl: "https://apinebula.ai/v1",
       apiKey: "",
@@ -421,8 +479,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "apinebula",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -437,9 +493,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "AICodeMirror",
-    websiteUrl: "https://www.aicodemirror.ai",
-    apiKeyUrl: "https://www.aicodemirror.ai/register",
+    ...aiCodeMirrorVendor,
     settingsConfig: {
       baseUrl: "https://api.aicodemirror.ai/api/claudecode",
       apiKey: "",
@@ -459,9 +513,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "aicodemirror",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -481,9 +532,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "FennoAI",
-    websiteUrl: "https://api.fenno.ai",
-    apiKeyUrl: "https://api.fenno.ai/register",
+    ...fennoAiVendor,
     settingsConfig: {
       baseUrl: "https://api.fenno.ai/v1",
       apiKey: "",
@@ -496,8 +545,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "fenno",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -515,9 +562,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "RunAPI",
-    websiteUrl: "https://runapi.co",
-    apiKeyUrl: "https://runapi.co/register",
+    ...runApiVendor,
     settingsConfig: {
       baseUrl: "https://runapi.host",
       apiKey: "",
@@ -558,8 +603,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "runapi",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -579,9 +622,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Unity2.ai",
-    websiteUrl: "https://unity2.ai",
-    apiKeyUrl: "https://unity2.ai/register",
+    ...unity2AiVendor,
     settingsConfig: {
       baseUrl: "https://api.unity2.ai/v1",
       apiKey: "",
@@ -595,8 +636,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "unity2",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -614,10 +653,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Shengsuanyun",
-    nameKey: "providerForm.presets.shengsuanyun",
-    websiteUrl: "https://www.shengsuanyun.com/",
-    apiKeyUrl: "https://www.shengsuanyun.com/",
+    ...shengsuanyunVendor,
     settingsConfig: {
       baseUrl: "https://router.shengsuanyun.com/api",
       apiKey: "",
@@ -655,8 +691,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "shengsuanyun",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -676,9 +710,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "AIGoCode",
-    websiteUrl: "https://aigocode.app",
-    apiKeyUrl: "https://aigocode.app",
+    ...aiGoCodeVendor,
     settingsConfig: {
       baseUrl: "https://api.aigocode.app",
       apiKey: "",
@@ -698,9 +730,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "aigocode",
-    iconColor: "#5B7FFF",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -720,10 +749,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Qiniu",
-    nameKey: "providerForm.presets.qiniu",
-    websiteUrl: "https://s.qiniu.com/nMvAvy",
-    apiKeyUrl: "https://s.qiniu.com/nMvAvy",
+    ...qiniuVendor,
     settingsConfig: {
       baseUrl: "https://api.qnaigc.com/v1",
       apiKey: "",
@@ -764,8 +790,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "qiniu",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -783,9 +807,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "AICoding",
-    websiteUrl: "https://aicoding.inc",
-    apiKeyUrl: "https://aicoding.inc",
+    ...aiCodingVendor,
     settingsConfig: {
       baseUrl: "https://api.aicoding.inc",
       apiKey: "",
@@ -805,9 +827,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "aicoding",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -827,9 +846,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "SubRouter",
-    websiteUrl: "https://subrouter.ai",
-    apiKeyUrl: "https://subrouter.ai/register",
+    ...subRouterVendor,
     settingsConfig: {
       baseUrl: "https://subrouter.ai/v1",
       apiKey: "",
@@ -851,8 +868,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "subrouter",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -870,9 +885,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "APIKEY.FUN",
-    websiteUrl: "https://apikey.fun",
-    apiKeyUrl: "https://apikey.fun/register",
+    ...apikeyFunFluxaVendor,
     settingsConfig: {
       baseUrl: "https://api.baiduqianfan.ai/v2/tokenplan/team",
       apiKey: "",
@@ -938,8 +951,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "fluxa",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -956,9 +967,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "APIKEY.FUN",
-    websiteUrl: "https://apikey.fan",
-    apiKeyUrl: "https://apikey.fan/register",
+    ...apikeyFunFanVendor,
     settingsConfig: {
       baseUrl: "https://api.apikey.fan",
       apiKey: "",
@@ -981,8 +990,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "apikeyfun",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1003,9 +1010,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "9527CODE",
-    websiteUrl: "https://9527.codes",
-    apiKeyUrl: "https://9527.codes/register",
+    ...code9527Vendor,
     settingsConfig: {
       baseUrl: "https://9527.codes",
       apiKey: "",
@@ -1046,8 +1051,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "9527code",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1068,9 +1071,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Code0",
-    websiteUrl: "https://code0.ai",
-    apiKeyUrl: "https://code0.ai/",
+    ...code0Vendor,
     settingsConfig: {
       baseUrl: "https://code0.ai/v1",
       apiKey: "",
@@ -1092,8 +1093,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "code0",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1111,9 +1110,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "TeamoRouter",
-    websiteUrl: "https://teamorouter.com",
-    apiKeyUrl: "https://teamorouter.com/",
+    ...teamoRouterVendor,
     settingsConfig: {
       baseUrl: "https://api.teamorouter.cn/v1",
       apiKey: "",
@@ -1126,8 +1123,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "teamorouter",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1145,9 +1140,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "PPIO",
-    websiteUrl: "https://ppio.com",
-    apiKeyUrl: "https://ppio.com/activity/ccswitch",
+    ...ppioVendor,
     settingsConfig: {
       baseUrl: "https://api.ppio.com/openai/v1",
       apiKey: "",
@@ -1164,9 +1157,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "ppio",
-    iconColor: "#2874FF",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1184,9 +1174,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "ClaudeCN",
-    websiteUrl: "https://claudecn.top",
-    apiKeyUrl: "https://claudecn.ai/register",
+    ...claudeCnVendor,
     settingsConfig: {
       baseUrl: "https://claudecn.top",
       apiKey: "",
@@ -1227,8 +1215,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "claudecn",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1248,9 +1234,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "火山Agentplan",
-    websiteUrl: "https://www.volcengine.com/activity/codingplan",
-    apiKeyUrl: "https://www.volcengine.com/activity/codingplan",
+    ...volcengineAgentPlanVendor,
     settingsConfig: {
       baseUrl: "https://ark.cn-beijing.volces.com/api/plan/v3",
       apiKey: "",
@@ -1263,9 +1247,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "huoshan",
-    iconColor: "#3370FF",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1281,11 +1262,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "火山 Coding Plan",
-    family: "volcengine",
-    planKey: "codingPlan",
-    websiteUrl: "https://www.volcengine.com/activity/codingplan",
-    apiKeyUrl: "https://www.volcengine.com/activity/codingplan",
+    ...volcengineCodingPlanVendor,
     settingsConfig: {
       baseUrl: "https://ark.cn-beijing.volces.com/api/coding/v3",
       apiKey: "",
@@ -1298,9 +1275,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "huoshan",
-    iconColor: "#3370FF",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1316,9 +1290,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "BytePlus",
-    websiteUrl: "https://www.byteplus.com/en/product/modelark",
-    apiKeyUrl: "https://www.byteplus.com/en/product/modelark",
+    ...bytePlusVendor,
     settingsConfig: {
       baseUrl: "https://ark.ap-southeast.bytepluses.com/api/coding/v3",
       apiKey: "",
@@ -1331,9 +1303,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "byteplus",
-    iconColor: "#3370FF",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1349,14 +1318,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Volcengine Doubao",
-    family: "volcengine",
-    planKey: "payg",
-    nameKey: "providerForm.presets.doubaoseed",
-    websiteUrl:
-      "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey",
-    apiKeyUrl:
-      "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey",
+    ...volcengineDoubaoVendor,
     settingsConfig: {
       baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
       apiKey: "",
@@ -1370,9 +1332,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "doubao",
-    iconColor: "#3370FF",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1388,11 +1347,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "SiliconFlow",
-    family: "siliconflow",
-    regionKey: "cn",
-    websiteUrl: "https://siliconflow.cn",
-    apiKeyUrl: "https://cloud.siliconflow.cn/",
+    ...siliconFlowVendor,
     settingsConfig: {
       baseUrl: "https://api.siliconflow.cn/v1",
       apiKey: "",
@@ -1406,9 +1361,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "siliconflow",
-    iconColor: "#6E29F6",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1424,11 +1376,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "SiliconFlow en",
-    family: "siliconflow",
-    regionKey: "intl",
-    websiteUrl: "https://siliconflow.com",
-    apiKeyUrl: "https://cloud.siliconflow.cn/",
+    ...siliconFlowEnVendor,
     settingsConfig: {
       baseUrl: "https://api.siliconflow.com/v1",
       apiKey: "",
@@ -1442,9 +1390,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "siliconflow",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1460,9 +1405,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "NekoCode",
-    websiteUrl: "https://nekocode.ai",
-    apiKeyUrl: "https://nekocode.ai/",
+    ...nekoCodeVendor,
     settingsConfig: {
       baseUrl: "https://nekocode.ai/v1",
       apiKey: "",
@@ -1475,8 +1418,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "nekocode",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1494,9 +1435,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "A6API",
-    websiteUrl: "https://www.a6api.com",
-    apiKeyUrl: "https://a6api.com/register",
+    ...a6ApiVendor,
     settingsConfig: {
       baseUrl: "https://api.a6api.com/v1",
       apiKey: "",
@@ -1518,8 +1457,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "a6api",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1537,9 +1474,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "AtlasCloud",
-    websiteUrl: "https://www.atlascloud.ai/console/coding-plan",
-    apiKeyUrl: "https://www.atlascloud.ai/console/coding-plan",
+    ...atlasCloudVendor,
     settingsConfig: {
       baseUrl: "https://api.atlascloud.ai/v1",
       apiKey: "",
@@ -1551,8 +1486,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "atlascloud",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1567,12 +1500,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Compshare",
-    family: "compshare",
-    planKey: "payg",
-    nameKey: "providerForm.presets.ucloud",
-    websiteUrl: "https://www.compshare.cn",
-    apiKeyUrl: "https://www.compshare.cn/coding-plan",
+    ...compshareVendor,
     settingsConfig: {
       baseUrl: "https://api.modelverse.cn/v1",
       apiKey: "",
@@ -1586,9 +1514,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "ucloud",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1606,12 +1531,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Compshare Coding Plan",
-    family: "compshare",
-    planKey: "codingPlan",
-    nameKey: "providerForm.presets.ucloudCoding",
-    websiteUrl: "https://www.compshare.cn",
-    apiKeyUrl: "https://www.compshare.cn/coding-plan",
+    ...compshareCodingPlanVendor,
     settingsConfig: {
       baseUrl: "https://cp.compshare.cn/v1",
       apiKey: "",
@@ -1625,9 +1545,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "ucloud",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1645,9 +1562,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "CCSub",
-    websiteUrl: "https://www.ccsub.net",
-    apiKeyUrl: "https://www.ccsub.net/register",
+    ...ccSubVendor,
     settingsConfig: {
       baseUrl: "https://www.ccsub.net/v1",
       apiKey: "",
@@ -1662,8 +1577,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "ccsub",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1681,9 +1594,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "SSSAiCode",
-    websiteUrl: "https://sssaicodeapi.com",
-    apiKeyUrl: "https://sssaicodeapi.com/register",
+    ...sssAiCodeVendor,
     settingsConfig: {
       baseUrl: "https://node-hk.sssaicodeapi.com/api",
       apiKey: "",
@@ -1703,9 +1614,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "sssaicode",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1725,9 +1633,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "SoleAPI",
-    websiteUrl: "https://soleapi.com",
-    apiKeyUrl: "https://soleapi.com/r/ccswitch",
+    ...soleApiVendor,
     settingsConfig: {
       baseUrl: "https://soleapi.com",
       apiKey: "",
@@ -1750,8 +1656,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "soleapi",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1772,9 +1676,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Micu",
-    websiteUrl: "https://www.micuapi.ai",
-    apiKeyUrl: "https://www.micuapi.ai/register",
+    ...micuVendor,
     settingsConfig: {
       baseUrl: "https://www.micuapi.ai",
       apiKey: "",
@@ -1788,9 +1690,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "micu",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1808,9 +1707,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "RightCode",
-    websiteUrl: "https://www.rightapi.ai",
-    apiKeyUrl: "https://www.rightapi.ai/register",
+    ...rightCodeVendor,
     settingsConfig: {
       baseUrl: "https://www.rightapi.ai/claude",
       apiKey: "",
@@ -1830,9 +1727,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "rc",
-    iconColor: "#E96B2C",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1852,9 +1746,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "ETok.ai",
-    websiteUrl: "https://etok.ai",
-    apiKeyUrl: "https://etok.ai",
+    ...eTokAiVendor,
     settingsConfig: {
       baseUrl: "https://api.etok.ai",
       apiKey: "",
@@ -1868,9 +1760,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "etok",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1888,9 +1777,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Cubence",
-    websiteUrl: "https://cubence.com",
-    apiKeyUrl: "https://cubence.com/signup",
+    ...cubenceVendor,
     settingsConfig: {
       baseUrl: "https://api.cubence.com",
       apiKey: "",
@@ -1910,9 +1797,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "cubence",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1932,9 +1816,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "CrazyRouter",
-    websiteUrl: "https://www.crazyrouter.com",
-    apiKeyUrl: "https://www.crazyrouter.com/register",
+    ...crazyRouterVendor,
     settingsConfig: {
       baseUrl: "https://cn.crazyrouter.com/v1",
       apiKey: "",
@@ -1963,9 +1845,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "crazyrouter",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1985,9 +1864,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "DMXAPI",
-    websiteUrl: "https://www.dmxapi.cn",
-    apiKeyUrl: "https://www.dmxapi.cn",
+    ...dmxApiVendor,
     settingsConfig: {
       baseUrl: "https://www.dmxapi.cn",
       apiKey: "",
@@ -2007,7 +1884,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -2025,13 +1901,9 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         "dmxapi/claude-sonnet-5": { alias: "Sonnet" },
       },
     },
-    icon: "dmxapi",
   },
   {
-    name: "Qiniu",
-    nameKey: "providerForm.presets.qiniu",
-    websiteUrl: "https://s.qiniu.com/nMvAvy",
-    apiKeyUrl: "https://s.qiniu.com/nMvAvy",
+    ...qiniuVendor,
     settingsConfig: {
       baseUrl: "https://api.qnaigc.com/v1",
       apiKey: "",
@@ -2044,8 +1916,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "qiniu",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -2063,10 +1933,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "SudoCode.chat",
-    family: "sudocode",
-    websiteUrl: "https://sudocode.chat",
-    apiKeyUrl: "https://sudocode.chat/sign-up",
+    ...sudoCodeChatVendor,
     settingsConfig: {
       baseUrl: "https://api.sudocode.chat/v1",
       apiKey: "",
@@ -2105,8 +1972,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "sudocode",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -2121,10 +1986,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "SudoCode.us",
-    family: "sudocode",
-    websiteUrl: "https://sudocode.us",
-    apiKeyUrl: "https://sudocode.us",
+    ...sudoCodeUsVendor,
     settingsConfig: {
       baseUrl: "https://sudocode.us/v1",
       apiKey: "",
@@ -2154,8 +2016,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "sudocode-us",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -2170,9 +2030,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Amux",
-    websiteUrl: "https://amux.ai",
-    apiKeyUrl: "https://amux.ai",
+    ...amuxVendor,
     settingsConfig: {
       baseUrl: "https://api.amux.ai/v1",
       apiKey: "",
@@ -2194,8 +2052,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "amux",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -2213,9 +2069,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "AtlasCloud",
-    websiteUrl: "https://www.atlascloud.ai/console/coding-plan",
-    apiKeyUrl: "https://www.atlascloud.ai/console/coding-plan",
+    ...atlasCloudVendor,
     settingsConfig: {
       baseUrl: "https://api.atlascloud.ai/v1",
       apiKey: "",
@@ -2227,8 +2081,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "atlascloud",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -2245,9 +2097,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
   {
     // 平台 OpenClaw 指南：anthropic-messages 协议 baseUrl 不带 /v1（指南里
     // "去掉 /v2 后缀"是笔误，/v2/* 实测全 404）。定价取模型市场标价（USD）。
-    name: "Soshow",
-    websiteUrl: "https://aimarket.so-show.com",
-    apiKeyUrl: "https://aimarket.so-show.com/workbench/access-key",
+    ...soshowVendor,
     settingsConfig: {
       baseUrl: "https://maas.so-show.com",
       apiKey: "",
@@ -2267,8 +2117,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "soshow",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -2288,9 +2136,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "DeepSeek",
-    websiteUrl: "https://platform.deepseek.com",
-    apiKeyUrl: "https://platform.deepseek.com/api_keys",
+    ...deepSeekVendor,
     settingsConfig: {
       baseUrl: "https://api.deepseek.com/v1",
       apiKey: "",
@@ -2313,9 +2159,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "deepseek",
-    iconColor: "#1E88E5",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -2335,11 +2178,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Zhipu GLM",
-    family: "zhipu",
-    regionKey: "cn",
-    websiteUrl: "https://open.bigmodel.cn",
-    apiKeyUrl: "https://www.bigmodel.cn/claude-code",
+    ...zhipuGlmVendor,
     settingsConfig: {
       baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
       apiKey: "",
@@ -2362,9 +2201,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "zhipu",
-    iconColor: "#0F62FE",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -2384,11 +2220,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Zhipu GLM en",
-    family: "zhipu",
-    regionKey: "intl",
-    websiteUrl: "https://z.ai",
-    apiKeyUrl: "https://z.ai/subscribe",
+    ...zhipuGlmEnVendor,
     settingsConfig: {
       baseUrl: "https://api.z.ai/api/coding/paas/v4",
       apiKey: "",
@@ -2411,9 +2243,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "zhipu",
-    iconColor: "#0F62FE",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -2441,12 +2270,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     // 2026-08-31 下线不收（接入页仍列，随阵容口径弃用）。超出接入页的
     // minimax-m2.7/glm-5.1/glm-5.2/hy3 按平台模型列表页（1300/78934）补
     // maxTokens；hy3 reasoning:true 与 hy3-preview 一致（Preserved Thinking）
-    name: "Tencent Token Plan",
-    family: "tencent",
-    planKey: "tokenPlan",
-    regionKey: "cn",
-    websiteUrl: "https://cloud.tencent.com/product/tokenhub",
-    apiKeyUrl: "https://console.cloud.tencent.com/tokenhub/tokenplan",
+    ...tencentTokenPlanVendor,
     settingsConfig: {
       baseUrl: "https://api.lkeap.cloud.tencent.com/plan/v3",
       apiKey: "",
@@ -2540,9 +2364,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "tencent",
-    iconColor: "#0052D9",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -2571,12 +2392,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     // 企业版接入页（1300/81503）口径、deepseek 取自国内个人版接入页
     //（1823/130062）口径，cost 全零；kimi-k2.6 接入页未列，maxTokens 按
     // 平台模型列表页（1300/78934，256k）
-    name: "Tencent Token Plan (Intl)",
-    family: "tencent",
-    planKey: "tokenPlan",
-    regionKey: "intl",
-    websiteUrl: "https://www.tencentcloud.com/products/tokenhub",
-    apiKeyUrl: "https://console.tencentcloud.com/tokenhub/tokenplan",
+    ...tencentTokenPlanIntlVendor,
     settingsConfig: {
       baseUrl: "https://tokenhub-intl.tencentcloudmaas.com/plan/v3",
       apiKey: "",
@@ -2639,9 +2455,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "tencent",
-    iconColor: "#0052D9",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -2671,12 +2484,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     // -0813 按平台模型列表页（1300/78934）补 maxTokens、reasoning 随同族
     // 接入页口径（全 false）。kimi-k2.5 官方 2026-08-31 下线不收；
     // minimax-m2.5 官方已除名且平台计划下线，2026-09-07 从全部 app 移除
-    name: "Tencent Token Plan Enterprise Pro",
-    family: "tencent",
-    planKey: "enterprisePro",
-    regionKey: "cn",
-    websiteUrl: "https://cloud.tencent.com/product/tokenhub",
-    apiKeyUrl: "https://console.cloud.tencent.com/tokenhub/tokenplan-e",
+    ...tencentTokenPlanEnterpriseProVendor,
     settingsConfig: {
       baseUrl: "https://tokenhub.tencentmaas.com/plan/v3",
       apiKey: "",
@@ -2844,9 +2652,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "tencent",
-    iconColor: "#0052D9",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -2873,12 +2678,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     // 模型条目照官方企业版 OpenClaw 接入页（1300/81503，Pro 块）原样
     //（cost 全零）；接入页未列的 glm-5.3/deepseek-*-0731/-0813 按平台
     // 模型列表页（1300/78934）补 maxTokens、reasoning 随同族口径
-    name: "Tencent Token Plan Enterprise Pro (Intl)",
-    family: "tencent",
-    planKey: "enterprisePro",
-    regionKey: "intl",
-    websiteUrl: "https://www.tencentcloud.com/products/tokenhub",
-    apiKeyUrl: "https://console.tencentcloud.com/tokenhub/tokenplan-e",
+    ...tencentTokenPlanEnterpriseProIntlVendor,
     settingsConfig: {
       baseUrl: "https://tokenhub-intl.tencentcloudmaas.com/plan/v3",
       apiKey: "",
@@ -2997,9 +2797,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "tencent",
-    iconColor: "#0052D9",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -3023,12 +2820,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
   {
     // Token Plan 企业版轻享套餐（1823/131173，2026-08-28 版）：仅 Auto 模型。
     // 条目照官方企业版 OpenClaw 接入页（1300/81503，Lite 块）原样
-    name: "Tencent Token Plan Enterprise Lite",
-    family: "tencent",
-    planKey: "enterpriseLite",
-    regionKey: "cn",
-    websiteUrl: "https://cloud.tencent.com/product/tokenhub",
-    apiKeyUrl: "https://console.cloud.tencent.com/tokenhub/tokenplan-e",
+    ...tencentTokenPlanEnterpriseLiteVendor,
     settingsConfig: {
       baseUrl: "https://tokenhub.tencentmaas.com/plan/v3",
       apiKey: "",
@@ -3045,9 +2837,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "tencent",
-    iconColor: "#0052D9",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -3072,12 +2861,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     // 国际站企业版轻享套餐（intl 1300/81490）：新加坡地域（资源调度范围
     // Global），仅 Auto 模型。条目照官方企业版 OpenClaw 接入页
     //（1300/81503，Lite 块）原样
-    name: "Tencent Token Plan Enterprise Lite (Intl)",
-    family: "tencent",
-    planKey: "enterpriseLite",
-    regionKey: "intl",
-    websiteUrl: "https://www.tencentcloud.com/products/tokenhub",
-    apiKeyUrl: "https://console.tencentcloud.com/tokenhub/tokenplan-e",
+    ...tencentTokenPlanEnterpriseLiteIntlVendor,
     settingsConfig: {
       baseUrl: "https://tokenhub-intl.tencentcloudmaas.com/plan/v3",
       apiKey: "",
@@ -3094,9 +2878,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "tencent",
-    iconColor: "#0052D9",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -3122,9 +2903,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     // 条目照官方 OpenClaw 接入页（2026-07-22 版）原样：cost/窗口 98304/
     // maxTokens 65536 均为官方钦定的 OpenClaw 口径（≠平台模型列表页 1M，
     // 与智谱预设 128000≠平台 200K 同款惯例，勿按平台口径"修正"）
-    name: "Baidu Qianfan Token Plan",
-    websiteUrl: "https://cloud.baidu.com/product/codingplan.html",
-    apiKeyUrl: "https://console.bce.baidu.com/qianfan/resource/token-plan",
+    ...withoutVendorFields(baiduQianfanTokenPlanVendor, "family", "planKey"),
     settingsConfig: {
       baseUrl: "https://qianfan.baidubce.com/v2/tokenplan/personal",
       apiKey: "",
@@ -3141,9 +2920,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "baidu",
-    iconColor: "#2932E1",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -3165,9 +2941,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "千问AI平台",
-    websiteUrl: "https://platform.qianwenai.com/",
-    apiKeyUrl: "https://platform.qianwenai.com/",
+    ...qianwenVendor,
     settingsConfig: {
       baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
       apiKey: "",
@@ -3180,9 +2954,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "qianwenai",
-    iconColor: "#624AFF",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -3202,11 +2973,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "千问AI平台 Token Plan",
-    family: "qianwen",
-    planKey: "tokenPlan",
-    websiteUrl: "https://platform.qianwenai.com/pricing/token-plan",
-    apiKeyUrl: "https://platform.qianwenai.com/",
+    ...qianwenTokenPlanVendor,
     settingsConfig: {
       baseUrl: "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic",
       apiKey: "",
@@ -3230,9 +2997,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "qianwenai",
-    iconColor: "#624AFF",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -3264,9 +3028,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
   // modelCatalog 必须逐条覆盖 models：OpenClaw 把 agents.defaults.models
   // 当白名单，漏写的模型会在客户端里被隐藏。
   {
-    name: "QwenCloud",
-    websiteUrl: "https://home.qwencloud.com/",
-    apiKeyUrl: "https://home.qwencloud.com/api-keys",
+    ...qwenCloudVendor,
     settingsConfig: {
       baseUrl: "https://dashscope-intl.aliyuncs.com/apps/anthropic/v1",
       apiKey: "",
@@ -3297,9 +3059,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "qwencloud",
-    iconColor: "#6336E7",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -3323,11 +3082,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "QwenCloud For Coding",
-    family: "qwencloud",
-    planKey: "coding",
-    websiteUrl: "https://www.qwencloud.com",
-    apiKeyUrl: "https://home.qwencloud.com/api-keys",
+    ...qwenCloudForCodingVendor,
     settingsConfig: {
       baseUrl: "https://coding-intl.dashscope.aliyuncs.com/apps/anthropic/v1",
       apiKey: "",
@@ -3356,9 +3111,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "qwencloud",
-    iconColor: "#6336E7",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -3384,11 +3136,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "QwenCloud Token Plan",
-    family: "qwencloud",
-    planKey: "tokenPlan",
-    websiteUrl: "https://www.qwencloud.com/pricing/token-plan",
-    apiKeyUrl: "https://home.qwencloud.com/api-keys",
+    ...qwenCloudTokenPlanVendor,
     settingsConfig: {
       baseUrl:
         "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic/v1",
@@ -3420,9 +3168,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "qwencloud",
-    iconColor: "#6336E7",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -3448,11 +3193,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "StepFun",
-    family: "stepfun",
-    regionKey: "cn",
-    websiteUrl: "https://platform.stepfun.com/step-plan",
-    apiKeyUrl: "https://platform.stepfun.com/interface-key",
+    ...stepFunVendor,
     settingsConfig: {
       baseUrl: "https://api.stepfun.com/step_plan/v1",
       apiKey: "",
@@ -3493,9 +3234,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "stepfun",
-    iconColor: "#16D6D2",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -3518,11 +3256,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "StepFun en",
-    family: "stepfun",
-    regionKey: "intl",
-    websiteUrl: "https://platform.stepfun.ai/step-plan",
-    apiKeyUrl: "https://platform.stepfun.ai/interface-key",
+    ...stepFunEnVendor,
     settingsConfig: {
       baseUrl: "https://api.stepfun.ai/step_plan/v1",
       apiKey: "",
@@ -3563,9 +3297,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "stepfun",
-    iconColor: "#16D6D2",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -3588,11 +3319,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "MiniMax",
-    family: "minimax",
-    regionKey: "cn",
-    websiteUrl: "https://platform.minimax.cn",
-    apiKeyUrl: "https://platform.minimax.cn/subscribe/token-plan",
+    ...miniMaxVendor,
     settingsConfig: {
       baseUrl: "https://api.minimax.cn/v1",
       apiKey: "",
@@ -3609,13 +3336,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    theme: {
-      backgroundColor: "#f64551",
-      textColor: "#FFFFFF",
-    },
-    icon: "minimax",
-    iconColor: "#FF6B6B",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -3629,11 +3349,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "MiniMax en",
-    family: "minimax",
-    regionKey: "intl",
-    websiteUrl: "https://platform.minimax.io",
-    apiKeyUrl: "https://platform.minimax.io/subscribe/coding-plan",
+    ...miniMaxEnVendor,
     settingsConfig: {
       baseUrl: "https://api.minimax.io/v1",
       apiKey: "",
@@ -3650,13 +3366,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    theme: {
-      backgroundColor: "#f64551",
-      textColor: "#FFFFFF",
-    },
-    icon: "minimax",
-    iconColor: "#FF6B6B",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -3670,9 +3379,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "KAT-Coder",
-    websiteUrl: "https://console.streamlake.ai",
-    apiKeyUrl: "https://console.streamlake.ai/console/api-key",
+    ...katCoderVendor,
     settingsConfig: {
       baseUrl:
         "https://vanchin.streamlake.ai/api/gateway/v1/endpoints/${ENDPOINT_ID}/openai",
@@ -3687,8 +3394,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "catcoder",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -3715,9 +3420,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Longcat",
-    websiteUrl: "https://longcat.chat/platform",
-    apiKeyUrl: "https://longcat.chat/platform/api_keys",
+    ...longcatVendor,
     settingsConfig: {
       baseUrl: "https://api.longcat.chat/openai/v1",
       apiKey: "",
@@ -3736,9 +3439,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "longcat",
-    iconColor: "#29E154",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -3758,9 +3458,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "BaiLing",
-    websiteUrl: "https://developer.ant-ling.com/zh-CN/docs/",
-    apiKeyUrl: "https://chat.ant-ling.com/open",
+    ...baiLingVendor,
     settingsConfig: {
       baseUrl: "https://api.ant-ling.com/v1",
       apiKey: "",
@@ -3774,7 +3472,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -3786,14 +3483,9 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
       model: { primary: "bailing/Ling-2.6-1T" },
       modelCatalog: { "bailing/Ling-2.6-1T": { alias: "BaiLing" } },
     },
-    icon: "bailing",
   },
   {
-    name: "Xiaomi MiMo",
-    family: "xiaomi-mimo",
-    planKey: "payg",
-    websiteUrl: "https://platform.xiaomimimo.com",
-    apiKeyUrl: "https://platform.xiaomimimo.com/#/console/api-keys",
+    ...xiaomiMimoVendor,
     settingsConfig: {
       baseUrl: "https://api.xiaomimimo.com/v1",
       apiKey: "",
@@ -3842,9 +3534,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "xiaomimimo",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -3858,11 +3547,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Xiaomi MiMo Token Plan (China)",
-    family: "xiaomi-mimo",
-    planKey: "tokenPlan",
-    websiteUrl: "https://platform.xiaomimimo.com/#/token-plan",
-    apiKeyUrl: "https://platform.xiaomimimo.com/#/console/plan-manage",
+    ...xiaomiMimoTokenPlanChinaVendor,
     settingsConfig: {
       baseUrl: "https://token-plan-cn.xiaomimimo.com/v1",
       apiKey: "",
@@ -3904,9 +3589,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cn_official",
-    icon: "xiaomimimo",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "Token Plan API Key",
@@ -3928,9 +3610,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
   },
 
   {
-    name: "AiHubMix",
-    websiteUrl: "https://aihubmix.com",
-    apiKeyUrl: "https://aihubmix.com",
+    ...aiHubMixVendor,
     settingsConfig: {
       baseUrl: "https://aihubmix.com",
       apiKey: "",
@@ -3968,9 +3648,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "aihubmix",
-    iconColor: "#006FFB",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -3990,9 +3667,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "CherryIN",
-    websiteUrl: "https://open.cherryin.ai",
-    apiKeyUrl: "https://open.cherryin.ai/console/token",
+    ...cherryInVendor,
     settingsConfig: {
       baseUrl: "https://open.cherryin.net",
       apiKey: "",
@@ -4019,8 +3694,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "cherryin",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -4040,9 +3713,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "OpenRouter",
-    websiteUrl: "https://openrouter.ai",
-    apiKeyUrl: "https://openrouter.ai/keys",
+    ...openRouterVendor,
     settingsConfig: {
       baseUrl: "https://openrouter.ai/api/v1",
       apiKey: "",
@@ -4090,9 +3761,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "openrouter",
-    iconColor: "#6566F1",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -4112,9 +3780,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "TheRouter",
-    websiteUrl: "https://therouter.ai",
-    apiKeyUrl: "https://dashboard.therouter.ai",
+    ...theRouterVendor,
     settingsConfig: {
       baseUrl: "https://api.therouter.ai/v1",
       apiKey: "",
@@ -4152,7 +3818,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -4176,12 +3841,9 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         "therouter/qwen/qwen3-coder-480b": { alias: "Qwen Coder" },
       },
     },
-    icon: "therouter",
   },
   {
-    name: "ModelScope",
-    websiteUrl: "https://modelscope.cn",
-    apiKeyUrl: "https://modelscope.cn/my/myaccesstoken",
+    ...modelScopeVendor,
     settingsConfig: {
       baseUrl: "https://api-inference.modelscope.cn/v1",
       apiKey: "",
@@ -4195,9 +3857,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "modelscope",
-    iconColor: "#624AFF",
     templateValues: {
       baseUrl: {
         label: "Base URL",
@@ -4217,9 +3876,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Novita AI",
-    websiteUrl: "https://novita.ai",
-    apiKeyUrl: "https://novita.ai",
+    ...novitaAiVendor,
     settingsConfig: {
       baseUrl: "https://api.novita.ai/openai",
       apiKey: "",
@@ -4260,9 +3917,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "novita",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -4278,9 +3932,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "Nvidia",
-    websiteUrl: "https://build.nvidia.com",
-    apiKeyUrl: "https://build.nvidia.com/settings/api-keys",
+    ...nvidiaVendor,
     settingsConfig: {
       baseUrl: "https://integrate.api.nvidia.com/v1",
       apiKey: "",
@@ -4312,9 +3964,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "nvidia",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -4328,9 +3977,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "PIPELLM",
-    websiteUrl: "https://code.pipellm.ai",
-    apiKeyUrl: "https://code.pipellm.ai/login",
+    ...pipellmVendor,
     settingsConfig: {
       baseUrl: "https://cc-api.pipellm.ai",
       apiKey: "",
@@ -4356,8 +4003,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "pipellm",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -4378,9 +4023,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "E-FlowCode",
-    websiteUrl: "https://e-flowcode.cc",
-    apiKeyUrl: "https://e-flowcode.cc",
+    ...eFlowCodeVendor,
     settingsConfig: {
       api: "openai-responses",
       apiKey: "",
@@ -4434,9 +4077,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "third_party",
-    icon: "eflowcode",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -4458,8 +4098,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "AWS Bedrock",
-    websiteUrl: "https://aws.amazon.com/bedrock/",
+    ...awsBedrockVendor,
     settingsConfig: {
       // 请将 us-west-2 替换为你的 AWS Region
       baseUrl: "https://bedrock-runtime.us-west-2.amazonaws.com",
@@ -4486,14 +4125,9 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "cloud_provider",
-    icon: "aws",
-    iconColor: "#FF9900",
   },
   {
-    name: "JieKou AI",
-    websiteUrl: "https://jiekou.ai/#model-library",
-    apiKeyUrl: "https://jiekou.ai/settings/key-management",
+    ...jieKouAiVendor,
     settingsConfig: {
       baseUrl: "https://api.jiekou.ai/openai/v1",
       apiKey: "",
@@ -4529,9 +4163,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "jiekou",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -4547,9 +4178,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "AICodeWith",
-    websiteUrl: "https://aicodewith.ai",
-    apiKeyUrl: "https://aicodewith.ai/login?tab=register",
+    ...aiCodeWithVendor,
     settingsConfig: {
       baseUrl: "https://api.aicodewith.ai/v1",
       apiKey: "",
@@ -4579,9 +4208,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "aicodewith",
-    iconColor: "#3A3B40",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -4597,9 +4223,7 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
   {
-    name: "模力方舟",
-    websiteUrl: "https://moark.com",
-    apiKeyUrl: "https://moark.com/dashboard/tokens",
+    ...moarkVendor,
     settingsConfig: {
       baseUrl: "https://api.moark.com/v1",
       apiKey: "",
@@ -4642,8 +4266,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
         },
       ],
     },
-    category: "aggregator",
-    icon: "moark",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -4659,3 +4281,6 @@ export const openclawProviderPresets: OpenClawProviderPreset[] = [
     },
   },
 ];
+
+export const openclawProviderPresets: OpenClawProviderPreset[] =
+  /* @__PURE__ */ buildOpenclawProviderPresets();

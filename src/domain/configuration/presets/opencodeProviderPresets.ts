@@ -1,5 +1,89 @@
 import type { ProviderCategory, OpenCodeProviderConfig } from "../types";
-import type { PresetTheme, TemplateValueConfig } from "./claudeProviderPresets";
+import type { TemplateValueConfig } from "./claudeProviderPresets";
+import {
+  a6ApiVendor,
+  aiCodeMirrorVendor,
+  aiCodeWithVendor,
+  aiCodingVendor,
+  aiGoCodeVendor,
+  aiHubMixVendor,
+  amuxVendor,
+  apiNebulaVendor,
+  apikeyFunVendor,
+  atlasCloudVendor,
+  awsBedrockVendor,
+  baiLingVendor,
+  baiduQianfanTokenPlanVendor,
+  bytePlusVendor,
+  ccSubVendor,
+  cherryInVendor,
+  claudeCnVendor,
+  code0Vendor,
+  code9527Vendor,
+  crazyRouterVendor,
+  cubenceVendor,
+  deepSeekVendor,
+  dmxApiVendor,
+  eFlowCodeVendor,
+  eTokAiVendor,
+  fennoAiVendor,
+  fluxaTokenPlanVendor,
+  jieKouAiVendor,
+  katCoderVendor,
+  kimiForCodingGlobalVendor,
+  kimiForCodingVendor,
+  kimiGlobalVendor,
+  kimiVendor,
+  longcatVendor,
+  micuVendor,
+  miniMaxEnVendor,
+  miniMaxVendor,
+  moarkVendor,
+  modelScopeVendor,
+  nekoCodeVendor,
+  novitaAiVendor,
+  nvidiaVendor,
+  openCodeGoVendor,
+  openRouterVendor,
+  packyCodeVendor,
+  pipellmVendor,
+  ppioVendor,
+  qianwenTokenPlanVendor,
+  qianwenVendor,
+  qiniuVendor,
+  qwenCloudForCodingVendor,
+  qwenCloudTokenPlanVendor,
+  qwenCloudVendor,
+  rightCodeVendor,
+  runApiVendor,
+  shengsuanyunVendor,
+  soleApiVendor,
+  soshowVendor,
+  sssAiCodeVendor,
+  stepFunEnVendor,
+  stepFunVendor,
+  subRouterVendor,
+  sudoCodeChatVendor,
+  sudoCodeUsVendor,
+  teamoRouterVendor,
+  tencentTokenPlanEnterpriseLiteIntlVendor,
+  tencentTokenPlanEnterpriseLiteVendor,
+  tencentTokenPlanEnterpriseProIntlVendor,
+  tencentTokenPlanEnterpriseProVendor,
+  tencentTokenPlanIntlVendor,
+  tencentTokenPlanVendor,
+  theRouterVendor,
+  unity2AiVendor,
+  volcengineAgentPlanVendor,
+  volcengineDoubaoVendor,
+  xiaomiMimoTokenPlanChinaVendor,
+  xiaomiMimoVendor,
+  zetaApiVendor,
+  zhipuGlmEnVendor,
+  zhipuGlmVendor,
+  withoutVendorFields,
+  type PresetTheme,
+} from "./vendorRegistry";
 import type { PresetFamilyFields } from "./presetFamilies";
 
 export interface OpenCodeProviderPreset extends PresetFamilyFields {
@@ -275,11 +359,9 @@ export const OPENCODE_PRESET_MODEL_VARIANTS: Record<
   ],
 };
 
-export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
+const buildOpencodeProviderPresets = (): OpenCodeProviderPreset[] => [
   {
-    name: "Kimi",
-    websiteUrl: "https://platform.kimi.com/",
-    apiKeyUrl: "https://platform.kimi.com/console/api-keys",
+    ...kimiVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Kimi",
@@ -305,9 +387,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "kimi",
-    iconColor: "#6366F1",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -324,9 +403,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
   },
   // API 开放平台海外/Global 变体：platform.kimi.ai + api.moonshot.ai 端点
   {
-    name: "Kimi Global",
-    websiteUrl: "https://platform.kimi.ai",
-    apiKeyUrl: "https://platform.kimi.ai/console/api-keys",
+    ...kimiGlobalVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Kimi",
@@ -352,9 +429,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "kimi",
-    iconColor: "#6366F1",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -370,9 +444,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "Kimi For Coding",
-    websiteUrl: "https://www.kimi.com/code/",
-    apiKeyUrl: "https://platform.kimi.com/console/api-keys",
+    ...kimiForCodingVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "Kimi For Coding",
@@ -385,9 +457,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "kimi-for-coding": { name: "Kimi For Coding", reasoning: true },
       },
     },
-    category: "cn_official",
-    icon: "kimi",
-    iconColor: "#6366F1",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -404,9 +473,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
   },
   // 海外/Global 变体：kimi.ai/code + api.kimi.ai 端点，其余与国内版一致
   {
-    name: "Kimi For Coding Global",
-    websiteUrl: "https://www.kimi.ai/code",
-    apiKeyUrl: "https://www.kimi.ai/code",
+    ...kimiForCodingGlobalVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "Kimi For Coding",
@@ -419,9 +486,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "kimi-for-coding": { name: "Kimi For Coding", reasoning: true },
       },
     },
-    category: "cn_official",
-    icon: "kimi",
-    iconColor: "#6366F1",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -438,9 +502,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
   },
 
   {
-    name: "PackyCode",
-    websiteUrl: "https://www.packyapi.ai",
-    apiKeyUrl: "https://www.packyapi.ai/register",
+    ...packyCodeVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "PackyCode",
@@ -466,8 +528,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "third_party",
-    icon: "packycode",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -477,9 +537,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "ZetaAPI",
-    websiteUrl: "https://zetaapi.ai",
-    apiKeyUrl: "https://zetaapi.ai/",
+    ...zetaApiVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "ZetaAPI",
@@ -492,8 +550,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "gpt-5.6-sol": { name: "GPT-5.6 Sol", reasoning: true },
       },
     },
-    category: "aggregator",
-    icon: "zetaapi",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -503,9 +559,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "APINebula",
-    websiteUrl: "https://apinebula.ai",
-    apiKeyUrl: "https://apinebula.ai/VjM74M",
+    ...apiNebulaVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "APINebula",
@@ -524,8 +578,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "third_party",
-    icon: "apinebula",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -535,9 +587,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "AICodeMirror",
-    websiteUrl: "https://www.aicodemirror.ai",
-    apiKeyUrl: "https://www.aicodemirror.ai/register",
+    ...aiCodeMirrorVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "AICodeMirror",
@@ -551,9 +601,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "claude-opus-5": { name: "Claude Opus 5", reasoning: true },
       },
     },
-    category: "third_party",
-    icon: "aicodemirror",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -563,9 +610,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "FennoAI",
-    websiteUrl: "https://api.fenno.ai",
-    apiKeyUrl: "https://api.fenno.ai/register",
+    ...fennoAiVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "FennoAI",
@@ -578,8 +623,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "gpt-5.6-sol": { name: "GPT-5.6 Sol", reasoning: true },
       },
     },
-    category: "aggregator",
-    icon: "fenno",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -589,9 +632,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "RunAPI",
-    websiteUrl: "https://runapi.co",
-    apiKeyUrl: "https://runapi.co/register",
+    ...runApiVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "RunAPI",
@@ -618,8 +659,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "runapi",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -629,9 +668,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "Unity2.ai",
-    websiteUrl: "https://unity2.ai",
-    apiKeyUrl: "https://unity2.ai/register",
+    ...unity2AiVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Unity2.ai",
@@ -644,8 +681,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "gpt-5.6-sol": { name: "GPT-5.6 Sol", reasoning: true },
       },
     },
-    category: "aggregator",
-    icon: "unity2",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -655,10 +690,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "Shengsuanyun",
-    nameKey: "providerForm.presets.shengsuanyun",
-    websiteUrl: "https://www.shengsuanyun.com/",
-    apiKeyUrl: "https://www.shengsuanyun.com/",
+    ...shengsuanyunVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "Shengsuanyun",
@@ -687,8 +719,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "shengsuanyun",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -698,9 +728,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "AIGoCode",
-    websiteUrl: "https://aigocode.app",
-    apiKeyUrl: "https://aigocode.app",
+    ...aiGoCodeVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "AIGoCode",
@@ -714,9 +742,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "claude-opus-5": { name: "Claude Opus 5", reasoning: true },
       },
     },
-    category: "third_party",
-    icon: "aigocode",
-    iconColor: "#5B7FFF",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -726,10 +751,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "Qiniu",
-    nameKey: "providerForm.presets.qiniu",
-    websiteUrl: "https://s.qiniu.com/nMvAvy",
-    apiKeyUrl: "https://s.qiniu.com/nMvAvy",
+    ...qiniuVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Qiniu",
@@ -765,8 +787,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "qiniu",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -776,9 +796,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "AICoding",
-    websiteUrl: "https://aicoding.inc",
-    apiKeyUrl: "https://aicoding.inc",
+    ...aiCodingVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "AICoding",
@@ -792,9 +810,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "claude-opus-5": { name: "Claude Opus 5", reasoning: true },
       },
     },
-    category: "third_party",
-    icon: "aicoding",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -804,9 +819,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "SubRouter",
-    websiteUrl: "https://subrouter.ai",
-    apiKeyUrl: "https://subrouter.ai/register",
+    ...subRouterVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "SubRouter",
@@ -825,8 +838,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "subrouter",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -847,9 +858,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     // team 文档都没列它：id / 窗口取 FluxA baidu-ai-cloud 模型目录（categories
     // 只有 text）与国内 Token Plan 预设（262144）双重印证，非臆造。
     // 不开 setCacheKey：与仓库内其余 Token Plan 预设（腾讯/百度）保持一致
-    name: "FluxA Token Plan",
-    websiteUrl: "https://agentmarket.fluxapay.xyz/",
-    apiKeyUrl: "https://agentmarket.fluxapay.xyz/marketplace/tokenplans",
+    ...fluxaTokenPlanVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "FluxA Token Plan",
@@ -871,8 +880,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "kimi-k2.6": { name: "Kimi K2.6", reasoning: true },
       },
     },
-    category: "aggregator",
-    icon: "fluxa",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -882,9 +889,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "APIKEY.FUN",
-    websiteUrl: "https://apikey.fun",
-    apiKeyUrl: "https://apikey.fun/register",
+    ...apikeyFunVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "APIKEY.FUN",
@@ -899,8 +904,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "claude-haiku-4-5": { name: "Claude Haiku 4.5", reasoning: true },
       },
     },
-    category: "third_party",
-    icon: "apikeyfun",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -910,9 +913,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "9527CODE",
-    websiteUrl: "https://9527.codes",
-    apiKeyUrl: "https://9527.codes/register",
+    ...code9527Vendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "9527CODE",
@@ -939,8 +940,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "9527code",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -950,9 +949,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "Code0",
-    websiteUrl: "https://code0.ai",
-    apiKeyUrl: "https://code0.ai/",
+    ...code0Vendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Code0",
@@ -971,8 +968,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "code0",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -982,9 +977,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "TeamoRouter",
-    websiteUrl: "https://teamorouter.com",
-    apiKeyUrl: "https://teamorouter.com/",
+    ...teamoRouterVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "TeamoRouter",
@@ -997,8 +990,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "gpt-5.6-sol": { name: "GPT-5.6 Sol", reasoning: true },
       },
     },
-    category: "aggregator",
-    icon: "teamorouter",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1008,9 +999,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "PPIO",
-    websiteUrl: "https://ppio.com",
-    apiKeyUrl: "https://ppio.com/activity/ccswitch",
+    ...ppioVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "PPIO",
@@ -1026,9 +1015,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "ppio",
-    iconColor: "#2874FF",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1038,9 +1024,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "ClaudeCN",
-    websiteUrl: "https://claudecn.top",
-    apiKeyUrl: "https://claudecn.ai/register",
+    ...claudeCnVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "ClaudeCN",
@@ -1067,8 +1051,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "third_party",
-    icon: "claudecn",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1078,9 +1060,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "火山Agentplan",
-    websiteUrl: "https://www.volcengine.com/activity/codingplan",
-    apiKeyUrl: "https://www.volcengine.com/activity/codingplan",
+    ...volcengineAgentPlanVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "火山 Coding Plan",
@@ -1095,9 +1075,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "huoshan",
-    iconColor: "#3370FF",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1107,9 +1084,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "BytePlus",
-    websiteUrl: "https://www.byteplus.com/en/product/modelark",
-    apiKeyUrl: "https://www.byteplus.com/en/product/modelark",
+    ...bytePlusVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "BytePlus",
@@ -1124,9 +1099,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "byteplus",
-    iconColor: "#3370FF",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1136,14 +1108,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "Volcengine Doubao",
-    family: "volcengine",
-    planKey: "payg",
-    nameKey: "providerForm.presets.doubaoseed",
-    websiteUrl:
-      "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey",
-    apiKeyUrl:
-      "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey",
+    ...volcengineDoubaoVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Volcengine Doubao",
@@ -1159,9 +1124,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "doubao",
-    iconColor: "#3370FF",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1171,9 +1133,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "NekoCode",
-    websiteUrl: "https://nekocode.ai",
-    apiKeyUrl: "https://nekocode.ai/",
+    ...nekoCodeVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "NekoCode",
@@ -1186,8 +1146,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "gpt-5.6-sol": { name: "GPT-5.6 Sol", reasoning: true },
       },
     },
-    category: "aggregator",
-    icon: "nekocode",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1197,9 +1155,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "A6API",
-    websiteUrl: "https://www.a6api.com",
-    apiKeyUrl: "https://a6api.com/register",
+    ...a6ApiVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "A6API",
@@ -1218,8 +1174,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "a6api",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1229,9 +1183,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "AtlasCloud",
-    websiteUrl: "https://www.atlascloud.ai/console/coding-plan",
-    apiKeyUrl: "https://www.atlascloud.ai/console/coding-plan",
+    ...atlasCloudVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "AtlasCloud",
@@ -1244,8 +1196,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "zai-org/glm-5.1": { name: "GLM 5.1" },
       },
     },
-    category: "aggregator",
-    icon: "atlascloud",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1255,9 +1205,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "CCSub",
-    websiteUrl: "https://www.ccsub.net",
-    apiKeyUrl: "https://www.ccsub.net/register",
+    ...ccSubVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "CCSub",
@@ -1274,8 +1222,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "ccsub",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1285,9 +1231,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "SSSAiCode",
-    websiteUrl: "https://sssaicodeapi.com",
-    apiKeyUrl: "https://sssaicodeapi.com/register",
+    ...sssAiCodeVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "SSSAiCode",
@@ -1301,9 +1245,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "claude-opus-5": { name: "Claude Opus 5", reasoning: true },
       },
     },
-    category: "third_party",
-    icon: "sssaicode",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1313,9 +1254,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "SoleAPI",
-    websiteUrl: "https://soleapi.com",
-    apiKeyUrl: "https://soleapi.com/r/ccswitch",
+    ...soleApiVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "SoleAPI",
@@ -1333,8 +1272,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "soleapi",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1344,9 +1281,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "Micu",
-    websiteUrl: "https://www.micuapi.ai",
-    apiKeyUrl: "https://www.micuapi.ai/register",
+    ...micuVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "Micu",
@@ -1360,9 +1295,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "claude-sonnet-5": { name: "Claude Sonnet 5", reasoning: true },
       },
     },
-    category: "third_party",
-    icon: "micu",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1372,9 +1304,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "RightCode",
-    websiteUrl: "https://www.rightapi.ai",
-    apiKeyUrl: "https://www.rightapi.ai/register",
+    ...rightCodeVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai",
       name: "RightCode",
@@ -1387,9 +1317,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "gpt-5.6-sol": { name: "GPT-5.6 Sol", reasoning: true },
       },
     },
-    category: "third_party",
-    icon: "rc",
-    iconColor: "#E96B2C",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1399,9 +1326,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "ETok.ai",
-    websiteUrl: "https://etok.ai",
-    apiKeyUrl: "https://etok.ai",
+    ...eTokAiVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "ETok",
@@ -1415,9 +1340,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "claude-sonnet-5": { name: "Claude Sonnet 5", reasoning: true },
       },
     },
-    category: "third_party",
-    icon: "etok",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1427,9 +1349,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "Cubence",
-    websiteUrl: "https://cubence.com",
-    apiKeyUrl: "https://cubence.com/signup",
+    ...cubenceVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "Cubence",
@@ -1443,9 +1363,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "claude-opus-5": { name: "Claude Opus 5", reasoning: true },
       },
     },
-    category: "third_party",
-    icon: "cubence",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1455,9 +1372,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "CrazyRouter",
-    websiteUrl: "https://www.crazyrouter.com",
-    apiKeyUrl: "https://www.crazyrouter.com/register",
+    ...crazyRouterVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "CrazyRouter",
@@ -1477,9 +1392,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "third_party",
-    icon: "crazyrouter",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1489,9 +1401,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "DMXAPI",
-    websiteUrl: "https://www.dmxapi.cn",
-    apiKeyUrl: "https://www.dmxapi.cn",
+    ...withoutVendorFields(dmxApiVendor, "icon"),
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "DMXAPI",
@@ -1505,7 +1415,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "claude-opus-5": { name: "Claude Opus 5", reasoning: true },
       },
     },
-    category: "aggregator",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1515,10 +1424,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "Qiniu",
-    nameKey: "providerForm.presets.qiniu",
-    websiteUrl: "https://s.qiniu.com/nMvAvy",
-    apiKeyUrl: "https://s.qiniu.com/nMvAvy",
+    ...qiniuVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Qiniu",
@@ -1531,8 +1437,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "gpt-5.6-sol": { name: "GPT-5.6 Sol", reasoning: true },
       },
     },
-    category: "aggregator",
-    icon: "qiniu",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1542,10 +1446,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "SudoCode.chat",
-    family: "sudocode",
-    websiteUrl: "https://sudocode.chat",
-    apiKeyUrl: "https://sudocode.chat/sign-up",
+    ...sudoCodeChatVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai",
       name: "SudoCode.chat",
@@ -1576,8 +1477,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "third_party",
-    icon: "sudocode",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1587,10 +1486,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "SudoCode.us",
-    family: "sudocode",
-    websiteUrl: "https://sudocode.us",
-    apiKeyUrl: "https://sudocode.us",
+    ...sudoCodeUsVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai",
       name: "SudoCode.us",
@@ -1615,8 +1511,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "third_party",
-    icon: "sudocode-us",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1626,9 +1520,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "Amux",
-    websiteUrl: "https://amux.ai",
-    apiKeyUrl: "https://amux.ai",
+    ...amuxVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Amux",
@@ -1647,8 +1539,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "amux",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1658,9 +1548,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "AtlasCloud",
-    websiteUrl: "https://www.atlascloud.ai/console/coding-plan",
-    apiKeyUrl: "https://www.atlascloud.ai/console/coding-plan",
+    ...atlasCloudVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "AtlasCloud",
@@ -1673,8 +1561,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "zai-org/glm-5.1": { name: "GLM 5.1", reasoning: true },
       },
     },
-    category: "aggregator",
-    icon: "atlascloud",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1684,9 +1570,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "Soshow",
-    websiteUrl: "https://aimarket.so-show.com",
-    apiKeyUrl: "https://aimarket.so-show.com/workbench/access-key",
+    ...soshowVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "Soshow",
@@ -1700,8 +1584,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "claude-opus-5": { name: "Claude Opus 5", reasoning: true },
       },
     },
-    category: "aggregator",
-    icon: "soshow",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1711,9 +1593,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "DeepSeek",
-    websiteUrl: "https://platform.deepseek.com",
-    apiKeyUrl: "https://platform.deepseek.com/api_keys",
+    ...deepSeekVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       options: {
@@ -1736,9 +1616,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "deepseek",
-    iconColor: "#1E88E5",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -1748,11 +1625,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "Zhipu GLM",
-    family: "zhipu",
-    regionKey: "cn",
-    websiteUrl: "https://open.bigmodel.cn",
-    apiKeyUrl: "https://www.bigmodel.cn/claude-code",
+    ...zhipuGlmVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Zhipu GLM",
@@ -1771,9 +1644,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "zhipu",
-    iconColor: "#0F62FE",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -1789,11 +1659,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "Zhipu GLM en",
-    family: "zhipu",
-    regionKey: "intl",
-    websiteUrl: "https://z.ai",
-    apiKeyUrl: "https://z.ai/subscribe",
+    ...zhipuGlmEnVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Zhipu GLM en",
@@ -1812,9 +1678,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "zhipu",
-    iconColor: "#0F62FE",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -1836,12 +1699,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     // OpenCode 专属接入页，按工具无关的 /plan/v3 + 阵容照文档收录）。
     // kimi-k2.5 官方标注 2026-08-31 下线不收；minimax-m2.5 不在套餐文档
     // 表内、但 /plan/v3/models 收录且真 Key 实测可用（2026-08-31），照实收
-    name: "Tencent Token Plan",
-    family: "tencent",
-    planKey: "tokenPlan",
-    regionKey: "cn",
-    websiteUrl: "https://cloud.tencent.com/product/tokenhub",
-    apiKeyUrl: "https://console.cloud.tencent.com/tokenhub/tokenplan",
+    ...tencentTokenPlanVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Tencent Token Plan",
@@ -1864,9 +1722,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "hy3-preview": { name: "Hy3 Preview", reasoning: true },
       },
     },
-    category: "cn_official",
-    icon: "tencent",
-    iconColor: "#0052D9",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -1886,12 +1741,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     // 调用 ID 是 auto（≠国内个人版 tc-code-latest），阵容与国内不同（无
     // GLM-5/5.1/Hy3，多 GLM-5.2/MiniMax-M3）。端点用国际站文档钦定的
     // tencentcloudmaas.com 域；Key 按站独立不跨站通用
-    name: "Tencent Token Plan (Intl)",
-    family: "tencent",
-    planKey: "tokenPlan",
-    regionKey: "intl",
-    websiteUrl: "https://www.tencentcloud.com/products/tokenhub",
-    apiKeyUrl: "https://console.tencentcloud.com/tokenhub/tokenplan",
+    ...tencentTokenPlanIntlVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Tencent Token Plan (Intl)",
@@ -1911,9 +1761,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "minimax-m3": { name: "MiniMax M3", reasoning: true },
       },
     },
-    category: "cn_official",
-    icon: "tencent",
-    iconColor: "#0052D9",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -1932,12 +1779,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     // Token Plan 企业版专业套餐（1823/130659，2026-08-25 版，广州地域）：
     // kimi-k2.5 官方标注 2026-08-31 下线不收；minimax-m2.5 型号列表已除名
     // 但真 Key 实测仍可用（2026-08-31），照实收录
-    name: "Tencent Token Plan Enterprise Pro",
-    family: "tencent",
-    planKey: "enterprisePro",
-    regionKey: "cn",
-    websiteUrl: "https://cloud.tencent.com/product/tokenhub",
-    apiKeyUrl: "https://console.cloud.tencent.com/tokenhub/tokenplan-e",
+    ...tencentTokenPlanEnterpriseProVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Tencent Token Plan Enterprise Pro",
@@ -1980,9 +1822,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "tencent",
-    iconColor: "#0052D9",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -2000,12 +1839,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
   {
     // 国际站企业版专业套餐（intl 1300/81489，2026-08-26 版，新加坡地域）：
     // 阵容为广州地域子集（无 GLM-5/5.1/5-Turbo、Kimi-K2.6、MiniMax-M2.7）
-    name: "Tencent Token Plan Enterprise Pro (Intl)",
-    family: "tencent",
-    planKey: "enterprisePro",
-    regionKey: "intl",
-    websiteUrl: "https://www.tencentcloud.com/products/tokenhub",
-    apiKeyUrl: "https://console.tencentcloud.com/tokenhub/tokenplan-e",
+    ...tencentTokenPlanEnterpriseProIntlVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Tencent Token Plan Enterprise Pro (Intl)",
@@ -2043,9 +1877,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "tencent",
-    iconColor: "#0052D9",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -2062,12 +1893,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
   },
   {
     // Token Plan 企业版轻享套餐（1823/131173，2026-08-28 版）：仅 Auto 模型
-    name: "Tencent Token Plan Enterprise Lite",
-    family: "tencent",
-    planKey: "enterpriseLite",
-    regionKey: "cn",
-    websiteUrl: "https://cloud.tencent.com/product/tokenhub",
-    apiKeyUrl: "https://console.cloud.tencent.com/tokenhub/tokenplan-e",
+    ...tencentTokenPlanEnterpriseLiteVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Tencent Token Plan Enterprise Lite",
@@ -2079,9 +1905,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         auto: { name: "Auto" },
       },
     },
-    category: "cn_official",
-    icon: "tencent",
-    iconColor: "#0052D9",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -2099,12 +1922,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
   {
     // 国际站企业版轻享套餐（intl 1300/81490）：新加坡地域（资源调度范围
     // Global），仅 Auto 模型
-    name: "Tencent Token Plan Enterprise Lite (Intl)",
-    family: "tencent",
-    planKey: "enterpriseLite",
-    regionKey: "intl",
-    websiteUrl: "https://www.tencentcloud.com/products/tokenhub",
-    apiKeyUrl: "https://console.tencentcloud.com/tokenhub/tokenplan-e",
+    ...tencentTokenPlanEnterpriseLiteIntlVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Tencent Token Plan Enterprise Lite (Intl)",
@@ -2116,9 +1934,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         auto: { name: "Auto" },
       },
     },
-    category: "cn_official",
-    icon: "tencent",
-    iconColor: "#0052D9",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -2137,9 +1952,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     // 千帆 Token Plan 个人版（2026-07-13 起替代 Coding Plan 发售）：官方
     // OpenCode 接入页确认 /v2/tokenplan/personal + @ai-sdk/openai-compatible；
     // 阵容=Token Plan 主文档 2026-08-14 版六模型（ernie-5.1 8/20 下线不收）
-    name: "Baidu Qianfan Token Plan",
-    websiteUrl: "https://cloud.baidu.com/product/codingplan.html",
-    apiKeyUrl: "https://console.bce.baidu.com/qianfan/resource/token-plan",
+    ...withoutVendorFields(baiduQianfanTokenPlanVendor, "family", "planKey"),
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Baidu Qianfan Token Plan",
@@ -2159,9 +1972,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "kimi-k2.6": { name: "Kimi K2.6", reasoning: true },
       },
     },
-    category: "cn_official",
-    icon: "baidu",
-    iconColor: "#2932E1",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -2177,9 +1987,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "千问AI平台",
-    websiteUrl: "https://platform.qianwenai.com/",
-    apiKeyUrl: "https://platform.qianwenai.com/",
+    ...qianwenVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "千问AI平台",
@@ -2203,9 +2011,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "qianwenai",
-    iconColor: "#624AFF",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -2221,11 +2026,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "千问AI平台 Token Plan",
-    family: "qianwen",
-    planKey: "tokenPlan",
-    websiteUrl: "https://platform.qianwenai.com/pricing/token-plan",
-    apiKeyUrl: "https://platform.qianwenai.com/",
+    ...qianwenTokenPlanVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "千问AI平台 Token Plan",
@@ -2250,9 +2051,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "qianwenai",
-    iconColor: "#624AFF",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -2274,9 +2072,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
   // 按量付费走 OpenAI 兼容层（/compatible-mode/v1）；Token Plan 官方给的是
   // Anthropic 协议地址，且比 Claude Code 的多一段 /v1（AI SDK anthropic 惯例）。
   {
-    name: "QwenCloud",
-    websiteUrl: "https://home.qwencloud.com/",
-    apiKeyUrl: "https://home.qwencloud.com/api-keys",
+    ...qwenCloudVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "QwenCloud",
@@ -2301,9 +2097,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "qwen3.7-max": { name: "Qwen3.7 Max", reasoning: true },
       },
     },
-    category: "cn_official",
-    icon: "qwencloud",
-    iconColor: "#6336E7",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -2319,11 +2112,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "QwenCloud For Coding",
-    family: "qwencloud",
-    planKey: "coding",
-    websiteUrl: "https://www.qwencloud.com",
-    apiKeyUrl: "https://home.qwencloud.com/api-keys",
+    ...qwenCloudForCodingVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "QwenCloud For Coding",
@@ -2338,9 +2127,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "qwen3-coder-plus": { name: "Qwen3 Coder Plus" },
       },
     },
-    category: "cn_official",
-    icon: "qwencloud",
-    iconColor: "#6336E7",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -2358,11 +2144,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "QwenCloud Token Plan",
-    family: "qwencloud",
-    planKey: "tokenPlan",
-    websiteUrl: "https://www.qwencloud.com/pricing/token-plan",
-    apiKeyUrl: "https://home.qwencloud.com/api-keys",
+    ...qwenCloudTokenPlanVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "QwenCloud Token Plan",
@@ -2388,9 +2170,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "qwen3.7-max": { name: "Qwen3.7 Max", reasoning: true },
       },
     },
-    category: "cn_official",
-    icon: "qwencloud",
-    iconColor: "#6336E7",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -2408,11 +2187,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "StepFun",
-    family: "stepfun",
-    regionKey: "cn",
-    websiteUrl: "https://platform.stepfun.com/step-plan",
-    apiKeyUrl: "https://platform.stepfun.com/interface-key",
+    ...stepFunVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "StepFun",
@@ -2438,9 +2213,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "stepfun",
-    iconColor: "#16D6D2",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -2456,11 +2228,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "StepFun en",
-    family: "stepfun",
-    regionKey: "intl",
-    websiteUrl: "https://platform.stepfun.ai/step-plan",
-    apiKeyUrl: "https://platform.stepfun.ai/interface-key",
+    ...stepFunEnVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "StepFun en",
@@ -2485,9 +2253,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "stepfun",
-    iconColor: "#16D6D2",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -2542,9 +2307,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "ModelScope",
-    websiteUrl: "https://modelscope.cn",
-    apiKeyUrl: "https://modelscope.cn/my/myaccesstoken",
+    ...modelScopeVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "ModelScope",
@@ -2557,9 +2320,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "ZhipuAI/GLM-5.2": { name: "GLM-5.2", reasoning: true },
       },
     },
-    category: "aggregator",
-    icon: "modelscope",
-    iconColor: "#624AFF",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -2575,9 +2335,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "KAT-Coder",
-    websiteUrl: "https://console.streamlake.ai",
-    apiKeyUrl: "https://console.streamlake.ai/console/api-key",
+    ...katCoderVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "KAT-Coder",
@@ -2591,7 +2349,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "KAT-Coder-Pro": { name: "KAT-Coder Pro" },
       },
     },
-    category: "cn_official",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -2613,12 +2370,9 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         editorValue: "",
       },
     },
-    icon: "catcoder",
   },
   {
-    name: "Longcat",
-    websiteUrl: "https://longcat.chat/platform",
-    apiKeyUrl: "https://longcat.chat/platform/api_keys",
+    ...longcatVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Longcat",
@@ -2634,9 +2388,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "longcat",
-    iconColor: "#29E154",
     templateValues: {
       baseURL: {
         label: "Base URL",
@@ -2652,11 +2403,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "MiniMax",
-    family: "minimax",
-    regionKey: "cn",
-    websiteUrl: "https://platform.minimax.cn",
-    apiKeyUrl: "https://platform.minimax.cn/subscribe/token-plan",
+    ...miniMaxVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "MiniMax",
@@ -2674,13 +2421,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    theme: {
-      backgroundColor: "#f64551",
-      textColor: "#FFFFFF",
-    },
-    icon: "minimax",
-    iconColor: "#FF6B6B",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -2690,11 +2430,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "MiniMax en",
-    family: "minimax",
-    regionKey: "intl",
-    websiteUrl: "https://platform.minimax.io",
-    apiKeyUrl: "https://platform.minimax.io/subscribe/coding-plan",
+    ...miniMaxEnVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "MiniMax en",
@@ -2712,13 +2448,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    theme: {
-      backgroundColor: "#f64551",
-      textColor: "#FFFFFF",
-    },
-    icon: "minimax",
-    iconColor: "#FF6B6B",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -2728,9 +2457,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "BaiLing",
-    websiteUrl: "https://developer.ant-ling.com/zh-CN/docs/",
-    apiKeyUrl: "https://chat.ant-ling.com/open",
+    ...baiLingVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "BaiLing",
@@ -2743,7 +2470,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "Ling-2.6-1T": { name: "Ling 2.6-1T" },
       },
     },
-    category: "cn_official",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -2751,14 +2477,9 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         editorValue: "",
       },
     },
-    icon: "bailing",
   },
   {
-    name: "Xiaomi MiMo",
-    family: "xiaomi-mimo",
-    planKey: "payg",
-    websiteUrl: "https://platform.xiaomimimo.com",
-    apiKeyUrl: "https://platform.xiaomimimo.com/#/console/api-keys",
+    ...xiaomiMimoVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Xiaomi MiMo",
@@ -2800,9 +2521,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "xiaomimimo",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -2812,11 +2530,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "Xiaomi MiMo Token Plan (China)",
-    family: "xiaomi-mimo",
-    planKey: "tokenPlan",
-    websiteUrl: "https://platform.xiaomimimo.com/#/token-plan",
-    apiKeyUrl: "https://platform.xiaomimimo.com/#/console/plan-manage",
+    ...xiaomiMimoTokenPlanChinaVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Xiaomi MiMo Token Plan (China)",
@@ -2852,9 +2566,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "cn_official",
-    icon: "xiaomimimo",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "Token Plan API Key",
@@ -2865,9 +2576,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
   },
 
   {
-    name: "OpenCode Go",
-    websiteUrl: "https://opencode.ai/go",
-    apiKeyUrl: "https://opencode.ai/go",
+    ...withoutVendorFields(openCodeGoVendor, "family", "planKey"),
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "OpenCode Go",
@@ -2884,9 +2593,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "mimo-v2.5-pro": { name: "MiMo V2.5 Pro", reasoning: true },
       },
     },
-    category: "third_party",
-    icon: "opencode",
-    iconColor: "#211E1E",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -2896,9 +2602,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "AiHubMix",
-    websiteUrl: "https://aihubmix.com",
-    apiKeyUrl: "https://aihubmix.com",
+    ...aiHubMixVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "AiHubMix",
@@ -2924,9 +2628,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "aihubmix",
-    iconColor: "#006FFB",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -2936,9 +2637,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "CherryIN",
-    websiteUrl: "https://open.cherryin.ai",
-    apiKeyUrl: "https://open.cherryin.ai/console/token",
+    ...cherryInVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "CherryIN",
@@ -2961,8 +2660,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "cherryin",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -2972,9 +2669,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "OpenRouter",
-    websiteUrl: "https://openrouter.ai",
-    apiKeyUrl: "https://openrouter.ai/keys",
+    ...openRouterVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "OpenRouter",
@@ -3003,9 +2698,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "openrouter",
-    iconColor: "#6566F1",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -3015,9 +2707,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "TheRouter",
-    websiteUrl: "https://therouter.ai",
-    apiKeyUrl: "https://dashboard.therouter.ai",
+    ...theRouterVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "TheRouter",
@@ -3040,7 +2730,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "qwen/qwen3-coder-480b": { name: "Qwen3 Coder 480B" },
       },
     },
-    category: "aggregator",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -3048,12 +2737,9 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         editorValue: "",
       },
     },
-    icon: "therouter",
   },
   {
-    name: "Novita AI",
-    websiteUrl: "https://novita.ai",
-    apiKeyUrl: "https://novita.ai",
+    ...novitaAiVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Novita AI",
@@ -3084,9 +2770,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "novita",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -3096,9 +2779,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "Nvidia",
-    websiteUrl: "https://build.nvidia.com",
-    apiKeyUrl: "https://build.nvidia.com/settings/api-keys",
+    ...nvidiaVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "Nvidia",
@@ -3128,9 +2809,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "nvidia",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -3140,9 +2818,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "PIPELLM",
-    websiteUrl: "https://code.pipellm.ai",
-    apiKeyUrl: "https://code.pipellm.ai/login",
+    ...pipellmVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "PIPELLM",
@@ -3160,8 +2836,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "pipellm",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -3171,9 +2845,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "E-FlowCode",
-    websiteUrl: "https://e-flowcode.cc",
-    apiKeyUrl: "https://e-flowcode.cc",
+    ...eFlowCodeVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai",
       options: {
@@ -3203,9 +2875,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "third_party",
-    icon: "eflowcode",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -3215,8 +2884,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "AWS Bedrock",
-    websiteUrl: "https://aws.amazon.com/bedrock/",
+    ...awsBedrockVendor,
     settingsConfig: {
       npm: "@ai-sdk/amazon-bedrock",
       name: "AWS Bedrock",
@@ -3246,9 +2914,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         "us.deepseek.r1-v1:0": { name: "DeepSeek R1", reasoning: true },
       },
     },
-    category: "cloud_provider",
-    icon: "aws",
-    iconColor: "#FF9900",
     templateValues: {
       region: {
         label: "AWS Region",
@@ -3295,9 +2960,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     isCustomTemplate: true,
   },
   {
-    name: "JieKou AI",
-    websiteUrl: "https://jiekou.ai/#model-library",
-    apiKeyUrl: "https://jiekou.ai/settings/key-management",
+    ...jieKouAiVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "JieKou AI",
@@ -3327,9 +2990,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "jiekou",
-    iconColor: "#000000",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -3339,9 +2999,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "AICodeWith",
-    websiteUrl: "https://aicodewith.ai",
-    apiKeyUrl: "https://aicodewith.ai/login?tab=register",
+    ...aiCodeWithVendor,
     settingsConfig: {
       npm: "@ai-sdk/anthropic",
       name: "AICodeWith",
@@ -3367,9 +3025,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "aicodewith",
-    iconColor: "#3A3B40",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -3379,9 +3034,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
-    name: "模力方舟",
-    websiteUrl: "https://moark.com",
-    apiKeyUrl: "https://moark.com/dashboard/tokens",
+    ...moarkVendor,
     settingsConfig: {
       npm: "@ai-sdk/openai-compatible",
       name: "模力方舟",
@@ -3419,8 +3072,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
         },
       },
     },
-    category: "aggregator",
-    icon: "moark",
     templateValues: {
       apiKey: {
         label: "API Key",
@@ -3430,3 +3081,6 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
 ];
+
+export const opencodeProviderPresets: OpenCodeProviderPreset[] =
+  /* @__PURE__ */ buildOpencodeProviderPresets();
