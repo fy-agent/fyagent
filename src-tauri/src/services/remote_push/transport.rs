@@ -219,7 +219,7 @@ fn configure_background_command(cmd: &mut Command) {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     let _ = cmd;
 }
 
@@ -227,7 +227,7 @@ fn format_ssh_config_path_option(key: &str, path: &Path) -> String {
     let raw = path.to_string_lossy();
     #[cfg(target_os = "windows")]
     let normalized = raw.replace('\\', "/");
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     let normalized = raw.into_owned();
     if normalized.chars().any(char::is_whitespace) && !normalized.contains('"') {
         format!("{key}=\"{normalized}\"")
@@ -823,7 +823,7 @@ fn write_private_temp_known_hosts(
 ) -> Result<tempfile::NamedTempFile, String> {
     let mut temp =
         tempfile::NamedTempFile::new().map_err(|_| "无法创建临时主机指纹校验文件。".to_string())?;
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600));
@@ -858,7 +858,7 @@ fn persist_verified_known_hosts(
             fs::create_dir_all(parent).map_err(|_| {
                 "远端主机指纹已确认，但未能创建 ~/.ssh 目录，下次连接可能需重新核对。".to_string()
             })?;
-            #[cfg(unix)]
+            #[cfg(target_os = "macos")]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
