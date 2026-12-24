@@ -328,3 +328,220 @@ async fn cancel_during_stalled_response_keeps_partial() {
     assert_eq!(data, "go");
     server.abort();
 }
+
+#[tokio::test]
+async fn pre_transfer_cache_error_stops_without_requesting_any_source() {
+    let first_hits = Arc::new(AtomicUsize::new(0));
+    let second_hits = Arc::new(AtomicUsize::new(0));
+    let first = first_hits.clone();
+    let second = second_hits.clone();
+    let app = Router::new()
+        .route(
+            "/first",
+            get(move || {
+                let first = first.clone();
+                async move {
+                    first.fetch_add(1, Ordering::Relaxed);
+                    "good"
+                }
+            }),
+        )
+        .route(
+            "/second",
+            get(move || {
+                let second = second.clone();
+                async move {
+                    second.fetch_add(1, Ordering::Relaxed);
+                    "good"
+                }
+            }),
+        );
+    let (base, server) = server(app).await;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let cache = Cache::new(root.clone());
+    let pkg = asset();
+    let part = format!("{}.part", pkg.name);
+    std::fs::create_dir_all(root.join("updater").join("downloads").join(&part)).unwrap();
+    let client = Client::builder().no_proxy().build().unwrap();
+    let result = run(
+        &cache,
+        Target {
+            asset: &pkg,
+            version: "1.2.3",
+        },
+        vec![
+            (UpdateChannel::GhProxy, format!("{base}/first")),
+            (UpdateChannel::GithubOfficial, format!("{base}/second")),
+        ],
+        &CancellationToken::new(),
+        Arc::new(Signer(true)),
+        |_| {},
+        Some(&client),
+    )
+    .await;
+    assert!(matches!(result, Err((UpdaterErrorStage::Cache, _))));
+    assert_eq!(first_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(second_hits.load(Ordering::Relaxed), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn open_part_failure_after_response_stops_without_falling_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let cache = Cache::new(root.clone());
+    let pkg = asset();
+    let part = format!("{}.part", pkg.name);
+    let part_path = root.join("updater").join("downloads").join(&part);
+    cache.open_part(&part, false).unwrap();
+
+    let first_hits = Arc::new(AtomicUsize::new(0));
+    let second_hits = Arc::new(AtomicUsize::new(0));
+    let first = first_hits.clone();
+    let second = second_hits.clone();
+    let target = part_path.clone();
+    let app = Router::new()
+        .route(
+            "/first",
+            get(move || {
+                let first = first.clone();
+                let target = target.clone();
+                async move {
+                    first.fetch_add(1, Ordering::Relaxed);
+                    std::fs::remove_file(&target).unwrap();
+                    std::fs::create_dir(&target).unwrap();
+                    "good"
+                }
+            }),
+        )
+        .route(
+            "/second",
+            get(move || {
+                let second = second.clone();
+                async move {
+                    second.fetch_add(1, Ordering::Relaxed);
+                    "good"
+                }
+            }),
+        );
+    let (base, server) = server(app).await;
+    let client = Client::builder().no_proxy().build().unwrap();
+    let result = run(
+        &cache,
+        Target {
+            asset: &pkg,
+            version: "1.2.3",
+        },
+        vec![
+            (UpdateChannel::GhProxy, format!("{base}/first")),
+            (UpdateChannel::GithubOfficial, format!("{base}/second")),
+        ],
+        &CancellationToken::new(),
+        Arc::new(Signer(true)),
+        |_| {},
+        Some(&client),
+    )
+    .await;
+    assert!(matches!(result, Err((UpdaterErrorStage::Cache, _))));
+    assert_eq!(first_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(second_hits.load(Ordering::Relaxed), 0);
+    assert!(part_path.is_dir());
+    server.abort();
+}
+
+#[tokio::test]
+async fn part_size_drift_during_resume_stops_without_falling_back_or_deleting_part() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let cache = Cache::new(root.clone());
+    let pkg = asset();
+    let part = format!("{}.part", pkg.name);
+    let part_path = root.join("updater").join("downloads").join(&part);
+    cache
+        .open_part(&part, false)
+        .unwrap()
+        .write_all(b"go")
+        .unwrap();
+
+    let first_hits = Arc::new(AtomicUsize::new(0));
+    let second_hits = Arc::new(AtomicUsize::new(0));
+    let first = first_hits.clone();
+    let second = second_hits.clone();
+    let target = part_path.clone();
+    let app = Router::new()
+        .route(
+            "/first",
+            get(move |headers: HeaderMap| {
+                let first = first.clone();
+                let target = target.clone();
+                async move {
+                    assert_eq!(headers[header::RANGE], "bytes=2-");
+                    first.fetch_add(1, Ordering::Relaxed);
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&target)
+                        .unwrap()
+                        .write_all(b"x")
+                        .unwrap();
+                    Response::builder()
+                        .status(206)
+                        .header(header::CONTENT_RANGE, "bytes 2-3/4")
+                        .body(String::from("od"))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/second",
+            get(move || {
+                let second = second.clone();
+                async move {
+                    second.fetch_add(1, Ordering::Relaxed);
+                    "good"
+                }
+            }),
+        );
+    let (base, server) = server(app).await;
+    let client = Client::builder().no_proxy().build().unwrap();
+    let result = run(
+        &cache,
+        Target {
+            asset: &pkg,
+            version: "1.2.3",
+        },
+        vec![
+            (UpdateChannel::GhProxy, format!("{base}/first")),
+            (UpdateChannel::GithubOfficial, format!("{base}/second")),
+        ],
+        &CancellationToken::new(),
+        Arc::new(Signer(true)),
+        |_| {},
+        Some(&client),
+    )
+    .await;
+    assert!(matches!(result, Err((UpdaterErrorStage::Cache, _))));
+    assert_eq!(first_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(second_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(std::fs::read(&part_path).unwrap(), b"gox");
+    server.abort();
+}
+
+#[test]
+fn write_chunk_io_error_maps_to_cache_stage() {
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "disk full",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let err = write_chunk(&mut FailingWriter, b"data").unwrap_err();
+    assert_eq!(err.0, UpdaterErrorStage::Cache);
+    assert!(err.1.contains("disk full"));
+}

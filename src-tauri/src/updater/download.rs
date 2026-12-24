@@ -48,6 +48,14 @@ fn download_error(message: impl Into<String>) -> Failure {
 fn verify_error(message: impl Into<String>) -> Failure {
     (UpdaterErrorStage::Verify, message.into())
 }
+fn cache_error(message: impl Into<String>) -> Failure {
+    (UpdaterErrorStage::Cache, message.into())
+}
+fn write_chunk(writer: &mut impl Write, chunk: &[u8]) -> Result<(), Failure> {
+    writer
+        .write_all(chunk)
+        .map_err(|e| cache_error(e.to_string()))
+}
 
 async fn run(
     cache: &Cache,
@@ -90,9 +98,9 @@ async fn run(
     }
     let mut offset = cache
         .open_part(&part, true)
-        .map_err(download_error)?
+        .map_err(cache_error)?
         .metadata()
-        .map_err(|e| download_error(e.to_string()))?
+        .map_err(|e| cache_error(e.to_string()))?
         .len();
     if offset >= asset.size_bytes {
         let &(channel, _) = sources
@@ -102,9 +110,7 @@ async fn run(
             return Ok(channel);
         }
         // An invalid local candidate must not consume the first network attempt.
-        cache
-            .remove_download(&part)
-            .map_err(|e| (UpdaterErrorStage::Cache, e))?;
+        cache.remove_download(&part).map_err(cache_error)?;
         offset = 0;
     }
     for (channel, url) in sources {
@@ -146,11 +152,12 @@ async fn run(
         };
         match result {
             Ok(()) => return Ok(channel),
+            // Local cache/write errors are not mirror failures: abort immediately
+            // without switching sources or discarding already flushed bytes.
+            Err(error @ (UpdaterErrorStage::Cache, _)) => return Err(error),
             Err((failed_stage, reason)) => {
                 // Never append bytes from a failed mirror to those from the fallback.
-                cache
-                    .remove_download(&part)
-                    .map_err(|e| (UpdaterErrorStage::Cache, e))?;
+                cache.remove_download(&part).map_err(cache_error)?;
                 offset = 0;
                 stage = failed_stage;
                 failures.push(format!("{}：{reason}", channel.display_label()));
@@ -197,20 +204,20 @@ async fn transfer(
                 break response
             }
             StatusCode::RANGE_NOT_SATISFIABLE if offset > 0 => {
-                cache.remove_download(part).map_err(download_error)?;
+                cache.remove_download(part).map_err(cache_error)?;
                 offset = 0;
             }
             status => return Err(download_error(format!("下载响应无效（HTTP {status}）"))),
         }
     };
-    let mut file = cache.open_part(part, offset != 0).map_err(download_error)?;
+    let mut file = cache.open_part(part, offset != 0).map_err(cache_error)?;
     if file
         .metadata()
-        .map_err(|e| download_error(e.to_string()))?
+        .map_err(|e| cache_error(e.to_string()))?
         .len()
         != offset
     {
-        return Err(download_error("续传分片大小已发生变化"));
+        return Err(cache_error("续传分片大小已发生变化"));
     }
     if response
         .content_length()
@@ -233,8 +240,7 @@ async fn transfer(
             .checked_add(chunk.len() as u64)
             .filter(|n| *n <= asset.size_bytes)
             .ok_or_else(|| verify_error("安装包超过清单指定大小"))?;
-        file.write_all(&chunk)
-            .map_err(|e| download_error(e.to_string()))?;
+        write_chunk(&mut file, &chunk)?;
         count = new_count;
         if last.elapsed() >= Duration::from_millis(150) || count == asset.size_bytes {
             let seconds = started.elapsed().as_secs_f64().max(0.001);
@@ -245,7 +251,7 @@ async fn transfer(
     if count != asset.size_bytes {
         return Err(verify_error("安装包大小与清单不符"));
     }
-    file.sync_all().map_err(|e| download_error(e.to_string()))?;
+    file.sync_all().map_err(|e| cache_error(e.to_string()))?;
     Ok(())
 }
 
