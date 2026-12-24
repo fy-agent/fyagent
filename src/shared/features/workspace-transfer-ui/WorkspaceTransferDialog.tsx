@@ -2470,7 +2470,7 @@ export function WorkspaceTransferDialog({
                     </strong>
                     <p className="fy-transfer-hostkey-desc">
                       此主机尚未保存在本机 known_hosts
-                      中。请向主机管理员核对上方指纹一致后再继续推送。
+                      中。请向主机管理员核对下方指纹一致后再继续推送。
                     </p>
                     {sshHostKeyFingerprints.length > 0 ? (
                       <>
