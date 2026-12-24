@@ -321,9 +321,9 @@ jobs:
 
       - name: Record job completion status
         id: job-status
-        shell: bash
+        shell: pwsh
         run: |
-          printf 'status=success\n' >> "$GITHUB_OUTPUT"
+          "status=success" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
   admit-offline-windows-formal:
     name: Admit sealed offline Windows installers
@@ -435,7 +435,40 @@ jobs:
           git -c core.quotePath=false ls-tree -r "$ARTIFACT_SOURCE_SHA" > artifact-tree.txt
           git -c core.quotePath=false ls-tree -r HEAD > release-tree.txt
           git -c core.quotePath=false diff --name-status --find-renames "$ARTIFACT_SOURCE_SHA" HEAD > release.diff
-          git show "$ARTIFACT_SOURCE_SHA:.github/workflows/release.yml" > artifact-workflow.yml
+          artifact_wf_root="$(mktemp -d "$RUNNER_TEMP/fyagent-artifact-wf.XXXXXX")"
+          trap 'rm -rf "$artifact_wf_root"' EXIT
+          mkdir -p "$artifact_wf_root/.github/workflows"
+          git show "$ARTIFACT_SOURCE_SHA:.github/workflows/release.yml" > "$artifact_wf_root/.github/workflows/release.yml"
+          seen_reusables=" "
+          queue_reusables="$(sed -nE 's/^    uses:[[:space:]]+([^[:space:]#]+).*$/\1/p' "$artifact_wf_root/.github/workflows/release.yml")"
+          while [ -n "$queue_reusables" ]; do
+            next_queue=""
+            for ref in $queue_reusables; do
+              case "$ref" in
+                ./.github/workflows/_reusable-*.yml)
+                  name="${ref#./.github/workflows/}"
+                  [[ "$name" =~ ^_reusable-[a-z0-9-]+\.yml$ ]] || {
+                    echo "Invalid reusable workflow name in $ARTIFACT_SOURCE_SHA: $ref" >&2
+                    exit 1
+                  }
+                  case "$seen_reusables" in
+                    *" $name "*) continue ;;
+                  esac
+                  seen_reusables="${seen_reusables}${name} "
+                  git show "$ARTIFACT_SOURCE_SHA:.github/workflows/$name" > "$artifact_wf_root/.github/workflows/$name"
+                  nested="$(sed -nE 's/^    uses:[[:space:]]+([^[:space:]#]+).*$/\1/p' "$artifact_wf_root/.github/workflows/$name")"
+                  if [ -n "$nested" ]; then
+                    next_queue="${next_queue}"$'\n'"${nested}"
+                  fi
+                  ;;
+                *)
+                  echo "Unsupported reusable workflow reference in $ARTIFACT_SOURCE_SHA: $ref" >&2
+                  exit 1
+                  ;;
+              esac
+            done
+            queue_reusables="$next_queue"
+          done
           gh api "repos/fy-agent/fyagent/actions/runs/${PREFLIGHT_RUN_ID}/attempts/${PREFLIGHT_RUN_ATTEMPT}" > preflight-run.json
           gh api "repos/fy-agent/fyagent/actions/runs/${OFFLINE_RUN_ID}/attempts/${OFFLINE_RUN_ATTEMPT}" > offline-run.json
           raw_x64="admitted-raw/x64/FyAgent-${APP_VERSION}-Windows-x64-setup.exe"
@@ -460,7 +493,7 @@ jobs:
             --artifact-tree artifact-tree.txt \
             --release-tree release-tree.txt \
             --diff release.diff \
-            --artifact-workflow artifact-workflow.yml \
+            --artifact-workflow "$artifact_wf_root/.github/workflows/release.yml" \
             --release-workflow .github/workflows/release.yml \
             --preflight-run preflight-run.json \
             --offline-run offline-run.json \
@@ -596,6 +629,6 @@ jobs:
 
       - name: Record job completion status
         id: job-status
-        shell: bash
+        shell: pwsh
         run: |
-          printf 'status=success\n' >> "$GITHUB_OUTPUT"
+          "status=success" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8

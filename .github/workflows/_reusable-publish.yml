@@ -250,7 +250,40 @@ jobs:
           git -c core.quotePath=false ls-tree -r "$artifact_source" > "$RUNNER_TEMP/artifact-tree.txt"
           git -c core.quotePath=false ls-tree -r HEAD > "$RUNNER_TEMP/release-tree.txt"
           git -c core.quotePath=false diff --name-status --find-renames "$artifact_source" HEAD > "$RUNNER_TEMP/release.diff"
-          git show "$artifact_source:.github/workflows/release.yml" > "$RUNNER_TEMP/artifact-workflow.yml"
+          artifact_wf_root="$(mktemp -d "$RUNNER_TEMP/fyagent-artifact-wf.XXXXXX")"
+          trap 'rm -rf "$artifact_wf_root"' EXIT
+          mkdir -p "$artifact_wf_root/.github/workflows"
+          git show "$artifact_source:.github/workflows/release.yml" > "$artifact_wf_root/.github/workflows/release.yml"
+          seen_reusables=" "
+          queue_reusables="$(sed -nE 's/^    uses:[[:space:]]+([^[:space:]#]+).*$/\1/p' "$artifact_wf_root/.github/workflows/release.yml")"
+          while [ -n "$queue_reusables" ]; do
+            next_queue=""
+            for ref in $queue_reusables; do
+              case "$ref" in
+                ./.github/workflows/_reusable-*.yml)
+                  name="${ref#./.github/workflows/}"
+                  [[ "$name" =~ ^_reusable-[a-z0-9-]+\.yml$ ]] || {
+                    echo "Invalid reusable workflow name in $artifact_source: $ref" >&2
+                    exit 1
+                  }
+                  case "$seen_reusables" in
+                    *" $name "*) continue ;;
+                  esac
+                  seen_reusables="${seen_reusables}${name} "
+                  git show "$artifact_source:.github/workflows/$name" > "$artifact_wf_root/.github/workflows/$name"
+                  nested="$(sed -nE 's/^    uses:[[:space:]]+([^[:space:]#]+).*$/\1/p' "$artifact_wf_root/.github/workflows/$name")"
+                  if [ -n "$nested" ]; then
+                    next_queue="${next_queue}"$'\n'"${nested}"
+                  fi
+                  ;;
+                *)
+                  echo "Unsupported reusable workflow reference in $artifact_source: $ref" >&2
+                  exit 1
+                  ;;
+              esac
+            done
+            queue_reusables="$next_queue"
+          done
           gh api "repos/fy-agent/fyagent/actions/runs/${preflight_run}/attempts/${preflight_attempt}" > "$RUNNER_TEMP/preflight-run.json"
           gh api "repos/fy-agent/fyagent/actions/runs/${offline_run}/attempts/${offline_attempt}" > "$RUNNER_TEMP/offline-run.json"
           test "$(gh api "repos/fy-agent/fyagent/actions/runs/${preflight_run}" --jq .run_attempt)" = "$preflight_attempt"
@@ -267,7 +300,7 @@ jobs:
             --artifact-tree "$RUNNER_TEMP/artifact-tree.txt" \
             --release-tree "$RUNNER_TEMP/release-tree.txt" \
             --diff "$RUNNER_TEMP/release.diff" \
-            --artifact-workflow "$RUNNER_TEMP/artifact-workflow.yml" \
+            --artifact-workflow "$artifact_wf_root/.github/workflows/release.yml" \
             --release-workflow .github/workflows/release.yml \
             --preflight-run "$RUNNER_TEMP/preflight-run.json" \
             --offline-run "$RUNNER_TEMP/offline-run.json" \

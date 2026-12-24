@@ -6,12 +6,15 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+// @ts-expect-error The task helper is dependency-free JavaScript used by runtime scripts.
+import { isPosixTaskHost } from "../scripts/tasks/platform.mjs";
 import {
   EXPECTED_REPOSITORY_ID,
   EXPECTED_TARGETS,
@@ -43,7 +46,7 @@ const ARTIFACT_SOURCE = "4f5e0543bae400e0c4447c10c164cd7e285f01df";
 const TAGGED_RELEASE = "b581222135e3db66e0e6e3fdba908662bc60dcda";
 const RELEASE_SOURCE = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const PRODUCT_JOB_FINGERPRINT =
-  "21b2c0daf1b85e289ace76296a2e2417830cced9afcf32745cd0fb3d0d542daa";
+  "2dfed0ae63ddb55d266866fb6c760df94cc6c8bd7af084c586e9988de8de0b36";
 const BLOB = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 function sha256(bytes: Buffer): string {
@@ -382,6 +385,119 @@ describe("formal offline Windows admission", () => {
       "scripts/release/release-contract.mjs",
     );
   }, 60_000);
+
+  it("resolves post-split workflows from a temp directory outside the repo and fails closed on unsafe refs", () => {
+    const tempRoot = mkdtempSync(path.join(tmpdir(), "fyagent-wf-resolve-"));
+    try {
+      const wfDir = path.join(tempRoot, ".github", "workflows");
+      mkdirSync(wfDir, { recursive: true });
+      const entry = path.join(wfDir, "release.yml");
+      const reusable = path.join(wfDir, "_reusable-build.yml");
+      writeFileSync(
+        entry,
+        `name: Release\n\njobs:\n  build:\n    uses: ./.github/workflows/_reusable-build.yml\n  pin:\n    runs-on: ubuntu-24.04\n`,
+      );
+      writeFileSync(
+        reusable,
+        `name: Reusable\n\njobs:\n  build-windows:\n    runs-on: windows-2025\n  build-macos:\n    runs-on: macos-15\n`,
+      );
+      const resolved = resolveReleaseWorkflowText(entry);
+      expect(resolved).toContain("  build-windows:\n");
+      expect(resolved).toContain("  build-macos:\n");
+      expect(resolved).toContain("  pin:\n");
+
+      // Non-_reusable local uses: must fail closed.
+      writeFileSync(
+        entry,
+        `name: Release\n\njobs:\n  bad:\n    uses: ./.github/workflows/other.yml\n`,
+      );
+      expect(() => resolveReleaseWorkflowText(entry)).toThrow(
+        /Invalid reusable workflow reference/,
+      );
+
+      // Duplicate non-product job ID across entry and reusable must fail closed.
+      writeFileSync(
+        entry,
+        `name: Release\n\njobs:\n  build:\n    uses: ./.github/workflows/_reusable-build.yml\n  helper:\n    runs-on: ubuntu-24.04\n`,
+      );
+      writeFileSync(
+        reusable,
+        `name: Reusable\n\njobs:\n  helper:\n    runs-on: ubuntu-24.04\n`,
+      );
+      expect(() => resolveReleaseWorkflowText(entry)).toThrow(
+        /more than one helper job/,
+      );
+
+      // Symlinked reusable workflow must fail closed.
+      if (isPosixTaskHost(process.platform)) {
+        const outside = path.join(tempRoot, "outside.yml");
+        writeFileSync(outside, `name: Outside\n\njobs:\n  evil:\n    runs-on: ubuntu-24.04\n`);
+        rmSync(reusable);
+        symlinkSync(outside, reusable);
+        expect(() => resolveReleaseWorkflowText(entry)).toThrow(
+          /regular file|symlinks/,
+        );
+      }
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("normalizes post-split inputs.* admission gates and rejects non-gate edits or duplicate gates", () => {
+    const postSplit = (opts: {
+      gated: boolean;
+      extraRunnerEdit?: boolean;
+      duplicateGate?: boolean;
+    }) => {
+      const windowsIf = opts.gated
+        ? "\n    if: inputs.windows_byte_source != 'offline-sealed'" +
+          (opts.duplicateGate
+            ? "\n    if: inputs.windows_byte_source != 'offline-sealed'"
+            : "")
+        : "";
+      const signIf = opts.gated
+        ? "\"${{ !cancelled() && inputs.eligibility_result == 'success' && inputs.pin_result == 'success' && inputs.release_mode == 'formal' && inputs.windows_byte_source != 'offline-sealed' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}\""
+        : "inputs.release_mode == 'formal' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')";
+      const sealIf = opts.gated
+        ? "\"${{ !cancelled() && inputs.eligibility_result == 'success' && inputs.pin_result == 'success' && inputs.sign_windows_result == 'success' && inputs.release_mode == 'formal' && inputs.windows_byte_source != 'offline-sealed' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}\""
+        : "inputs.release_mode == 'formal' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')";
+      const sealDuplicate = opts.duplicateGate ? `\n    if: ${sealIf}` : "";
+      const macRunner = opts.extraRunnerEdit ? "macos-14" : "macos-15";
+      return `name: Release
+
+jobs:
+  build-windows:${windowsIf}
+    runs-on: windows-2025
+  prove-windows-preflight:
+    runs-on: windows-2025
+  sign-windows-formal:
+    if: ${signIf}
+    runs-on: windows-2025
+  seal-windows-formal:
+    if: ${sealIf}${sealDuplicate}
+    runs-on: windows-2025
+  build-macos:
+    runs-on: ${macRunner}
+`;
+    };
+
+    assertProductJobsPreserved(
+      postSplit({ gated: false }),
+      postSplit({ gated: true }),
+    );
+    expect(() =>
+      assertProductJobsPreserved(
+        postSplit({ gated: false }),
+        postSplit({ gated: true, extraRunnerEdit: true }),
+      ),
+    ).toThrow(/Product build job build-macos changed/);
+    expect(() =>
+      assertProductJobsPreserved(
+        postSplit({ gated: false }),
+        postSplit({ gated: true, duplicateGate: true }),
+      ),
+    ).toThrow(/admission gate is duplicated/);
+  });
 
   it("admits matching sealed bytes and preserves product build jobs", () => {
     const proof = prove();

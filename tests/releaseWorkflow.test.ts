@@ -357,6 +357,46 @@ function parseWorkflowCallBlock(
   return names;
 }
 
+function parseWorkflowCallInputs(
+  source: string,
+): Array<{ name: string; required: boolean }> {
+  const onSection = extractYamlTopLevelSection(source, "on");
+  const callMatch = /^  workflow_call:\n([\s\S]*)$/mu.exec(onSection);
+  if (!callMatch) return [];
+  const callBody = callMatch[1];
+  const sectionMatch = /^    inputs:\n((?:(?: {6,}.*|\s*)\n?)*)/mu.exec(
+    callBody,
+  );
+  if (!sectionMatch) return [];
+  const inputs: Array<{ name: string; required: boolean }> = [];
+  let current: { name: string; required: boolean } | undefined;
+  for (const line of sectionMatch[1].split("\n")) {
+    if (/^ {4}[a-z]/u.test(line)) break;
+    const key = /^ {6}([A-Za-z_][A-Za-z0-9_-]*):\s*(?:$|\S)/u.exec(line);
+    if (key) {
+      current = { name: key[1], required: false };
+      inputs.push(current);
+      continue;
+    }
+    if (current && /^ {8}required:\s*true\s*$/u.test(line)) {
+      current.required = true;
+    }
+  }
+  return inputs;
+}
+
+function parseCallerWithKeys(jobBlock: string): string[] {
+  const match = /^    with:\n((?: {6,}.*\n?)*)/mu.exec(jobBlock);
+  if (!match) return [];
+  const names: string[] = [];
+  for (const line of match[1].split("\n")) {
+    if (/^ {4}[a-z]/u.test(line)) break;
+    const entry = /^ {6}([A-Za-z_][A-Za-z0-9_-]*):/u.exec(line);
+    if (entry) names.push(entry[1]);
+  }
+  return names;
+}
+
 function parseCallerSecrets(jobBlock: string): {
   inherits: boolean;
   names: string[];
@@ -490,6 +530,51 @@ function assertReusableWorkflowCallGraph(graph: ReleaseWorkflowGraph) {
     const reusableName = localMatch![1];
     const reusable = graph.reusables.get(reusableName);
     expect(reusable, reusableName).toBeDefined();
+
+    // Exact caller with: <-> callee on.workflow_call.inputs validation.
+    const declaredInputs = parseWorkflowCallInputs(reusable!.source);
+    const declaredInputNames = new Set(declaredInputs.map((i) => i.name));
+    const callerWithKeys = parseCallerWithKeys(caller.block);
+    const callerWithSet = new Set(callerWithKeys);
+    for (const input of declaredInputs) {
+      if (input.required) {
+        expect(
+          callerWithSet.has(input.name),
+          `${caller.id} must supply required input ${input.name}`,
+        ).toBe(true);
+      }
+      expect(
+        reusable!.source,
+        `${reusableName} must reference declared input ${input.name}`,
+      ).toMatch(new RegExp(`\\binputs\\.${input.name}\\b`, "u"));
+    }
+    for (const key of callerWithKeys) {
+      expect(
+        declaredInputNames.has(key),
+        `${caller.id} passes undeclared input ${key} to ${reusableName}`,
+      ).toBe(true);
+    }
+    for (const exprMatch of reusable!.source.matchAll(/\$\{\{([\s\S]*?)\}\}/gu)) {
+      for (const ref of exprMatch[1].matchAll(
+        /(?<![A-Za-z0-9_-])inputs\.([A-Za-z_][A-Za-z0-9_-]*)\b/gu,
+      )) {
+        expect(
+          declaredInputNames.has(ref[1]),
+          `${reusableName} references undeclared input ${ref[1]}`,
+        ).toBe(true);
+      }
+    }
+    // Also check bare `if:` lines without ${{ ... }} wrapper.
+    for (const ifLine of reusable!.source.matchAll(/^\s+if:\s+(.+)$/gmu)) {
+      for (const ref of ifLine[1].matchAll(
+        /(?<![A-Za-z0-9_-])inputs\.([A-Za-z_][A-Za-z0-9_-]*)\b/gu,
+      )) {
+        expect(
+          declaredInputNames.has(ref[1]),
+          `${reusableName} references undeclared input ${ref[1]}`,
+        ).toBe(true);
+      }
+    }
 
     // Exact explicit secret matching (zero unused, zero undeclared, zero inherit).
     const declaredSecrets = parseWorkflowCallBlock(
@@ -1846,6 +1931,13 @@ describe("FyAgent release workflow", () => {
 
   it("enforces local reusable workflow call-graph integrity and least privilege", () => {
     expect(() => assertReusableWorkflowCallGraph(graph)).not.toThrow();
+    const buildWindows = workflowJobBlock(graph, "build-windows");
+    const statusStep = namedStepBlock(
+      buildWindows,
+      "Record job completion status",
+    );
+    expect(statusStep).toContain("shell: pwsh");
+    expect(statusStep).not.toContain("shell: bash");
   });
 
   it("waits for app acceptance before packaging its ticket and notarizes the final container", () => {
