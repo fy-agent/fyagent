@@ -316,10 +316,33 @@ export interface SshTargetSpec {
   identityFile?: string | null;
 }
 
+export type SshHostKeyTrustStatus =
+  | "known"
+  | "unknown_first_time"
+  | "probe_failed";
+
+export interface SshHostKeyFingerprint {
+  algorithm: string;
+  fingerprintSha256: string;
+}
+
+export interface SshHostKeyCheck {
+  status: SshHostKeyTrustStatus;
+  lookupHost: string;
+  fingerprints?: SshHostKeyFingerprint[];
+  message?: string;
+}
+
+export interface SshHostKeyConfirmation {
+  confirmed: boolean;
+  expectedFingerprints: string[];
+}
+
 export interface SshConnectionTestResult {
   ok: boolean;
   remoteHome?: string;
   message: string;
+  hostKey?: SshHostKeyCheck;
 }
 
 export type RemoteFileCategory =
@@ -391,6 +414,7 @@ export interface RemotePushRequest {
   target: SshTargetSpec;
   selection: RemotePushSelection;
   pathMapping?: RemotePathMapping | null;
+  hostKeyConfirmation?: SshHostKeyConfirmation | null;
 }
 
 export interface RemotePushFilePreview {
@@ -410,6 +434,7 @@ export interface RemotePushPreviewResult {
   files: RemotePushFilePreview[];
   totalBytes: number;
   warnings: string[];
+  hostKey?: SshHostKeyCheck;
 }
 
 export interface RemotePushFileOutcome {
