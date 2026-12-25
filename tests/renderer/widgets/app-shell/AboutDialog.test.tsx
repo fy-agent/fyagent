@@ -15,7 +15,6 @@ import { FeatureProvider } from "@/shared/features/provider";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import { TooltipProvider } from "@/shared/ui/primitives";
 import { ShellProvider } from "@/widgets/app-shell/ShellProvider";
-import { SideNavigation } from "@/widgets/app-shell/SideNavigation";
 import { TopBar } from "@/widgets/app-shell/TopBar";
 
 function fixture(
@@ -47,7 +46,6 @@ function fixture(
         <TooltipProvider delayDuration={0}>
           <ShellProvider>
             <TopBar />
-            <SideNavigation />
           </ShellProvider>
         </TooltipProvider>
       </FeatureProvider>

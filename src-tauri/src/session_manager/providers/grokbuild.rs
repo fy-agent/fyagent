@@ -222,6 +222,7 @@ fn parse_summary(path: &Path) -> Option<SessionMeta> {
         created_at,
         last_active_at,
         source_path: Some(path.to_string_lossy().to_string()),
+        total_tokens: None,
         resume_command: session_resume_argument(&session_id)
             .map(|argument| format!("grok --resume {argument}")),
     })

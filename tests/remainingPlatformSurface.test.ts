@@ -1910,8 +1910,8 @@ describe("durable supported-platform surface contract", () => {
 
   it("freezes the decoded and visually reviewed raster inventory by path and digest", () => {
     const currentPaths = checker.listCurrentFiles(ROOT);
-    // Includes seven reviewed demo screenshots and four adopted/raw video identities.
-    expect(checker.RASTER_ASSET_CONTRACT).toHaveLength(133);
+    // Includes the persona guide, seven reviewed demo screenshots and four adopted/raw video identities.
+    expect(checker.RASTER_ASSET_CONTRACT).toHaveLength(134);
     expect(checker.RASTER_ASSET_CONTRACT).toContainEqual({
       path: "docs/images/health-center/native-health-recovered.png",
       digest:
@@ -2191,7 +2191,7 @@ describe("durable supported-platform surface contract", () => {
         ),
       );
       fs.writeFileSync(manifestPath, JSON.stringify(current));
-      expect(checker.loadRasterAssetManifest(manifestPath)).toHaveLength(133);
+      expect(checker.loadRasterAssetManifest(manifestPath)).toHaveLength(134);
 
       fs.writeFileSync(
         manifestPath,

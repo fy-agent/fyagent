@@ -46,8 +46,8 @@ describe("SideNavigation (#509 3-primary shell)", () => {
       })),
     ).toEqual([
       { id: "workbench", path: "/workbench", label: "工作台" },
-      { id: "knowledge", path: "/knowledge", label: "资料与记忆" },
-      { id: "connections", path: "/connections", label: "连接与能力" },
+      { id: "knowledge", path: "/knowledge", label: "数字人格" },
+      { id: "connections", path: "/connections", label: "模型与账号" },
     ]);
     expect(
       navigationItems.map(({ id, legacyPath }) => ({ id, legacyPath })),
@@ -70,11 +70,11 @@ describe("SideNavigation (#509 3-primary shell)", () => {
     const links = within(navigation).getAllByRole("link");
     expect(links.map((l) => l.textContent?.trim())).toEqual([
       "工作台",
-      "资料与记忆",
-      "连接与能力",
+      "数字人格",
+      "模型与账号",
     ]);
 
-    const active = within(navigation).getByRole("link", { name: "连接与能力" });
+    const active = within(navigation).getByRole("link", { name: "模型与账号" });
     const lens = within(navigation).getByTestId("selection-lens");
     expect(active).toHaveAttribute("aria-current", "page");
     expect(active).toHaveAttribute("data-selection-material", "text-only");
@@ -88,24 +88,18 @@ describe("SideNavigation (#509 3-primary shell)", () => {
     expect(within(navigation).getByTestId("theme-toggle")).toBeVisible();
   });
 
-  it("preserves a validated Agent return descriptor across Connections and Knowledge", () => {
+  it("uses the new module homes regardless of the legacy return descriptor", () => {
     renderNavigation(
       "/connections/sources/models?agentReturn=workbuddy&agentSection=mcp",
     );
 
     const navigation = screen.getByRole("navigation", { name: "主导航" });
     expect(
-      within(navigation).getByRole("link", { name: "连接与能力" }),
-    ).toHaveAttribute(
-      "href",
-      "/connections/software?target=workbuddy&section=mcp",
-    );
+      within(navigation).getByRole("link", { name: "模型与账号" }),
+    ).toHaveAttribute("href", "/connections/sources/models");
     expect(
-      within(navigation).getByRole("link", { name: "资料与记忆" }),
-    ).toHaveAttribute(
-      "href",
-      "/knowledge/instructions?agentReturn=workbuddy&agentSection=mcp",
-    );
+      within(navigation).getByRole("link", { name: "数字人格" }),
+    ).toHaveAttribute("href", "/knowledge/instructions?view=persona");
   });
 
   it("supports vertical ArrowDown, ArrowUp, Home and End keyboard wrap across controls", async () => {
@@ -115,10 +109,10 @@ describe("SideNavigation (#509 3-primary shell)", () => {
     const navigation = screen.getByRole("navigation", { name: "主导航" });
     const workbench = within(navigation).getByRole("link", { name: "工作台" });
     const knowledge = within(navigation).getByRole("link", {
-      name: "资料与记忆",
+      name: "数字人格",
     });
     const connections = within(navigation).getByRole("link", {
-      name: "连接与能力",
+      name: "模型与账号",
     });
     const systemSafety = within(navigation).getByRole("button", {
       name: "系统与安全",
@@ -171,7 +165,7 @@ describe("SideNavigation (#509 3-primary shell)", () => {
         name: "工作台",
       });
       const knowledge = within(navigation).getByRole("link", {
-        name: "资料与记忆",
+        name: "数字人格",
       });
       const safety = within(navigation).getByRole("button", {
         name: "系统与安全",

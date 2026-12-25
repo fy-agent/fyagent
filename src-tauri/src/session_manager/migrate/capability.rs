@@ -8,13 +8,13 @@
 //!
 //! For Codex, `extraction_supported` advertises the file reader. Export checks
 //! the selected rollout's source metadata and record structure, independently
-//! of which CLI is installed. Native restoration needs local version and
+//! of which CLI is installed. Native restoration needs an executable and
 //! store evidence from the target installation.
 
 use std::time::Duration;
 
+use super::extract::normalize_version;
 use super::extract::rules;
-use super::extract::{normalize_version, version_satisfies};
 use super::model::{
     ExtractionRuleInfo, LocalProviderProbe, MigrationError, MigrationResult, ReleaseCapability,
     RestoreStage,
@@ -131,9 +131,7 @@ pub fn release_capability_matrix() -> Vec<ReleaseCapability> {
 /// Probe the installed CLI for one provider.
 ///
 /// The executable is resolved through [`provider_cli_path`], the same lookup
-/// the native writers use. Resolving it differently here is how a probe ends
-/// up reporting the version of one installation while a write goes to
-/// another.
+/// the native writers use. The probe checks availability without running a version command.
 pub fn probe_local_provider(provider_id: &str) -> MigrationResult<LocalProviderProbe> {
     let executable = provider_cli_path(provider_id);
     probe_local_at(provider_id, executable.as_deref())
@@ -148,7 +146,7 @@ fn probe_local_at(
             // A blocked or failed native probe supplies no write evidence.
             // The file reader can still check a selected rollout independently.
             log::debug!("Codex native probe unavailable: {error}");
-            let mut probe = build_probe(provider_id, None);
+            let mut probe = build_probe(provider_id, false);
             probe.installed = executable.is_some();
             probe.reason_code = Some(error.code().into());
             Ok(probe)
@@ -176,17 +174,20 @@ fn probe_native_provider(
             reason: reason.to_string(),
         });
     }
-    let Some(executable) = executable else {
-        return Ok(build_probe(provider_id, None));
-    };
-    let detected = detect_version(executable)?;
-    if provider_id == "codex" && detected.is_none() {
-        return Err(MigrationError::CapabilityProbeFailed {
-            provider_id: provider_id.into(),
-            reason: "Codex executable did not report a usable version".into(),
-        });
+    #[cfg(target_os = "macos")]
+    if let Some(path) = executable {
+        use std::os::unix::fs::PermissionsExt;
+        if !path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        {
+            return Err(MigrationError::CapabilityProbeFailed {
+                provider_id: provider_id.into(),
+                reason: "CLI is not executable".into(),
+            });
+        }
     }
-    let mut probe = build_probe(provider_id, detected);
+    let mut probe = build_probe(provider_id, executable.is_some());
     if provider_id == "codex" && probe.write_supported {
         apply_codex_store_gate(&mut probe, &crate::codex_config::get_codex_config_dir());
     }
@@ -203,7 +204,7 @@ fn apply_codex_store_gate(probe: &mut LocalProviderProbe, home: &std::path::Path
     }
 }
 
-/// Run `<cli> --version` with a deadline. `Ok(None)` means the executable
+/// Best-effort metadata for native records only. Never used for admission. `Ok(None)` means the executable
 /// did not start or supplied no parseable version. Timeouts and incomplete
 /// output are reported as probe failures.
 pub fn detect_version(executable: &std::path::Path) -> MigrationResult<Option<String>> {
@@ -229,90 +230,28 @@ pub fn detect_version(executable: &std::path::Path) -> MigrationResult<Option<St
     }
 }
 
-/// Decide both gates from a detected version. Split out so the decision table
-/// is unit-testable without spawning processes.
-pub fn build_probe(provider_id: &str, detected: Option<String>) -> LocalProviderProbe {
-    let installed = detected.is_some();
-    let capability = release_capability(provider_id);
-
-    let extraction_supported = capability
-        .extraction_rule
-        .as_ref()
-        .map(|rule| {
-            // Codex export validates the selected rollout's version and
-            // records. The installed CLI may have never created that file.
-            if provider_id == "codex" {
-                return true;
-            }
-            let verified: Vec<&str> = rule.verified_versions.iter().map(String::as_str).collect();
-            version_satisfies(detected.as_deref(), &verified)
-        })
-        .unwrap_or(false);
-
-    let write_supported = writer_for(provider_id)
-        .map(|writer| version_satisfies(detected.as_deref(), writer.verified_write_versions()))
-        .unwrap_or(false);
-
+/// Installation and available adapters decide which actions may be attempted.
+/// Only a successful native readback proves that a restore actually worked.
+pub fn build_probe(provider_id: &str, installed: bool) -> LocalProviderProbe {
+    let extraction_supported = rules::rule_for(provider_id).is_some();
+    let write_supported = installed && writer_for(provider_id).is_some();
     let reason_code = if !installed {
         Some("providerNotInstalled".to_string())
-    } else if capability.extraction_rule.is_none() {
-        Some("extractionRuleUnavailable".to_string())
     } else if !extraction_supported {
-        Some("extractionRuleVersionMismatch".to_string())
-    } else if capability.write_strategy.is_none() {
-        Some("writeStrategyUnavailable".to_string())
+        Some("extractionRuleUnavailable".to_string())
     } else if !write_supported {
-        Some("providerVersionUnsupported".to_string())
+        Some("writeStrategyUnavailable".to_string())
     } else {
         None
     };
-
     LocalProviderProbe {
         provider_id: provider_id.to_string(),
         installed,
-        detected_version: detected,
+        detected_version: None,
         extraction_supported,
         write_supported,
         reason_code,
     }
-}
-
-/// Check a provider whose extraction needs local CLI evidence (currently Hermes).
-/// Codex previews go straight to the source reader without starting a CLI.
-pub fn require_extraction_gate(provider_id: &str) -> MigrationResult<LocalProviderProbe> {
-    let probe = probe_local_provider(provider_id)?;
-    if !probe.installed && !probe.extraction_supported {
-        return Err(MigrationError::ProviderNotInstalled {
-            provider_id: provider_id.to_string(),
-        });
-    }
-    if !probe.extraction_supported {
-        let capability = release_capability(provider_id);
-        return match capability.extraction_rule {
-            None => {
-                // The gap table says which artifact is missing and what would
-                // produce it. Logging it here is what turns "unavailable" in
-                // the UI into something a support bundle can act on.
-                if let Some(gap) = rules::extraction_gap(provider_id) {
-                    log::info!(
-                        "{provider_id}: no extraction rule yet ({}); next step: {}",
-                        gap.reason,
-                        gap.next_step
-                    );
-                }
-                Err(MigrationError::ExtractionRuleUnavailable {
-                    provider_id: provider_id.to_string(),
-                    detected_version: probe.detected_version,
-                })
-            }
-            Some(rule) => Err(MigrationError::ExtractionRuleVersionMismatch {
-                provider_id: provider_id.to_string(),
-                detected: probe.detected_version,
-                verified: rule.verified_versions,
-            }),
-        };
-    }
-    Ok(probe)
 }
 
 /// The restore gate. Passing the export gate does not imply this one.
@@ -334,18 +273,9 @@ fn validate_write_probe(probe: LocalProviderProbe) -> MigrationResult<LocalProvi
                 provider_id: provider_id.to_string(),
             });
         }
-        return Err(MigrationError::ProviderVersionUnsupported {
+        return Err(MigrationError::CapabilityProbeFailed {
             provider_id: provider_id.to_string(),
-            detected: probe.detected_version,
-            verified: writer_for(provider_id)
-                .map(|writer| {
-                    writer
-                        .verified_write_versions()
-                        .iter()
-                        .map(|version| version.to_string())
-                        .collect()
-                })
-                .unwrap_or_default(),
+            reason: "Native session writer unavailable".into(),
         });
     }
     Ok(probe)
@@ -472,13 +402,13 @@ mod tests {
     #[test]
     fn the_two_gates_are_independent() {
         // Codex 0.154.0: both directions verified, so no reason code.
-        let codex = build_probe("codex", Some("0.154.0".to_string()));
+        let codex = build_probe("codex", true);
         assert!(codex.extraction_supported);
         assert!(codex.write_supported);
         assert_eq!(codex.reason_code, None);
 
         // Gemini 0.46.0: restore yes, export no.
-        let gemini = build_probe("gemini", Some("0.46.0".to_string()));
+        let gemini = build_probe("gemini", true);
         assert!(!gemini.extraction_supported);
         assert!(gemini.write_supported);
         assert_eq!(
@@ -488,7 +418,7 @@ mod tests {
 
         // Claude 2.1.220: neither, and the reason names the export gap
         // rather than the missing writer.
-        let claude = build_probe("claude", Some("2.1.220".to_string()));
+        let claude = build_probe("claude", true);
         assert!(!claude.extraction_supported);
         assert!(!claude.write_supported);
         assert_eq!(
@@ -501,13 +431,13 @@ mod tests {
     fn codex_probe_requires_native_initialization_without_mutating_store() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("codex-home");
-        let probe_at = |version: &str| {
-            let mut probe = build_probe("codex", Some(version.into()));
+        let probe_at = || {
+            let mut probe = build_probe("codex", true);
             apply_codex_store_gate(&mut probe, &home);
             probe
         };
 
-        let missing = probe_at("0.154.0");
+        let missing = probe_at();
         assert!(missing.installed && missing.extraction_supported);
         assert!(!missing.write_supported);
         assert_eq!(
@@ -525,28 +455,17 @@ mod tests {
         let valid = "4036a238-95b5-4f70-9472-3b81df1f1183\n";
         for invalid in ["invalid".to_string(), format!("{valid}{}", " ".repeat(257))] {
             std::fs::write(&identity, &invalid).unwrap();
-            assert!(!probe_at("0.154.0").write_supported);
+            assert!(!probe_at().write_supported);
             assert_eq!(std::fs::read_to_string(&identity).unwrap(), invalid);
         }
 
         // Synthetic fixture only: neither probe nor gate creates this identity.
         std::fs::write(&identity, valid).unwrap();
-        let initialized = probe_at("0.154.0");
+        let initialized = probe_at();
         assert!(initialized.write_supported);
         assert_eq!(initialized.reason_code, None);
         assert!(validate_write_probe(initialized).is_ok());
         assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
-
-        let unsupported = probe_at("0.155.0");
-        assert!(unsupported.extraction_supported);
-        assert_eq!(
-            unsupported.reason_code.as_deref(),
-            Some("providerVersionUnsupported")
-        );
-        assert!(matches!(
-            validate_write_probe(unsupported),
-            Err(MigrationError::ProviderVersionUnsupported { .. })
-        ));
     }
 
     #[test]
@@ -563,22 +482,17 @@ mod tests {
 
     #[test]
     fn codex_file_reader_is_available_independently_of_the_native_writer() {
-        for version in ["0.155.0", "0.166.0", "0.170.0", "1.0.0"] {
-            let codex = build_probe("codex", Some(version.into()));
-            assert!(codex.extraction_supported);
-            assert!(!codex.write_supported);
-            assert_eq!(
-                codex.reason_code.as_deref(),
-                Some("providerVersionUnsupported")
-            );
-        }
-        let missing = build_probe("codex", None);
+        let codex = build_probe("codex", true);
+        assert!(codex.extraction_supported && codex.write_supported);
+        assert_eq!(codex.detected_version, None);
+        let missing = build_probe("codex", false);
         assert!(missing.extraction_supported);
         assert!(!missing.installed && !missing.write_supported);
         assert_eq!(missing.reason_code.as_deref(), Some("providerNotInstalled"));
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn unusable_codex_executable_reports_only_file_reader_capability() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("codex");
@@ -598,14 +512,18 @@ mod tests {
     }
 
     #[test]
-    fn unverified_opencode_version_keeps_both_local_gates_closed() {
-        let opencode = build_probe("opencode", Some("1.19.0".to_string()));
-        assert!(!opencode.extraction_supported && !opencode.write_supported);
+    fn registered_writers_need_no_reported_version() {
+        for provider in ["codex", "opencode", "hermes", "gemini"] {
+            let probe = build_probe(provider, true);
+            assert_eq!(probe.detected_version, None);
+            assert!(validate_write_probe(probe).is_ok());
+            assert!(!build_probe(provider, false).write_supported);
+        }
     }
 
     #[test]
     fn a_missing_cli_is_reported_as_not_installed() {
-        let probe = build_probe("openclaw", None);
+        let probe = build_probe("openclaw", false);
         assert!(!probe.installed);
         assert!(!probe.extraction_supported);
         assert!(!probe.write_supported);
@@ -630,11 +548,8 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn probing_and_writing_resolve_the_same_executable() {
-        // The probe decides whether a version is supported and the writer
-        // performs the write. If those two resolved different files, a
-        // receipt could record a verified version for a store that was never
-        // written to.
         for provider in PRODUCT_PROVIDERS {
             let Some(path) = provider_cli_path(provider) else {
                 continue;

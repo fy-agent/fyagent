@@ -1,0 +1,367 @@
+.fy-sessions-page {
+  --thread-side: #f5f8fc;
+  --thread-line: #dde5f0;
+  --thread-text: #192940;
+  --thread-sub: #586b83;
+  --thread-blue: #154cdf;
+  --thread-highlight: #e3edff;
+  color: var(--thread-text);
+}
+:root[data-theme="dark"] .fy-sessions-page {
+  --thread-side: #111c2c;
+  --thread-line: #2d4058;
+  --thread-text: #ecf3ff;
+  --thread-sub: #b4c3d8;
+  --thread-blue: #91bdff;
+  --thread-highlight: #203c62;
+  --fy-surface: #162133;
+}
+.fy-sessions-split-layout .fy-sessions-master-pane {
+  background: var(--thread-side);
+  border: 0;
+  container: thread-list / inline-size;
+}
+.fy-sessions-split-layout .fy-sessions-detail-pane {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+}
+.fy-thread-toolbar,
+.fy-thread-meta,
+.fy-thread-speaker,
+.fy-thread-filter,
+.fy-thread-project-head,
+.fy-thread-check,
+.fy-thread-group,
+.fy-thread-row,
+.fy-thread-tabs,
+.fy-thread-file,
+.fy-thread-tabs button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.fy-thread-toolbar {
+  padding: 21px 22px 0;
+  flex: none;
+}
+.fy-thread-toolbar h1,
+.fy-thread-reader h2 {
+  color: var(--thread-text);
+  font-weight: 600;
+  font-size: 20px;
+  line-height: 1.4;
+  margin: 0;
+}
+.fy-thread-toolbar small,
+.fy-thread-tabs small {
+  background: color-mix(in srgb, var(--thread-line) 70%, transparent);
+  color: var(--thread-sub);
+  padding: 1px 7px;
+  border-radius: var(--fy-radius-control);
+  font-size: 12px;
+}
+.fy-thread-toolbar button.fy-thread-sync {
+  margin-left: auto;
+  color: var(--thread-sub);
+  border-color: transparent;
+  background: transparent;
+  padding-inline: 6px;
+}
+.fy-thread-toolbar .fy-control-button,
+.fy-thread-filter input,
+.fy-thread-filter select {
+  border: 1px solid var(--thread-line);
+  border-radius: var(--fy-radius-item);
+  color: var(--thread-text);
+  font-size: 13px;
+  background-color: var(--fy-surface);
+  box-shadow: none;
+  min-height: 35px;
+}
+.fy-thread-toolbar button:hover:not(:disabled),
+.fy-thread-group:hover,
+.fy-thread-row:hover,
+.fy-thread-file:hover {
+  background-color: color-mix(
+    in srgb,
+    var(--thread-highlight) 66%,
+    transparent
+  );
+}
+.fy-thread-filter {
+  padding: 14px 22px 12px;
+  flex: none;
+}
+.fy-thread-filter [role="search"] {
+  flex: 1;
+  min-width: 0;
+}
+.fy-thread-filter input {
+  width: 100%;
+}
+.fy-thread-filter select {
+  width: 120px;
+  max-width: 34%;
+  padding-inline: 10px 20px;
+}
+.fy-thread-groups,
+.fy-thread-body {
+  min-height: 0;
+  overflow: auto;
+  flex: 1;
+  overscroll-behavior: contain;
+}
+.fy-thread-groups {
+  padding: 0 12px 22px;
+}
+.fy-thread-project {
+  margin: 0 0 9px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 104px;
+}
+.fy-thread-group,
+.fy-thread-row,
+.fy-thread-tabs button {
+  font: inherit;
+  color: inherit;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+.fy-thread-group,
+.fy-thread-row {
+  width: 100%;
+  height: 44px;
+  border-radius: var(--fy-radius-item);
+  font-size: var(--fy-font-body);
+  padding: 0 13px 0 35px;
+  gap: 11px;
+}
+.fy-thread-group {
+  height: 38px;
+  padding-left: 10px;
+  gap: 7px;
+  color: var(--thread-sub);
+}
+.fy-thread-group strong,
+.fy-thread-name,
+.fy-thread-meta span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.fy-thread-group strong {
+  color: var(--thread-text);
+  font-weight: 600;
+}
+.fy-thread-row[aria-current="true"] {
+  background: var(--thread-highlight);
+  color: var(--thread-blue);
+  font-weight: 550;
+}
+.fy-thread-name {
+  flex: 1;
+  min-width: 30px;
+}
+.fy-thread-icon,
+.fy-thread-group svg,
+.fy-thread-file svg {
+  flex: none;
+  object-fit: contain;
+}
+:root[data-theme="dark"] .fy-thread-icon[alt="Codex"] {
+  filter: brightness(0) invert(1);
+}
+.fy-thread-row time,
+.fy-thread-count,
+.fy-thread-group small,
+.fy-thread-reader time,
+.fy-thread-transfer small {
+  font-size: 12px;
+  color: var(--thread-sub);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  font-weight: 400;
+}
+.fy-thread-count {
+  text-align: right;
+  min-width: 89px;
+}
+.fy-thread-row[aria-current="true"] :is(time, .fy-thread-count) {
+  color: inherit;
+}
+.fy-thread-transfer {
+  display: grid;
+  gap: 8px;
+}
+.fy-thread-transfer .fy-control-button {
+  width: 100%;
+  justify-content: flex-start;
+  min-height: 50px;
+  gap: 12px;
+  border-color: var(--fy-border-control);
+  padding-inline: 16px;
+}
+.fy-thread-transfer small {
+  margin-left: auto;
+  color: var(--fy-text-secondary);
+}
+.fy-thread-choices {
+  overflow: auto;
+  max-height: min(46vh, 430px);
+  margin-top: 10px;
+  padding: 0 8px;
+}
+.fy-thread-choices .fy-thread-row {
+  padding-left: 10px;
+  height: 36px;
+}
+.fy-thread-choices .fy-thread-check {
+  padding-left: 22px;
+}
+.fy-thread-choices .fy-thread-group,
+.fy-thread-choices .fy-thread-row {
+  flex: 1;
+}
+.fy-thread-choices .fy-thread-row:hover,
+.fy-thread-choices .fy-thread-group:hover {
+  background: var(--fy-surface-hover);
+}
+.fy-thread-zero {
+  margin-top: 48px;
+  text-align: center;
+  font-size: 14px;
+  color: var(--thread-sub);
+}
+.fy-thread-reader {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 25px clamp(20px, 2.5vw, 46px) 0;
+  min-height: 0;
+  flex: 1;
+}
+.fy-thread-meta {
+  color: var(--thread-sub);
+  font-size: 13px;
+  margin-bottom: 14px;
+  gap: 8px;
+}
+.fy-thread-meta time {
+  margin-left: auto;
+}
+.fy-thread-reader h2 {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+  flex-shrink: 0;
+}
+.fy-thread-tabs {
+  border-bottom: 1px solid var(--thread-line);
+  gap: 22px;
+  margin-top: 11px;
+  flex: none;
+}
+.fy-thread-tabs button {
+  font-size: 14px;
+  color: var(--thread-sub);
+  height: 42px;
+  gap: 6px;
+  padding: 0;
+  border-bottom: 2px solid transparent;
+}
+.fy-thread-tabs button[aria-pressed="true"] {
+  color: var(--thread-blue);
+  border-color: currentColor;
+  font-weight: 600;
+}
+.fy-thread-speaker {
+  font-size: 13px;
+}
+.fy-thread-speaker svg {
+  color: var(--thread-blue);
+  background-color: var(--thread-highlight);
+  padding: 3px;
+  border-radius: var(--fy-radius-circle);
+}
+.fy-thread-body {
+  padding: 22px 6px 34px 0;
+  font-size: 14px;
+  line-height: 1.75;
+  user-select: text;
+  -webkit-user-select: text;
+  overflow-wrap: anywhere;
+}
+.fy-thread-path {
+  color: var(--thread-sub);
+  font-weight: 550;
+}
+.fy-thread-body article {
+  margin-bottom: 24px;
+}
+.fy-thread-body p {
+  white-space: pre-wrap;
+  margin: 7px 0 0;
+}
+.fy-thread-note,
+.fy-thread-file svg {
+  color: var(--thread-sub);
+}
+.fy-thread-file {
+  padding: 12px 2px;
+  border-bottom: 1px solid var(--thread-line);
+}
+@container thread-list (max-width:510px) {
+  .fy-thread-row {
+    padding-left: 18px;
+    padding-right: 8px;
+    gap: 6px;
+    font-size: 13px;
+  }
+  .fy-thread-count {
+    min-width: 80px;
+    font-size: 11px;
+  }
+  .fy-thread-row time {
+    font-size: 11px;
+  }
+  .fy-thread-filter,
+  .fy-thread-toolbar {
+    padding-inline: 14px;
+  }
+  .fy-thread-groups {
+    padding-inline: 6px;
+  }
+}
+@container thread-list (max-width:380px) {
+  .fy-thread-toolbar {
+    flex-wrap: wrap;
+    gap: 4px;
+    padding-inline: 8px;
+  }
+  .fy-thread-row {
+    height: auto;
+    min-height: 46px;
+    display: grid;
+    grid-template-columns: 18px minmax(0, 1fr) auto;
+    row-gap: 0;
+  }
+  .fy-thread-count {
+    grid-column: 3;
+  }
+  .fy-thread-row time {
+    grid-row: 1;
+    grid-column: 3;
+    text-align: right;
+  }
+  .fy-thread-name,
+  .fy-thread-icon {
+    grid-row: 1 / 3;
+  }
+}

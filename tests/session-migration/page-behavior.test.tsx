@@ -110,13 +110,18 @@ function renderPage(ports: ReturnType<typeof pagePorts>) {
   );
 }
 
+async function migrationMenu(user: UserEvent, name: RegExp) {
+  await user.click(screen.getByRole("button", { name: "会话迁移" }));
+  await user.click(await screen.findByRole("button", { name }));
+}
+
 async function selectBothSessions(user: ReturnType<typeof userEvent.setup>) {
-  await screen.findByText("来源 A", { exact: true });
-  const selectButtons = screen.getAllByRole("checkbox", {
-    name: "勾选以导出",
+  await screen.findByText("来源 A", {
+    exact: true,
+    selector: ".fy-thread-name",
   });
-  await user.click(selectButtons[0]);
-  await user.click(selectButtons[1]);
+  await migrationMenu(user, /导出会话/u);
+  await user.click(await screen.findByRole("checkbox", { name: /选择项目/u }));
 }
 
 function configureSupportedImport(
@@ -149,7 +154,7 @@ async function readPageImport(user: UserEvent) {
 }
 
 async function executePageImport(user: UserEvent) {
-  await user.click(screen.getByRole("button", { name: /导入会话包/u }));
+  await migrationMenu(user, /导入会话/u);
   const dialog = await readPageImport(user);
   const restore = within(dialog).getByRole("button", {
     name: "确认恢复至目标软件",
@@ -177,9 +182,7 @@ describe("session migration page batch export behavior", () => {
 
     await selectBothSessions(user);
     vi.mocked(ports.sessions.previewSessionMigration).mockClear();
-    await user.click(
-      screen.getByRole("button", { name: "批量导出 (2 个会话)" }),
-    );
+    await user.click(screen.getByRole("button", { name: "预览导出（2）" }));
 
     await waitFor(() => {
       expect(ports.sessions.previewSessionMigration).toHaveBeenCalledWith(
@@ -193,15 +196,20 @@ describe("session migration page batch export behavior", () => {
     });
 
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("2 个", { exact: true })).toBeVisible();
+    expect(within(dialog).getByText(/2 条会话，共/)).toBeVisible();
+    const picker = within(dialog).getByRole("combobox", {
+      name: "选择预览会话",
+    });
+    expect(within(picker).getAllByRole("option")).toHaveLength(2);
+    await user.selectOptions(picker, "1");
+    expect(picker).toHaveValue("1");
+    expect(within(dialog).getByText(/预览 session-b/)).toBeInTheDocument();
 
     // Mutating the live page selection after the preview opened must not alter
     // the set that the user reviewed and is about to export.
-    const liveSelected = screen.getAllByRole("checkbox", {
-      name: "取消勾选",
-      hidden: true,
-    });
-    fireEvent.click(liveSelected[0]);
+    fireEvent.click(
+      screen.getByText("来源 B", { selector: ".fy-thread-name" }),
+    );
 
     await user.click(
       within(dialog).getByRole("button", { name: "选择保存位置" }),
@@ -238,9 +246,7 @@ describe("session migration page batch export behavior", () => {
     renderPage(ports);
 
     await selectBothSessions(user);
-    await user.click(
-      screen.getByRole("button", { name: "批量导出 (2 个会话)" }),
-    );
+    await user.click(screen.getByRole("button", { name: "预览导出（2）" }));
 
     const alert = await screen.findByRole("alert");
     expect(within(alert).getByText(/来源 B/u)).toBeVisible();
@@ -286,10 +292,13 @@ describe("session migration page batch export behavior", () => {
       provider === "codex" ? nextCodexProbe() : otherProbe(provider),
     );
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
     await waitFor(() => expect(nextCodexProbe).toHaveBeenCalledTimes(1));
 
-    await user.click(screen.getByRole("button", { name: /导入会话包/u }));
+    await migrationMenu(user, /导入会话/u);
     const first = within(await readPageImport(user));
     const restore = { name: "确认恢复至目标软件" };
     expect(first.getByRole("button", restore)).toBeDisabled();
@@ -324,7 +333,10 @@ describe("session migration page batch export behavior", () => {
     ports.sessions.restoreSessionPackage = restore;
     ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     const dialog = await executePageImport(user);
     expect(
@@ -333,7 +345,7 @@ describe("session migration page batch export behavior", () => {
     const [request] = restore.mock.calls[0];
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await user.click(screen.getByRole("button", { name: /导入会话包/u }));
+    await migrationMenu(user, /导入会话/u);
     const reopened = within(await screen.findByRole("dialog"));
     const confirm = reopened.getByRole("button", {
       name: "确认恢复至目标软件",
@@ -380,7 +392,10 @@ describe("session migration page batch export behavior", () => {
       restoreAttemptSchema.parse(restoreAttemptSample({ stage: "ambiguous" })),
     ]);
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     const dialog = await executePageImport(user);
 
@@ -399,7 +414,10 @@ describe("session migration page batch export behavior", () => {
     });
     configureSupportedImport(ports, []);
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     const dialog = await executePageImport(user);
     expect(
@@ -453,7 +471,10 @@ describe("session migration page batch export behavior", () => {
       );
 
       renderPage(ports);
-      await screen.findByText("来源 A", { exact: true });
+      await screen.findByText("来源 A", {
+        exact: true,
+        selector: ".fy-thread-name",
+      });
 
       const dialog = await executePageImport(user);
       expect(
@@ -564,7 +585,10 @@ describe("session migration page batch export behavior", () => {
     );
 
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     // 1) Package A first fails cleanly on all selected items -> both dialog & page toast show retryable copy
     const dialogA = await executePageImport(user);
@@ -585,7 +609,7 @@ describe("session migration page batch export behavior", () => {
 
     // 2) Switch to Package B (which already has 1 pending nativeWritten attempt) and reconcile/verify it
     currentPkg = "B";
-    await user.click(screen.getByRole("button", { name: /导入会话包/u }));
+    await migrationMenu(user, /导入会话/u);
     const dialogB = await screen.findByRole("dialog");
     await user.click(within(dialogB).getByRole("button", { name: "选择文件" }));
     await user.click(
@@ -734,7 +758,10 @@ describe("session migration page batch export behavior", () => {
     );
 
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     // 1) Package A fails cleanly -> retryable page toast + dialog banner visible
     const dialog = await executePageImport(user);
@@ -831,16 +858,20 @@ describe("session migration page batch export behavior", () => {
     });
     renderPage(ports);
 
-    await screen.findByText("来源 A", { exact: true });
-    await user.click(screen.getByText("来源 A", { exact: true }));
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
+    await user.click(
+      screen.getByText("来源 A", { exact: true, selector: ".fy-thread-name" }),
+    );
+    await waitFor(() =>
+      expect(ports.sessions.probeLocalProvider).toHaveBeenCalled(),
+    );
+    expect(screen.queryByText(/探测服务暂时不可用|本地未安装/u)).toBeNull();
     expect(
-      await screen.findByText(/探测本地客户端状态异常，请检查客户端配置/u),
-    ).toBeVisible();
-    expect(screen.queryByText(/探测服务暂时不可用/u)).toBeNull();
-    expect(screen.queryByText(/本地未安装/u)).toBeNull();
-    expect(
-      screen.getByRole("button", { name: "查看目标启动说明" }),
-    ).toBeDisabled();
+      screen.queryByRole("button", { name: "查看目标启动说明" }),
+    ).toBeNull();
   });
 
   it("prioritizes an unresolved receipt over an earlier success for the same origin", async () => {
@@ -871,8 +902,13 @@ describe("session migration page batch export behavior", () => {
     ]);
     renderPage(ports);
 
-    await screen.findByText("来源 A", { exact: true });
-    await user.click(screen.getByText("来源 A", { exact: true }));
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
+    await user.click(
+      screen.getByText("来源 A", { exact: true, selector: ".fy-thread-name" }),
+    );
     expect(
       await screen.findByText("写入结果待核对", {
         exact: true,
@@ -884,7 +920,7 @@ describe("session migration page batch export behavior", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("keeps ordinary local session view clean with collapsed advanced diagnostics and no manual attestation form", async () => {
+  it("keeps ordinary local session view clean without diagnostics and no manual attestation form", async () => {
     const user = userEvent.setup();
     const ports = pagePorts({
       preview: async () => {
@@ -897,8 +933,13 @@ describe("session migration page batch export behavior", () => {
     ]);
     renderPage(ports);
 
-    await screen.findByText("来源 A", { exact: true });
-    await user.click(screen.getByText("来源 A", { exact: true }));
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
+    await user.click(
+      screen.getByText("来源 A", { exact: true, selector: ".fy-thread-name" }),
+    );
 
     expect(await screen.findByText("普通本地会话提问")).toBeVisible();
     expect(screen.getByText("普通本地会话回复")).toBeVisible();
@@ -912,10 +953,8 @@ describe("session migration page batch export behavior", () => {
       screen.queryByRole("button", { name: "返回列表", hidden: true }),
     ).not.toBeInTheDocument();
 
-    const diagnosticsSummary = screen.getByText("高级诊断");
-    const details = diagnosticsSummary.closest("details");
-    expect(details).not.toBeNull();
-    expect(details).not.toHaveAttribute("open");
+    expect(screen.queryByText("高级诊断")).toBeNull();
+    expect(screen.queryByText("上次恢复未完成")).toBeNull();
   });
 
   it("automatically verifies readback during page import and displays restored target guidance", async () => {
@@ -933,7 +972,10 @@ describe("session migration page batch export behavior", () => {
     ports.sessions.verifyNativeReadback = vi.fn(async () => verified);
 
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     const dialog = await executePageImport(user);
     await waitFor(() =>
@@ -1013,23 +1055,32 @@ describe("session migration page batch export behavior", () => {
     });
 
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     // Select A: auto-verify resolves with nativeWritten + lastError (no throw)
-    await user.click(screen.getByText("来源 A", { exact: true }));
+    await user.click(
+      screen.getByText("来源 A", { exact: true, selector: ".fy-thread-name" }),
+    );
     await screen.findByText("目标历史核对未通过");
     expect(screen.getByRole("button", { name: "重新校验" })).toBeVisible();
     expect(screen.queryByText(/SECRET/u)).toBeNull();
 
     // Switch to B: B auto-verifies and succeeds, must NOT clear A's retry button
-    await user.click(screen.getByText("来源 B", { exact: true }));
+    await user.click(
+      screen.getByText("来源 B", { exact: true, selector: ".fy-thread-name" }),
+    );
     await screen.findByText("已恢复到 Codex", {
       exact: true,
       selector: ".fy-status-banner-title",
     });
 
     // Switch back to A: A still retains its failure feedback and retry button
-    await user.click(screen.getByText("来源 A", { exact: true }));
+    await user.click(
+      screen.getByText("来源 A", { exact: true, selector: ".fy-thread-name" }),
+    );
     expect(await screen.findByText("目标历史核对未通过")).toBeVisible();
     const retryBtn = screen.getByRole("button", { name: "重新校验" });
     expect(retryBtn).toBeVisible();
@@ -1090,8 +1141,13 @@ describe("session migration page batch export behavior", () => {
 
     renderPage(ports);
     // Deliberately select Codex session A on the main list before importing OpenCode B
-    await screen.findByText("来源 A", { exact: true });
-    await user.click(screen.getByText("来源 A", { exact: true }));
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
+    await user.click(
+      screen.getByText("来源 A", { exact: true, selector: ".fy-thread-name" }),
+    );
 
     const importDialog = await executePageImport(user);
     const openTargetBtn = await within(importDialog).findByRole("button", {
@@ -1157,40 +1213,37 @@ describe("session migration page batch export behavior", () => {
     ]);
 
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     // 1. Ordinary local session with historical failed attempt:
     //    must NOT expand the 4-line failure banner above the transcript
-    await user.click(screen.getByText("来源 A", { exact: true }));
+    await user.click(
+      screen.getByText("来源 A", { exact: true, selector: ".fy-thread-name" }),
+    );
     await screen.findByText("正文正常问题");
     expect(
-      screen.queryByText("会话恢复未完成", { exact: true }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("region", { name: "会话状态与验证提示" }),
-    ).toBeNull();
+      screen.getByText("会话恢复未完成", { exact: true }),
+    ).not.toBeVisible();
 
-    const diagnosticsSummary = screen.getByText("高级诊断").closest("summary");
-    expect(diagnosticsSummary).not.toBeNull();
-    expect(
-      within(diagnosticsSummary as HTMLElement).getByText("存在异常"),
-    ).toBeVisible();
-    const details = diagnosticsSummary?.closest("details");
+    const details = screen.getByText("上次恢复未完成").closest("details");
     expect(details).not.toHaveAttribute("open");
-    // The 4-line failure details live inside the collapsed <details> element
     expect(
       within(details as HTMLElement).getByText(/失败阶段未记录/u),
     ).toBeInTheDocument();
 
     // 2. Open source B (extraction error), then switch to clean verified attempt:
     //    source B's extraction error must NOT leak an anomaly badge onto the verified attempt
-    await user.click(screen.getByText("来源 B", { exact: true }));
-    await waitFor(() => {
-      const summary = screen.getByText("高级诊断").closest("summary");
-      expect(summary).toHaveTextContent("存在异常");
-    });
+    await user.click(
+      screen.getByText("来源 B", { exact: true, selector: ".fy-thread-name" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("上次恢复未完成")).toBeNull(),
+    );
 
-    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await migrationMenu(user, /恢复记录/u);
     await user.click(screen.getByText("目标历史核对通过", { exact: true }));
     await screen.findByText("已恢复到 Codex", {
       exact: true,
@@ -1202,7 +1255,7 @@ describe("session migration page batch export behavior", () => {
     expect(attemptSummary).not.toHaveTextContent("存在异常");
   });
 
-  it("renders a lightweight compatibility tag on detail pane only for unverified Codex CLI versions without raising diagnostic anomalies", async () => {
+  it("never labels the session by the source CLI version", async () => {
     const user = userEvent.setup();
     const verifiedA = migrationPreview("codex", "session-a", 1);
     verifiedA.origin.cliVersion = "0.166.0";
@@ -1218,8 +1271,13 @@ describe("session migration page batch export behavior", () => {
     });
     renderPage(ports);
 
-    await screen.findByText("来源 A", { exact: true });
-    await user.click(screen.getByText("来源 A", { exact: true }));
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
+    await user.click(
+      screen.getByText("来源 A", { exact: true, selector: ".fy-thread-name" }),
+    );
     await waitFor(() =>
       expect(ports.sessions.previewSessionMigration).toHaveBeenCalledWith(
         "codex",
@@ -1228,13 +1286,18 @@ describe("session migration page batch export behavior", () => {
     );
     expect(screen.queryByText(/兼容模式提取|已按兼容规则提取/u)).toBeNull();
 
-    await user.click(screen.getByText("来源 B", { exact: true }));
+    await user.click(
+      screen.getByText("来源 B", { exact: true, selector: ".fy-thread-name" }),
+    );
+    await waitFor(() =>
+      expect(ports.sessions.previewSessionMigration).toHaveBeenCalledWith(
+        "codex",
+        sourceB,
+      ),
+    );
     expect(
-      await screen.findByText("兼容模式提取（CLI v0.180.0）", { exact: true }),
-    ).toBeVisible();
-    const summary = screen.getByText("高级诊断").closest("summary");
-    expect(summary).not.toBeNull();
-    expect(summary).not.toHaveTextContent("存在异常");
+      screen.queryByText(/兼容模式提取|已按兼容规则提取|0\.180\.0/u),
+    ).toBeNull();
   });
 
   it("uses records returned directly by reconcileRestoreAttempts when listRestoreAttempts refresh fails", async () => {
@@ -1262,7 +1325,10 @@ describe("session migration page batch export behavior", () => {
       ];
     });
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     const dialog = await executePageImport(user);
     await waitFor(() =>
@@ -1333,7 +1399,10 @@ describe("session migration page batch export behavior", () => {
       ];
     });
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     const dialog = await executePageImport(user);
     await waitFor(() =>
@@ -1390,7 +1459,10 @@ describe("session migration page batch export behavior", () => {
     ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
 
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     const dialog = await executePageImport(user);
     const retryBtn = await within(dialog).findByRole("button", {
@@ -1456,10 +1528,13 @@ describe("session migration page batch export behavior", () => {
     );
 
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     // Open import dialog, choose "另存为新副本", submit -> loses response and posts page toast
-    await user.click(screen.getByRole("button", { name: /导入会话包/u }));
+    await migrationMenu(user, /导入会话/u);
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "选择文件" }));
     await user.click(
@@ -1483,7 +1558,7 @@ describe("session migration page batch export behavior", () => {
     // Close dialog, switch to "恢复记录", select historical failed attempt, and click review on detail pane
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await migrationMenu(user, /恢复记录/u);
     await user.click(await screen.findByText("恢复失败", { exact: true }));
     await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
     await waitFor(() =>
@@ -1555,7 +1630,10 @@ describe("session migration page batch export behavior", () => {
     ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
 
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     const dialog = await executePageImport(user);
     const retryBtn = await within(dialog).findByRole("button", {
@@ -1569,7 +1647,7 @@ describe("session migration page batch export behavior", () => {
 
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await migrationMenu(user, /恢复记录/u);
     await user.click(
       await screen.findByText("写入结果待核对", {
         exact: true,
@@ -1627,7 +1705,10 @@ describe("session migration page batch export behavior", () => {
     ports.sessions.listRestoreAttempts = vi.fn(async () => buildAttempt());
 
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     const dialog = await executePageImport(user);
     await waitFor(() =>
@@ -1651,7 +1732,7 @@ describe("session migration page batch export behavior", () => {
     // 2) Close dialog, switch to "恢复记录", click "重新核对导入结果" on detail pane while still needsReconciliation -> page toast MUST remain
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await migrationMenu(user, /恢复记录/u);
     await user.click(
       await screen.findByText("写入结果待核对", {
         exact: true,
@@ -1718,7 +1799,10 @@ describe("session migration page batch export behavior", () => {
     ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
 
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     // First restore fails deterministically; user closes dialog WITHOUT clicking retry
     const dialog = await executePageImport(user);
@@ -1727,8 +1811,10 @@ describe("session migration page batch export behavior", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     // Open session detail -> advanced diagnostics -> click "重新核对导入结果" while reconcile returns [] and refresh throws
-    await user.click(screen.getByText("来源 A", { exact: true }));
-    const summary = await screen.findByText("高级诊断", { exact: true });
+    await user.click(
+      screen.getByText("来源 A", { exact: true, selector: ".fy-thread-name" }),
+    );
+    const summary = await screen.findByText("上次恢复未完成", { exact: true });
     await user.click(summary);
     listShouldFail = true;
     await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
@@ -1737,9 +1823,8 @@ describe("session migration page batch export behavior", () => {
       await screen.findByText("导入结果核对失败", { exact: true }),
     ).toBeVisible();
     expect(
-      screen.getAllByText("本次未向目标位置写入会话记录。", { exact: true })
-        .length,
-    ).toBeGreaterThanOrEqual(2);
+      screen.getByText("本次未向目标位置写入会话记录。", { exact: true }),
+    ).toBeVisible();
     expect(screen.queryByText(/可能存在部分写入/u)).not.toBeInTheDocument();
   });
 
@@ -1770,7 +1855,10 @@ describe("session migration page batch export behavior", () => {
     });
 
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
     const dialog = await executePageImport(user);
     await within(dialog).findByText("目标恢复调用 · 未收到完整结果", {
       exact: true,
@@ -1778,7 +1866,7 @@ describe("session migration page batch export behavior", () => {
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
-    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await migrationMenu(user, /恢复记录/u);
     expect(
       screen.queryByText("写入结果待核对", {
         selector: ".fy-attempt-stage-badge",
@@ -1796,9 +1884,8 @@ describe("session migration page batch export behavior", () => {
       await screen.findByText("导入结果核对失败", { exact: true }),
     ).toBeVisible();
     expect(
-      screen.getAllByText("本次未向目标位置写入会话记录。", { exact: true })
-        .length,
-    ).toBeGreaterThanOrEqual(2);
+      screen.getAllByText("本次未向目标位置写入会话记录。", { exact: true }),
+    ).toHaveLength(2);
     expect(screen.queryByText(/可能存在部分写入/u)).not.toBeInTheDocument();
   });
 });
@@ -1851,7 +1938,10 @@ describe("issue #493 page deadlock recovery", () => {
       ]);
     ports.sessions.restoreSessionPackage = restore;
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     const dialog = await executePageImport(user);
     const workspace = within(dialog).getByLabelText("绑定目标机器工作区目录：");
@@ -1877,7 +1967,7 @@ describe("issue #493 page deadlock recovery", () => {
 
     await user.click(within(dialog).getByRole("button", { name: "完成" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await migrationMenu(user, /恢复记录/u);
     expect(
       await screen.findByText("恢复失败", {
         selector: ".fy-attempt-stage-badge",
@@ -1902,7 +1992,10 @@ describe("issue #493 page deadlock recovery", () => {
       throw { code: "targetStoreUnidentified" };
     });
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     const dialog = await executePageImport(user);
     expect(
@@ -1948,7 +2041,10 @@ describe("issue #493 page deadlock recovery", () => {
       ];
     });
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     const dialog = await executePageImport(user);
     await waitFor(() =>
@@ -1997,7 +2093,10 @@ describe("issue #493 page deadlock recovery", () => {
       ];
     });
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     await executePageImport(user);
     await waitFor(() =>
@@ -2005,7 +2104,7 @@ describe("issue #493 page deadlock recovery", () => {
     );
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await migrationMenu(user, /恢复记录/u);
     await user.click(
       await screen.findByText("写入结果待核对", {
         exact: true,
@@ -2059,7 +2158,10 @@ describe("issue #493 page deadlock recovery", () => {
       return ownReceipt()[0];
     });
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     await executePageImport(user);
     await waitFor(() =>
@@ -2068,7 +2170,7 @@ describe("issue #493 page deadlock recovery", () => {
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(screen.getByText(UNRESOLVED_TOAST, { exact: true })).toBeVisible();
-    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await migrationMenu(user, /恢复记录/u);
     await user.click(
       await screen.findByText("已写入目标会话 · 历史待核对", {
         exact: true,
@@ -2145,7 +2247,10 @@ describe("issue #493 page deadlock recovery", () => {
     });
 
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     await executePageImport(user);
     await waitFor(() =>
@@ -2153,7 +2258,7 @@ describe("issue #493 page deadlock recovery", () => {
     );
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await migrationMenu(user, /恢复记录/u);
 
     // Make listRestoreAttempts fail right before verifying attempt 1 so only
     // stale cachedSecondFailed sits in queryClient cache.
@@ -2200,7 +2305,10 @@ describe("issue #493 page deadlock recovery", () => {
     });
 
     renderPage(ports);
-    await screen.findByText("来源 A", { exact: true });
+    await screen.findByText("来源 A", {
+      exact: true,
+      selector: ".fy-thread-name",
+    });
 
     await executePageImport(user);
     await waitFor(() =>
@@ -2208,7 +2316,7 @@ describe("issue #493 page deadlock recovery", () => {
     );
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await migrationMenu(user, /恢复记录/u);
     await user.click(
       await screen.findByText("迁移包已核验", {
         exact: true,

@@ -11,7 +11,11 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  RouterProvider,
+} from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { executeBatchAssignmentWithSnapshot } from "@/shared/features/bulk-assignment";
@@ -739,7 +743,9 @@ describe("ChangeHistoryDialog and shell integration", () => {
 
     render(
       <FeatureProvider ports={ports}>
-        <TopBar />
+        <MemoryRouter>
+          <TopBar />
+        </MemoryRouter>
         <UndoToastRegion />
       </FeatureProvider>,
     );
@@ -782,8 +788,7 @@ describe("ChangeHistoryDialog and shell integration", () => {
       </FeatureProvider>,
     );
 
-    const nav = screen.getByRole("navigation", { name: "主导航" });
-    const safety = within(nav).getByRole("button", { name: "系统与安全" });
+    const safety = screen.getByRole("button", { name: "系统与安全" });
     await user.click(safety);
     await act(async () => {
       await vi.dynamicImportSettled();

@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import { AgentConfiguration } from "@/pages/agents/AgentConfiguration";
+import { DirectoryFixture } from "./DirectoryFixture";
 import { AgentsPage } from "@/pages/agents/Page";
 import {
   AGENT_INSTALL_READINESS_CONTRACT_VERSION,
@@ -344,7 +345,7 @@ function renderAgentsPage(ports: FeaturePorts, initialEntry = "/agents") {
     <MemoryRouter initialEntries={[initialEntry]}>
       <FeatureProvider ports={ports}>
         <QueryClientProvider client={queryClient}>
-          <AgentsPage />
+          {initialEntry === "/agents" ? <DirectoryFixture /> : <AgentsPage />}
         </QueryClientProvider>
       </FeatureProvider>
     </MemoryRouter>,
@@ -673,7 +674,7 @@ describe("AgentDirectory stable 3-group layout, in-place updates, and confirmed 
         <FeatureProvider ports={ports}>
           <QueryClientProvider client={queryClient}>
             <PersistentSurface active={active}>
-              <AgentsPage />
+              <DirectoryFixture />
             </PersistentSurface>
           </QueryClientProvider>
         </FeatureProvider>

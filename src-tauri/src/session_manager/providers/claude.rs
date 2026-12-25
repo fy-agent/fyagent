@@ -215,6 +215,7 @@ fn parse_session_lines(path: &Path, head: Vec<String>, tail: Vec<String>) -> Opt
         created_at,
         last_active_at,
         source_path: Some(path.to_string_lossy().to_string()),
+        total_tokens: None,
         resume_command: session_resume_argument(&session_id)
             .map(|argument| format!("claude --resume {argument}")),
     })

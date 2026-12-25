@@ -58,7 +58,7 @@ export type LegacyRoutePath =
 export type PrimaryNavItem = Readonly<{
   id: PrimaryNavId;
   path: "/workbench" | "/knowledge" | "/connections";
-  defaultRoute: CanonicalRoutePath;
+  defaultRoute: CanonicalRoutePath | typeof PERSONA_HOME;
   label: string;
 }>;
 
@@ -73,14 +73,14 @@ export const primaryNavigationItems = [
   {
     id: "knowledge",
     path: "/knowledge",
-    defaultRoute: "/knowledge/instructions",
-    label: "资料与记忆",
+    defaultRoute: PERSONA_HOME,
+    label: "数字人格",
   },
   {
     id: "connections",
     path: "/connections",
-    defaultRoute: "/connections/software",
-    label: "连接与能力",
+    defaultRoute: "/connections/sources/models",
+    label: "模型与账号",
   },
 ] as const satisfies readonly PrimaryNavItem[];
 
@@ -125,8 +125,8 @@ export const navigationItems = [
     legacyPath: "/memory",
     primaryNavId: "knowledge",
     sectionId: "memory",
-    label: "高级资料",
-    sectionLabel: "高级资料",
+    label: "记忆",
+    sectionLabel: "记忆",
   },
   {
     id: "agents",
@@ -134,8 +134,8 @@ export const navigationItems = [
     legacyPath: "/agents",
     primaryNavId: "connections",
     sectionId: "software",
-    label: "软件列表",
-    sectionLabel: "软件列表",
+    label: "软件配置",
+    sectionLabel: "软件配置",
   },
   {
     id: "auth",
@@ -144,7 +144,7 @@ export const navigationItems = [
     primaryNavId: "connections",
     sectionId: "sources",
     label: "账号与认证",
-    sectionLabel: "来源与账号",
+    sectionLabel: "模型与账号",
   },
   {
     id: "models",
@@ -153,102 +153,27 @@ export const navigationItems = [
     primaryNavId: "connections",
     sectionId: "sources",
     label: "模型配置",
-    sectionLabel: "来源与账号",
+    sectionLabel: "模型与账号",
   },
   {
     id: "skills",
     path: "/connections/capabilities/skills",
     legacyPath: "/skills",
-    primaryNavId: "connections",
+    primaryNavId: "knowledge",
     sectionId: "capabilities",
     label: "Skills",
-    sectionLabel: "能力与权限审计",
+    sectionLabel: "数字人格",
   },
   {
     id: "mcp",
     path: "/connections/capabilities/mcp",
     legacyPath: "/mcp",
-    primaryNavId: "connections",
+    primaryNavId: "knowledge",
     sectionId: "capabilities",
     label: "MCP 服务",
-    sectionLabel: "能力与权限审计",
+    sectionLabel: "数字人格",
   },
 ] as const satisfies readonly NavigationItem[];
-
-/**
- * Typed workspace section slots exposed for #510+ feature integration without
- * introducing placeholder shells or duplicate registries.
- */
-export const WORKSPACE_SECTION_SLOTS = {
-  workbench: [
-    {
-      id: "sessions",
-      label: "会话",
-      path: "/workbench/sessions",
-      pageId: "sessions",
-    },
-  ],
-  knowledge: [
-    {
-      id: "instructions",
-      label: "指令",
-      path: "/knowledge/instructions",
-      pageId: "prompts",
-    },
-    {
-      id: "memory",
-      label: "高级资料",
-      path: "/knowledge/memory",
-      pageId: "memory",
-    },
-  ],
-  connections: [
-    {
-      id: "software",
-      label: "软件列表",
-      path: "/connections/software",
-      pageId: "agents",
-    },
-    {
-      id: "sources",
-      label: "来源与账号",
-      path: "/connections/sources/auth",
-      panels: [
-        {
-          id: "auth",
-          label: "账号与认证",
-          path: "/connections/sources/auth",
-          pageId: "auth",
-        },
-        {
-          id: "models",
-          label: "模型配置",
-          path: "/connections/sources/models",
-          pageId: "models",
-        },
-      ],
-    },
-    {
-      id: "capabilities",
-      label: "能力与权限审计",
-      path: "/connections/capabilities/skills",
-      panels: [
-        {
-          id: "skills",
-          label: "Skills",
-          path: "/connections/capabilities/skills",
-          pageId: "skills",
-        },
-        {
-          id: "mcp",
-          label: "MCP 服务",
-          path: "/connections/capabilities/mcp",
-          pageId: "mcp",
-        },
-      ],
-    },
-  ],
-} as const;
 
 export const CANONICAL_PRIMARY_PATHS: readonly CanonicalRoutePath[] = [
   "/workbench",
@@ -278,7 +203,11 @@ export function resolvePrimaryNavId(pathname: string): PrimaryNavId | null {
   if (pathname === "/workbench" || pathname.startsWith("/workbench/")) {
     return "workbench";
   }
-  if (pathname === "/knowledge" || pathname.startsWith("/knowledge/")) {
+  if (
+    pathname === "/knowledge" ||
+    pathname.startsWith("/knowledge/") ||
+    pathname.startsWith("/connections/capabilities/")
+  ) {
     return "knowledge";
   }
   if (pathname === "/connections" || pathname.startsWith("/connections/")) {

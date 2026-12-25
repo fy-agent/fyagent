@@ -22,28 +22,28 @@ describe("Models management layout", () => {
     );
   });
 
-  it("keeps the management title above the application catalog", () => {
-    const header = pageSource.match(
-      /<header className="fy-models-page-heading">\s*<h1>模型管理<\/h1>([\s\S]*?)<\/header>/,
-    )?.[1];
-    expect(header).toMatch(/compactLayout\s*\?\s*\([\s\S]*?role="menu"/);
-    expect(header).toContain('className="fy-models-heading-actions"');
-    for (const label of [
-      "一键配置主流大模型",
-      "全端体检与克隆",
-      "导入 / 导出连接",
-    ]) {
-      expect(header?.split(label)).toHaveLength(3);
-    }
+  it("presents model and account actions together and only shows editing tools for a selected app", () => {
+    const overview = readFileSync(
+      path.resolve(
+        process.cwd(),
+        "src",
+        "pages",
+        "models",
+        "ModelsOverview.tsx",
+      ),
+      "utf8",
+    );
+    expect(overview).toMatch(
+      /<h1>软件使用的模型<\/h1>[\s\S]*一键配置主流大模型[\s\S]*<h2>账号<\/h2>[\s\S]*添加账号/,
+    );
     expect(pageSource).toMatch(
-      /<\/header>\s*<ConfigPackButton\s+hideTrigger\s+open=\{configPackOpen\}[\s\S]*?originRef=\{configPackOriginRef\}[\s\S]*?<CatalogMasterDetail forceStacked=\{compactLayout\}>/,
+      /!parseExplicitModelTarget\(rawTarget\)[\s\S]*<ModelsOverview[\s\S]*返回模型与账号/,
     );
-    expect(pageSource.match(/<ConfigPackButton\b/g)).toHaveLength(1);
+    for (const label of ["全端体检与克隆", "导入 / 导出连接", "加密凭据仓"]) {
+      expect(overview + pageSource).not.toContain(label);
+    }
     expect(pageCss).toMatch(
-      /\.fy-models-page-heading\s*\{[^}]*flex:\s*0\s+0\s+auto;[^}]*margin-bottom:\s*14px;/s,
-    );
-    expect(pageCss).toMatch(
-      /\.fy-models-page\s*>\s*\.fy-catalog-master-detail\s*\{[^}]*flex:\s*1\s+1\s+auto;[^}]*min-height:\s*0;/s,
+      /@media \(max-width: 655px\)\s*\{\s*\.fy-model-line\s*\{[^}]*grid-template-columns:\s*1fr auto;/,
     );
   });
 

@@ -45,7 +45,7 @@ export function readFailureFeedback(
             : "迁移包校验",
     message: parsed.message,
     writeSummary: "未调用目标恢复，未写入目标会话。",
-    nextStep: "草稿已保留。检查文件、编码或客户端版本，修正后重试同一动作。",
+    nextStep: "草稿已保留。检查文件内容和编码，修正后重试同一动作。",
   };
 }
 
@@ -81,7 +81,7 @@ const PRE_CLAIM_NEXT_STEPS: Readonly<Record<string, string>> = {
   sourceSnapshotConflict: "可改选「另存为新副本」后再确认恢复。",
   providerMismatch: "请选择与会话来源相同的目标软件后再确认恢复。",
   providerNotInstalled: "请先安装目标软件后再确认恢复。",
-  providerVersionUnsupported: "请将目标软件更新到已支持的版本后再确认恢复。",
+  providerVersionUnsupported: "请检查目标软件能否正常打开，再确认恢复。",
   capabilityProbeFailed: "请检查目标软件的安装与运行状态后再确认恢复。",
   targetStoreUnidentified: "请检查目标软件的安装状态后再确认恢复。",
 };
@@ -95,7 +95,7 @@ const PRE_CLAIM_RETRY_NEXT_STEPS: Readonly<Record<string, string>> = {
     "请点击「完成」关闭并重新导入，再选择与会话来源相同的目标软件。",
   providerNotInstalled: "请先安装目标软件后再点击「重试同一恢复」。",
   providerVersionUnsupported:
-    "请将目标软件更新到已支持的版本后再点击「重试同一恢复」。",
+    "请检查目标软件能否正常打开，再点击「重试同一恢复」。",
   capabilityProbeFailed:
     "请检查目标软件的安装与运行状态后再点击「重试同一恢复」。",
   targetStoreUnidentified:

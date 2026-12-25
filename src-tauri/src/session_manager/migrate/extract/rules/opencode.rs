@@ -609,18 +609,18 @@ mod tests {
     }
 
     #[test]
-    fn old_source_version_is_not_certified_by_new_installed_cli() {
+    fn preserves_old_source_version_independently_of_installed_cli() {
         let dir = sqlite_fixture();
         let path = dir.path().join("opencode.db");
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute("UPDATE session SET version='1.17.0'", [])
             .unwrap();
         let source = format!("sqlite:{}:ses_fixture", path.display());
-        let error =
-            super::super::super::extract_session("opencode", &source, Some("1.18.30")).unwrap_err();
-        assert!(
-            matches!(error, crate::session_manager::migrate::model::MigrationError::ExtractionRuleVersionMismatch { detected:Some(v), .. } if v == "1.17.0")
-        );
+        let session =
+            crate::session_manager::migrate::identity::with_local_state_dir(dir.path(), || {
+                super::super::super::extract_session("opencode", &source, Some("1.18.30")).unwrap()
+            });
+        assert_eq!(session.origin.cli_version.as_deref(), Some("1.17.0"));
     }
 
     #[test]

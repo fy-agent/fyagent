@@ -1,16 +1,11 @@
-import type { KeyboardEvent } from "react";
+import { useState, type KeyboardEvent } from "react";
 import { useLocation } from "react-router-dom";
 
 import {
   resolvePrimaryNavId,
-  softwareDestinationFromReturn,
+  resolveLegacyRoute,
   type PrimaryNavItem,
 } from "../../shared/config/navigation";
-import {
-  agentReturnDescriptorFromManagementSearch,
-  agentReturnDescriptorFromSearch,
-  appendAgentReturnToPath,
-} from "../../shared/features/agent-navigation";
 
 function visibleNavigationControls(navigation: HTMLElement): HTMLElement[] {
   return Array.from(
@@ -28,26 +23,22 @@ function visibleNavigationControls(navigation: HTMLElement): HTMLElement[] {
 export function useNavDestinations() {
   const { pathname, search } = useLocation();
   const activeNavId = resolvePrimaryNavId(pathname);
-  const agentReturnDescriptor =
-    pathname === "/connections/software"
-      ? agentReturnDescriptorFromSearch(search)
-      : agentReturnDescriptorFromManagementSearch(search);
-
-  const destinationFor = (item: PrimaryNavItem): string => {
-    if (item.id === "connections") {
-      return pathname !== "/connections/software" && agentReturnDescriptor
-        ? softwareDestinationFromReturn(
-            agentReturnDescriptor.agentId,
-            agentReturnDescriptor.section,
-          )
-        : item.defaultRoute;
-    }
-    if (item.id === "knowledge" && agentReturnDescriptor) {
-      return appendAgentReturnToPath(item.defaultRoute, agentReturnDescriptor);
-    }
-    return item.defaultRoute;
-  };
-
+  // Keep an editor draft mounted across module changes. A click on the
+  // active module itself always returns to the overview.
+  const [lastEditor, setLastEditor] = useState<string | null>(null);
+  if (pathname === "/connections/sources/models") {
+    const candidate = resolveLegacyRoute("/models", search);
+    const editor = candidate?.startsWith("/connections/sources/models?target=")
+      ? candidate
+      : null;
+    if (lastEditor !== editor) setLastEditor(editor);
+  } else if (activeNavId === "connections" && lastEditor) {
+    setLastEditor(null);
+  }
+  const destinationFor = (item: PrimaryNavItem): string =>
+    item.id === "connections" && activeNavId !== item.id && lastEditor
+      ? lastEditor
+      : item.defaultRoute;
   return { activeNavId, destinationFor };
 }
 
@@ -58,7 +49,17 @@ export function handleNavigationKeyDown(
   if (event.altKey || event.ctrlKey || event.metaKey) return;
   const target = event.target;
   if (!(target instanceof HTMLElement) || !navigation) return;
-  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+  if (
+    ![
+      "ArrowDown",
+      "ArrowUp",
+      "ArrowRight",
+      "ArrowLeft",
+      "Home",
+      "End",
+    ].includes(event.key)
+  )
+    return;
 
   const controls = visibleNavigationControls(navigation);
   const currentIndex = controls.indexOf(target);
@@ -73,7 +74,8 @@ export function handleNavigationKeyDown(
     controls.at(-1)?.focus();
     return;
   }
-  const offset = event.key === "ArrowDown" ? 1 : -1;
+  const offset =
+    event.key === "ArrowDown" || event.key === "ArrowRight" ? 1 : -1;
   const nextIndex = (currentIndex + offset + controls.length) % controls.length;
   controls[nextIndex]?.focus();
 }

@@ -1,16 +1,13 @@
 //! Export side: preview one source session, or write a package.
 //!
-//! Source records carry their own format/version evidence. Installing a newer
-//! target CLI does not change an older source's provenance. Hermes does not
-//! persist a source version, so its pinned schema rule also needs the local
-//! version probe; Codex/OpenCode use their native source headers.
+//! Preserve recorded provenance. Only the source structure determines extraction.
 
 use serde::Deserialize;
 
 use super::model::{
     ExportOutcome, MigratableSession, MigrationError, MigrationResult, RestoreAttempt,
 };
-use super::{capability, extract, identity, native, package, receipt::ReceiptStore};
+use super::{extract, identity, native, package, receipt::ReceiptStore};
 use crate::database::Database;
 
 /// One source session the user selected for export.
@@ -32,16 +29,8 @@ pub fn preview_session(
     provider_id: &str,
     source_path: &str,
 ) -> MigrationResult<MigratableSession> {
-    let detected_version = if provider_id == "hermes" {
-        capability::require_extraction_gate(provider_id)?.detected_version
-    } else {
-        None
-    };
-    let (mut session, source) = extract::extract_session_with_source(
-        provider_id,
-        source_path,
-        detected_version.as_deref(),
-    )?;
+    let (mut session, source) =
+        extract::extract_session_with_source(provider_id, source_path, None)?;
     if let (Some(native_id), Some(source_store)) = (
         source.session_id.as_deref(),
         source.canonical_store_path.as_deref(),

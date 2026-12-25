@@ -24,9 +24,11 @@ import { TopBar } from "@/widgets/app-shell/TopBar";
 
 function renderTopBar() {
   return render(
-    <TooltipProvider delayDuration={250} skipDelayDuration={100}>
-      <TopBar />
-    </TooltipProvider>,
+    <MemoryRouter>
+      <TooltipProvider delayDuration={250} skipDelayDuration={100}>
+        <TopBar />
+      </TooltipProvider>
+    </MemoryRouter>,
   );
 }
 
@@ -35,7 +37,7 @@ describe("TopBar minimal 3-element strip and macOS Overlay drag strip", () => {
     overlayState.show = false;
   });
 
-  it("exposes Brand, project switcher, and safe command bar without anomaly clutter when healthy", () => {
+  it("exposes Brand, the three modules, and safe command bar without anomaly clutter when healthy", () => {
     overlayState.show = false;
     renderTopBar();
 
@@ -44,28 +46,34 @@ describe("TopBar minimal 3-element strip and macOS Overlay drag strip", () => {
     ).not.toBeInTheDocument();
     expect(document.querySelector("[data-tauri-drag-region]")).toBeNull();
     expect(screen.getByTestId("brand")).toBeVisible();
-    expect(screen.getByTestId("project-switcher")).toBeVisible();
+    expect(screen.queryByTestId("project-switcher")).toBeNull();
     expect(screen.getByTestId("command-palette-trigger")).toBeVisible();
     expect(screen.queryByTestId("anomaly-capsule")).not.toBeInTheDocument();
     expect(screen.queryByTestId("tool-cluster")).not.toBeInTheDocument();
     for (const name of ["搜索", "设置", "账户"]) {
       expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
     }
-    expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
+    expect(
+      within(screen.getByRole("navigation", { name: "主导航" }))
+        .getAllByRole("link")
+        .map((el) => el.textContent),
+    ).toEqual(["工作台", "数字人格", "模型与账号"]);
   });
 
   it("shows the anomaly micro-capsule only when an anomaly signal is active", () => {
     render(
-      <TooltipProvider delayDuration={250} skipDelayDuration={100}>
-        <TopBar
-          anomalySignal={{
-            id: "quota-warn",
-            label: "额度临近阈值",
-            tone: "warning",
-            onActivate: () => {},
-          }}
-        />
-      </TooltipProvider>,
+      <MemoryRouter>
+        <TooltipProvider delayDuration={250} skipDelayDuration={100}>
+          <TopBar
+            anomalySignal={{
+              id: "quota-warn",
+              label: "额度临近阈值",
+              tone: "warning",
+              onActivate: () => {},
+            }}
+          />
+        </TooltipProvider>
+      </MemoryRouter>,
     );
     expect(screen.getByTestId("anomaly-capsule")).toHaveTextContent(
       "额度临近阈值",

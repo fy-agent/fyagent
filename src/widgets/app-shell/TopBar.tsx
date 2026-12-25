@@ -1,5 +1,9 @@
 import { Link } from "react-router-dom";
-import { PERSONA_HOME } from "../../shared/config/navigation";
+import { primaryNavigationItems } from "../../shared/config/navigation";
+import {
+  handleNavigationKeyDown,
+  useNavDestinations,
+} from "./sideNavigationHelpers";
 import { ThemeToggle } from "./ThemeToggle";
 import { formatPrimaryShortcut } from "../../shared/platform/shortcuts";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
@@ -18,7 +22,7 @@ import {
   ConnectionsIcon,
   SettingsIcon,
   AlertIcon,
-  ChevronDownIcon,
+  WorkbenchIcon,
   MenuIcon,
   SearchIcon,
 } from "./ShellIcons";
@@ -166,8 +170,7 @@ export function TopBar({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeDialog, closeDialog, openDialog, personaHome]);
 
-  const activeProject =
-    projects.find((item) => item.active) ?? DEFAULT_PROJECT_CONTEXT;
+  const { activeNavId, destinationFor } = useNavDestinations();
 
   const anomalyTone =
     anomalySignal?.tone ?? (hasUpdateBadge && latestVersion ? "accent" : null);
@@ -212,50 +215,37 @@ export function TopBar({
             </Button>
           ) : null}
           <Brand />
-          <Button
-            className="fy-project-switcher"
-            data-testid="project-switcher"
-            aria-label={`当前工作区：${activeProject.label}`}
-            aria-haspopup="dialog"
-            aria-expanded={activeDialog === "project-context"}
-            dialogOriginRef={originRefs["project-context"]}
-            onClick={(event) =>
-              openDialog("project-context", event.currentTarget)
+        </div>
+        {shellMode !== "compact-menu" && (
+          <nav
+            className="fy-persona-nav"
+            aria-label="主导航"
+            onKeyDown={(event) =>
+              handleNavigationKeyDown(event, event.currentTarget)
             }
           >
-            <span className="fy-project-switcher-label">
-              {activeProject.label}
-            </span>
-            <ChevronDownIcon size={13} />
-          </Button>
-        </div>
-
-        {personaHome && shellMode !== "compact-menu" && (
-          <nav className="fy-persona-nav" aria-label="主导航">
-            <Link to={PERSONA_HOME} aria-current="page">
-              <FingerprintIcon size={18} />
-              数字人格
-            </Link>
-            <Link to="/connections/software">
-              <ConnectionsIcon size={18} />
-              软件与连接
-            </Link>
-            <Link to="/workbench">工作台</Link>
+            {primaryNavigationItems.map((item) => {
+              const Icon =
+                item.id === "workbench"
+                  ? WorkbenchIcon
+                  : item.id === "knowledge"
+                    ? FingerprintIcon
+                    : ConnectionsIcon;
+              return (
+                <Link
+                  key={item.id}
+                  to={destinationFor(item)}
+                  aria-current={item.id === activeNavId ? "page" : undefined}
+                >
+                  <Icon size={18} />
+                  {item.label}
+                </Link>
+              );
+            })}
           </nav>
         )}
         <div className="fy-top-bar-actions">
-          {personaHome === false && (
-            <Link
-              className="fy-persona-return"
-              to={PERSONA_HOME}
-              aria-label="数字人格"
-              title="数字人格"
-            >
-              <FingerprintIcon size={18} />
-              <span>数字人格</span>
-            </Link>
-          )}
-          {personaHome && shellMode !== "compact-menu" && (
+          {shellMode !== "compact-menu" && (
             <>
               <Button
                 type="button"
@@ -271,6 +261,10 @@ export function TopBar({
               <ThemeToggle />
               <Button
                 type="button"
+                ref={(node) => registerShellAnchor("side-safety", node)}
+                data-testid="system-safety-trigger"
+                aria-haspopup="dialog"
+                aria-expanded={activeDialog === "system-safety"}
                 aria-label="系统与安全"
                 title="系统与安全"
                 dialogOriginRef={originRefs["system-safety"]}

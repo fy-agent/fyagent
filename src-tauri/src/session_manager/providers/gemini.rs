@@ -543,6 +543,16 @@ fn parse_session(path: &Path) -> Option<SessionMeta> {
         created_at,
         last_active_at: last_active_at.or(created_at),
         source_path: Some(source_path),
+        total_tokens: value
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|messages| {
+                let mut totals = messages
+                    .iter()
+                    .filter_map(|m| m.pointer("/tokens/total")?.as_u64());
+                let first = totals.next()?;
+                totals.try_fold(first, u64::checked_add)
+            }),
         resume_command: session_resume_argument(&session_id)
             .map(|argument| format!("gemini --resume {argument}")),
     })

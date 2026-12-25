@@ -1070,20 +1070,15 @@ export function AuthPage() {
     >
       <header className="fy-feature-header fy-auth-page-header">
         <div>
-          <h1>账号与认证</h1>
+          <Button
+            className="fy-control-button-ghost"
+            ref={sourceSetupTriggerRef}
+            onClick={() => navigate("/connections/sources/models")}
+          >
+            返回模型与账号
+          </Button>
         </div>
         <div className="fy-feature-actions">
-          <Button
-            ref={sourceSetupTriggerRef}
-            disabled={mutationBusy || loginController.busy || sourceBusy}
-            dialogOriginRef={sourceSetupOriginRef}
-            onClick={() => {
-              sourceSetupOriginRef.current = sourceSetupTriggerRef.current;
-              setSourceSetupOpen(true);
-            }}
-          >
-            新增来源
-          </Button>
           {!hideHeaderAddAccount ? (
             <Button
               className="fy-control-button-primary"

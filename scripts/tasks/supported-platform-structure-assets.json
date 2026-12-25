@@ -91,7 +91,7 @@
     ],
     [
       "src-tauri/src/app_config.rs",
-      "b3ac780dcc28283e90975d34b9170f167e7545086b3f3ed83eccdb9c088e6e5f"
+      "9488d83ef1b6a85767b5eb8869f4513f0965439a1cb65e32f6398edb0529447b"
     ],
     [
       "src-tauri/src/app_store.rs",
@@ -219,7 +219,7 @@
     ],
     [
       "src-tauri/src/lib.rs",
-      "965951e803e26fee0529f4f4af526f7b422ca6247891b44648a77e47b8ce8bd3"
+      "3c44f2236de18f740fed54a27982dee8e498c8ba7fe4afc271963b8ed978921e"
     ],
     [
       "src-tauri/src/lightweight.rs",
@@ -387,7 +387,7 @@
     ],
     [
       "src-tauri/src/services/prompt.rs",
-      "02e50646850dfcc6288de82b802f3e91d5eaed79c62395b7ffc7fede84c01f7b"
+      "bd2165883af55ac09fcdcc89272633244e3d2602ae776be671a187d90b6530be"
     ],
     [
       "src-tauri/src/services/provider/claude_write_projection.rs",
@@ -531,7 +531,7 @@
     ],
     [
       "src-tauri/src/services/workbench.rs",
-      "615be79cbaaecc8bfea0bb4d7cf8857c4dd357a773527dcdc8dfb4ffa57e3116"
+      "bc97015b6354c4f090b16d61f666ebff5a1554d29cb9e63a251266b41b2cd4c5"
     ],
     [
       "src-tauri/src/services/workbench/memory/rules/tests.rs",
@@ -574,6 +574,10 @@
       "1b5f3535ea8b72b48fef63c3e99c41a4def8034723aa0aa73348d1538b8512e0"
     ],
     [
+      "src-tauri/src/session_manager/migrate/capability.rs",
+      "be82f5f614ebe4bb5eca03f5fc7f644b396c67a9d2da4b9280477e4a83127715"
+    ],
+    [
       "src-tauri/src/session_manager/migrate/identity_platform.rs",
       "795b85f70bcc7cdb5e69af601f34975fc22fb26f08a9f70e9318bdd2b59ec9b4"
     ],
@@ -583,39 +587,39 @@
     ],
     [
       "src-tauri/src/session_manager/migrate/native/codex.rs",
-      "fdd3331c71e8ebe11322d845c17cf18188fb5820d12a26ad679c1755265a9389"
+      "1c742a016c89c97b217aa47e1fa36698e9ce1974c7f92d41da37faed5b5101d0"
     ],
     [
       "src-tauri/src/session_manager/migrate/native/gemini.rs",
-      "8e0fffddbf45c55e5d9c10b5f9b5f41083a73822ab82dd99f3a0efa2364bdad9"
+      "0f6c0863a6a5abcfead6dc193c9e390b227b02121bc72ec08209b5ba600faf89"
     ],
     [
       "src-tauri/src/session_manager/migrate/native/hermes.rs",
-      "d0dccfc6a21c8d561bc0634ce391694b0367e2c076f78945b9fff8200ea24e8b"
+      "a937a95a8dc00ed6f5a067d59c4bd161335380ffb062c19aa398cdee15a4d57f"
     ],
     [
       "src-tauri/src/session_manager/migrate/native/mod.rs",
-      "41518643de49e049880f6b372583609c8eeabfbf5eeaca88ccf5f2dc5f10f4fd"
+      "349bbbca28437bada270ac17715e6508620f01c671895cadcc67d76482c16efb"
     ],
     [
       "src-tauri/src/session_manager/migrate/native/opencode.rs",
-      "c25af3d1f4817c378a39b4b1a279960f291c02ff2da86aaac0418461ad8485af"
+      "7810b47588f35e0c86efdf3195d87749e3340d85820b423822fdc1a7b87db336"
     ],
     [
       "src-tauri/src/session_manager/migrate/package.rs",
-      "c3b82f84bf879c3643d35ae9fd369c184724dc16e7ddebbe4589d921aa572f90"
+      "3ac677c53f0825befd78e407976cf50f7f254310092a12f1d8a3609c935593cb"
     ],
     [
       "src-tauri/src/session_manager/providers/claude.rs",
-      "5d41ea55642d3b32242af8d43741b2d8bd1b975c84427f1bfd5a860a9b144f0d"
+      "6e5869783bd4be3bab619a1500cb1c3053c29fa7759fca55663e4bcee559b874"
     ],
     [
       "src-tauri/src/session_manager/providers/mcode.rs",
-      "f65a7410538a5070287b19cb3b78881b81c60151d882682c3dcef46f688ea442"
+      "d1f4970358626be5e558b7da1a0dbe2c9d0d55c8b56689e8c672921071079e2d"
     ],
     [
       "src-tauri/src/session_manager/providers/opencode.rs",
-      "889b34aa8a07ae73d46f903928aaf9c43bdcdfa46c1ea4a025d3705057396ede"
+      "878e4ab508358b6a56f175a5f60b9d7ba3e43c8d5283d04d9480c3987d93e69f"
     ],
     [
       "src-tauri/src/session_manager/terminal/mod.rs",
@@ -767,7 +771,7 @@
     ],
     [
       "tests/remainingPlatformSurface.test.ts",
-      "3ecc69a52e75a9dae64b2f5e57aea1fab4fd17823e8fa7a0595c79102696626b"
+      "83bb5b72a0843b46d6a866edbb4bbca587d4d4efa59fc6f864030b2da61acfea"
     ],
     [
       "tests/singleInstanceActivationContract.test.ts",

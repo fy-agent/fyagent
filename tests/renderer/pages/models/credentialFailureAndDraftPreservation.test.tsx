@@ -1289,7 +1289,7 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
       assertSecretNotLeaked(getQueryClient(), secret);
     });
 
-    it("consumes imported config-pack form once when leaving target and preserves drafts across compact resize and theme toggle", async () => {
+    it("never imports a config pack and preserves drafts across compact resize and theme toggle", async () => {
       const user = userEvent.setup();
       const ports = createBrowserFeaturePorts();
       ports.configPack.list = vi.fn(async () => ({
@@ -1330,15 +1330,10 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
 
       renderModels(ports, "codex");
       await screen.findByTestId("provider-status");
-      await user.click(screen.getByRole("button", { name: "导入 / 导出连接" }));
-      await user.click(
-        await screen.findByRole("button", {
-          name: "将 Imported OneShot 填入模型配置表单",
-        }),
-      );
-      expect(screen.getByLabelText("模型 ID")).toHaveValue("imported-model");
-
-      // Leave codex -> claude -> return to codex: stale import must not replay over clean mount
+      expect(
+        screen.queryByRole("button", { name: "导入 / 导出连接" }),
+      ).toBeNull();
+      expect(ports.configPack.list).not.toHaveBeenCalled();
       await user.click(screen.getByTestId("model-target-claude"));
       await screen.findByRole("heading", { name: "Claude Code" });
       await user.click(screen.getByTestId("model-target-codex"));

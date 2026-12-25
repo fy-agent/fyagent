@@ -2,7 +2,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { SessionsPage } from "@/pages/sessions/Page";
 import type { ImportPackageDialogProps } from "@/pages/sessions/components/ImportPackageDialog";
@@ -99,7 +99,7 @@ function renderPage(ports: ReturnType<typeof pagePorts>, active = true) {
 }
 
 async function settledReads(ports: ReturnType<typeof pagePorts>) {
-  await screen.findByText("可见性样本", { exact: true });
+  await screen.findByText("可见性样本", { selector: ".fy-thread-name" });
   await waitFor(() => {
     expect(ports.sessions.listRestoreAttempts).toHaveBeenCalledTimes(1);
     expect(ports.sessions.probeLocalProvider).toHaveBeenCalledTimes(7);
@@ -117,9 +117,8 @@ const request: RestoreRequest = restoreRequestSchema.parse({
 
 async function openImportDelegates() {
   const user = userEvent.setup();
-  await user.click(
-    screen.getByRole("button", { name: /^导入会话包 \((⌘I|Ctrl\+I)\)$/ }),
-  );
+  await user.click(screen.getByRole("button", { name: "会话迁移" }));
+  await user.click(await screen.findByRole("button", { name: /导入会话/ }));
   await waitFor(() => expect(delegates.import?.open).toBe(true));
   await waitFor(() => expect(delegates.import?.localProbes).toBeTruthy());
   const props = delegates.import!;
@@ -141,41 +140,43 @@ describe("Sessions visibility query ownership", () => {
     vi.mocked(ports.sessions.listSessions).mockResolvedValueOnce([]);
     const user = userEvent.setup();
     renderPage(ports);
-    expect(await screen.findByText("暂无本地会话")).toBeVisible();
-    expect(
-      screen.queryByRole("searchbox", { name: "搜索会话" }),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("按AI软件筛选")).not.toBeInTheDocument();
+    expect(await screen.findByText("还没有找到本机会话")).toBeVisible();
+    expect(screen.getByRole("searchbox", { name: "搜索会话" })).toBeVisible();
+    expect(screen.getByLabelText("按软件筛选")).toBeVisible();
     expect(screen.queryByText(/请从左侧选择/)).not.toBeInTheDocument();
     expect(screen.getByText(/默认扫描位置/)).toBeVisible();
     expect(screen.getByText(/自定义目录/)).toBeVisible();
     expect(screen.getByText(/\.codex\/sessions/)).toBeVisible();
     expect(screen.getByText(/\.claude\/projects/)).toBeVisible();
     expect(screen.getByText("Grok Build")).toBeVisible();
-    expect(screen.getByRole("button", { name: /导出选中会话/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "会话迁移" })).toBeEnabled();
     expect(ports.sessions.getSessionMessages).not.toHaveBeenCalled();
     const retry = screen.getByRole("button", { name: "重新扫描" });
     retry.focus();
+    // Motion also dispatches a pointer event when focus moves to search.
     vi.stubGlobal("PointerEvent", MouseEvent);
-    try {
-      await user.keyboard("{Enter}");
-    } finally {
+    onTestFinished(() => {
       vi.unstubAllGlobals();
-    }
-    expect(await screen.findByText("可见性样本")).toBeVisible();
-    expect(screen.getByRole("button", { name: /本地会话/ })).toHaveFocus();
+    });
+    await user.keyboard("{Enter}");
+    expect(
+      await screen.findByText("可见性样本", { selector: ".fy-thread-name" }),
+    ).toBeVisible();
+    expect(retry).toHaveFocus();
     expect(ports.sessions.listSessions).toHaveBeenCalledTimes(2);
     expect(ports.sessions.probeLocalProvider).toHaveBeenCalledTimes(7);
     expect(screen.queryByText(/默认扫描位置/)).not.toBeInTheDocument();
     expect(screen.getByRole("searchbox", { name: "搜索会话" })).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "Grok Build" }));
-    expect(screen.getByText("未找到匹配会话")).toBeVisible();
-    expect(screen.queryByText("暂无本地会话")).not.toBeInTheDocument();
+    await user.type(screen.getByRole("searchbox"), "missing");
+    expect(screen.getByText("没有找到相关会话")).toBeVisible();
+    expect(screen.queryByText("还没有找到本机会话")).not.toBeInTheDocument();
     expect(screen.queryByText(/请从左侧选择/)).not.toBeInTheDocument();
     expect(screen.getByRole("searchbox", { name: "搜索会话" })).toBeVisible();
-    await user.click(screen.getByRole("button", { name: /全部/ }));
-    await user.click(screen.getByRole("checkbox", { name: "勾选以导出" }));
-    expect(screen.getByRole("button", { name: /导出选中会话/ })).toBeEnabled();
+    await user.clear(screen.getByRole("searchbox"));
+    await user.click(screen.getByRole("button", { name: "会话迁移" }));
+    expect(
+      await screen.findByRole("button", { name: /导出会话/ }),
+    ).toBeEnabled();
   });
 
   it("defers hidden reads, stops stale observations, and resumes them with the same search draft", async () => {
@@ -193,7 +194,9 @@ describe("Sessions visibility query ownership", () => {
     await settledReads(ports);
     const search = screen.getByRole("searchbox", { name: "搜索会话" });
     await user.type(search, "可见性");
-    await user.click(screen.getByText("可见性样本", { exact: true }));
+    await user.click(
+      screen.getByText("可见性样本", { selector: ".fy-thread-name" }),
+    );
     await waitFor(() => {
       expect(ports.sessions.getSessionMessages).toHaveBeenCalledTimes(1);
       expect(ports.sessions.previewSessionMigration).toHaveBeenCalledTimes(1);
@@ -325,7 +328,9 @@ describe("Sessions visibility query ownership", () => {
     });
     const view = renderPage(ports);
     await settledReads(ports);
-    await user.click(screen.getByText("可见性样本", { exact: true }));
+    await user.click(
+      screen.getByText("可见性样本", { selector: ".fy-thread-name" }),
+    );
     await waitFor(() =>
       expect(ports.sessions.verifyNativeReadback).toHaveBeenCalledTimes(1),
     );

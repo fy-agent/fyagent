@@ -630,8 +630,8 @@ function AgentOverviewCard({
   let nextStep: { label: string; hint: string; onAction: () => void };
   if (blockedByNotInstalled) {
     nextStep = {
-      label: "返回软件目录安装",
-      hint: `尚未检测到已安装的 ${entry.displayName}，请返回软件目录完成安装后再配置。`,
+      label: "返回模型与账号",
+      hint: `尚未检测到已安装的 ${entry.displayName}，请先安装软件，再回来配置。`,
       onAction: onBack,
     };
   } else if (

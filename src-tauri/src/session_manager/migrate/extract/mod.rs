@@ -85,17 +85,13 @@ pub trait ExtractionRule: Send + Sync {
     fn provider_id(&self) -> &'static str;
     /// Rule identity and version, e.g. `codex.rollout.phase-v1`.
     fn rule_id(&self) -> &'static str;
-    /// Provider versions this rule has fixture evidence for. An empty list
-    /// means the rule is not releasable and every export is blocked.
+    /// Historical fixture evidence only. The record format decides whether the rule applies.
     fn verified_versions(&self) -> &'static [&'static str];
     fn load_source(&self, source_path: &str) -> MigrationResult<RawSource>;
     fn classify(&self, record: &RawRecord) -> Classification;
 }
 
-/// Extract with the version recorded by the source when available. Hermes has
-/// no durable producer-version field; its current, explicit schema is checked
-/// by the reader and its parser must be verified against the local CLI version.
-/// This does not claim a historical producer version in origin.cliVersion.
+/// Extract according to the source record structure.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn extract_session(
     provider_id: &str,
@@ -119,48 +115,8 @@ pub fn extract_session_with_source(
             detected_version: detected_version.map(str::to_string),
         })?;
     let source = rule.load_source(source_path)?;
-    // Only Hermes needs the local CLI version. Never use it to fill a gap in
-    // a Codex rollout's recorded provenance.
-    let version = source.source_cli_version.as_deref().or_else(|| {
-        (provider_id == "hermes")
-            .then_some(detected_version)
-            .flatten()
-    });
-    if !source_version_supported(rule, version) {
-        return Err(MigrationError::ExtractionRuleVersionMismatch {
-            provider_id: provider_id.to_string(),
-            detected: version.map(str::to_string),
-            verified: rule
-                .verified_versions()
-                .iter()
-                .map(|v| v.to_string())
-                .collect(),
-        });
-    }
     let session = build_session(rule, &source, source_path)?;
     Ok((session, source))
-}
-
-pub(super) fn parse_codex_source_version(raw: &str) -> Option<semver::Version> {
-    let trimmed = raw.trim();
-    let normalized = trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed);
-    semver::Version::parse(normalized).ok()
-}
-
-/// Admission to structural classification, independent of native-write evidence.
-fn source_version_supported(rule: &dyn ExtractionRule, version: Option<&str>) -> bool {
-    if rule.provider_id() == "codex" {
-        // The first fixture establishes the lower bound (`>= 0.154.0`,
-        // including `1.0.0+`, prereleases, and optional leading `v`). Headers
-        // without a version must still pass the same rollout checks.
-        return version.is_none_or(|raw| {
-            parse_codex_source_version(raw).is_some_and(|v| v >= semver::Version::new(0, 154, 0))
-        });
-    }
-    version_satisfies(version, rule.verified_versions())
 }
 
 /// Shared by [`extract_session`] and the rule fixtures, so a unit test
@@ -384,31 +340,6 @@ fn build_origin(
     })
 }
 
-/// `detected` must parse and fall inside one of the `verified` requirements.
-///
-/// Anything else is a closed gate: an undetectable version is not evidence
-/// that the installed build matches a fixture.
-pub fn version_satisfies(detected: Option<&str>, verified: &[&str]) -> bool {
-    if verified.is_empty() {
-        return false;
-    }
-    let Some(detected) = detected.and_then(normalize_version) else {
-        return false;
-    };
-    matches_verified(&detected, verified.iter().copied())
-}
-
-pub(super) fn matches_verified<'a>(
-    detected: &semver::Version,
-    mut verified: impl Iterator<Item = &'a str>,
-) -> bool {
-    verified.any(|requirement| {
-        semver::VersionReq::parse(requirement)
-            .map(|req| req.matches(detected))
-            .unwrap_or(false)
-    })
-}
-
 /// CLI `--version` output is not a bare semver string: Hermes prints
 /// `v0.20.5, upstream …` and Grok prints `1.0.34 (3736acbc8658)`.
 pub fn normalize_version(raw: &str) -> Option<semver::Version> {
@@ -551,56 +482,11 @@ mod tests {
     }
 
     #[test]
-    fn version_gate_is_closed_without_a_detected_version() {
-        assert!(!version_satisfies(None, &["=0.154.0"]));
-        assert!(!version_satisfies(Some("0.154.0"), &[]));
-        assert!(version_satisfies(Some("0.154.0"), &["=0.154.0"]));
-        assert!(!version_satisfies(Some("0.155.0"), &["=0.154.0"]));
-    }
-
-    #[test]
-    fn codex_source_range_accepts_v0_154_and_newer_including_prereleases_and_v_prefix() {
-        let rule = rules::rule_for("codex").unwrap();
-        for version in [
-            "0.154.0",
-            "v0.154.0",
-            "0.155.1",
-            "0.166.0",
-            "V0.166.0",
-            "0.167.0",
-            "0.171.0-alpha.1",
-            "0.200.0",
-            "1.0.0",
-            "1.0.0-rc.1",
-            "v1.2.3",
-        ] {
-            assert!(
-                source_version_supported(rule, Some(version)),
-                "expected codex source version {version} to be admitted"
-            );
-        }
-        for version in ["0.153.0", "0.154.0-alpha.1", "bad 0.166.0", "vv0.166.0", ""] {
-            assert!(
-                !source_version_supported(rule, Some(version)),
-                "expected codex source version {version:?} to be rejected"
-            );
-        }
-        assert!(source_version_supported(rule, None));
-        assert!(!source_version_supported(
-            rules::rule_for("opencode").unwrap(),
-            None
-        ));
-    }
-
-    #[test]
-    fn version_gate_parses_real_cli_version_output() {
-        // Shapes taken from research/session-recovery-20260921/local-cli-evidence.json
-        assert!(version_satisfies(Some("v0.20.5"), &["=0.20.5"]));
-        assert!(version_satisfies(
-            Some("1.0.34 (3736acbc8658)"),
-            &["=1.0.34"]
-        ));
-        assert!(version_satisfies(Some("opencode 1.18.30"), &["=1.18.30"]));
-        assert_eq!(normalize_version("not a version"), None);
+    fn optional_version_metadata_accepts_cli_output() {
+        assert_eq!(
+            normalize_version("codex-cli 0.177.3").unwrap().to_string(),
+            "0.177.3"
+        );
+        assert_eq!(normalize_version("development build"), None);
     }
 }

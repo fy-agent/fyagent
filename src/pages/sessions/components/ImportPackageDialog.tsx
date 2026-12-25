@@ -762,7 +762,7 @@ export function ImportPackageDialog({
         phase: "目标能力拒绝",
         message: probeSupport.reason || "目标软件不支持恢复写入",
         writeSummary: "未调用目标恢复，未写入目标会话。",
-        nextStep: "核验本地客户端版本与安装状态后再继续。",
+        nextStep: "请检查目标软件能否正常打开。",
       });
       return;
     }
@@ -1206,8 +1206,8 @@ export function ImportPackageDialog({
       }}
       onOpenChange={handleSafeOpenChange}
       size="wide"
-      title="导入跨设备会话包"
-      description="拖入或选择 FyAgent 会话导出包，预览后一键恢复至目标软件并自动校验。"
+      title="导入会话"
+      description="选择会话包，确认后恢复到原来的软件。"
       actions={
         restoreResult ? (
           <>
@@ -1478,7 +1478,7 @@ export function ImportPackageDialog({
                   {probeSupport.reason ||
                     (hasActiveUnconfirmedWrite || isRestoring || isAutoVerifying
                       ? "当前客户端暂不可用，请先检查软件安装与运行状态。"
-                      : "当前客户端未安装或版本不受支持，禁止执行写入恢复。")}
+                      : "请先安装并打开目标软件，再重新导入。")}
                 </p>
                 <p className="fy-conflict-desc">
                   {hasActiveUnconfirmedWrite || isRestoring || isAutoVerifying

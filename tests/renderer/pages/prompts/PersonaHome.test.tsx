@@ -443,7 +443,7 @@ describe("PersonaHome", () => {
     await user.click(drawerTrigger);
     const drawer = screen.getByRole("dialog", { name: "选择分类与状态" });
     await user.click(within(drawer).getByRole("button", { name: /技能/ }));
-    expect(screen.getByRole("main", { name: "技能" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "技能" })).toBeInTheDocument();
   });
 
   it("keeps persona-home.css compliant with design-token and selector-prefix contracts", () => {

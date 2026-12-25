@@ -361,6 +361,7 @@ mod tests {
             created_at: None,
             last_active_at: None,
             source_path: Some(path.to_string_lossy().to_string()),
+            total_tokens: None,
             resume_command: None,
         })
     }

@@ -130,7 +130,9 @@ describe("#512 source setup entry and capability filtering", () => {
     const user = userEvent.setup();
     const ports = createSourceTestPorts();
     const { router } = renderAppRoute(
-      ["/connections/sources/models?agentReturn=codex&agentSection=models"],
+      [
+        "/connections/sources/models?target=codex&agentReturn=codex&agentSection=models",
+      ],
       ports,
       { strictMode: true },
     );
@@ -213,7 +215,10 @@ describe("#512 source setup entry and capability filtering", () => {
   it("connects personal API key and custom gateway choices to real forms/drawers and filters #504 official-only targets with reasons and actionable entries", async () => {
     const user = userEvent.setup();
     const ports = createSourceTestPorts();
-    const { router } = renderAppRoute(["/connections/sources/models"], ports);
+    const { router } = renderAppRoute(
+      ["/connections/sources/models?target=codex"],
+      ports,
+    );
 
     await screen.findByTestId("models-page");
     await user.click(screen.getByRole("button", { name: "新增来源" }));
@@ -415,7 +420,7 @@ describe("#512 source setup entry and capability filtering", () => {
     const authPage = await screen.findByTestId("auth-page");
     expect(authPage.textContent).not.toContain(secretDraft);
     expect(
-      within(authPage).getByRole("button", { name: "新增来源" }),
+      within(authPage).getByRole("button", { name: "添加账号" }),
     ).toBeVisible();
 
     const allLogged = [
@@ -433,14 +438,14 @@ describe("#512 source setup entry and capability filtering", () => {
     const user = userEvent.setup();
     const ports = createSourceTestPorts();
     mockCompactViewport(true);
-    renderAppRoute(["/connections/sources/models"], ports);
+    renderAppRoute(["/connections/sources/models?target=codex"], ports);
 
     const page = await screen.findByTestId("models-page");
     expect(page).toHaveAttribute("data-compact-layout", "true");
 
     const trigger = within(page).getByRole("button", { name: "新增来源" });
     expect(trigger).toBeVisible();
-    expect(within(page).getByRole("button", { name: "更多 ▾" })).toBeVisible();
+    expect(within(page).queryByRole("button", { name: "更多 ▾" })).toBeNull();
 
     await user.click(trigger);
     const dialog = await screen.findByRole("dialog", { name: "新增来源" });
@@ -545,35 +550,23 @@ describe("#512 source setup entry and capability filtering", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("hands off custom gateway and single-target selection from #509 auth subpage to models subpage without auto-submitting", async () => {
+  it("opens login directly from the overview without exposing the wizard or starting login", async () => {
     const user = userEvent.setup();
     const ports = createSourceTestPorts();
-    const { router } = renderAppRoute(["/connections/sources/auth"], ports);
-
-    const authPage = await screen.findByTestId("auth-page");
-    await user.click(
-      await within(authPage).findByRole("button", { name: "新增来源" }),
-    );
-    const dialog = await screen.findByRole("dialog", { name: "新增来源" });
-
-    await user.click(
-      within(dialog).getByRole("radio", { name: /接公司或第三方网关/ }),
-    );
-    await user.click(
-      within(dialog).getByRole("button", { name: "打开自定义网关表单" }),
-    );
-
-    await waitFor(() => {
-      expect(router.state.location.pathname).toBe(
-        "/connections/sources/models",
-      );
-    });
-    const batchDialog = await screen.findByRole("dialog", {
-      name: "一键配置主流大模型",
-    });
-    expect(within(batchDialog).getByText("新建自定义网关模板")).toBeVisible();
-    expect(ports.providers.saveCustomGatewayTemplate).not.toHaveBeenCalled();
-    expect(ports.providers.previewBatchSetup).not.toHaveBeenCalled();
+    const { router } = renderAppRoute(["/connections/sources/models"], ports);
+    const overview = within(await screen.findByTestId("models-overview"));
+    expect(overview.queryByRole("button", { name: "新增来源" })).toBeNull();
+    await user.click(overview.getByRole("button", { name: "添加账号" }));
+    const dialog = await screen.findByRole("dialog", { name: "添加官方账号" });
+    expect(dialog).toBeVisible();
+    expect(router.state.location.pathname).toBe("/connections/sources/auth");
+    expect(ports.managedAuth.startLogin).not.toHaveBeenCalled();
+    expect(ports.managedAuth.applyConnectionAction).not.toHaveBeenCalled();
+    await user.click(within(dialog).getByRole("button", { name: "取消" }));
+    const authPage = within(await screen.findByTestId("auth-page"));
+    expect(authPage.queryByRole("button", { name: "新增来源" })).toBeNull();
+    await user.click(authPage.getByRole("button", { name: "返回模型与账号" }));
+    expect(await screen.findByTestId("models-overview")).toBeVisible();
   });
 
   function createSingleSourcePorts() {
@@ -728,21 +721,25 @@ describe("#512 source setup entry and capability filtering", () => {
   }
 
   it.each([false, true])(
-    "单软件新建从账号页进入空白会话，返回不会重放（网关 %s）",
+    "单软件新建从模型配置进入空白会话，返回不会重放（网关 %s）",
     async (gateway) => {
       const user = userEvent.setup();
       const ports = createSingleSourcePorts();
       const { router } = renderAppRoute(
-        ["/connections/sources/auth?agentReturn=codex&agentSection=models"],
+        [
+          "/connections/sources/auth",
+          "/connections/sources/models?target=codex&agentReturn=codex&agentSection=models",
+        ],
         ports,
         { strictMode: true },
       );
-      await screen.findByTestId("auth-page");
+      await screen.findByTestId("models-page");
       const draft = await openSingleSource(user, "Claude Code", gateway);
       for (const label of ["配置名称", "服务地址", "API Key", "模型 ID"]) {
         expect(draft.getByLabelText(label)).toHaveValue("");
       }
-      expect(router.state.location.search).toContain("target=claude");
+      // The dialog selects Claude independently of the underlying Codex editor.
+      expect(router.state.location.search).toContain("target=codex");
       expect(router.state.location.search).toContain("agentReturn=codex");
       expect(
         draft.getByText(gateway ? /独立空白网关表单/ : /独立空白表单/),

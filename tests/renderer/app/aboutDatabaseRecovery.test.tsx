@@ -14,7 +14,6 @@ import {
 } from "@/shared/platform/browser/features";
 import { TooltipProvider } from "@/shared/ui/primitives";
 import { ShellProvider } from "@/widgets/app-shell/ShellProvider";
-import { SideNavigation } from "@/widgets/app-shell/SideNavigation";
 import { TopBar } from "@/widgets/app-shell/TopBar";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -56,7 +55,6 @@ function fixture(
         <FeatureProvider ports={ports}>
           <ShellProvider>
             <TopBar />
-            <SideNavigation />
           </ShellProvider>
         </FeatureProvider>
       </TooltipProvider>

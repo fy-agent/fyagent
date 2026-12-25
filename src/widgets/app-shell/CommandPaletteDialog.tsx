@@ -279,7 +279,7 @@ function CommandPaletteInner({
                 setQuery("");
                 setActiveIndex(0);
                 setSecurityNotice(
-                  "检测到疑似密钥或令牌内容，已拦截并清空。请前往「连接与能力 → 来源与账号」专用密钥框填写。",
+                  "检测到疑似密钥或令牌内容，已拦截并清空。请前往「模型与账号」专用密钥框填写。",
                 );
                 return;
               }

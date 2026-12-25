@@ -37,7 +37,7 @@ export function CompactNavMenuDialog({
       initialFocusRef={initialNavLinkRef}
       presentation="drawer"
       title="主导航"
-      description="在工作台、资料与记忆、连接与能力之间切换。"
+      description="在工作台、数字人格、模型与账号之间切换。"
       actions={<Button onClick={() => onOpenChange(false)}>关闭</Button>}
     >
       <nav

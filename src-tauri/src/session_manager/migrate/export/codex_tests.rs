@@ -1,9 +1,6 @@
 //! Synthetic rollouts through the same preview, export and readback as the desktop commands.
 use super::*;
-use crate::session_manager::migrate::{
-    model::{ExtractionCompatibilityMode, MessageKind},
-    restore,
-};
+use crate::session_manager::migrate::{model::MessageKind, restore};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -113,18 +110,15 @@ fn assert_messages(session: &MigratableSession, expected: &[(MessageKind, &str)]
 #[test]
 #[serial_test::serial]
 fn ordinary_sources_roundtrip_by_shape_and_preserve_reported_version() {
-    for (version, expected_mode) in [
-        (Some("0.154.0"), ExtractionCompatibilityMode::Verified),
-        (Some("0.166.0"), ExtractionCompatibilityMode::Verified),
-        (Some("v0.166.0"), ExtractionCompatibilityMode::Verified),
-        (Some("0.171.0"), ExtractionCompatibilityMode::Tolerant),
-        (
-            Some("0.171.0-alpha.1"),
-            ExtractionCompatibilityMode::Tolerant,
-        ),
-        (Some("0.180.0"), ExtractionCompatibilityMode::Tolerant),
-        (Some("1.0.0"), ExtractionCompatibilityMode::Tolerant),
-        (None, ExtractionCompatibilityMode::Tolerant),
+    for version in [
+        Some("0.001.0"),
+        Some("0.153.0"),
+        Some("0.154.0"),
+        Some("v0.166.0"),
+        Some("0.180.0-alpha.5.1"),
+        Some("1.0.0"),
+        Some("nightly"),
+        None,
     ] {
         let mut records = vec![header(version)];
         records.extend(turn(QUESTION, ANSWER));
@@ -138,7 +132,6 @@ fn ordinary_sources_roundtrip_by_shape_and_preserve_reported_version() {
                 ],
             );
             assert_eq!(session.origin.cli_version.as_deref(), version);
-            assert_eq!(session.extraction_compatibility_mode(), expected_mode);
         }
     }
 }

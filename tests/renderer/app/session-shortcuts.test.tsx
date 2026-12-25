@@ -174,7 +174,7 @@ async function renderSessions({
       expect(ports.sessions.listSessions).toHaveBeenCalledOnce(),
     );
     // Waiting for fixture content also flushes the page's initial data renders.
-    await screen.findByText("Alpha 会话");
+    await screen.findByText("Alpha 会话", { selector: ".fy-thread-name" });
   } else {
     // Hidden ancestors suppress automatic observation, even on /sessions.
     await screen.findByTestId("sessions-page");
@@ -214,7 +214,9 @@ function expectNoWrites(ports: ReturnType<typeof fixturePorts>) {
 }
 
 async function selectAlpha() {
-  fireEvent.click(screen.getByText("Alpha 会话"));
+  fireEvent.click(
+    screen.getByText("Alpha 会话", { selector: ".fy-thread-name" }),
+  );
   await screen.findByText("fixture question");
 }
 
@@ -225,35 +227,37 @@ describe("session shortcuts on the production keep-alive page", () => {
 
   it("displays Ctrl+I / Ctrl+E on Windows and ⌘I / ⌘E on macOS", async () => {
     const winView = await renderSessions();
+    fireEvent.click(screen.getByRole("button", { name: "会话迁移" }));
     expect(
-      screen.getByRole("button", { name: "导入会话包 (Ctrl+I)" }),
-    ).toBeVisible();
-    expect(
-      screen.getByRole("button", { name: "导出选中会话 (Ctrl+E)" }),
-    ).toBeVisible();
+      await screen.findByRole("button", { name: /导入会话/ }),
+    ).toHaveTextContent("Ctrl+I");
+    expect(screen.getByRole("button", { name: /导出会话/ })).toHaveTextContent(
+      "Ctrl+E",
+    );
     expect(screen.getByTestId("sessions-page").textContent).not.toContain("⌘");
     winView.unmount();
 
     runtimeMock.current = { isNative: true, platform: "macos" };
     await renderSessions();
+    fireEvent.click(screen.getByRole("button", { name: "会话迁移" }));
     expect(
-      screen.getByRole("button", { name: "导入会话包 (⌘I)" }),
-    ).toBeVisible();
-    expect(
-      screen.getByRole("button", { name: "导出选中会话 (⌘E)" }),
-    ).toBeVisible();
+      await screen.findByRole("button", { name: /导入会话/ }),
+    ).toHaveTextContent("⌘I");
+    expect(screen.getByRole("button", { name: /导出会话/ })).toHaveTextContent(
+      "⌘E",
+    );
   });
 
   it.each([
     {
       platform: "windows" as const,
       modifier: "ctrlKey" as const,
-      exportLabel: "导出选中会话 (Ctrl+E)",
+      exportLabel: "会话迁移",
     },
     {
       platform: "macos" as const,
       modifier: "metaKey" as const,
-      exportLabel: "导出选中会话 (⌘E)",
+      exportLabel: "会话迁移",
     },
   ])(
     "ignores hidden I/E and keeps selection/search on return ($platform / $modifier)",
@@ -306,7 +310,7 @@ describe("session shortcuts on the production keep-alive page", () => {
         document.activeElement?.tagName,
       ).toBe(true);
       expect(
-        await screen.findByRole("dialog", { name: "导入跨设备会话包" }),
+        await screen.findByRole("dialog", { name: "导入会话" }),
       ).toBeVisible();
       expect(ports.sessions.readSessionPackage).not.toHaveBeenCalled();
       expectNoWrites(ports);
@@ -317,12 +321,12 @@ describe("session shortcuts on the production keep-alive page", () => {
     {
       platform: "windows" as const,
       modifier: "ctrlKey" as const,
-      exportLabel: "导出选中会话 (Ctrl+E)",
+      exportLabel: "会话迁移",
     },
     {
       platform: "macos" as const,
       modifier: "metaKey" as const,
-      exportLabel: "导出选中会话 (⌘E)",
+      exportLabel: "会话迁移",
     },
   ])(
     "opens the existing export preview for the selected session ($platform / $modifier)",
@@ -336,7 +340,7 @@ describe("session shortcuts on the production keep-alive page", () => {
       pageButton.focus();
       expect(shortcut(pageButton, "e", modifier).defaultPrevented).toBe(true);
       const dialog = await screen.findByRole("dialog", {
-        name: "导出迁移包 (纯文本 Q&A 问答)",
+        name: "预览导出",
       });
       await within(dialog).findByText(/fixture question/);
       expect(ports.sessions.previewSessionMigration).toHaveBeenCalledWith(
@@ -455,12 +459,12 @@ describe("session shortcuts on the production keep-alive page", () => {
   it("does not open a second dialog or reset an unsaved import path", async () => {
     const { ports, router } = await renderSessions();
     const importButton = screen.getByRole("button", {
-      name: "导入会话包 (Ctrl+I)",
+      name: "会话迁移",
     });
     importButton.focus();
     shortcut(importButton, "i");
     const dialog = await screen.findByRole("dialog", {
-      name: "导入跨设备会话包",
+      name: "导入会话",
     });
     const path = within(dialog).getByPlaceholderText(
       "/path/to/session-package.json",
@@ -484,7 +488,7 @@ describe("session shortcuts on the production keep-alive page", () => {
     expect(shortcut(document.body, "e").defaultPrevented).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "切回会话" }));
     const resumed = await screen.findByRole("dialog", {
-      name: "导入跨设备会话包",
+      name: "导入会话",
     });
     expect(
       within(resumed).getByPlaceholderText("/path/to/session-package.json"),

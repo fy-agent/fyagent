@@ -92,17 +92,12 @@ impl ExtractionRule for CodexRolloutPhaseV1 {
                 "会话头缺少有效的 payload 对象",
             ));
         }
-        for field in ["id", "cli_version"] {
-            if !payload[field].is_null()
-                && !payload[field]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty())
-            {
-                return Err(super::super::storage::unreadable(
-                    PROVIDER_ID,
-                    format!("会话头的 {field} 必须为非空字符串"),
-                ));
-            }
+        if !payload["id"].is_null() && !payload["id"].as_str().is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(super::super::storage::unreadable(
+                PROVIDER_ID,
+                "会话头的 id 必须为非空字符串",
+            ));
         }
         turn_events::resolve_completed_turns(&mut records)?;
         validate_final_events(&records)?;
@@ -248,6 +243,7 @@ fn build_source(
             source_cli_version = payload
                 .get("cli_version")
                 .and_then(Value::as_str)
+                .filter(|version| !version.trim().is_empty())
                 .map(str::to_string);
         }
         if session_id.is_none() {
@@ -845,16 +841,22 @@ mod tests {
     }
 
     #[test]
-    fn optional_header_fields_accept_absence_but_reject_corrupt_types() {
+    fn ignore_optional_cli_metadata_but_reject_corrupt_identity() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
         let path = path.to_str().unwrap();
-        for payload in [json!({}), json!({"id":null,"cli_version":null})] {
+        for payload in [
+            json!({}),
+            json!({"id":null,"cli_version":null}),
+            json!({"cli_version":166}),
+            json!({"cli_version":""}),
+            json!({"cli_version":"experimental"}),
+        ] {
             let record = json!({"type":"session_meta","payload":payload});
             std::fs::write(path, record.to_string()).unwrap();
             assert!(CodexRolloutPhaseV1.load_source(path).is_ok());
         }
-        for payload in [json!({"cli_version":166}), json!({"id":[]}), json!([])] {
+        for payload in [json!({"id":[]}), json!([])] {
             let record = json!({"type":"session_meta","payload":payload});
             std::fs::write(path, record.to_string()).unwrap();
             assert!(matches!(

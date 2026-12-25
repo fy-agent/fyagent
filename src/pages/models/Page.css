@@ -1720,3 +1720,106 @@
     justify-content: flex-end;
   }
 }
+.fy-model-overview {
+  max-width: 1000px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 10px clamp(14px, 3vw, 45px) 32px;
+  overflow: auto;
+  min-height: 0;
+  color: var(--fy-text);
+}
+.fy-model-overview header,
+.fy-model-overview header div,
+.fy-model-line strong {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.fy-model-overview header {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin: 0 0 13px;
+}
+.fy-model-overview header h1,
+.fy-model-overview header h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+}
+.fy-model-overview section + section {
+  margin-top: 26px;
+}
+.fy-model-table {
+  border: 1px solid var(--fy-border-subtle);
+  border-radius: var(--fy-radius-panel);
+  overflow: hidden;
+  background: var(--fy-surface-primary);
+}
+.fy-model-table p {
+  margin: 0;
+  color: var(--fy-text-secondary);
+  padding: 20px;
+  font-size: 14px;
+}
+.fy-model-line {
+  width: 100%;
+  display: grid;
+  grid-template-columns:
+    minmax(148px, 1fr) minmax(130px, 1.5fr) minmax(90px, 0.7fr)
+    auto;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 18px;
+  border: none;
+  background: none;
+  font: inherit;
+  text-align: left;
+  font-size: 14px;
+  color: inherit;
+  cursor: pointer;
+}
+.fy-model-line + .fy-model-line {
+  border-top: 1px solid var(--fy-border-subtle);
+}
+.fy-model-line:hover {
+  background: var(--fy-surface-hover);
+}
+.fy-model-line:focus-visible {
+  outline-offset: -3px;
+}
+.fy-model-line strong {
+  font-weight: 550;
+}
+.fy-model-line img {
+  object-fit: contain;
+}
+.fy-model-line span,
+.fy-model-line small {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  color: var(--fy-text-secondary);
+}
+.fy-model-line span:last-child {
+  font-size: 13px;
+  color: var(--fy-accent-text);
+}
+@media (max-width: 655px) {
+  .fy-model-line {
+    grid-template-columns: 1fr auto;
+    padding: 10px 14px;
+    gap: 6px;
+  }
+  .fy-model-line small:empty {
+    display: none;
+  }
+  .fy-model-line span:last-child {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .fy-model-line span:nth-child(2) {
+    grid-column: 1;
+    grid-row: 2;
+  }
+}

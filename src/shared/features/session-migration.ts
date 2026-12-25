@@ -309,6 +309,7 @@ export interface SessionMeta {
   title?: string;
   summary?: string;
   projectDir?: string | null;
+  totalTokens?: number;
   createdAt?: number;
   lastActiveAt?: number;
   sourcePath?: string;
@@ -321,6 +322,7 @@ export const sessionMetaSchema = z.strictObject({
   title: z.optional(z.string()),
   summary: z.optional(z.string()),
   projectDir: z.optional(z.nullable(z.string())),
+  totalTokens: z.optional(z.number()),
   createdAt: z.optional(z.number()),
   lastActiveAt: z.optional(z.number()),
   sourcePath: z.optional(z.string()),
@@ -330,6 +332,9 @@ export const sessionMetaSchema = z.strictObject({
 export interface SessionMessage {
   role: string;
   content: string;
+  injected?: boolean;
+  files?: string[];
+  text?: string;
   ts?: number;
 }
 
@@ -338,6 +343,8 @@ const sessionBlockProjectionSchema = z.object({
   type: z.string(),
   text: z.nullish(z.string()),
   rawName: z.optional(z.string()),
+  diff: z.nullish(z.object({ files: z.array(z.object({ path: z.string() })) })),
+  savedPath: z.nullish(z.string()),
   title: z.optional(z.string()),
   preview: z.optional(z.string()),
   image: z.optional(z.object({ mediaType: z.string(), size: z.number() })),
@@ -372,17 +379,35 @@ function projectSessionContent(
 export const sessionMessageSchema = z.pipe(
   z.object({
     role: z.string(),
+    injected: z.optional(z.boolean()),
     content: z.optional(z.string()),
     ts: z.optional(z.number()),
     blocks: z.optional(z.array(sessionBlockProjectionSchema)),
   }),
-  z.transform(
-    ({ role, content, ts, blocks }): SessionMessage => ({
+  z.transform(({ role, content, ts, blocks, injected }): SessionMessage => {
+    const files =
+      blocks?.flatMap(
+        (b) =>
+          b.diff?.files.map((f) => f.path) ??
+          (b.savedPath ? [b.savedPath] : []),
+      ) ?? [];
+    const mixed = blocks?.some((b) => b.type !== "text");
+    return {
       role,
       content: content ?? projectSessionContent(blocks ?? []),
+      ...(mixed
+        ? {
+            text: blocks
+              ?.filter((b) => b.type === "text")
+              .map((b) => b.text)
+              .join("\n\n"),
+          }
+        : {}),
+      ...(files.length ? { files } : {}),
+      ...(injected ? { injected } : {}),
       ...(ts === undefined ? {} : { ts }),
-    }),
-  ),
+    };
+  }),
 );
 
 // ─── Feature Port Interface ──────────────────────────────────────
@@ -462,84 +487,6 @@ export const RESTORE_STAGE_LABELS: Record<RestoreStage, string> = {
 export interface CanExportResult {
   allowed: boolean;
   reason?: string;
-}
-
-export type ExtractionCompatibilityMode = "verified" | "tolerant";
-
-export interface SessionExtractionCompatibility {
-  mode: ExtractionCompatibilityMode;
-  cliVersion?: string;
-  badgeText?: string;
-  detailHint?: string;
-}
-
-function normalizeSemverVersion(raw?: string): string | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  const normalized = trimmed.replace(/^[vV]/, "");
-  return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(
-    normalized,
-  )
-    ? normalized
-    : undefined;
-}
-
-function stripSemverBuildMetadata(version: string): string {
-  const plusIndex = version.indexOf("+");
-  return plusIndex === -1 ? version : version.slice(0, plusIndex);
-}
-
-function versionMatchesVerifiedRequirement(
-  version: string,
-  requirement: string,
-): boolean {
-  const trimmed = requirement.trim();
-  if (!trimmed) return false;
-  const exact = trimmed.startsWith("=") ? trimmed.slice(1).trim() : trimmed;
-  const normalizedReq = normalizeSemverVersion(exact);
-  return (
-    normalizedReq !== undefined &&
-    stripSemverBuildMetadata(normalizedReq) ===
-      stripSemverBuildMetadata(version)
-  );
-}
-
-/**
- * Classifies whether a session matched a fixture-verified CLI version or was
- * extracted through Codex's tolerant structural compatibility path.
- *
- * Non-Codex providers only admit verified versions, and verified Codex
- * versions (e.g. 0.154.0, 0.166.0) never display a compatibility tag.
- */
-export function getSessionExtractionCompatibility(
-  session: MigratableSession | null | undefined,
-): SessionExtractionCompatibility {
-  if (!session || session.origin.providerId !== "codex") {
-    return { mode: "verified" };
-  }
-  const normalizedVersion = normalizeSemverVersion(session.origin.cliVersion);
-  const isVerified =
-    normalizedVersion !== undefined &&
-    session.extraction.ruleVerifiedVersions.some((requirement) =>
-      versionMatchesVerifiedRequirement(normalizedVersion, requirement),
-    );
-  if (isVerified) {
-    return {
-      mode: "verified",
-      cliVersion: normalizedVersion,
-    };
-  }
-  return {
-    mode: "tolerant",
-    cliVersion: normalizedVersion,
-    badgeText: normalizedVersion
-      ? `兼容模式提取（CLI v${normalizedVersion}）`
-      : "已按兼容规则提取（未记录版本）",
-    detailHint: normalizedVersion
-      ? `该会话来自 Codex v${normalizedVersion}，当前已按兼容规则提取问答原文；建议导出前确认预览内容。`
-      : "该会话未记录 Codex 版本号，当前已按兼容规则提取问答原文；建议导出前确认预览内容。",
-  };
 }
 
 /**
@@ -692,7 +639,7 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
     "无法读取源会话或迁移包，请检查文件是否存在、可读且使用有效 UTF-8 编码",
   sourceTooLarge: "源会话文件超过读取上限",
   extractionRuleUnavailable: "当前客户端没有可用的会话提取规则",
-  extractionRuleVersionMismatch: "当前客户端版本未通过会话提取验证",
+  extractionRuleVersionMismatch: "无法从这份记录中提取完整问答",
   finalAnswerIndeterminate: "无法确定最终答复，已阻止整包导出",
   runtimeInjectionUnclassified: "会话包含未能分类的运行内容，已阻止提取",
   packageSchemaUnsupported: "迁移包版本不受支持，请使用当前支持的会话包",
@@ -719,8 +666,8 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   ambiguousNativeMatch: "目标会话映射存在歧义，请核对恢复记录",
   receiptStoreFailed: "无法读写导入记录，当前操作结果需进一步核对",
   attemptNotFound: "未找到指定的恢复记录",
-  providerVersionUnsupported: "当前客户端版本尚未支持恢复迁移",
-  provider_version_unsupported: "当前客户端版本尚未支持恢复迁移",
+  providerVersionUnsupported: "暂时无法写入目标软件的会话记录",
+  provider_version_unsupported: "暂时无法写入目标软件的会话记录",
   unsupportedProvider: "不支持的客户端软件",
   unsupported_provider: "不支持的客户端软件",
   sessionNotFound: "未找到指定的本地会话",
@@ -841,9 +788,7 @@ function formatSafeDetailReason(
     if (reason.startsWith("无法解压 Codex 会话")) {
       return "无法解压压缩格式的 Codex 会话文件，请检查文件是否完整。";
     }
-    const headerField = reason.match(
-      /^会话头的 (id|cli_version) 必须为非空字符串$/,
-    );
+    const headerField = reason.match(/^会话头的 id 必须为非空字符串$/);
     if (headerField) {
       return `会话头的 ${headerField[1]} 必须为非空字符串。`;
     }
@@ -971,7 +916,6 @@ export function isProviderRestoreSupported(probe?: LocalProviderProbe): {
   if (!probe.installed) {
     return { supported: false, reason: "本地未安装该客户端" };
   }
-  // Native writeSupported already includes the writer's verified-version gate.
   // Extraction diagnostics must not veto importing an already validated package.
   if (!probe.writeSupported) {
     if (
@@ -989,7 +933,7 @@ export function isProviderRestoreSupported(probe?: LocalProviderProbe): {
       reason:
         probe.reasonCode && !probe.reasonCode.startsWith("extractionRule")
           ? parseMigrationError({ code: probe.reasonCode }).message
-          : "当前版本尚未支持会话写入恢复",
+          : "暂时无法写入目标软件的会话记录",
     };
   }
   return { supported: true };

@@ -29,9 +29,6 @@ const SDK_BRIDGE: &str = r#"
 import json,sys
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
-from hermes_cli import __version__
-if __version__ != '0.20.5':
-    print(json.dumps({'protocol':1,'status':'versionMismatch'}));sys.exit(0)
 from hermes_state import SessionDB
 data=json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
 def result(status,**fields):
@@ -124,7 +121,6 @@ impl NativeSessionWriter for HermesWriter {
             match preflight.get("status").and_then(Value::as_str) {
                 Some("ready")=>{},
                 Some("bodyNotPreserved")=>return Err(protocol("native fidelity", "This Hermes version would change message text or merge turns when continuing; no session was written.")),
-                Some("versionMismatch")=>return Err(unsupported_version()),
                 _=>return Err(protocol("native preflight", "The installed Hermes SDK could not confirm exact native replay.")),
             }
             request["op"] = json!("write");
@@ -181,7 +177,10 @@ impl NativeSessionWriter for HermesWriter {
             &crate::hermes_config::get_hermes_dir(),
         )?;
         if probe.get("status").and_then(Value::as_str) != Some("ready") {
-            return Err(unsupported_version());
+            return Err(protocol(
+                "native preflight",
+                "The Hermes session reader is unavailable.",
+            ));
         }
         let mut command = Command::new(&runtime.cli);
         command
@@ -228,13 +227,6 @@ fn protocol(method: &str, reason: &str) -> MigrationError {
         provider_id: PROVIDER_ID.into(),
         method: method.into(),
         reason: reason.into(),
-    }
-}
-fn unsupported_version() -> MigrationError {
-    MigrationError::ProviderVersionUnsupported {
-        provider_id: PROVIDER_ID.into(),
-        detected: None,
-        verified: VERIFIED_VERSIONS.iter().map(|s| (*s).into()).collect(),
     }
 }
 fn valid_native_id(id: &str) -> bool {
@@ -552,7 +544,7 @@ mod tests {
         std::fs::write(root.path().join("hermes_cli/__init__.py"), "").unwrap();
         let receipt = root.path().join("receipt");
         let publication = root.path().join("publication.json");
-        let version_flag = root.path().join("wrong-version");
+        let loader_flag = root.path().join("missing-loader");
         let runtime = bin.join("python");
         std::fs::write(
             &runtime,
@@ -564,7 +556,7 @@ request=json.loads(Path(sys.argv[-1]).read_text())
 receipt=Path({receipt})
 publication=Path({publication})
 response={{'protocol':1,'status':'ready'}}
-if Path({version_flag}).exists():response['status']='versionMismatch'
+if Path({loader_flag}).exists():response['status']='loaderUnavailable'
 elif request['op']=='write':
     assert receipt.read_text()==request['id']
     if publication.exists():response['status']='alreadyExists'
@@ -575,7 +567,7 @@ print(json.dumps(response))
 "##,
                 receipt = json!(receipt),
                 publication = json!(publication),
-                version_flag = json!(version_flag)
+                loader_flag = json!(loader_flag)
             ),
         )
         .unwrap();
@@ -621,16 +613,16 @@ print(json.dumps(response))
             fail: false,
             count: Cell::new(0),
         };
-        std::fs::write(&version_flag, "").unwrap();
+        std::fs::write(&loader_flag, "").unwrap();
         assert!(matches!(
             HermesWriter.restore(&input, &context),
             NativeWriteOutcome::ProvenNoSideEffect {
-                error: MigrationError::ProviderVersionUnsupported { .. }
+                error: MigrationError::NativeProtocolFailed { .. }
             }
         ));
         assert_eq!(context.count.get(), 0);
         assert!(!publication.exists());
-        std::fs::remove_file(version_flag).unwrap();
+        std::fs::remove_file(loader_flag).unwrap();
         let store = input.target_store_id.clone();
         input.target_store_id = "different-store".into();
         assert!(matches!(

@@ -187,6 +187,7 @@ fn parse_sqlite_session_row(
         created_at: Some(created),
         last_active_at: Some(updated),
         source_path: Some(format!("sqlite:{db_display}:{session_id}")),
+        total_tokens: None,
         resume_command: session_resume_argument(&session_id)
             .map(|argument| format!("opencode -s {argument}")),
     })
@@ -886,6 +887,7 @@ fn parse_session(storage: &Path, path: &Path) -> Option<SessionMeta> {
         created_at,
         last_active_at: updated_at.or(created_at),
         source_path,
+        total_tokens: None,
         resume_command: session_resume_argument(&session_id)
             .map(|argument| format!("opencode -s {argument}")),
     })

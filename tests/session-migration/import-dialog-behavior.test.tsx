@@ -239,7 +239,7 @@ describe("session package import behavior", () => {
     );
     expect(restore).toBeDisabled();
     expect(
-      screen.getByText("当前客户端版本尚未支持恢复迁移", { exact: true }),
+      screen.getByText("暂时无法写入目标软件的会话记录", { exact: true }),
     ).toBeVisible();
     expect(screen.getByText("Grok 会话", { exact: false })).toBeVisible();
     expect(screen.queryByText("Codex 会话", { exact: false })).toBeNull();

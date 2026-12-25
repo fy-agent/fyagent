@@ -1,7 +1,11 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode, useRef } from "react";
-import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  RouterProvider,
+} from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -102,7 +106,9 @@ function fixture(initial: Snapshot) {
   const mount = async (
     content = (
       <>
-        <TopBar />
+        <MemoryRouter>
+          <TopBar />
+        </MemoryRouter>
         <Card />
       </>
     ),
@@ -184,12 +190,21 @@ describe("application update card and shell", () => {
     const view = await f.mount(<RouterProvider router={router} />);
     const update = await screen.findByRole("button", { name: badge });
     expect(update.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
-    await f.user.tab();
-    expect(screen.getByTestId("project-switcher")).toHaveFocus();
-    await f.user.tab();
-    expect(screen.getByTestId("command-palette-trigger")).toHaveFocus();
-    await f.user.tab();
-    expect(update).toHaveFocus();
+    const nav = within(screen.getByRole("navigation", { name: "主导航" }));
+    const safety = button("系统与安全");
+    for (const control of [
+      nav.getByRole("link", { name: "工作台" }),
+      nav.getByRole("link", { name: "数字人格" }),
+      nav.getByRole("link", { name: "模型与账号" }),
+      button("变更记录"),
+      screen.getByTestId("theme-toggle"),
+      safety,
+      screen.getByTestId("command-palette-trigger"),
+      update,
+    ]) {
+      await f.user.tab();
+      expect(control).toHaveFocus();
+    }
     await f.user.keyboard(" ");
     const about = await screen.findByRole("dialog", { name: "关于 FyAgent" });
     expect(
@@ -204,18 +219,7 @@ describe("application update card and shell", () => {
     await waitFor(() => expect(update).toHaveFocus());
     expect(button(badge)).toBeVisible();
 
-    const nav = within(screen.getByRole("navigation", { name: "主导航" }));
-    const safety = nav.getByRole("button", { name: "系统与安全" });
-    for (const control of [
-      nav.getByRole("link", { name: "工作台" }),
-      nav.getByRole("link", { name: "资料与记忆" }),
-      nav.getByRole("link", { name: "连接与能力" }),
-      safety,
-      nav.getByTestId("theme-toggle"),
-    ]) {
-      await f.user.tab();
-      expect(control).toHaveFocus();
-    }
+    await f.user.tab({ shift: true });
     await f.user.tab({ shift: true });
     expect(safety).toHaveFocus();
     await f.user.keyboard(" ");
@@ -486,7 +490,9 @@ describe("application update card and shell", () => {
     const readCache = vi.spyOn(ports.appUpdater, "getCacheInfo");
     render(
       <FeatureProvider ports={ports}>
-        <TopBar />
+        <MemoryRouter>
+          <TopBar />
+        </MemoryRouter>
         <Card />
       </FeatureProvider>,
     );

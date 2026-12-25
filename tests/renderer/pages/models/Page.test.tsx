@@ -611,9 +611,9 @@ describe("Models page", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("renders the exact selector order, local decorative icons, and Claude Code default", async () => {
+  it("renders the exact selector order, local decorative icons, and Claude Code details", async () => {
     const ports = createBrowserFeaturePorts();
-    renderPage(ports);
+    renderPage(ports, "claude");
 
     const selector = screen.getByRole("complementary", {
       name: "模型配置目标",
@@ -2392,65 +2392,32 @@ describe("Models page", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("fills a portable Chat connection without reusing the existing key or options", async () => {
+  it("offers account setup, per-app configuration and bulk setup without transfer or clone controls", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
-    const candidate = {
-      app: "codex" as const,
-      name: "Imported Chat",
-      endpoint: "https://new.example/v1",
-      model: "chat-model",
-      wireApi: "chat" as const,
-    };
-    ports.configPack.list = vi.fn(async () => ({
-      entries: [{ selectionId: "a".repeat(64), provider: candidate }],
-      excluded: 0,
-    }));
     ports.configPack.apply = vi.fn();
-    ports.providers.getSummary = vi.fn(async () => ({
-      providers: {
-        [QUICK_SETUP_PROVIDER_IDS.codex]: {
-          id: QUICK_SETUP_PROVIDER_IDS.codex,
-          name: "Saved",
-          connection: {
-            baseUrl: "https://new.example/v1",
-            modelId: "old-model",
-            protocol: "chat" as const,
-          },
-        },
-      },
-      currentId: QUICK_SETUP_PROVIDER_IDS.codex,
-      writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
-    }));
-    ports.providers.fetchModels = vi.fn();
     ports.changePlans.createCodexProviderUpsertPlan = vi.fn();
-    renderPage(ports, "codex");
-    await user.type(await screen.findByLabelText("API Key"), "old-draft-key");
-    await user.click(
-      screen.getByRole("checkbox", { name: "启用内置生图扩展" }),
-    );
-    await user.click(screen.getByRole("button", { name: "导入 / 导出连接" }));
-    await user.click(
-      await screen.findByRole("button", {
-        name: "将 Imported Chat 填入模型配置表单",
-      }),
-    );
-    expect(screen.getByLabelText("服务地址")).toHaveValue(candidate.endpoint);
-    expect(screen.getByLabelText("模型 ID")).toHaveValue(candidate.model);
-    expect(screen.getByLabelText("API 协议")).toHaveValue("chat");
-    expect(screen.getByLabelText("API Key")).toHaveValue("");
+    renderPage(ports);
+    const overview = await screen.findByTestId("models-overview");
     expect(
-      screen.getByRole("checkbox", { name: "启用内置生图扩展" }),
-    ).not.toBeChecked();
+      within(overview).getByRole("button", { name: /添加账号/ }),
+    ).toBeVisible();
+    expect(within(overview).getByTestId("model-target-codex")).toBeVisible();
+    expect(
+      within(overview).queryByRole("button", {
+        name: /克隆|导出连接|体检|凭据仓/,
+      }),
+    ).toBeNull();
     await user.click(
-      screen.getByRole("button", { name: "保存并设为当前配置" }),
+      within(overview).getByRole("button", { name: "一键配置主流大模型" }),
     );
-    expect(await screen.findByText("请输入 API Key")).toBeVisible();
+    expect(
+      await screen.findByRole("dialog", { name: "一键配置主流大模型" }),
+    ).toBeVisible();
     expect(
       ports.changePlans.createCodexProviderUpsertPlan,
     ).not.toHaveBeenCalled();
     expect(ports.configPack.apply).not.toHaveBeenCalled();
-    expect(ports.providers.fetchModels).not.toHaveBeenCalled();
   });
 
   it("atomically applies Codex once with the exact provider payload", async () => {

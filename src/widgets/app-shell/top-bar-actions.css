@@ -150,3 +150,92 @@
     display: none;
   }
 }
+
+.fy-app-shell.fy-app-shell-workspace {
+  --fy-top-bar-height: 62px;
+  background-color: var(--fy-surface-primary);
+}
+.fy-app-shell-workspace .fy-shell-body {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0;
+}
+.fy-app-shell-workspace .fy-content-viewport {
+  border: 0;
+  border-top: 1px solid var(--fy-border-subtle);
+  border-radius: 0;
+  box-shadow: none;
+}
+.fy-app-shell-workspace .fy-top-bar-chrome {
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  padding-inline: clamp(14px, 2.5vw, 36px);
+}
+.fy-app-shell-workspace .fy-brand-name {
+  font-size: 20px;
+}
+.fy-app-shell-workspace .fy-top-bar-actions {
+  justify-self: end;
+  gap: 6px;
+}
+.fy-app-shell-workspace
+  .fy-top-bar-actions
+  .fy-control-button:not(.fy-anomaly-capsule) {
+  width: 34px;
+  min-width: 0;
+  height: 34px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--fy-text-secondary);
+}
+.fy-app-shell-workspace .fy-top-bar-actions .fy-control-button:hover {
+  background: var(--fy-surface-hover);
+}
+.fy-app-shell-workspace :is(.fy-command-bar-placeholder, .fy-command-bar-kbd) {
+  display: none;
+}
+.fy-persona-nav {
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  gap: clamp(16px, 3vw, 46px);
+}
+.fy-persona-nav a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding-inline: 6px;
+  color: var(--fy-text-secondary);
+  text-decoration: none;
+  font-weight: var(--fy-weight-medium);
+  font-size: 14px;
+  white-space: nowrap;
+}
+.fy-persona-nav a {
+  border-bottom: 3px solid transparent;
+  padding-top: 3px;
+}
+.fy-persona-nav a[aria-current],
+.fy-persona-nav a:hover {
+  color: var(--fy-accent);
+  border-color: var(--fy-accent);
+}
+.fy-app-shell-workspace .fy-project-switcher {
+  max-width: clamp(72px, 10vw, 160px);
+}
+@media (max-width: 1000px) {
+  .fy-app-shell-workspace .fy-brand-name {
+    display: none;
+  }
+  .fy-persona-nav {
+    gap: 8px;
+  }
+}
+.fy-app-shell-workspace.fy-app-shell-compact-menu .fy-top-bar-chrome {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.fy-app-shell-workspace.fy-app-shell-compact-menu {
+  --fy-top-bar-height: 44px;
+}

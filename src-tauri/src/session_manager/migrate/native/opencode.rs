@@ -1,4 +1,4 @@
-//! Version-pinned, final-text-only OpenCode import and official export readback.
+//! Final-text-only OpenCode import and official export readback.
 //! The target's resolved model is used for the new session; no source route is copied.
 
 use std::path::{Path, PathBuf};
@@ -101,7 +101,16 @@ impl NativeSessionWriter for OpenCodeWriter {
                 .current_dir(&input.target_workspace);
             let config = checked_output(command, "debug config --pure")?;
             let model = parse_target_model(&config)?;
-            let body = build_native_session(&native_id, input, &model);
+
+            let version = super::super::capability::detect_version(&cli)
+                .ok()
+                .flatten();
+            let body = build_native_session(
+                &native_id,
+                input,
+                &model,
+                version.as_deref().unwrap_or("unknown"),
+            );
             let file = staging.path().join("import.json");
             std::fs::write(&file, body.to_string()).map_err(|_| {
                 protocol("prepare import", "Unable to write the private import file.")
@@ -241,16 +250,6 @@ fn checked_cli() -> MigrationResult<PathBuf> {
         provider_cli_path(PROVIDER_ID).ok_or_else(|| MigrationError::ProviderNotInstalled {
             provider_id: PROVIDER_ID.into(),
         })?;
-    let mut command = target_command(&cli);
-    command.arg("--version");
-    let version = checked_output(command, "--version")?;
-    if version.trim() != "1.18.30" {
-        return Err(MigrationError::ProviderVersionUnsupported {
-            provider_id: PROVIDER_ID.into(),
-            detected: Some(version.trim().chars().take(64).collect()),
-            verified: VERIFIED_VERSIONS.iter().map(|s| (*s).into()).collect(),
-        });
-    }
     Ok(cli)
 }
 
@@ -398,7 +397,7 @@ fn validate_store_schema(db: &rusqlite::Connection) -> MigrationResult<()> {
     } else {
         Err(protocol(
             "store schema",
-            "This native database layout is not verified for OpenCode 1.18.30.",
+            "The native database layout does not match the required session fields.",
         ))
     }
 }
@@ -533,7 +532,12 @@ fn publish_staged_session(
     }
 }
 
-fn build_native_session(native_id: &str, input: &NativeRestoreInput, model: &TargetModel) -> Value {
+fn build_native_session(
+    native_id: &str,
+    input: &NativeRestoreInput,
+    model: &TargetModel,
+    version: &str,
+) -> Value {
     let workspace = input.target_workspace.to_string_lossy();
     let now = chrono::Utc::now().timestamp_millis();
     let mut parent = String::new();
@@ -559,7 +563,7 @@ fn build_native_session(native_id: &str, input: &NativeRestoreInput, model: &Tar
     }).collect();
     json!({"info":{"id":native_id,"slug":format!("restored-{}", &native_id[4..12]),
         "projectID":"global","directory":workspace,"title":input.session.title.as_deref().unwrap_or("Restored session"),
-        "version":"1.18.30","time":{"created":now,"updated":now},
+        "version":version, "time":{"created":now,"updated":now},
         "model":{"providerID":model.provider_id,"id":model.model_id}},"messages":messages})
 }
 
@@ -732,7 +736,7 @@ CREATE TABLE `part` (
     #[cfg(target_os = "macos")]
     #[test]
     #[serial_test::serial]
-    fn restore_checks_version_and_store_and_records_reused_id_before_import() {
+    fn restore_checks_store_and_records_reused_id_before_import() {
         use std::cell::Cell;
         use std::ffi::OsString;
         use std::os::unix::fs::PermissionsExt;
@@ -839,16 +843,8 @@ else:raise RuntimeError('unexpected native operation')
             fail: false,
             count: Cell::new(0),
         };
+        // A different CLI version must still pass through store and import checks.
         std::fs::write(&version_flag, "").unwrap();
-        assert!(matches!(
-            OpenCodeWriter.restore(&input, &context),
-            NativeWriteOutcome::ProvenNoSideEffect {
-                error: MigrationError::ProviderVersionUnsupported { .. }
-            }
-        ));
-        assert_eq!(context.count.get(), 0);
-        assert!(!publication.exists());
-        std::fs::remove_file(version_flag).unwrap();
         let correct_store = input.target_store_id.clone();
         input.target_store_id = "different-store".into();
         assert!(matches!(
@@ -1255,6 +1251,7 @@ else:raise RuntimeError('unexpected native operation')
                 provider_id: "local".into(),
                 model_id: "target".into(),
             },
+            "1.18.30",
         );
         assert_eq!(
             exported.pointer("/info/version").and_then(Value::as_str),

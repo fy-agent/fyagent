@@ -154,8 +154,7 @@ pub trait NativeSessionWriter: Send + Sync {
     /// Surfaces in the release capability matrix.
     fn write_strategy(&self) -> &'static str;
 
-    /// Provider versions the write path has been exercised against. The local
-    /// probe gates restoring on this, independently of the export gate.
+    /// Historical write evidence for the release matrix only.
     fn verified_write_versions(&self) -> &'static [&'static str];
 
     /// Identity of the target store on this machine. Returning
@@ -448,15 +447,8 @@ fn installer_locations(provider_id: &str, binary: &str) -> Vec<PathBuf> {
 
 /// The one executable this feature probes and writes through for a provider.
 ///
-/// Version detection and the native write have to agree on a single file.
-/// Resolving them separately is how a probe reports a supported version while
-/// the write lands in a different installation, which then produces a receipt
-/// describing a store that was never touched.
-///
-/// `PATH` wins over the installer locations. A user with two installations
-/// gets the one their shell would run, and an unsupported version there is
-/// reported as unsupported — quietly reaching past it to an older copy that
-/// happens to be verified would restore into a store the user does not use.
+/// PATH wins over installer locations so probes and writes use the same
+/// executable that the user's shell would select.
 ///
 /// When the product home is overridden, only launchers inside it are eligible:
 /// a fixture that stands up a fake CLI must not end up running the developer's

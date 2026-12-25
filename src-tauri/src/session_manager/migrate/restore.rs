@@ -167,15 +167,14 @@ pub(crate) fn restore_with_writer(
 }
 
 fn require_writer(provider_id: &str) -> MigrationResult<&'static dyn NativeSessionWriter> {
-    native::writer_for(provider_id).ok_or_else(|| MigrationError::ProviderVersionUnsupported {
+    native::writer_for(provider_id).ok_or_else(|| MigrationError::CapabilityProbeFailed {
         provider_id: provider_id.to_string(),
-        detected: None,
-        verified: Vec::new(),
+        reason: "Native session writer unavailable".into(),
     })
 }
 
 /// Everything that has to still be true before acting on an old receipt: the
-/// installed version is one we verified, and the store is the same instance.
+/// writer is available and the store is the same instance.
 ///
 /// Both are re-checked rather than trusted from the row. A receipt is a
 /// statement about a moment; the provider can be upgraded or reinstalled
@@ -258,7 +257,7 @@ pub fn open_restored_session(db: &Database, attempt_id: &str) -> MigrationResult
         });
     }
     let writer = require_writer(&attempt.target_provider_id)?;
-    // Re-resolves the store and re-applies the version gate: the receipt's
+    // Re-resolves the store and rechecks writer availability: the receipt's
     // stored hash describes the store as it was, not as it is.
     require_verified_target(writer, &attempt)?;
     let Some(native_id) = attempt.target_native_id.as_deref() else {

@@ -360,10 +360,8 @@ describe("session export preview behavior", () => {
     render(<ExportPreviewDialog {...tolerantProps} />);
     const tolerantDialog = await screen.findByRole("dialog");
     expect(
-      await within(tolerantDialog).findByText("兼容模式提取（CLI v0.180.0）", {
-        exact: true,
-      }),
-    ).toBeVisible();
+      within(tolerantDialog).queryByText(/兼容模式提取|0\.180\.0/u),
+    ).toBeNull();
     await user.click(
       within(tolerantDialog).getByRole("button", { name: "选择保存位置" }),
     );

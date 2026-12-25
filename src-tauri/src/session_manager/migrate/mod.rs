@@ -15,7 +15,7 @@
 //! |---|---|
 //! | [`model`] | package/receipt DTOs, the single error vocabulary, limits |
 //! | [`identity`] | source identity, content digest, snapshot, slot, device binding |
-//! | [`extract`] | final-only extraction and the version-pinned provider rules |
+//! | [`extract`] | final-only extraction and the provider format rules |
 //! | [`package`] | package file read/write, schema and size gates |
 //! | [`export`] | strict preview and package export |
 //! | [`capability`] | release capability matrix and the local runtime probe |

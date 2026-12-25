@@ -1,3 +1,4 @@
+import { MemoryRouter } from "react-router-dom";
 import {
   act,
   fireEvent,
@@ -96,7 +97,9 @@ describe("<StateDiagnosticsPanel />", () => {
     const ports = createBrowserFeaturePorts();
     render(
       <FeatureProvider ports={{ ...ports, stateDiagnostics: port }}>
-        <TopBar />
+        <MemoryRouter>
+          <TopBar />
+        </MemoryRouter>
       </FeatureProvider>,
     );
     fireEvent.keyDown(window, { key: "k", metaKey: true });

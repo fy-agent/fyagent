@@ -1,15 +1,10 @@
-import {
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-} from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { StrictMode } from "react";
+import { StrictMode, useRef, useState } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { CredentialVaultDialog } from "@/pages/models/CredentialVaultDialog";
 import { ModelsPage } from "@/pages/models/Page";
 import {
   CredentialVaultPortError,
@@ -86,13 +81,30 @@ function makePorts(
   return { ports, statusMock, performMock };
 }
 
-function renderModelsPage(ports: FeaturePorts) {
+function VaultFixture() {
+  const [open, setOpen] = useState(false);
+  const origin = useRef<HTMLButtonElement>(null);
+  return (
+    <>
+      <button ref={origin} onClick={() => setOpen(true)}>
+        加密凭据仓
+      </button>
+      <CredentialVaultDialog
+        open={open}
+        originRef={origin}
+        onOpenChange={setOpen}
+      />
+    </>
+  );
+}
+
+function renderVault(ports: FeaturePorts, page = false) {
   return render(
     <StrictMode>
       <MemoryRouter initialEntries={["/models?target=claude"]}>
         <TooltipProvider delayDuration={0} skipDelayDuration={0}>
           <FeatureProvider ports={ports}>
-            <ModelsPage />
+            {page ? <ModelsPage /> : <VaultFixture />}
           </FeatureProvider>
         </TooltipProvider>
       </MemoryRouter>
@@ -115,85 +127,37 @@ describe("CredentialVault management panel and ModelsPage entry", () => {
     });
   });
 
-  it("does not read credential vault status on startup or opening ModelsPage, only after user opens panel", async () => {
-    const user = userEvent.setup();
-    const { ports, statusMock, performMock } = makePorts(async () =>
-      makeStatus(),
-    );
-    renderModelsPage(ports);
-
-    // Wait a tick to ensure no mount effect probes credentialVault
-    await waitFor(() => {
+  it.each([false, true])(
+    "keeps vault controls and probes out of model configuration (compact %s)",
+    async (compact) => {
+      stubMatchMedia(compact);
+      const { ports, statusMock, performMock } = makePorts(async () =>
+        makeStatus(),
+      );
+      renderVault(ports, true);
       expect(
-        screen.getByRole("button", { name: "加密凭据仓" }),
-      ).toBeInTheDocument();
-    });
-    expect(statusMock).not.toHaveBeenCalled();
-    expect(performMock).not.toHaveBeenCalled();
+        await screen.findByRole("button", { name: "返回模型与账号" }),
+      ).toBeVisible();
+      expect(screen.queryByRole("button", { name: "加密凭据仓" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "更多 ▾" })).toBeNull();
+      expect(statusMock).not.toHaveBeenCalled();
+      expect(performMock).not.toHaveBeenCalled();
+    },
+  );
 
-    await user.click(screen.getByRole("button", { name: "加密凭据仓" }));
-
-    const dialog = await screen.findByRole("dialog", {
-      name: "本地加密凭据仓",
-    });
-    expect(dialog).toBeInTheDocument();
-    await waitFor(() => {
-      expect(statusMock).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  it("moves focus into the tools menu before a second key in the same frame", () => {
-    stubMatchMedia(true);
-    const { ports } = makePorts(async () => makeStatus({ native: "ready" }));
-    renderModelsPage(ports);
-    const trigger = screen.getByRole("button", { name: "更多 ▾" });
-    trigger.focus();
-    fireEvent.keyDown(trigger, { key: "ArrowDown" });
-    const items = screen.getAllByRole("menuitem");
-    expect(items[0]).toHaveFocus();
-    fireEvent.keyDown(items[0]!, { key: "End" });
-    expect(items.at(-1)).toHaveFocus();
-  });
-
-  it("is keyboard reachable in narrow-screen 更多 ▾ menu and returns focus on Escape", async () => {
-    stubMatchMedia(true);
+  it("loads the standalone dialog only on request and returns focus on Escape", async () => {
     const user = userEvent.setup();
-    const { ports, statusMock } = makePorts(async () =>
-      makeStatus({ native: "ready" }),
-    );
-    renderModelsPage(ports);
-
-    const moreButton = screen.getByRole("button", { name: "更多 ▾" });
+    const { ports, statusMock } = makePorts(async () => makeStatus());
+    renderVault(ports);
+    expect(statusMock).not.toHaveBeenCalled();
+    const trigger = screen.getByRole("button", { name: "加密凭据仓" });
+    await user.click(trigger);
     expect(
-      screen.queryByRole("button", { name: "加密凭据仓" }),
-    ).not.toBeInTheDocument();
-    expect(statusMock).not.toHaveBeenCalled();
-
-    moreButton.focus();
-    await user.keyboard("{ArrowDown}");
-    const menu = await screen.findByRole("menu", { name: "模型管理更多工具" });
-    const vaultMenuItem = within(menu).getByRole("menuitem", {
-      name: "加密凭据仓",
-    });
-
-    await user.keyboard("{End}");
-    expect(vaultMenuItem).toHaveFocus();
-    await user.keyboard("{Enter}");
-
-    const dialog = await screen.findByRole("dialog", {
-      name: "本地加密凭据仓",
-    });
-    expect(dialog).toBeInTheDocument();
-    await waitFor(() => {
-      expect(statusMock).toHaveBeenCalledTimes(1);
-    });
-
+      await screen.findByRole("dialog", { name: "本地加密凭据仓" }),
+    ).toBeVisible();
+    await waitFor(() => expect(statusMock).toHaveBeenCalledTimes(1));
     await user.keyboard("{Escape}");
-    await waitFor(() => {
-      expect(
-        screen.queryByRole("dialog", { name: "本地加密凭据仓" }),
-      ).not.toBeInTheDocument();
-    });
+    await waitFor(() => expect(trigger).toHaveFocus());
   });
 
   it("allows creating a vault ONLY when native === unavailable, validates passphrase/confirm/risk, locks after create, and clears passphrases", async () => {
@@ -219,7 +183,7 @@ describe("CredentialVault management panel and ModelsPage entry", () => {
       },
     );
 
-    renderModelsPage(ports);
+    renderVault(ports);
     await user.click(screen.getByRole("button", { name: "加密凭据仓" }));
     const dialog = await screen.findByRole("dialog", {
       name: "本地加密凭据仓",
@@ -299,7 +263,7 @@ describe("CredentialVault management panel and ModelsPage entry", () => {
           vault: { ...makeStatus().vault, state: "absent" },
         }),
       );
-      const { unmount } = renderModelsPage(ports);
+      const { unmount } = renderVault(ports);
       await user.click(screen.getByRole("button", { name: "加密凭据仓" }));
       const dialog = await screen.findByRole("dialog", {
         name: "本地加密凭据仓",
@@ -346,7 +310,7 @@ describe("CredentialVault management panel and ModelsPage entry", () => {
       },
     );
 
-    renderModelsPage(ports);
+    renderVault(ports);
     await user.click(screen.getByRole("button", { name: "加密凭据仓" }));
     const dialog = await screen.findByRole("dialog", {
       name: "本地加密凭据仓",
@@ -429,7 +393,7 @@ describe("CredentialVault management panel and ModelsPage entry", () => {
       },
     );
 
-    renderModelsPage(ports);
+    renderVault(ports);
     await user.click(screen.getByRole("button", { name: "加密凭据仓" }));
     const dialog = await screen.findByRole("dialog", {
       name: "本地加密凭据仓",
@@ -540,7 +504,7 @@ describe("CredentialVault management panel and ModelsPage entry", () => {
         ],
       }),
     );
-    const firstRender = renderModelsPage(unavailablePorts.ports);
+    const firstRender = renderVault(unavailablePorts.ports);
     await user.click(screen.getByRole("button", { name: "加密凭据仓" }));
     const dialog1 = await screen.findByRole("dialog", {
       name: "本地加密凭据仓",
@@ -625,7 +589,7 @@ describe("CredentialVault management panel and ModelsPage entry", () => {
       },
     );
 
-    renderModelsPage(ports);
+    renderVault(ports);
     await user.click(screen.getByRole("button", { name: "加密凭据仓" }));
     const dialog2 = await screen.findByRole("dialog", {
       name: "本地加密凭据仓",
@@ -734,7 +698,7 @@ describe("CredentialVault management panel and ModelsPage entry", () => {
       },
     );
 
-    renderModelsPage(ports);
+    renderVault(ports);
     await user.click(screen.getByRole("button", { name: "加密凭据仓" }));
     const dialog = await screen.findByRole("dialog", {
       name: "本地加密凭据仓",
@@ -800,7 +764,7 @@ describe("CredentialVault management panel and ModelsPage entry", () => {
     const { ports } = makePorts(async () => {
       throw new Error(NATIVE_ONLY_ERROR);
     });
-    renderModelsPage(ports);
+    renderVault(ports);
 
     await user.click(screen.getByRole("button", { name: "加密凭据仓" }));
     const dialog = await screen.findByRole("dialog", {
@@ -854,7 +818,7 @@ describe("CredentialVault management panel and ModelsPage entry", () => {
         }),
     );
 
-    renderModelsPage(ports);
+    renderVault(ports);
     await user.click(screen.getByRole("button", { name: "加密凭据仓" }));
     const dialog = await screen.findByRole("dialog", {
       name: "本地加密凭据仓",
@@ -916,7 +880,7 @@ describe("CredentialVault management panel and ModelsPage entry", () => {
       }),
     );
 
-    renderModelsPage(ports);
+    renderVault(ports);
     await user.click(screen.getByRole("button", { name: "加密凭据仓" }));
     const dialog = await screen.findByRole("dialog", {
       name: "本地加密凭据仓",

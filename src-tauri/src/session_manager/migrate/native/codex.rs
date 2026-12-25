@@ -1,4 +1,4 @@
-//! Codex 0.154.0 native history projection.
+//! Codex native history projection.
 //!
 //! A response-item-only injection restores model context but creates no visible
 //! turns. Codex's own external-session importer emits both UI events and model
@@ -22,8 +22,6 @@ use super::{
     NativeRestoreInput, NativeSessionWriter, NativeWriteContext, NativeWriteOutcome, NonceCarrier,
     ReadbackVerdict,
 };
-
-pub(super) const VERIFIED_VERSION: &str = "0.154.0";
 
 pub struct CodexWriter;
 
@@ -83,10 +81,13 @@ impl NativeSessionWriter for CodexWriter {
         context: &dyn NativeWriteContext,
     ) -> NativeWriteOutcome {
         let no_effect = |error| NativeWriteOutcome::ProvenNoSideEffect { error };
-        // Admission/readback must be possible before creating a native file.
-        if let Err(error) = cli_path() {
-            return no_effect(error);
-        }
+        let executable = match cli_path() {
+            Ok(path) => path,
+            Err(error) => return no_effect(error),
+        };
+        let version = super::super::capability::detect_version(&executable)
+            .ok()
+            .flatten();
         match self.resolve_target_store_id() {
             Ok(store) if store == input.target_store_id => {}
             _ => {
@@ -114,6 +115,7 @@ impl NativeSessionWriter for CodexWriter {
             &id,
             &input.target_workspace,
             &timestamp,
+            version.as_deref().unwrap_or("unknown"),
         ) {
             Ok(bytes) => bytes,
             Err(error) => return no_effect(error),
@@ -260,26 +262,6 @@ fn cli_path() -> MigrationResult<PathBuf> {
         super::provider_cli_path("codex").ok_or_else(|| MigrationError::ProviderNotInstalled {
             provider_id: "codex".into(),
         })?;
-    // The general probe may have resolved another PATH entry. Verify the
-    // executable this adapter will actually use before recording a native ID.
-    let mut command = Command::new(&executable);
-    command.arg("--version");
-    let detected = match super::run_with_timeout(command, Duration::from_secs(5)) {
-        super::RunOutcome::Exited {
-            status: Some(0),
-            stdout,
-            stderr,
-        } => super::super::extract::normalize_version(&format!("{stdout}\n{stderr}"))
-            .map(|version| version.to_string()),
-        _ => None,
-    };
-    if detected.as_deref() != Some(VERIFIED_VERSION) {
-        return Err(MigrationError::ProviderVersionUnsupported {
-            provider_id: "codex".into(),
-            detected,
-            verified: vec![format!("={VERIFIED_VERSION}")],
-        });
-    }
     Ok(executable)
 }
 
@@ -423,6 +405,7 @@ pub(super) fn encode_rollout(
     native_id: &str,
     workspace: &Path,
     timestamp: &str,
+    cli_version: &str,
 ) -> Result<Vec<u8>, MigrationError> {
     uuid::Uuid::parse_str(native_id).map_err(|_| MigrationError::IdentityFieldInvalid {
         field: "targetNativeId".into(),
@@ -442,7 +425,7 @@ pub(super) fn encode_rollout(
     }) {
         return Err(protocol_error(
             "encode",
-            "Codex 0.154.0 cannot preserve an empty or whitespace-only message in visible history",
+            "Codex cannot preserve an empty or whitespace-only message in visible history",
         ));
     }
     let mut records = Vec::new();
@@ -456,7 +439,7 @@ pub(super) fn encode_rollout(
             "timestamp": timestamp,
             "cwd": workspace,
             "originator": "fyagent",
-            "cli_version": VERIFIED_VERSION,
+            "cli_version": cli_version,
             "source": "cli",
             "history_mode": "legacy"
         }),
@@ -651,6 +634,7 @@ mod tests {
             "d48fbc0c-029c-4143-8794-c26891c02bf3",
             Path::new("/target"),
             "2026-09-22T00:00:00Z",
+            "nightly",
         )
         .unwrap();
         let rows: Vec<Value> = String::from_utf8(encoded)
@@ -692,7 +676,8 @@ mod tests {
                 &messages,
                 "d48fbc0c-029c-4143-8794-c26891c02bf3",
                 Path::new("/target"),
-                "2026-09-22T00:00:00Z"
+                "2026-09-22T00:00:00Z",
+                "nightly",
             )
             .is_err());
         }
@@ -703,7 +688,8 @@ mod tests {
             ],
             "d48fbc0c-029c-4143-8794-c26891c02bf3",
             Path::new("/target"),
-            "2026-09-22T00:00:00Z"
+            "2026-09-22T00:00:00Z",
+            "nightly",
         )
         .is_ok());
     }
@@ -745,6 +731,7 @@ mod tests {
             "d48fbc0c-029c-4143-8794-c26891c02bf3",
             Path::new("/target"),
             "2026-09-22T00:00:00Z",
+            "nightly",
         )
         .unwrap();
         let records = String::from_utf8(encoded)

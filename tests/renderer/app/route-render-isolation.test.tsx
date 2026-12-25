@@ -1,5 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { act, render, screen } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { expect, it, vi } from "vitest";
 import { PersistentPrimaryOutlet } from "@/app/PersistentPrimaryOutlet";
@@ -22,7 +21,6 @@ vi.mock("@/app/primaryPages", () => ({
 }));
 
 it("does not rerender an already hidden page just because another route changes", async () => {
-  const user = userEvent.setup();
   const router = createMemoryRouter(
     [{ path: "*", element: <PersistentPrimaryOutlet /> }],
     {
@@ -34,16 +32,13 @@ it("does not rerender an already hidden page just because another route changes"
       <RouterProvider router={router} />
     </FeatureProvider>,
   );
-  const nav = within(
-    screen.getByRole("navigation", { name: "连接与能力分区" }),
-  );
   const skills = screen.getByText("Skills content");
   expect(skills).toBeVisible();
-  await user.click(nav.getByRole("link", { name: "软件列表" }));
+  await act(() => router.navigate("/connections/software?target=codex"));
   expect(await screen.findByText("Agents")).toBeVisible();
   expect(skills).not.toBeVisible();
   const hiddenCount = renders.skills;
-  await user.click(nav.getByRole("link", { name: "来源与账号" }));
+  await act(() => router.navigate("/connections/sources/auth"));
   expect(await screen.findByText("Auth")).toBeVisible();
   expect(renders.skills).toBe(hiddenCount);
   expect(screen.getByText("Skills content")).toBe(skills);

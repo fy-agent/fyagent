@@ -74,7 +74,7 @@ describe("session migration Tauri port", () => {
         role: "assistant",
         ts: 123,
         blocks: [
-          { type: "text", text: "  " },
+          { type: "text", text: "回复正文" },
           { type: "thinking", text: "隐藏推理" },
           { type: "tool_call", rawName: "bash", title: "pwd" },
           { type: "tool_result", preview: "/workspace" },
@@ -96,8 +96,9 @@ describe("session migration Tauri port", () => {
       {
         role: "assistant",
         ts: 123,
+        text: "回复正文",
         content:
-          "[Tool: bash] pwd\n\n/workspace\n\n[Image: image/png 42]\n\n已完成",
+          "回复正文\n\n[Tool: bash] pwd\n\n/workspace\n\n[Image: image/png 42]\n\n已完成",
       },
     ]);
   });

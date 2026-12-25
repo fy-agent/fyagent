@@ -673,12 +673,13 @@
   transition: none;
 }
 
-.fyw .fw-action:hover:not(:disabled) {
-  opacity: 0.88;
+.fyw .fw-actions .fw-action:hover:not(:disabled) {
+  box-shadow: 0 0 0 2px var(--rule);
 }
 
 .fyw .fw-actions .fw-action:disabled {
-  opacity: 0.66;
+  background: var(--shell);
+  color: var(--muted);
   cursor: not-allowed;
   transform: none;
 }

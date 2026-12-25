@@ -38,20 +38,30 @@ export function looksLikeSecretPlaintext(value: string): boolean {
 }
 
 function buildLocalCommandCatalog(): readonly CommandPaletteAction[] {
-  const pageActions: CommandPaletteAction[] = navigationItems.map((item) => ({
-    id: `route:${item.id}`,
-    title: `${item.sectionLabel} · ${item.label}`,
-    group: "页面导航",
-    keywords: [
-      item.label,
-      item.sectionLabel,
-      item.id,
-      item.path,
-      item.legacyPath,
-    ],
-    kind: "route",
-    destination: item.path,
-  }));
+  const pageActions: CommandPaletteAction[] = navigationItems
+    .filter((item) => item.id !== "agents")
+    .map((item) => ({
+      id: `route:${item.id}`,
+      title:
+        item.id === "sessions"
+          ? "工作台 · 会话"
+          : item.id === "prompts"
+            ? "数字人格"
+            : `${item.sectionLabel} · ${item.label}`,
+      group: "页面导航",
+      keywords: [
+        item.label,
+        item.sectionLabel,
+        item.id,
+        item.path,
+        item.legacyPath,
+      ],
+      kind: "route",
+      destination:
+        item.id === "prompts"
+          ? "/knowledge/instructions?view=persona"
+          : item.path,
+    }));
 
   // Reuse #504 single software registry (PRODUCT_DIRECTORY) — never a second software table.
   const softwareActions: CommandPaletteAction[] = PRODUCT_DIRECTORY.map(

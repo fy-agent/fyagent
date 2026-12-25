@@ -106,13 +106,11 @@ bodies or authentication material. Native history stays in the provider store.
   header and at least one nonblank user question followed by a nonblank final
   answer. Plain JSONL and bounded `.jsonl.zst` archives use the same
   classification. Once a complete turn exists, preserve other open questions.
-- Codex extraction fixtures cover 0.154.0 and 0.166.0. Stable versions from
-  0.154.0 up to 1.0.0 (exclusive), and headers without a CLI version, go
-  through the same full record checks. Preserve the recorded version in
-  `origin.cliVersion` when present. The local Codex probe's
-  `extractionSupported` means the app can inspect a source file. Only a
-  successful preview establishes that file's exportability. Verified native
-  write and continuation stages stay tied to the target CLI and store.
+- Never use an Agent version to enable, disable or warn about extraction,
+  writing or continuation. Version metadata is optional provenance only.
+  Check the actual format, installed writer and target store. A successful
+  preview establishes exportability for that file alone. Read back the
+  result with the target Agent before claiming native verification.
 - For a verified Codex writer, readiness requires a parseable UUID in the
   native `installation_id` (bounded read, at most 256 bytes). A failed read sets
   `writeSupported: false` and `targetStoreUnidentified` without creating either
@@ -237,8 +235,8 @@ These fixtures do not prove native process lifetime or another platform.
 
 - Good: an exact native readback verifies a newly allocated session while the
   old session and all Memory documents remain untouched.
-- Base: a version lacks a proven native writer; browsing remains available and
-  import explains that version's missing capability.
+- Base: an Agent lacks a native writer. Browsing remains available and
+  import explains the missing capability.
 - Bad: import exit zero, a disk scan, or manual confirmation turns every stage
   green; an uncertain timeout triggers another native write.
 

@@ -843,7 +843,7 @@
   color: var(--fy-accent-text);
   padding: 3px 9px;
   min-height: 30px;
-  border: 1px solid var(--fy-border-subtle);
+  border: 1px solid var(--fy-border-control);
   border-radius: var(--fy-radius-item);
   box-shadow: none;
 }

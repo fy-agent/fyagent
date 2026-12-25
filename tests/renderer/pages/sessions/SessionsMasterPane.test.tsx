@@ -20,7 +20,7 @@ describe("SessionsMasterPane keyboard export selection (#498)", () => {
   it("toggles native 4px Checkbox via Space without triggering parent listitem selection", async () => {
     const user = userEvent.setup();
     const onSelectSessionKey = vi.fn();
-    const onToggleSelectSession = vi.fn();
+    const onExport = vi.fn();
 
     render(
       <MemoryRouter>
@@ -39,10 +39,8 @@ describe("SessionsMasterPane keyboard export selection (#498)", () => {
           onChangeSearchQuery={vi.fn()}
           activeStableKey={null}
           onSelectSessionKey={onSelectSessionKey}
-          selectedKeys={new Set()}
-          onToggleSelectSession={onToggleSelectSession}
-          onSelectAllFiltered={vi.fn()}
-          onClearSelection={vi.fn()}
+          onExport={onExport}
+          onImport={vi.fn()}
           attempts={[]}
           attemptsError={false}
           attemptsLoadError={null}
@@ -53,24 +51,19 @@ describe("SessionsMasterPane keyboard export selection (#498)", () => {
       </MemoryRouter>,
     );
 
-    const checkbox = screen.getByRole("checkbox", {
-      name: "勾选以导出",
-    }) as HTMLInputElement;
-    expect(checkbox.tagName).toBe("INPUT");
-    expect(checkbox.type).toBe("checkbox");
-    expect(checkbox).toHaveClass("fy-control-checkbox");
-
+    await user.click(screen.getByRole("button", { name: "会话迁移" }));
+    await user.click(await screen.findByRole("button", { name: /导出会话/ }));
+    await user.click(await screen.findByRole("button", { name: /demo/ }));
+    const checkbox = await screen.findByRole("checkbox", { name: /选择会话/ });
     checkbox.focus();
     await user.keyboard(" ");
-    expect(onToggleSelectSession).toHaveBeenCalledTimes(1);
+    expect(checkbox).toBeChecked();
     expect(onSelectSessionKey).not.toHaveBeenCalled();
-
-    await user.keyboard("{Enter}");
+    await user.click(screen.getByRole("button", { name: "预览导出（1）" }));
+    expect(onExport).toHaveBeenCalledWith(
+      [sampleSession],
+      expect.any(HTMLElement),
+    );
     expect(onSelectSessionKey).not.toHaveBeenCalled();
-
-    const listItem = screen.getByRole("listitem");
-    listItem.focus();
-    await user.keyboard("{Enter}");
-    expect(onSelectSessionKey).toHaveBeenCalledTimes(1);
   });
 });

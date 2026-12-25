@@ -1,4 +1,5 @@
 import { expect, test, type Locator } from "@playwright/test";
+import { installRichTauriFeatureFixture } from "./support/features";
 
 import {
   boxesOverlap,
@@ -11,12 +12,11 @@ import {
 
 const primaryNavContract = [
   { path: "/workbench", label: "工作台" },
-  { path: "/knowledge/instructions", label: "资料与记忆" },
-  { path: "/connections/software", label: "连接与能力" },
+  { path: "/knowledge/instructions?view=persona", label: "数字人格" },
+  { path: "/connections/sources/models", label: "模型与账号" },
 ] as const;
 
 const visibleControlTestIds = [
-  "project-switcher",
   "command-palette-trigger",
   "system-safety-trigger",
   "theme-toggle",
@@ -27,13 +27,11 @@ const shellRegionTestIds = ["brand"] as const;
 const windowControlNames = ["最小化", "最大化/还原", "关闭"] as const;
 
 const primaryControlOrder = [
-  "project-switcher",
-  "command-palette-trigger",
-  "#/workbench",
-  "#/knowledge/instructions",
-  "#/connections/software",
-  "system-safety-trigger",
+  ...primaryNavContract.map(({ path }) => "#" + path),
+  "变更记录",
   "theme-toggle",
+  "system-safety-trigger",
+  "command-palette-trigger",
 ] as const;
 
 function routeLink(navigation: Locator, label: string): Locator {
@@ -67,7 +65,11 @@ test("keeps the 3-navigation shell visible, separate, and overflow-free", async 
     ),
     "TopBar must expose only the real Brand surface",
   ).toEqual([...shellRegionTestIds]);
-  await expect(topBar.getByRole("navigation")).toHaveCount(0);
+  await expect(topBar.getByRole("navigation", { name: "主导航" })).toHaveCount(
+    1,
+  );
+  await expect(page.getByTestId("project-switcher")).toHaveCount(0);
+  await expect(page.getByTestId("workspace-subnav")).toHaveCount(0);
 
   await expect(page.locator("[data-tauri-drag-region]")).toHaveCount(0);
   await expect(page.getByTestId("titlebar-drag-region")).toHaveCount(0);
@@ -77,11 +79,13 @@ test("keeps the 3-navigation shell visible, separate, and overflow-free", async 
   }
 
   const navigation = page.getByRole("navigation", { name: "主导航" });
-  await expect(navigation).toHaveAttribute("data-testid", "side-navigation");
+  await expect(page.getByTestId("side-navigation")).toHaveCount(0);
   await expect(navigation.getByRole("link")).toHaveCount(3);
   await expect(navigation.locator('a[href="#/health"]')).toHaveCount(0);
 
-  const primaryControls: Locator[] = [];
+  const primaryControls: Locator[] = [
+    topBar.getByRole("button", { name: "变更记录" }),
+  ];
   for (const { label } of primaryNavContract) {
     const link = routeLink(navigation, label);
     await expect(link).toBeVisible();
@@ -107,12 +111,12 @@ test("keeps the 3-navigation shell visible, separate, and overflow-free", async 
 
   const contentViewport = page.getByTestId("content-viewport");
   const contentBox = await requiredBox(contentViewport, "content viewport");
-  const navigationBox = await requiredBox(navigation, "side navigation");
+  const navigationBox = await requiredBox(navigation, "header navigation");
   expect(contentBox.width).toBeGreaterThan(0);
   expect(contentBox.height).toBeGreaterThan(0);
   expect(
     boxesOverlap(navigationBox, contentBox),
-    "Side navigation must not overlap the content viewport",
+    "Header navigation must not overlap the content viewport",
   ).toBe(false);
   expect(
     await contentViewport.evaluate((element) => element.textContent?.trim()),
@@ -140,27 +144,17 @@ test("keeps hash, selected link, and aria-current aligned for all 3 primary item
     await expect(selectedLinks).toHaveCount(1);
     await expect(selectedLinks).toHaveText(label);
     await expect(page.getByTestId("liquid-glass-lens")).toHaveCount(0);
-    await expect(link).toHaveClass(/fy-side-navigation-item-selected/);
     await expect(page.getByTestId("content-viewport")).not.toHaveText("");
-
-    const selectedLens = navigation.getByTestId("selection-lens");
-    await expect(selectedLens).toHaveCount(1);
+    await page.mouse.move(0, 0);
     await expect
-      .poll(
-        () =>
-          selectedLens.evaluate((element) => {
-            const style = getComputedStyle(element);
-            return (
-              style.borderColor !== "rgba(0, 0, 0, 0)" &&
-              style.boxShadow !== "none" &&
-              (style.backgroundColor !== "rgba(0, 0, 0, 0)" ||
-                style.backgroundImage !== "none")
-            );
-          }),
-        {
-          message:
-            "Selected navigation must settle on a CSS border, surface, and shadow",
-        },
+      .poll(() =>
+        link.evaluate((element) => {
+          const style = getComputedStyle(element);
+          return (
+            style.borderBottomColor !== "rgba(0, 0, 0, 0)" &&
+            parseFloat(style.borderBottomWidth) > 0
+          );
+        }),
       )
       .toBe(true);
   }
@@ -186,9 +180,7 @@ test("reaches every primary shell control with the keyboard in document order", 
           ).filter(
             (control) =>
               control.tabIndex >= 0 &&
-              control.closest(
-                '[data-testid="top-bar"], [data-testid="side-navigation"]',
-              ),
+              control.closest('[data-testid="top-bar"]'),
           ).length,
       ),
     "Renderer shell must contain the complete 3-nav keyboard path",
@@ -202,7 +194,8 @@ test("reaches every primary shell control with the keyboard in document order", 
         const activeElement = document.activeElement;
         return (
           activeElement?.getAttribute("data-testid") ??
-          activeElement?.getAttribute("href")
+          activeElement?.getAttribute("href") ??
+          activeElement?.getAttribute("aria-label")
         );
       })) ?? "",
     );
@@ -213,7 +206,7 @@ test("reaches every primary shell control with the keyboard in document order", 
   await expectHealthyPage(page, health);
 });
 
-test("supports arrow key movement and reduced motion in SideNavigation", async ({
+test("supports arrow key movement and reduced motion in the header", async ({
   page,
 }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
@@ -230,7 +223,7 @@ test("supports arrow key movement and reduced motion in SideNavigation", async (
   ).toBe("0s");
 
   await page.keyboard.press("ArrowDown");
-  const knowledgeLink = routeLink(navigation, "资料与记忆");
+  const knowledgeLink = routeLink(navigation, "数字人格");
   await expect(knowledgeLink).toBeFocused();
   expect(
     await knowledgeLink.evaluate(
@@ -239,10 +232,10 @@ test("supports arrow key movement and reduced motion in SideNavigation", async (
   ).not.toBe("none");
 
   await page.keyboard.press("ArrowDown");
-  await expect(routeLink(navigation, "连接与能力")).toBeFocused();
+  await expect(routeLink(navigation, "模型与账号")).toBeFocused();
 
   await page.keyboard.press("End");
-  await expect(page.getByTestId("theme-toggle")).toBeFocused();
+  await expect(routeLink(navigation, "模型与账号")).toBeFocused();
 
   await page.keyboard.press("Home");
   await expect(workbenchLink).toBeFocused();
@@ -250,27 +243,72 @@ test("supports arrow key movement and reduced motion in SideNavigation", async (
   await expectHealthyPage(page, health);
 });
 
-test("keeps the Software page mounted and skips the loading flash when switching to Models", async ({
+test("keeps session search across module changes and takes untargeted software links to the model overview", async ({
   page,
 }) => {
+  await installRichTauriFeatureFixture(page);
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/connections/software");
-
-  const subnav = page.getByTestId("workspace-subnav");
-  await subnav.getByRole("link", { name: "来源与账号", exact: true }).click();
-  await expect(page).toHaveURL(/#\/connections\/sources\/auth/);
-  await subnav.getByRole("link", { name: "模型配置", exact: true }).click();
-
-  await expect(page).toHaveURL(/#\/connections\/sources\/models/);
-  await expect(page.getByTestId("models-page")).toBeVisible();
+  await expect(page).toHaveURL(/#\/connections\/sources\/models$/);
+  await expect(page.getByTestId("models-overview")).toBeVisible();
+  const nav = page.getByRole("navigation", { name: "主导航" });
+  await routeLink(nav, "工作台").click();
+  const field = page.getByRole("searchbox", { name: "搜索会话" });
+  await field.fill("fyagent");
+  await routeLink(nav, "模型与账号").click();
+  await expect(field).toBeHidden();
+  await expect(page.getByTestId("models-overview")).toBeVisible();
+  await routeLink(nav, "工作台").click();
+  await expect(field).toHaveValue("fyagent");
   await expect(page.locator(".fy-feature-route-loading")).toHaveCount(0);
-  await expect(page.getByTestId("agents-page")).toBeHidden();
+  await expectHealthyPage(page, health);
+});
 
-  await subnav.getByRole("link", { name: "软件列表", exact: true }).click();
-  await expect(page).toHaveURL(/#\/connections\/software/);
-  await expect(page.getByTestId("agents-page")).toBeVisible();
-  await expect(page.getByTestId("models-page")).toBeHidden();
-  await expect(page.locator(".fy-feature-route-loading")).toHaveCount(0);
+test("offers one migration entry without a composer or a launcher", async ({
+  page,
+}) => {
+  await installRichTauriFeatureFixture(page);
+  const health = monitorPageHealth(page);
+  await openRendererPage(page, "/");
+  await expect(page).toHaveURL(/#\/workbench$/);
+  await expect(
+    page.getByRole("heading", { name: "会话", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", {
+      name: /在另一台电脑恢复|在 .* 中继续|划词改写|发送任务/,
+    }),
+  ).toHaveCount(0);
+  await expect(page.locator("textarea")).toHaveCount(0);
+  const trigger = page.getByRole("button", { name: "会话迁移" });
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: "会话迁移" });
+  for (const label of [/导出会话/, /导入会话/, /恢复记录/])
+    await expect(dialog.getByRole("button", { name: label })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+  await expectHealthyPage(page, health);
+});
 
+test("opens login from the overview and can return without starting a login", async ({
+  page,
+}) => {
+  await installRichTauriFeatureFixture(page);
+  const health = monitorPageHealth(page);
+  await openRendererPage(page, "/connections");
+  const overview = page.getByTestId("models-overview");
+  await expect(
+    overview.getByRole("button", { name: "一键配置主流大模型" }),
+  ).toBeVisible();
+  await expect(
+    overview.getByRole("button", { name: /克隆|导入.*连接|凭据仓/ }),
+  ).toHaveCount(0);
+  await overview.getByRole("button", { name: "添加账号" }).click();
+  const login = page.getByRole("dialog", { name: "添加官方账号" });
+  await expect(login).toBeVisible();
+  await login.getByRole("button", { name: "取消" }).click();
+  await page.getByRole("button", { name: "返回模型与账号" }).click();
+  await expect(overview).toBeVisible();
+  await expectNoHorizontalOverflow(page);
   await expectHealthyPage(page, health);
 });

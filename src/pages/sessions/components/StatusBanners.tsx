@@ -218,13 +218,11 @@ export function StatusBanners({
             <WarningIcon size={20} weight="bold" />
           </div>
           <div className="fy-status-banner-content">
-            <div className="fy-status-banner-title">
-              当前版本的恢复能力尚未验证
-            </div>
+            <div className="fy-status-banner-title">暂时无法恢复</div>
             <div className="fy-status-banner-desc">
-              当前无法将会话恢复到这个软件版本
+              暂时无法写入目标软件的会话记录
               {capabilityReason ? `（原因: ${capabilityReason}）` : ""}。
-              请使用同一软件的已支持版本。
+              请检查目标软件是否可用。
             </div>
           </div>
         </div>

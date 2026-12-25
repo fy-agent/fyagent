@@ -10,7 +10,7 @@ import { Dialog } from "../../../shared/ui/Dialog";
 import { Button } from "../../../shared/ui/Button";
 import type { DialogOriginRef } from "../../../shared/ui/dialogOrigin";
 import { FailureFeedback } from "./FailureFeedback";
-import { SessionEvidenceDetails } from "./SessionEvidenceDetails";
+
 import {
   readFailureFeedback,
   type SessionFailureFeedback,
@@ -19,7 +19,6 @@ import {
   buildPureTextPreview,
   canExportSession,
   getParentDirectory,
-  getSessionExtractionCompatibility,
   parseMigrationError,
   PROVIDER_LABELS,
   type MigratableSession,
@@ -90,6 +89,7 @@ export function ExportPreviewDialog({
     Array<{ target: ExportTargetItem; error: SessionFailureFeedback }>
   >([]);
 
+  const [previewIndex, setPreviewIndex] = useState(0);
   const [targetPath, setTargetPath] = useState("");
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<SessionFailureFeedback | null>(
@@ -130,6 +130,7 @@ export function ExportPreviewDialog({
       setBlockedItems([]);
       setLoadErrors([]);
       setPreviewedSessions([]);
+      setPreviewIndex(0);
       setExportResult(null);
 
       const loaded: MigratableSession[] = [];
@@ -247,27 +248,11 @@ export function ExportPreviewDialog({
     (sum, s) => sum + s.messages.length,
     0,
   );
-  const totalOmittedTools = previewedSessions.reduce(
-    (sum, s) => sum + s.extraction.omitted.toolEvents,
-    0,
-  );
-  const totalOmittedReasoning = previewedSessions.reduce(
-    (sum, s) => sum + s.extraction.omitted.reasoningBlocks,
-    0,
-  );
-  const tolerantSessions = previewedSessions.filter(
-    (session) => getSessionExtractionCompatibility(session).mode === "tolerant",
-  );
-  const singleTolerantCompat =
-    tolerantSessions.length === 1
-      ? getSessionExtractionCompatibility(tolerantSessions[0])
-      : undefined;
-
-  const samplePreview =
-    previewedSessions.length > 0
-      ? buildPureTextPreview(previewedSessions[0])
-      : "";
-
+  const currentPreview =
+    previewedSessions[previewIndex] ?? previewedSessions[0];
+  const samplePreview = currentPreview
+    ? buildPureTextPreview(currentPreview)
+    : "";
   const exportDir = exportResult ? getParentDirectory(exportResult.path) : "";
 
   return (
@@ -284,15 +269,15 @@ export function ExportPreviewDialog({
           : effectiveLoadingState === "error"
             ? "导出内容未通过格式或完整性校验"
             : targets.length > 1
-              ? `批量导出迁移包 (${targets.length} 个会话)`
-              : "导出迁移包 (纯文本 Q&A 问答)"
+              ? `预览导出（${targets.length} 条会话）`
+              : "预览导出"
       }
       description={
         exportResult
-          ? "已将所选会话打包保存至下方路径，复制到目标设备后拖入「导入会话包」即可恢复。"
+          ? "把文件复制到另一台电脑，在工作台的「会话迁移」里选择「导入会话」。"
           : effectiveLoadingState === "error"
             ? "部分所选会话存在格式不完整、答复尚未结束或读取失败等问题，暂无法整包导出。"
-            : "已自动定位本机会话源文件。仅导出用户提问与最终答复原文，剔除工具日志与思考过程。"
+            : "只保存提问和最终回复。项目文件和操作记录留在本机。"
       }
       actions={
         exportResult ? (
@@ -485,60 +470,9 @@ export function ExportPreviewDialog({
         {/* 状态 3：全组预览与校验完全通过 */}
         {!exportResult && effectiveLoadingState === "ready" && (
           <>
-            <div className="fy-export-stats-grid">
-              <div className="fy-stat-card">
-                <span className="fy-stat-label">导出快照数</span>
-                <span className="fy-stat-value">
-                  {previewedSessions.length} 个
-                </span>
-              </div>
-              <div className="fy-stat-card">
-                <span className="fy-stat-label">问答消息总数</span>
-                <span className="fy-stat-value">{totalMessages} 条</span>
-              </div>
-              <div className="fy-stat-card">
-                <span className="fy-stat-label">剔除工具事件</span>
-                <span className="fy-stat-value">{totalOmittedTools} 条</span>
-              </div>
-              <div className="fy-stat-card">
-                <span className="fy-stat-label">剔除思考过程</span>
-                <span className="fy-stat-value">
-                  {totalOmittedReasoning} 块
-                </span>
-              </div>
-            </div>
-
-            {tolerantSessions.length > 0 && (
-              <div
-                className="fy-field-hint"
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                  gap: "8px",
-                  padding: "8px 10px",
-                  borderRadius: "var(--fy-radius-compact)",
-                  background: "var(--fy-surface-inset)",
-                  border: "1px solid var(--fy-border)",
-                }}
-              >
-                <span
-                  className="fy-session-item-provider-tag"
-                  style={{
-                    color: "var(--fy-text-secondary)",
-                    textTransform: "none",
-                  }}
-                >
-                  {singleTolerantCompat?.badgeText ??
-                    `兼容模式提取（${tolerantSessions.length} 个新版 CLI 会话）`}
-                </span>
-                <span>
-                  {singleTolerantCompat?.detailHint ??
-                    "部分所选 Codex 会话来自尚未全量回归的 CLI 版本，当前已按兼容规则提取问答原文；建议导出前确认预览内容。"}
-                </span>
-              </div>
-            )}
-
+            <p>
+              {previewedSessions.length} 条会话，共 {totalMessages} 条消息
+            </p>
             <div className="fy-export-field-group">
               <label htmlFor="export-path-input" className="fy-field-label">
                 保存文件路径 (.json)：
@@ -564,8 +498,6 @@ export function ExportPreviewDialog({
                 </Button>
               </div>
               <div className="fy-field-hint">
-                已预设默认文件名 <code>{defaultFileName}</code>
-                ；无需查找原软件数据目录，点击「选择保存位置」挑选桌面或下载目录即可保存。
                 {defaultExportDir && !targetPath.trim() && (
                   <>
                     {" "}
@@ -588,16 +520,24 @@ export function ExportPreviewDialog({
             </div>
 
             <div className="fy-export-field-group">
-              <label className="fy-field-label">
-                问答纯文本预览 (首个会话样例)：
-              </label>
+              {previewedSessions.length > 1 && (
+                <select
+                  className="fy-control-select"
+                  aria-label="选择预览会话"
+                  value={previewIndex}
+                  onChange={(event) =>
+                    setPreviewIndex(Number(event.target.value))
+                  }
+                >
+                  {previewedSessions.map((session, index) => (
+                    <option key={session.snapshotId} value={index}>
+                      {index + 1}.{" "}
+                      {session.title || targets[index]?.title || "未命名会话"}
+                    </option>
+                  ))}
+                </select>
+              )}
               <div className="fy-pure-text-box">{samplePreview}</div>
-              {previewedSessions.map((session) => (
-                <SessionEvidenceDetails
-                  key={session.snapshotId}
-                  preview={session}
-                />
-              ))}
             </div>
           </>
         )}

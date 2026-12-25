@@ -1,31 +1,17 @@
-import {
-  useState,
-  useMemo,
-  useCallback,
-  useEffect,
-  useRef,
-  type MouseEvent,
-} from "react";
+import { useState, useMemo, useCallback, useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { DesktopIcon } from "@phosphor-icons/react/dist/csr/Desktop";
-import { DownloadSimpleIcon } from "@phosphor-icons/react/dist/csr/DownloadSimple";
-import { UploadSimpleIcon } from "@phosphor-icons/react/dist/csr/UploadSimple";
 
 import { useFeatures } from "../../shared/features/provider";
 import { featureKeys } from "../../shared/features/queries";
 import { detectRuntime } from "../../shared/platform/runtime";
-import {
-  formatPrimaryShortcut,
-  matchesPrimaryShortcutModifier,
-} from "../../shared/platform/shortcuts";
-import { Button } from "../../shared/ui/Button";
+import { matchesPrimaryShortcutModifier } from "../../shared/platform/shortcuts";
 import { SplitPanes } from "../../shared/ui/split/SplitPanes";
 import { useDialogState } from "../../shared/ui/useDialogState";
 import { usePersistentVisibility } from "../../shared/ui/PersistentSurface";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
 import type {
   LocalProviderProbe,
-  MigratableMessage,
   MigratableSession,
   RestoreAttempt,
   RestoreRequest,
@@ -55,7 +41,6 @@ import {
   unresolvedRestoreFeedback,
   type SessionFailureFeedback,
 } from "./failure-feedback";
-import type { ConversationTurn } from "./components/ConversationStream";
 import {
   ExportPreviewDialog,
   type ExportTargetItem,
@@ -64,13 +49,13 @@ import {
   ImportPackageDialog,
   type RestoredOpenTarget,
 } from "./components/ImportPackageDialog";
-import { RemapWorkspaceDialog } from "./components/RemapWorkspaceDialog";
 import { StartupGuideDialog } from "./components/StartupGuideDialog";
 import { getProviderOpenGuide } from "./provider-guides";
 import { SessionsDetailPane } from "./components/SessionsDetailPane";
 import { SessionsMasterPane } from "./components/SessionsMasterPane";
 
 import "./page.css";
+import "./threads.css";
 
 const EMPTY_MESSAGES: SessionMessage[] = [];
 
@@ -185,17 +170,11 @@ export function SessionsPage() {
   );
   const [providerFilter, setProviderFilter] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState("");
-  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
-  const [customWorkspaces, setCustomWorkspaces] = useState<
-    Record<string, string>
-  >({});
-
   const {
     data: sessions = [],
     isFetching: loadingSessions,
     isError: sessionsError,
     error: sessionsLoadError,
-    refetch: refetchSessions,
   } = useQuery<SessionMeta[]>({
     queryKey: ["sessions-list"],
     queryFn: async () => ports.sessions.listSessions(),
@@ -257,14 +236,37 @@ export function SessionsPage() {
     enabled: isNative && visible,
   });
 
-  const selectedSession = useMemo<SessionMeta | null>(() => {
-    if (sessions.length === 0 || !selectedSessionKey) return null;
+  const filteredSessions = useMemo(() => {
+    return sessions.filter((s: SessionMeta) => {
+      if (providerFilter !== "all" && s.providerId !== providerFilter) {
+        return false;
+      }
+      if (!searchQuery.trim()) return true;
+      const q = searchQuery.trim().toLowerCase();
+      const title = (s.title || "").toLowerCase();
+      const summary = (s.summary || "").toLowerCase();
+      const sId = s.sessionId.toLowerCase();
+      const pId = s.providerId.toLowerCase();
+      const dir = (s.projectDir || "").toLowerCase();
+      return (
+        title.includes(q) ||
+        summary.includes(q) ||
+        sId.includes(q) ||
+        pId.includes(q) ||
+        dir.includes(q)
+      );
+    });
+  }, [sessions, providerFilter, searchQuery]);
+
+  const selectedSession = useMemo(() => {
     return (
-      sessions.find(
-        (s: SessionMeta) => getSessionStableKey(s) === selectedSessionKey,
-      ) ?? null
+      filteredSessions.find(
+        (s) => getSessionStableKey(s) === selectedSessionKey,
+      ) ??
+      filteredSessions[0] ??
+      null
     );
-  }, [sessions, selectedSessionKey]);
+  }, [filteredSessions, selectedSessionKey]);
 
   const activeStableKey = selectedSession
     ? getSessionStableKey(selectedSession)
@@ -336,17 +338,8 @@ export function SessionsPage() {
   const rawMessages = sessionDetailData?.rawMessages ?? EMPTY_MESSAGES;
   const migratableSession = sessionDetailData?.migratable ?? null;
   const sourceReadError = sessionDetailData?.sourceReadError ?? null;
-  const extractionError = sessionDetailData?.extractionError ?? null;
 
-  const defaultWorkspaceFallback = useMemo(() => {
-    return sessions.find((s: SessionMeta) => s.projectDir)?.projectDir ?? "";
-  }, [sessions]);
-
-  const targetWorkspace = activeStableKey
-    ? (customWorkspaces[activeStableKey] ??
-      selectedSession?.projectDir ??
-      defaultWorkspaceFallback)
-    : (customWorkspaces["default"] ?? defaultWorkspaceFallback);
+  const targetWorkspace = selectedSession?.projectDir ?? "";
 
   const [exportTargets, setExportTargets, exportSessionKey] =
     useDialogState<ExportTargetItem[]>();
@@ -357,13 +350,11 @@ export function SessionsPage() {
     LocalProviderProbe
   > | null>(null);
   const importProbeGeneration = useRef(0);
-  const [remapOpen, setRemapOpen, remapSessionKey] = useDialogState<boolean>();
   const [guideTarget, setGuideTarget, guideSessionKey] =
     useDialogState<RestoredOpenTarget>();
 
   const [exportOriginRef] = useState<DialogOriginRef>({ current: null });
   const [importOriginRef] = useState<DialogOriginRef>({ current: null });
-  const [remapOriginRef] = useState<DialogOriginRef>({ current: null });
   const [guideOriginRef] = useState<DialogOriginRef>({ current: null });
 
   const [verifyingAttemptIds, setVerifyingAttemptIds] = useState<Set<string>>(
@@ -401,28 +392,6 @@ export function SessionsPage() {
       staleTime: 0,
     });
   }, [ports.sessions, queryClient]);
-
-  const filteredSessions = useMemo(() => {
-    return sessions.filter((s: SessionMeta) => {
-      if (providerFilter !== "all" && s.providerId !== providerFilter) {
-        return false;
-      }
-      if (!searchQuery.trim()) return true;
-      const q = searchQuery.toLowerCase();
-      const title = (s.title || "").toLowerCase();
-      const summary = (s.summary || "").toLowerCase();
-      const sId = s.sessionId.toLowerCase();
-      const pId = s.providerId.toLowerCase();
-      const dir = (s.projectDir || "").toLowerCase();
-      return (
-        title.includes(q) ||
-        summary.includes(q) ||
-        sId.includes(q) ||
-        pId.includes(q) ||
-        dir.includes(q)
-      );
-    });
-  }, [sessions, providerFilter, searchQuery]);
 
   const activeAttempt = useMemo<RestoreAttempt | null>(() => {
     if (viewMode === "attempts") {
@@ -492,101 +461,25 @@ export function SessionsPage() {
 
   const capabilityReason = restoreSupport.reason;
 
-  const conversationTurns = useMemo<ConversationTurn[]>(() => {
-    if (!migratableSession) return [];
-
-    const turns: ConversationTurn[] = [];
-    let currentTurn = 1;
-    let pendingUserMsg: MigratableMessage | undefined;
-
-    for (const msg of migratableSession.messages) {
-      if (msg.kind === "userText") {
-        if (pendingUserMsg) {
-          turns.push({
-            turnNumber: currentTurn,
-            userMessage: pendingUserMsg,
-            isIndeterminate: false,
-            isIncomplete: true,
-          });
-          currentTurn += 1;
-        }
-        pendingUserMsg = msg;
-      } else if (msg.kind === "assistantFinal") {
-        turns.push({
-          turnNumber: currentTurn,
-          userMessage: pendingUserMsg,
-          assistantMessage: msg,
-          isIndeterminate: false,
-          isIncomplete: false,
-        });
-        currentTurn += 1;
-        pendingUserMsg = undefined;
+  const handleOpenExport = useCallback(
+    (items?: SessionMeta[], origin?: HTMLElement | null) => {
+      const chosen = items ?? (selectedSession ? [selectedSession] : []);
+      if (!chosen.length) {
+        notify({ tone: "info", title: "请先选择会话" });
+        return;
       }
-    }
-
-    if (pendingUserMsg) {
-      turns.push({
-        turnNumber: currentTurn,
-        userMessage: pendingUserMsg,
-        isIndeterminate: false,
-        isIncomplete: true,
-      });
-    }
-
-    return turns;
-  }, [migratableSession]);
-
-  const hasIndeterminate = Boolean(
-    extractionError?.code === "finalAnswerIndeterminate" ||
-      extractionError?.code?.toLowerCase().includes("indeterminate"),
+      exportOriginRef.current = origin ?? null;
+      setExportTargets(
+        chosen.map((s) => ({
+          providerId: s.providerId,
+          sourcePath: s.sourcePath ?? "",
+          sessionId: s.sessionId,
+          title: s.title || s.sessionId,
+        })),
+      );
+    },
+    [exportOriginRef, notify, selectedSession, setExportTargets],
   );
-
-  const hasIncomplete = useMemo(
-    () => conversationTurns.some((t) => t.isIncomplete),
-    [conversationTurns],
-  );
-
-  const chosenSessions = useMemo(
-    () =>
-      selectedKeys.size > 0
-        ? sessions.filter((s) => selectedKeys.has(getSessionStableKey(s)))
-        : selectedSession
-          ? [selectedSession]
-          : [],
-    [selectedKeys, sessions, selectedSession],
-  );
-
-  const handleOpenExport = useCallback(() => {
-    const targets: ExportTargetItem[] = chosenSessions.map((s) => ({
-      providerId: s.providerId,
-      sourcePath: s.sourcePath || "",
-      sessionId: s.sessionId,
-      title: s.title || s.sessionId,
-    }));
-
-    if (targets.length === 0) {
-      notify({
-        tone: "info",
-        title: "请先选择会话",
-        description: "未选中任何有效会话以供导出。",
-      });
-      return;
-    }
-
-    setExportTargets(targets);
-  }, [chosenSessions, notify, setExportTargets]);
-
-  const handleExportCurrentSession = useCallback(() => {
-    if (!selectedSession) return;
-    setExportTargets([
-      {
-        providerId: selectedSession.providerId,
-        sourcePath: selectedSession.sourcePath || "",
-        sessionId: selectedSession.sessionId,
-        title: selectedSession.title || selectedSession.sessionId,
-      },
-    ]);
-  }, [selectedSession, setExportTargets]);
 
   const handleOpenImport = useCallback(() => {
     const generation = ++importProbeGeneration.current;
@@ -606,9 +499,7 @@ export function SessionsPage() {
       });
   }, [queryClient, refetchLocalProbes]);
 
-  const hasOpenDialog = Boolean(
-    exportTargets || importOpen || remapOpen || guideTarget,
-  );
+  const hasOpenDialog = Boolean(exportTargets || importOpen || guideTarget);
   useEffect(() => {
     if (!visible || hasOpenDialog) return;
 
@@ -671,29 +562,6 @@ export function SessionsPage() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [visible, hasOpenDialog, handleOpenExport, handleOpenImport]);
-
-  const toggleSelectSession = (stableKey: string, e?: MouseEvent) => {
-    e?.stopPropagation();
-    setSelectedKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(stableKey)) {
-        next.delete(stableKey);
-      } else {
-        next.add(stableKey);
-      }
-      return next;
-    });
-  };
-
-  const selectAllFiltered = () => {
-    setSelectedKeys(
-      new Set(filteredSessions.map((s: SessionMeta) => getSessionStableKey(s))),
-    );
-  };
-
-  const clearSelection = () => {
-    setSelectedKeys(new Set());
-  };
 
   const handleExport = async (
     itemsToExport: Array<{ providerId: string; sourcePath: string }>,
@@ -988,11 +856,13 @@ export function SessionsPage() {
     ],
   );
 
-  // Automatically trigger readback verification once when selecting a nativeWritten attempt
+  // Opening the workbench or filtering can change the preview. Only a
+  // deliberate selection may start a native check of a previous import.
   useEffect(() => {
     if (
       !visible ||
       importOpen ||
+      (viewMode === "sessions" && activeStableKey !== selectedSessionKey) ||
       !activeAttempt ||
       activeAttempt.stage !== "nativeWritten"
     ) {
@@ -1008,6 +878,9 @@ export function SessionsPage() {
     void handleVerifyReadback(activeAttempt);
   }, [
     activeAttempt,
+    activeStableKey,
+    selectedSessionKey,
+    viewMode,
     handleVerifyReadback,
     importOpen,
     verifyingAttemptIds,
@@ -1174,10 +1047,8 @@ export function SessionsPage() {
         <div className="fy-browser-native-blocker" role="status">
           <div className="fy-blocker-card">
             <DesktopIcon size={44} weight="duotone" />
-            <h1>会话跨设备恢复需在桌面端运行</h1>
-            <p>
-              请在 FyAgent 桌面客户端打开会话中心，读取本机会话并创建恢复包。
-            </p>
+            <h1>本机会话</h1>
+            <p>在 FyAgent 桌面端查看和迁移本机的会话。</p>
           </div>
         </div>
       </div>
@@ -1186,47 +1057,11 @@ export function SessionsPage() {
 
   return (
     <div ref={pageRef} className="fy-sessions-page" data-testid="sessions-page">
-      <header className="fy-sessions-topbar">
-        <div className="fy-sessions-breadcrumb">
-          <h1 className="fy-sessions-title">会话中心</h1>
-          <span>/</span>
-          <span className="fy-crumb-current">跨设备会话恢复与浏览</span>
-        </div>
-
-        <div className="fy-sessions-top-actions">
-          <Button dialogOriginRef={importOriginRef} onClick={handleOpenImport}>
-            <UploadSimpleIcon size={16} />
-            <span>导入会话包 ({formatPrimaryShortcut("I")})</span>
-          </Button>
-
-          {chosenSessions.length > 1 ? (
-            <Button
-              className="fy-control-button-primary"
-              dialogOriginRef={exportOriginRef}
-              onClick={handleOpenExport}
-            >
-              <DownloadSimpleIcon size={16} weight="bold" />
-              <span>批量导出 ({chosenSessions.length} 个会话)</span>
-            </Button>
-          ) : (
-            <Button
-              className="fy-control-button-primary"
-              dialogOriginRef={exportOriginRef}
-              disabled={chosenSessions.length === 0}
-              onClick={handleOpenExport}
-            >
-              <DownloadSimpleIcon size={16} weight="bold" />
-              <span>导出选中会话 ({formatPrimaryShortcut("E")})</span>
-            </Button>
-          )}
-        </div>
-      </header>
-
       <SplitPanes
         className="fy-sessions-split-layout"
         stackedPaneHeight={500}
-        minWidths={[280, 480]}
-        defaultWidths={[340, 700]}
+        minWidths={[392, 360]}
+        defaultWidths={[615, 570]}
         flexiblePane={1}
         separatorLabels={["调整会话列表与详情宽度"]}
       >
@@ -1238,19 +1073,18 @@ export function SessionsPage() {
           loadingSessions={loadingSessions}
           sessionsError={sessionsError}
           sessionsLoadError={sessionsLoadError}
-          onRefetchSessions={() =>
-            void refetchSessions({ cancelRefetch: false })
-          }
+          onRefetchSessions={() => void refreshSessions()}
+          onImport={(origin) => {
+            importOriginRef.current = origin;
+            handleOpenImport();
+          }}
+          onExport={handleOpenExport}
           providerFilter={providerFilter}
           onChangeProviderFilter={setProviderFilter}
           searchQuery={searchQuery}
           onChangeSearchQuery={setSearchQuery}
           activeStableKey={activeStableKey}
           onSelectSessionKey={setSelectedSessionKey}
-          selectedKeys={selectedKeys}
-          onToggleSelectSession={toggleSelectSession}
-          onSelectAllFiltered={selectAllFiltered}
-          onClearSelection={clearSelection}
           attempts={attempts}
           attemptsError={attemptsError}
           attemptsLoadError={attemptsLoadError}
@@ -1279,24 +1113,14 @@ export function SessionsPage() {
           isCapabilityVerified={isCapabilityVerified}
           isProbeError={isProbeError}
           capabilityReason={capabilityReason}
-          targetWorkspace={targetWorkspace}
-          sourceRead={sessionDetailData?.sourceRead ?? "pending"}
           loadingDetail={loadingDetail}
           migratableSession={migratableSession}
           sourceReadError={viewMode === "sessions" ? sourceReadError : null}
-          extractionError={viewMode === "sessions" ? extractionError : null}
-          hasIndeterminate={hasIndeterminate}
-          hasIncomplete={hasIncomplete}
-          conversationTurns={conversationTurns}
           rawMessages={rawMessages}
           readbackError={activeReadbackError}
           reviewingAttempts={reviewingAttempts}
           verifyingReadback={isActiveAttemptVerifying}
-          exportOriginRef={exportOriginRef}
-          remapOriginRef={remapOriginRef}
           guideOriginRef={guideOriginRef}
-          onExportCurrent={handleExportCurrentSession}
-          onOpenRemap={() => setRemapOpen(true)}
           onOpenGuide={() => openGuideFor()}
           onResumeInTarget={() => void handleResumeInTarget()}
           onRetrySource={() => {
@@ -1444,32 +1268,6 @@ export function SessionsPage() {
           }
         }}
       />
-
-      {remapOpen && (
-        <RemapWorkspaceDialog
-          key={remapSessionKey}
-          open={Boolean(remapOpen)}
-          onOpenChange={(open) => {
-            if (!open) setRemapOpen(null);
-          }}
-          currentPath={targetWorkspace}
-          onSave={async (newPath) => {
-            if (activeStableKey) {
-              setCustomWorkspaces((prev) => ({
-                ...prev,
-                [activeStableKey]: newPath,
-              }));
-            }
-            notify({
-              tone: "success",
-              title: "已更新工作区绑定",
-              description: `目标本地工作区已更新为: ${newPath}`,
-            });
-          }}
-          onPickDirectory={() => ports.sessions.pickDirectory()}
-          originRef={remapOriginRef}
-        />
-      )}
 
       {guideTarget && (
         <StartupGuideDialog

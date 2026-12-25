@@ -57,6 +57,10 @@ function LegacyRouteRedirect() {
 function createSectionPrefixRedirect(legacyAlias: LegacyRoutePath) {
   return function SectionPrefixRedirect() {
     const { search } = useLocation();
+    if (!search && legacyAlias === "/prompts")
+      return <Navigate to={PERSONA_HOME} replace />;
+    if (!search && legacyAlias === "/agents")
+      return <Navigate to="/connections/sources/models" replace />;
     const destination =
       resolveLegacyRoute(legacyAlias, search) ??
       "/workbench?fallback=unknown-route";
@@ -105,7 +109,7 @@ export const appRoutes: RouteObject[] = [
       {
         errorElement: <RootError />,
         children: [
-          { index: true, element: <Navigate to={PERSONA_HOME} replace /> },
+          { index: true, element: <Navigate to="/workbench" replace /> },
           ...legacyRoutes,
           ...sectionPrefixRedirects,
           {

@@ -7,7 +7,6 @@ const repositoryRoot = path.resolve(scriptDirectory, "..");
 
 export const RENDERER_ROUTE_ENTRIES = Object.freeze([
   "pages/agents/Page.tsx",
-  "pages/agents/WorkbenchHome.tsx",
   "pages/auth/Page.tsx",
   "pages/models/Page.tsx",
   "pages/skills/Page.tsx",
@@ -68,7 +67,6 @@ export const RENDERER_DEFERRED_SHELL_ENTRIES = Object.freeze([
   "shared/features/usage-quota-ui/UsageQuotaDialog.tsx",
 ]);
 
-const guide = "pages/agents/FirstUseGuide.tsx";
 const updateSection = "shared/features/app-updater-ui/UpdateSection.tsx";
 
 export const RENDERER_NESTED_SUBSCRIPTION_PORT = Object.freeze({
@@ -146,7 +144,6 @@ export async function verifyRouteChunks({
     ...RENDERER_DEFERRED_PORT_ENTRIES,
     ...RENDERER_DEFERRED_SHELL_ENTRIES,
     updateSection,
-    guide,
   ]) {
     if (initialKeys.has(key)) {
       throw new Error(
@@ -189,25 +186,12 @@ export async function verifyRouteChunks({
     throw new Error("Renderer About dialog must lazy-load the update section");
   }
 
-  const guideChunk = assertManifestRecord(manifest, guide);
-  for (const host of [
-    "pages/agents/Page.tsx",
+  for (const retired of [
+    "pages/agents/FirstUseGuide.tsx",
     "pages/agents/WorkbenchHome.tsx",
   ]) {
-    if (
-      guideChunk.isDynamicEntry !== true ||
-      !guideChunk.file.endsWith(".js") ||
-      !assertManifestRecord(manifest, host).dynamicImports?.includes(guide) ||
-      collectStaticClosure(manifest, [host]).has(guide)
-    ) {
-      throw new Error(`Renderer ${host} must lazy-load the first-use guide`);
-    }
-  }
-  const guideBytes = await assetSize(distributionDirectory, guideChunk.file);
-  if (guideBytes > budget.routeChunkBytes) {
-    throw new Error(
-      `Renderer first-use guide exceeds ${budget.routeChunkBytes} bytes (${guideBytes})`,
-    );
+    if (manifest[retired])
+      throw new Error("Retired workbench entry in renderer: " + retired);
   }
 
   const nested = RENDERER_NESTED_SUBSCRIPTION_PORT;

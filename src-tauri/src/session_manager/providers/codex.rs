@@ -67,14 +67,35 @@ pub fn session_roots() -> Vec<PathBuf> {
     ]
 }
 
+// Codex wraps requests containing attachments in a generated file list.
+// Extract the request before shortening the title. Leave the transcript intact.
+fn display_title(text: &str) -> String {
+    let request = text
+        .trim()
+        .strip_prefix("# Files mentioned by the user:")
+        .and_then(|body| body.split_once("# My request:"))
+        .map(|(_, request)| request.trim())
+        .filter(|request| !request.is_empty())
+        .unwrap_or(text);
+    truncate_summary(request, TITLE_MAX_CHARS)
+}
+
 fn scan_sessions_in_roots(roots: &[PathBuf]) -> Vec<SessionMeta> {
-    let thread_titles = load_thread_titles();
-    scan_sessions_in_roots_with_titles(roots, &thread_titles)
+    let mut usage = ThreadIndex::default();
+    let thread_titles = load_thread_titles(&mut usage);
+    let mut sessions = scan_sessions_in_roots_with_titles(roots, &thread_titles, &usage);
+    for session in &mut sessions {
+        if let Some(total) = usage.tokens.get(&session.session_id) {
+            session.total_tokens = Some(*total);
+        }
+    }
+    sessions
 }
 
 fn scan_sessions_in_roots_with_titles(
     roots: &[PathBuf],
     thread_titles: &HashMap<String, String>,
+    index: &ThreadIndex,
 ) -> Vec<SessionMeta> {
     let mut files = Vec::new();
     for root in roots {
@@ -83,10 +104,31 @@ fn scan_sessions_in_roots_with_titles(
 
     // 缓存里只放文件本身解析出的结果；线程标题来自外部索引 / 数据库，
     // 每轮重新读取后再覆盖上去，和逐个调用 parse_session_with_titles 等价。
-    let mut sessions = PARSE_CACHE.scan(files, scan_session_file);
+    // The file list owns membership. Never follow a path supplied by the DB.
+    let mut sessions = Vec::new();
+    files.retain(|path| {
+        if !is_compressed_rollout(path) {
+            return true;
+        }
+        let Some(indexed) = index
+            .rollouts
+            .get(&path.with_extension(""))
+            .or_else(|| index.rollouts.get(path))
+        else {
+            return true;
+        };
+        if let Some(meta) = indexed {
+            sessions.push(SessionMeta {
+                source_path: Some(path.to_string_lossy().into_owned()),
+                ..meta.clone()
+            });
+        }
+        false
+    });
+    sessions.extend(PARSE_CACHE.scan(files, scan_session_file));
     for meta in &mut sessions {
         if let Some(title) = thread_titles.get(&meta.session_id) {
-            meta.title = Some(truncate_summary(title, TITLE_MAX_CHARS));
+            meta.title = Some(display_title(title));
         }
     }
     sessions
@@ -95,22 +137,34 @@ fn scan_sessions_in_roots_with_titles(
 /// 会话页每次打开都会全量扫描；没变过的文件直接复用上次的解析结果。
 static PARSE_CACHE: LazyLock<FileParseCache> = LazyLock::new(FileParseCache::new);
 
-fn load_thread_titles() -> HashMap<String, String> {
+#[derive(Default)]
+struct ThreadIndex {
+    tokens: HashMap<String, u64>,
+    // None is an identified subagent, which is not a separate user conversation.
+    rollouts: HashMap<PathBuf, Option<SessionMeta>>,
+}
+
+fn load_thread_titles(usage: &mut ThreadIndex) -> HashMap<String, String> {
     let config_dir = get_codex_config_dir();
     let config_text = read_codex_config_text().unwrap_or_default();
     let db_paths: Vec<PathBuf> = codex_state_db_paths(&config_dir, &config_text)
         .into_iter()
         .collect();
-    load_thread_titles_from_paths(&config_dir.join(CODEX_SESSION_INDEX_FILENAME), &db_paths)
+    load_thread_titles_from_paths(
+        &config_dir.join(CODEX_SESSION_INDEX_FILENAME),
+        &db_paths,
+        usage,
+    )
 }
 
 fn load_thread_titles_from_paths(
     session_index_path: &Path,
     db_paths: &[PathBuf],
+    usage: &mut ThreadIndex,
 ) -> HashMap<String, String> {
     let mut titles = load_thread_titles_from_session_index(session_index_path);
     for db_path in db_paths {
-        titles.extend(load_thread_titles_from_db(db_path));
+        titles.extend(load_thread_titles_from_db(db_path, usage));
     }
     titles
 }
@@ -151,7 +205,7 @@ fn load_thread_titles_from_session_index(index_path: &Path) -> HashMap<String, S
     titles
 }
 
-fn load_thread_titles_from_db(db_path: &Path) -> HashMap<String, String> {
+fn load_thread_titles_from_db(db_path: &Path, usage: &mut ThreadIndex) -> HashMap<String, String> {
     if !db_path.exists() {
         return HashMap::new();
     }
@@ -177,6 +231,58 @@ fn load_thread_titles_from_db(db_path: &Path) -> HashMap<String, String> {
             db_path.display()
         );
         return HashMap::new();
+    }
+
+    // Older stores can lack usage. Keep titles available even without this column.
+    if let Ok(mut stmt) = conn.prepare("SELECT id, tokens_used FROM threads WHERE tokens_used > 0")
+    {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+        }) {
+            usage.tokens.extend(rows.flatten());
+        }
+    }
+
+    // Listing compressed history should not decompress thousands of transcripts.
+    // Databases missing these fields fall back to the existing file reader.
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT rollout_path,id,source,cwd,substr(title,1,4096),created_at,updated_at FROM threads",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            let path = PathBuf::from(row.get::<_, String>(0)?);
+            let session_id: String = row.get(1)?;
+            let source: String = row.get(2)?;
+            let subagent = serde_json::from_str::<Value>(&source)
+                .ok()
+                .is_some_and(|v| is_subagent_source(Some(&v)));
+            let project_dir = row.get::<_, Option<String>>(3)?;
+            let title = row
+                .get::<_, Option<String>>(4)?
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| display_title(&t));
+            let created_at = row.get::<_, i64>(5)?.checked_mul(1000);
+            let last_active_at = row.get::<_, i64>(6)?.checked_mul(1000);
+            Ok((
+                path,
+                (!subagent).then_some(SessionMeta {
+                    provider_id: PROVIDER_ID.into(),
+                    session_id,
+                    project_dir,
+                    title,
+                    created_at,
+                    last_active_at,
+                    total_tokens: None,
+                    summary: None,
+                    source_path: None,
+                    resume_command: None,
+                }),
+            ))
+        }) {
+            usage.rollouts.extend(rows.flatten().filter(|(_, meta)| {
+                meta.as_ref()
+                    .is_none_or(|m| !m.session_id.is_empty() && m.title.is_some())
+            }));
+        }
     }
 
     // Mirror Codex's own `distinct_thread_metadata_title`: keep a title only
@@ -2028,7 +2134,8 @@ fn parse_session_lines(
         }
     }
 
-    // Extract last_active_at and summary from tail lines (reverse order)
+    // A rollout may have a running total even if the state DB is absent.
+    let mut total_tokens = None;
     let mut last_active_at: Option<i64> = None;
     let mut summary: Option<String> = None;
 
@@ -2037,6 +2144,13 @@ fn parse_session_lines(
             Ok(parsed) => parsed,
             Err(_) => continue,
         };
+        if total_tokens.is_none()
+            && value.pointer("/payload/type").and_then(Value::as_str) == Some("token_count")
+        {
+            total_tokens = value
+                .pointer("/payload/info/total_token_usage/total_tokens")
+                .and_then(Value::as_u64);
+        }
         if last_active_at.is_none() {
             last_active_at = value.get("timestamp").and_then(parse_timestamp_to_ms);
         }
@@ -2050,7 +2164,7 @@ fn parse_session_lines(
                 }
             }
         }
-        if last_active_at.is_some() && summary.is_some() {
+        if last_active_at.is_some() && summary.is_some() && total_tokens.is_some() {
             break;
         }
     }
@@ -2060,8 +2174,8 @@ fn parse_session_lines(
 
     let title = thread_titles
         .get(&session_id)
-        .map(|t| truncate_summary(t, TITLE_MAX_CHARS))
-        .or_else(|| first_user_message.map(|t| truncate_summary(&t, TITLE_MAX_CHARS)))
+        .map(|t| display_title(t))
+        .or_else(|| first_user_message.map(|t| display_title(&t)))
         .or_else(|| {
             project_dir
                 .as_deref()
@@ -2080,6 +2194,7 @@ fn parse_session_lines(
         created_at,
         last_active_at,
         source_path: Some(path.to_string_lossy().to_string()),
+        total_tokens,
         resume_command: if is_compressed_rollout(path) {
             None
         } else {
@@ -2232,6 +2347,16 @@ mod tests {
     }
 
     #[test]
+    fn attachment_titles_start_at_the_request() {
+        let title = format!(
+            "# Files mentioned by the user:\n{}\n# My request:\n检查进展",
+            "a".repeat(200)
+        );
+        assert_eq!(display_title(&title), "检查进展");
+        assert_eq!(display_title("自定义标题"), "自定义标题");
+    }
+
+    #[test]
     fn scan_sessions_in_roots_includes_active_and_archived_files() {
         let temp = tempdir().expect("tempdir");
         let active = temp.path().join("sessions");
@@ -2280,7 +2405,8 @@ mod tests {
         let archive = zstd::encode_all(plain.as_bytes(), 1).unwrap();
         std::fs::write(&path, &archive).unwrap();
         let roots = [temp.path().to_owned()];
-        let scan = || scan_sessions_in_roots_with_titles(&roots, &HashMap::new());
+        let scan =
+            || scan_sessions_in_roots_with_titles(&roots, &HashMap::new(), &ThreadIndex::default());
         let sessions = scan();
         assert_eq!(sessions.len(), 1);
         let meta = &sessions[0];
@@ -2322,7 +2448,7 @@ mod tests {
                 .code(),
             "finalAnswerIndeterminate"
         );
-        assert!(!capability::build_probe("codex", Some("0.155.0".into())).write_supported);
+        assert!(capability::build_probe("codex", true).write_supported);
         assert!(delete_session(temp.path(), &path, "archive-id").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), archive);
 
@@ -2367,6 +2493,57 @@ mod tests {
             .expect("delete session");
 
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn indexed_archives_require_an_existing_file_and_skip_subagents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE threads(id TEXT, rollout_path TEXT, source TEXT, cwd TEXT, title TEXT, created_at INTEGER, updated_at INTEGER, tokens_used INTEGER,first_user_message TEXT);").unwrap();
+        for (id, source) in [
+            ("kept", "vscode"),
+            ("hidden", r#"{"subagent":"review"}"#),
+            ("gone", "cli"),
+        ] {
+            let path = tmp.path().join(format!("rollout-{id}.jsonl"));
+            if id != "gone" {
+                std::fs::write(path.with_extension("jsonl.zst"), b"index only").unwrap();
+            }
+            conn.execute(
+                "INSERT INTO threads VALUES (?1,?2,?3,'/work','hello',100,200,13,NULL)",
+                rusqlite::params![id, path.to_string_lossy(), source],
+            )
+            .unwrap();
+        }
+        let mut index = ThreadIndex::default();
+        let titles = load_thread_titles_from_db(&db, &mut index);
+        let sessions =
+            scan_sessions_in_roots_with_titles(&[tmp.path().to_path_buf()], &titles, &index);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "kept");
+        assert_eq!(sessions[0].last_active_at, Some(200000));
+        assert!(sessions[0]
+            .source_path
+            .as_deref()
+            .unwrap()
+            .ends_with(".jsonl.zst"));
+    }
+
+    #[test]
+    fn uses_cumulative_usage_once_and_does_not_depend_on_a_custom_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("state.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE threads(id TEXT, title TEXT, first_user_message TEXT, tokens_used INTEGER); INSERT INTO threads VALUES ('abc','question','question', 4321);").unwrap();
+        let mut usage = ThreadIndex::default();
+        assert!(load_thread_titles_from_db(&db, &mut usage).is_empty());
+        assert_eq!(usage.tokens.get("abc"), Some(&4321));
+        let head =
+            vec![serde_json::json!({"type":"session_meta","payload":{"id":"abc"}}).to_string()];
+        let tail=[500,1234].map(|n|serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":n}}}}).to_string()).to_vec();
+        let session = parse_session_lines(&db, head, tail, &HashMap::new()).unwrap();
+        assert_eq!(session.total_tokens, Some(1234));
     }
 
     #[test]
@@ -2507,7 +2684,7 @@ mod tests {
         .expect("insert first-message title");
         drop(conn);
 
-        let titles = load_thread_titles_from_db(&db_path);
+        let titles = load_thread_titles_from_db(&db_path, &mut ThreadIndex::default());
 
         assert_eq!(
             titles.get("thread-1").map(String::as_str),
@@ -2541,7 +2718,7 @@ mod tests {
         .expect("insert first-message title");
         drop(conn);
 
-        let titles = load_thread_titles_from_db(&db_path);
+        let titles = load_thread_titles_from_db(&db_path, &mut ThreadIndex::default());
 
         // Kept: title present and no first message to compare against.
         assert_eq!(
@@ -2605,7 +2782,8 @@ mod tests {
         .expect("insert first-message sqlite title");
         drop(conn);
 
-        let titles = load_thread_titles_from_paths(&index_path, &[db_path]);
+        let titles =
+            load_thread_titles_from_paths(&index_path, &[db_path], &mut ThreadIndex::default());
 
         assert_eq!(
             titles.get("thread-1").map(String::as_str),

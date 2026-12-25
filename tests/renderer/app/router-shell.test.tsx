@@ -29,7 +29,7 @@ vi.mock("@samasante/liquid-glass", () => ({
 }));
 
 const canonicalNavigationContract = [
-  { path: "/workbench", primaryLabel: "工作台", pageTestId: "workbench-home" },
+  { path: "/workbench", primaryLabel: "工作台", pageTestId: "sessions-page" },
   {
     path: "/workbench/sessions",
     primaryLabel: "工作台",
@@ -37,37 +37,37 @@ const canonicalNavigationContract = [
   },
   {
     path: "/knowledge/instructions",
-    primaryLabel: "资料与记忆",
+    primaryLabel: "数字人格",
     pageTestId: "prompts-page",
   },
   {
     path: "/knowledge/memory",
-    primaryLabel: "资料与记忆",
+    primaryLabel: "数字人格",
     pageTestId: "memory-page",
   },
   {
-    path: "/connections/software",
-    primaryLabel: "连接与能力",
+    path: "/connections/software?target=codex&section=models",
+    primaryLabel: "模型与账号",
     pageTestId: "agents-page",
   },
   {
     path: "/connections/sources/auth",
-    primaryLabel: "连接与能力",
+    primaryLabel: "模型与账号",
     pageTestId: "auth-page",
   },
   {
     path: "/connections/sources/models",
-    primaryLabel: "连接与能力",
+    primaryLabel: "模型与账号",
     pageTestId: "models-page",
   },
   {
     path: "/connections/capabilities/skills",
-    primaryLabel: "连接与能力",
+    primaryLabel: "数字人格",
     pageTestId: "skills-page",
   },
   {
     path: "/connections/capabilities/mcp",
-    primaryLabel: "连接与能力",
+    primaryLabel: "数字人格",
     pageTestId: "mcp-page",
   },
 ] as const;
@@ -107,7 +107,9 @@ function expectSystemOwnedChrome(): void {
     expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
   }
   expect(topBar.querySelector('[data-testid="side-navigation"]')).toBeNull();
-  expect(screen.getByTestId("side-navigation")).toBeVisible();
+  expect(
+    within(topBar).getByRole("navigation", { name: "主导航" }),
+  ).toBeVisible();
   expect(document.querySelector("[data-tauri-drag-region]")).toBeNull();
   expect(screen.queryByTestId("titlebar-drag-region")).not.toBeInTheDocument();
   expect(screen.queryByTestId("window-controls")).not.toBeInTheDocument();
@@ -117,23 +119,23 @@ function expectSystemOwnedChrome(): void {
 }
 
 describe("FyAgent #509 3-nav routing", () => {
-  it("opens the digital persona library while keeping the workbench and connections accessible", async () => {
+  it("opens local sessions with direct links to the persona and models", async () => {
     const router = renderRoute("/");
-    await expectPath(router, "/knowledge/instructions");
-    expect(router.state.location.search).toBe("?view=persona");
+    await expectPath(router, "/workbench");
+    expect(await screen.findByTestId("sessions-page")).toBeVisible();
     const navigation = screen.getByRole("navigation", { name: "主导航" });
     expect(
       within(navigation).getByRole("link", {
-        name: "数字人格",
+        name: "工作台",
         current: "page",
       }),
     ).toBeVisible();
     expect(
-      within(navigation).getByRole("link", { name: "工作台" }),
-    ).toHaveAttribute("href", "/workbench");
+      within(navigation).getByRole("link", { name: "数字人格" }),
+    ).toHaveAttribute("href", "/knowledge/instructions?view=persona");
     expect(
-      within(navigation).getByRole("link", { name: "软件与连接" }),
-    ).toHaveAttribute("href", "/connections/software");
+      within(navigation).getByRole("link", { name: "模型与账号" }),
+    ).toHaveAttribute("href", "/connections/sources/models");
     expect(
       screen.queryByTestId("route-fallback-notice"),
     ).not.toBeInTheDocument();
@@ -158,7 +160,7 @@ describe("FyAgent #509 3-nav routing", () => {
     async ({ path, primaryLabel, pageTestId }) => {
       const router = renderRoute(path);
 
-      await expectPath(router, path);
+      await expectPath(router, path.split("?")[0]);
       const navigation = screen.getByRole("navigation", { name: "主导航" });
       const activeLink = within(navigation).getByRole("link", {
         name: primaryLabel,
@@ -169,9 +171,7 @@ describe("FyAgent #509 3-nav routing", () => {
 
       expect(activeLink).toHaveAttribute("aria-current", "page");
       expect(selectedLinks).toEqual([activeLink]);
-      expect(within(navigation).getAllByTestId("selection-lens")).toHaveLength(
-        1,
-      );
+      expect(within(navigation).getAllByRole("link")).toHaveLength(3);
       expect(await screen.findByTestId(pageTestId)).toBeVisible();
     },
   );
@@ -228,21 +228,17 @@ describe("FyAgent shell accessibility", () => {
     expect(screen.getByRole("main", { name: "内容" })).toBeVisible();
     expect(routeLinks.map((link) => link.textContent?.trim())).toEqual([
       "工作台",
-      "资料与记忆",
-      "连接与能力",
+      "数字人格",
+      "模型与账号",
     ]);
     expectSystemOwnedChrome();
 
     const expectedTabOrder = [
-      screen.getByTestId("project-switcher"),
+      ...routeLinks,
+      screen.getByRole("button", { name: "变更记录" }),
+      screen.getByRole("button", { name: /切换为(?:深石墨深色|暖纸白浅色)/ }),
+      screen.getByRole("button", { name: "系统与安全" }),
       screen.getByTestId("command-palette-trigger"),
-      routeLinks[0],
-      routeLinks[1],
-      routeLinks[2],
-      within(navigation).getByRole("button", { name: "系统与安全" }),
-      within(navigation).getByRole("button", {
-        name: /切换为(?:深石墨深色|暖纸白浅色)/,
-      }),
     ];
     for (const control of expectedTabOrder) {
       await user.tab();
@@ -260,8 +256,9 @@ describe("FyAgent primary route lifecycle", () => {
     const url = await screen.findByLabelText("服务地址");
     await user.type(url, "https://keep.example/v1");
 
-    await user.click(screen.getByRole("link", { name: "资料与记忆" }));
+    await user.click(screen.getByRole("link", { name: "数字人格" }));
     await expectPath(router, "/knowledge/instructions");
+    await screen.findByTestId("persona-home");
     const modelsPage = screen.getByTestId("models-page");
     expect(modelsPage).not.toBeVisible();
     expect(modelsPage.closest("[hidden]")).not.toBeNull();
@@ -271,10 +268,7 @@ describe("FyAgent primary route lifecycle", () => {
       }),
     ).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("link", { name: "连接与能力" }));
-    await expectPath(router, "/connections/software");
-    await user.click(screen.getByRole("link", { name: "来源与账号" }));
-    await user.click(screen.getByRole("link", { name: "模型配置" }));
+    await user.click(screen.getByRole("link", { name: "模型与账号" }));
     await expectPath(router, "/connections/sources/models");
     expect(await screen.findByTestId("models-page")).toBeVisible();
     expect(screen.getByLabelText("服务地址")).toHaveValue(
@@ -286,11 +280,12 @@ describe("FyAgent primary route lifecycle", () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
     vi.spyOn(featureFactory, "createFeaturePorts").mockReturnValue(ports);
-    const router = renderRoute("/connections/software");
+    const router = renderRoute(
+      "/connections/software?target=codex&section=models",
+    );
 
     await screen.findByTestId("agents-page");
-    await user.click(screen.getByRole("link", { name: "来源与账号" }));
-    await user.click(screen.getByRole("link", { name: "模型配置" }));
+    await user.click(screen.getByRole("link", { name: "模型与账号" }));
     await expectPath(router, "/connections/sources/models");
     expect(await screen.findByTestId("models-page")).toBeVisible();
     expect(router.state.location.search).not.toMatch(/section=/);

@@ -29,7 +29,6 @@ async function installSessionMigrationFixture(page: Page): Promise<void> {
         originId: "11111111-1111-4111-8111-111111111111",
         providerId: "codex",
         sessionId: firstSession.sessionId,
-        cliVersion: "0.154.0",
       };
       const messages = [
         {
@@ -57,7 +56,7 @@ async function installSessionMigrationFixture(page: Page): Promise<void> {
         messages,
         extraction: {
           ruleId: "codex.rollout.phase-v1",
-          ruleVerifiedVersions: ["=0.154.0"],
+          ruleVerifiedVersions: [],
           openUserMessages: [0, 3],
           omitted: {
             toolEvents: 2,
@@ -118,11 +117,9 @@ async function installSessionMigrationFixture(page: Page): Promise<void> {
             return {
               providerId: payload.providerId,
               installed: true,
-              detectedVersion:
-                payload.providerId === "codex" ? "0.154.0" : "0.0.0",
               extractionSupported: payload.providerId === "codex",
               writeSupported: false,
-              reasonCode: "providerVersionUnsupported",
+              reasonCode: "targetStoreUnidentified",
             };
           case "get_release_capability_matrix":
             return [
@@ -130,7 +127,7 @@ async function installSessionMigrationFixture(page: Page): Promise<void> {
                 providerId: "codex",
                 extractionRule: {
                   ruleId: "codex.rollout.phase-v1",
-                  verifiedVersions: ["=0.154.0"],
+                  verifiedVersions: [],
                 },
                 writeStrategy: null,
                 verifiedStages: [],
@@ -163,21 +160,22 @@ test("keeps same-body sources distinct and preserves consecutive unfinished user
   await page.goto("/#/sessions");
 
   const list = page.getByRole("complementary", { name: "会话列表" });
-  await expect(list.getByRole("listitem")).toHaveCount(2);
-  await expect(
-    page.getByText("相同正文 · 来源 A", { exact: true }),
-  ).toBeVisible();
-  await expect(
-    page.getByText("相同正文 · 来源 B", { exact: true }),
-  ).toBeVisible();
-  await page.getByText("相同正文 · 来源 A", { exact: true }).click();
-  await expect(
-    page.getByText("原标签: private-a", { exact: true }),
-  ).toBeVisible();
-  await page.getByText("相同正文 · 来源 B", { exact: true }).click();
-  await expect(
-    page.getByText("原标签: private-b", { exact: true }),
-  ).toBeVisible();
+  for (const [name, folder] of [
+    ["A", "private-a"],
+    ["B", "private-b"],
+  ]) {
+    const row = list
+      .getByRole("region", { name: folder })
+      .getByRole("button", { name: new RegExp("相同正文 · 来源 " + name) });
+    await row.click();
+    await expect(row).toHaveAttribute("aria-current", "true");
+    await expect(
+      page.getByRole("heading", { name: "相同正文 · 来源 " + name }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("B 的最终答复。FINAL-T2-KEEP", { exact: true }),
+    ).toBeVisible();
+  }
 
   const previewSourcePaths = await page.evaluate(() =>
     window.__FYAGENT_FEATURE_FIXTURE__.calls
@@ -199,53 +197,52 @@ test("keeps same-body sources distinct and preserves consecutive unfinished user
   ]) {
     await expect(page.getByText(body, { exact: true })).toBeVisible();
   }
+  await expect(page.getByRole("article")).toHaveCount(4);
   await expect(
-    page.getByText("本轮未生成完整回复", { exact: true }),
-  ).toHaveCount(2);
+    page.getByRole("article").getByText("你", { exact: true }),
+  ).toHaveCount(3);
   await expect(
     page.getByText(/LEAK_(?:TOOL|PROGRESS|REASONING|FILE)/u),
   ).toHaveCount(0);
 });
 
-test("keeps disabled capability gated, collapses diagnostics by default, and omits manual attestation form", async ({
+test("browsing does not launch an Agent, write a session or ask for a version", async ({
   page,
 }) => {
   await installSessionMigrationFixture(page);
   await page.goto("/#/sessions");
-
-  await page.getByText("相同正文 · 来源 A", { exact: true }).click();
   await expect(
-    page.getByText("当前版本的恢复能力尚未验证", { exact: true }),
+    page.getByText("B 的最终答复。FINAL-T2-KEEP", { exact: true }),
   ).toBeVisible();
-  const restore = page.getByRole("button", {
-    name: "打开目标会话",
-    exact: true,
-  });
-  await expect(restore).toBeDisabled();
-
   await expect(
-    page.getByRole("button", { name: "标记：我已手动续聊" }),
+    page.getByRole("button", {
+      name: /打开目标会话|手动续聊|系统读回核验|在另一台电脑恢复/,
+    }),
   ).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "系统读回核验" })).toHaveCount(
-    0,
+  await expect(
+    page.getByText(/限定版本|当前版本的恢复能力|只允许向/),
+  ).toHaveCount(0);
+  const calls = await page.evaluate(() =>
+    window.__FYAGENT_FEATURE_FIXTURE__.calls.map((c) => c.command),
   );
-  await expect(page.getByRole("button", { name: "返回列表" })).toHaveCount(0);
-
-  const diagnostics = page.locator("details.fy-advanced-diagnostics");
-  await expect(diagnostics).toBeVisible();
-  await expect(diagnostics).not.toHaveAttribute("open", "");
-  await expect(restore).toBeDisabled();
+  expect(calls).not.toContain("open_restored_session");
+  expect(calls).not.toContain("restore_session_package");
+  expect(calls).not.toContain("verify_native_readback");
 });
 
-test("keeps the complete legacy memory editor reachable as an auxiliary entry", async ({
+test("retains the legacy memory bookmark under digital persona without a duplicate main entry", async ({
   page,
 }) => {
   await installSessionMigrationFixture(page);
-  await page.goto("/#/sessions");
-
-  const memory = page.getByRole("link", { name: /记忆模块/u }).last();
-  await expect(memory).toBeVisible();
-  await memory.click();
+  await page.goto("/#/memory");
   await expect(page).toHaveURL(/#\/knowledge\/memory$/u);
   await expect(page.getByTestId("memory-page")).toBeVisible();
+  const header = page.getByRole("navigation", { name: "主导航" });
+  await expect(header.getByRole("link", { name: "数字人格" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await expect(
+    header.getByRole("link", { name: /资料与记忆|记忆模块/ }),
+  ).toHaveCount(0);
 });

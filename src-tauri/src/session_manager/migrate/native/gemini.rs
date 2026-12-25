@@ -51,8 +51,8 @@ async function resolveEntry(rawArg) {
 const entry=await resolveEntry(entryArg);
 const bundle=path.dirname(entry);
 const pkg=JSON.parse(await fs.readFile(path.join(bundle,'..','package.json'),'utf8'));
-if(pkg.name!=='@google/gemini-cli'||pkg.version!=='0.46.0') {
- result('versionMismatch');process.exit(0);
+if(pkg.name!=='@google/gemini-cli') {
+ result('unrecognizedPackage');process.exit(0);
 }
 const entryText=await fs.readFile(entry,'utf8');
 const mainRef=entryText.match(/await import\("\.\/(gemini-[A-Z0-9]+\.js)"\)/)?.[1];
@@ -179,7 +179,6 @@ impl NativeSessionWriter for GeminiWriter {
             let response = runtime.call(&request, &input.target_workspace)?;
             match response.get("status").and_then(Value::as_str) {
                 Some("ready") => {}
-                Some("versionMismatch") => return Err(unsupported_version()),
                 Some("bodyNotPreserved") => return Err(protocol(
                     "native fidelity",
                     "This Gemini version filters part of the user history; no session was written.",
@@ -245,7 +244,6 @@ impl NativeSessionWriter for GeminiWriter {
                 compare_projection(&response, expected)
             }
             Some("notVisible") => Ok(ReadbackVerdict::NotVisible),
-            Some("versionMismatch") => Err(unsupported_version()),
             Some("ambiguous") => Ok(ReadbackVerdict::Blocked {
                 reason: "Multiple native files claim this session ID; no match was selected."
                     .into(),
@@ -265,13 +263,6 @@ fn protocol(method: &str, reason: &str) -> MigrationError {
         provider_id: PROVIDER_ID.into(),
         method: method.into(),
         reason: reason.into(),
-    }
-}
-fn unsupported_version() -> MigrationError {
-    MigrationError::ProviderVersionUnsupported {
-        provider_id: PROVIDER_ID.into(),
-        detected: None,
-        verified: VERIFIED_VERSIONS.iter().map(|s| (*s).into()).collect(),
     }
 }
 fn valid_native_id(id: &str) -> bool {
@@ -519,7 +510,7 @@ mod tests {
 
         let receipt = root.path().join("receipt");
         let publication = root.path().join("publication.json");
-        let version_flag = root.path().join("wrong-version");
+        let loader_flag = root.path().join("missing-loader");
         let runtime = bin.join("node");
         std::fs::write(
             &runtime,
@@ -531,7 +522,7 @@ request=json.loads(Path(sys.argv[-1]).read_text())
 receipt=Path({receipt})
 publication=Path({publication})
 response={{'protocol':1,'status':'ready'}}
-if Path({version_flag}).exists():response['status']='versionMismatch'
+if Path({loader_flag}).exists():response['status']='loaderUnavailable'
 elif request['op']=='write':
     assert receipt.read_text()==request['id']
     if publication.exists():response['status']='alreadyExists'
@@ -542,7 +533,7 @@ print(json.dumps(response))
 "##,
                 receipt = json!(receipt),
                 publication = json!(publication),
-                version_flag = json!(version_flag)
+                loader_flag = json!(loader_flag)
             ),
         )
         .unwrap();
@@ -588,16 +579,16 @@ print(json.dumps(response))
             fail: false,
             count: Cell::new(0),
         };
-        std::fs::write(&version_flag, "").unwrap();
+        std::fs::write(&loader_flag, "").unwrap();
         assert!(matches!(
             GeminiWriter.restore(&input, &context),
             NativeWriteOutcome::ProvenNoSideEffect {
-                error: MigrationError::ProviderVersionUnsupported { .. }
+                error: MigrationError::NativeProtocolFailed { .. }
             }
         ));
         assert_eq!(context.count.get(), 0);
         assert!(!publication.exists());
-        std::fs::remove_file(version_flag).unwrap();
+        std::fs::remove_file(loader_flag).unwrap();
         let store = input.target_store_id.clone();
         input.target_store_id = "different-store".into();
         assert!(matches!(

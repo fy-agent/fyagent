@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { StatusBanners } from "@/pages/sessions/components/StatusBanners";
 import {
   classifyRestoreResults,
-  getSessionExtractionCompatibility,
+  canExportSession,
   migratableSessionSchema,
   type RestoreAttempt,
 } from "@/shared/features/session-migration";
@@ -120,7 +120,7 @@ describe("session migration verification presentation", () => {
     );
 
     expect(
-      screen.getByText("当前版本的恢复能力尚未验证", { exact: true }),
+      screen.getByText("暂时无法恢复", { exact: true }),
     ).toBeInTheDocument();
     expect(
       screen.queryByText("真实模型续聊回复验证通过", { exact: true }),
@@ -153,7 +153,7 @@ describe("session migration verification presentation", () => {
     expect(
       screen.getByText("提取不可用；可用原文仍可查看", { exact: true }),
     ).toBeVisible();
-    expect(screen.getByText(/本机版本支持写入恢复/u)).toBeVisible();
+    expect(screen.getByText(/可以尝试恢复/u)).toBeVisible();
     expect(
       screen.getByText("已写入目标会话 · 历史待核对", { exact: true }),
     ).toBeVisible();
@@ -358,7 +358,7 @@ describe("session migration verification presentation", () => {
     ).toContain("不要重新提交整个批次");
   });
 
-  it("shows compatibility mode only for unverified Codex CLI versions and hides it for verified versions", () => {
+  it("keeps structural export eligibility independent of client versions", () => {
     const buildSession = (
       providerId: string,
       cliVersion?: string,
@@ -377,49 +377,16 @@ describe("session migration verification presentation", () => {
         verifiedVersions;
       return migratableSessionSchema.parse(session);
     };
-
     for (const version of [
-      "0.154.0",
-      "0.166.0",
-      "v0.166.0",
-      "0.166.0+build.1",
-      "v0.166.0+abc123",
+      "0.001.0",
+      "0.177.3",
+      "0.180.0-alpha.5.1",
+      "nightly",
+      undefined,
     ]) {
-      const compat = getSessionExtractionCompatibility(
-        buildSession("codex", version),
+      expect(canExportSession(buildSession("codex", version, [])).allowed).toBe(
+        true,
       );
-      expect(compat.mode).toBe("verified");
-      expect(compat.badgeText).toBeUndefined();
     }
-
-    const prerelease = getSessionExtractionCompatibility(
-      buildSession("codex", "0.166.0-rc.1"),
-    );
-    expect(prerelease.mode).toBe("tolerant");
-    expect(prerelease.badgeText).toBe("兼容模式提取（CLI v0.166.0-rc.1）");
-
-    const newer = getSessionExtractionCompatibility(
-      buildSession("codex", "0.180.0"),
-    );
-    expect(newer.mode).toBe("tolerant");
-    expect(newer.badgeText).toBe("兼容模式提取（CLI v0.180.0）");
-
-    const majorOne = getSessionExtractionCompatibility(
-      buildSession("codex", "v1.0.0"),
-    );
-    expect(majorOne.mode).toBe("tolerant");
-    expect(majorOne.badgeText).toBe("兼容模式提取（CLI v1.0.0）");
-
-    const absent = getSessionExtractionCompatibility(
-      buildSession("codex", undefined),
-    );
-    expect(absent.mode).toBe("tolerant");
-    expect(absent.badgeText).toBe("已按兼容规则提取（未记录版本）");
-
-    expect(
-      getSessionExtractionCompatibility(
-        buildSession("hermes", undefined, ["=0.20.5"]),
-      ).mode,
-    ).toBe("verified");
   });
 });

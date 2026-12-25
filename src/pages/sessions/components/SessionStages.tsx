@@ -81,10 +81,7 @@ export function SessionStages({
           )}
           <dt>目标写入能力</dt>
           <dd>
-            {writer.supported
-              ? "本机版本支持写入恢复"
-              : "本机写入能力待核验或暂不支持"}
-            {probe?.detectedVersion ? `（${probe.detectedVersion}）` : ""}
+            {writer.supported ? "可以尝试恢复" : "本机写入能力待核验或暂不支持"}
           </dd>
           <dt>包导入</dt>
           <dd>{attempt ? "迁移包已校验" : "暂无导入记录"}</dd>

@@ -1,10 +1,8 @@
 //! Extraction rule registry.
 //!
-//! A provider appears here only once a rule has been proven against a real
-//! artifact and pinned to concrete versions. Providers without a rule are not
-//! given a stub that answers "unsupported": they are listed in
-//! [`extraction_gap`] with the specific missing evidence and the next step, so
-//! the gap stays visible instead of looking like a product decision.
+//! Rules classify the format of the actual records. Versions identify only
+//! the historical samples used in tests. Missing rules are documented in
+//! the coverage tests below.
 
 pub mod codex;
 pub mod hermes;
@@ -22,6 +20,7 @@ pub fn rule_for(provider_id: &str) -> Option<&'static dyn ExtractionRule> {
 }
 
 /// Why a provider has no extraction rule yet, and what would produce one.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtractionGap {
     pub provider_id: &'static str,
@@ -38,6 +37,7 @@ pub struct ExtractionGap {
 ///
 /// These are "no reader field / no fixture" gaps, not "the format has no such
 /// information". Verification order is not a permanent product limit.
+#[cfg(test)]
 pub const EXTRACTION_GAPS: &[ExtractionGap] = &[
     ExtractionGap {
         provider_id: "claude",
@@ -74,6 +74,7 @@ pub const EXTRACTION_GAPS: &[ExtractionGap] = &[
     },
 ];
 
+#[cfg(test)]
 pub fn extraction_gap(provider_id: &str) -> Option<&'static ExtractionGap> {
     EXTRACTION_GAPS
         .iter()
@@ -121,7 +122,7 @@ mod tests {
     }
 
     #[test]
-    fn registered_rules_are_version_pinned() {
+    fn registered_rules_identify_their_fixture_coverage() {
         for provider in PRODUCT_PROVIDERS {
             let Some(rule) = rule_for(provider) else {
                 continue;
@@ -129,8 +130,7 @@ mod tests {
             assert_eq!(rule.provider_id(), *provider);
             assert!(
                 !rule.verified_versions().is_empty(),
-                "{provider}: a registered rule without verified versions would open the export \
-                 gate on unproven builds"
+                "{provider}: missing provenance for extraction fixtures"
             );
         }
     }

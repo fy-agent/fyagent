@@ -14,8 +14,6 @@ import {
 
 const experimentalSubscriptions =
   "shared/platform/tauri/feature-ports/experimentalSubscriptions.ts";
-const guide = "pages/agents/FirstUseGuide.tsx";
-const guideHosts = ["pages/agents/Page.tsx", "pages/agents/WorkbenchHome.tsx"];
 const temporaryDirectories: string[] = [];
 
 async function fixture(
@@ -76,15 +74,12 @@ async function fixture(
   manifest["widgets/app-shell/AboutDialog.tsx"].dynamicImports = [
     updateSection,
   ];
-  manifest[guide] = { file: "assets/guide.js", isDynamicEntry: true };
-  for (const host of guideHosts) manifest[host].dynamicImports = [guide];
   patch?.(manifest);
   await Promise.all([
     writeFile(path.join(root, "assets/index.js"), "entry"),
     writeFile(path.join(root, "assets/main.js"), "main"),
     writeFile(path.join(root, "assets/vendor.js"), "vendor"),
     writeFile(path.join(root, "assets/main.css"), "css"),
-    writeFile(path.join(root, "assets/guide.js"), "guide"),
     writeFile(path.join(root, ".vite/manifest.json"), JSON.stringify(manifest)),
   ]);
   return root;
@@ -99,14 +94,13 @@ afterEach(async () => {
 });
 
 describe("verifyRouteChunks", () => {
-  it("accepts nine distinct routes and the reviewed deferred ports outside the bounded initial graph", async () => {
+  it("accepts eight distinct routes and the reviewed deferred ports outside the bounded initial graph", async () => {
     const distributionDirectory = await fixture();
     const result = await verifyRouteChunks({ distributionDirectory });
 
-    expect(result.routeChunks).toHaveLength(9);
+    expect(result.routeChunks).toHaveLength(8);
     expect(result.routeChunks.map(({ route }) => route).sort()).toEqual([
       "pages/agents/Page.tsx",
-      "pages/agents/WorkbenchHome.tsx",
       "pages/auth/Page.tsx",
       "pages/mcp/Page.tsx",
       "pages/memory/Page.tsx",
@@ -152,7 +146,7 @@ describe("verifyRouteChunks", () => {
   });
 
   it.each([
-    "pages/agents/WorkbenchHome.tsx",
+    "pages/sessions/Page.tsx",
     experimentalSubscriptions,
     "shared/platform/tauri/feature-ports/projectHome.ts",
     "shared/platform/tauri/feature-ports/workbenchTask.ts",
@@ -171,26 +165,17 @@ describe("verifyRouteChunks", () => {
     );
   });
 
-  it.each(guideHosts)(
-    "rejects eagerly including the guide in %s",
-    async (host) => {
+  it.each(["pages/agents/FirstUseGuide.tsx", "pages/agents/WorkbenchHome.tsx"])(
+    "rejects retired page %s",
+    async (entry) => {
       const distributionDirectory = await fixture((manifest) => {
-        manifest[host].imports = [guide];
+        manifest[entry] = { file: "assets/retired.js", isDynamicEntry: true };
       });
       await expect(
         verifyRouteChunks({ distributionDirectory }),
-      ).rejects.toThrow("lazy-load the first-use guide");
+      ).rejects.toThrow("Retired workbench entry");
     },
   );
-
-  it.each(guideHosts)("requires the guide on demand from %s", async (host) => {
-    const distributionDirectory = await fixture((manifest) => {
-      manifest[host].dynamicImports = [];
-    });
-    await expect(verifyRouteChunks({ distributionDirectory })).rejects.toThrow(
-      "lazy-load the first-use guide",
-    );
-  });
 
   it("rejects an eager About update card", async () => {
     const distributionDirectory = await fixture((manifest) => {
@@ -214,7 +199,7 @@ describe("verifyRouteChunks", () => {
       ];
     });
     await expect(verifyRouteChunks({ distributionDirectory })).rejects.toThrow(
-      `must dynamically import exactly 9 product pages, ${RENDERER_BOOTSTRAP_DEFERRED_PORT_ENTRIES.length} deferred ports and ${RENDERER_DEFERRED_SHELL_ENTRIES.length} shell dialogs`,
+      `must dynamically import exactly 8 product pages, ${RENDERER_BOOTSTRAP_DEFERRED_PORT_ENTRIES.length} deferred ports and ${RENDERER_DEFERRED_SHELL_ENTRIES.length} shell dialogs`,
     );
   });
 

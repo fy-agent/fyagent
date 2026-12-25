@@ -339,9 +339,7 @@ pub fn validate_session(session: &MigratableSession) -> MigrationResult<()> {
         });
     }
 
-    if session.extraction.rule_id.trim().is_empty()
-        || session.extraction.rule_verified_versions.is_empty()
-    {
+    if session.extraction.rule_id.trim().is_empty() {
         return Err(MigrationError::ExtractionRuleUnavailable {
             provider_id: session.origin.provider_id.clone(),
             detected_version: None,

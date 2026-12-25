@@ -51,10 +51,9 @@ fn reconcile_one(store: &ReceiptStore<'_>, attempt: &RestoreAttempt) -> Migratio
         return store.set_stage(
             &attempt.attempt_id,
             RestoreStage::NeedsReconciliation,
-            Some(&MigrationError::ProviderVersionUnsupported {
+            Some(&MigrationError::CapabilityProbeFailed {
                 provider_id: attempt.target_provider_id.clone(),
-                detected: None,
-                verified: Vec::new(),
+                reason: "Native session writer unavailable".into(),
             }),
             now_ms(),
         );
@@ -268,7 +267,7 @@ mod tests {
             assert_eq!(after.stage, RestoreStage::NeedsReconciliation);
             assert_eq!(
                 after.last_error.map(|error| error.code()),
-                Some("providerVersionUnsupported")
+                Some("capabilityProbeFailed")
             );
         });
     }
