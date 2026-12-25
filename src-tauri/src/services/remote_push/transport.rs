@@ -1649,6 +1649,7 @@ mod tests {
                  AuthorizedKeysFile {}\n\
                  PidFile none\n\
                  MaxStartups 64:30:100\n\
+                 PerSourcePenalties no\n\
                  StrictModes no\n\
                  UsePAM no\n\
                  PasswordAuthentication no\n\
