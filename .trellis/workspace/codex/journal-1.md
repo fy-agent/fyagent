@@ -346,3 +346,25 @@ Integrated upstream migration, aggregation and account quota; retained Windows f
 ### Status
 
 [OK] **Completed**
+
+
+## Session 17: 以本机会话为首页的三模块工作台
+<!-- trellis-session: v=2 fp=69258a79e6ad9ab2 -->
+
+**Date**: 2026-12-25
+**Task**: 以本机会话为首页的三模块工作台
+**Branch**: `codex/0420-1223`
+
+### Summary
+
+简化导航与模型账号入口，补齐项目分组和会话用量，按记录及实际可用性校验迁移。桌面隔离验证及原生回读通过，跨电脑续作保留为 #540 讨论。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `af900642c` | feat(workbench): center FyAgent on local sessions, persona and model accounts |
+
+### Status
+
+[OK] **Completed**
