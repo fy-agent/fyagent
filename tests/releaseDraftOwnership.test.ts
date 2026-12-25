@@ -103,6 +103,66 @@ describe("release draft ownership recovery", () => {
     },
   );
 
+  it("accepts the reusable-workflow prefixed publish job name reported by GitHub Actions", () => {
+    const jobs = jobsFixture();
+    jobs.jobs[0].name =
+      "Attest and publish stable GitHub Release / Publish stable GitHub Release";
+    expect(
+      verifyRecoverableReleaseDraft(
+        releaseFixture(),
+        runAttemptFixture("push"),
+        jobs,
+        RELEASE_TAG,
+        SOURCE_SHA,
+      ),
+    ).toMatchObject({
+      releaseId: String(RELEASE_ID),
+      runId: String(RUN_ID),
+      runAttempt: String(RUN_ATTEMPT),
+    });
+  });
+
+  it.each([
+    [
+      "wrong reusable caller prefix",
+      "Other workflow / Publish stable GitHub Release",
+    ],
+    [
+      "nested extra caller prefix",
+      "Outer / Attest and publish stable GitHub Release / Publish stable GitHub Release",
+    ],
+  ])("rejects a %s on the publish job name", (_label, jobName) => {
+    const jobs = jobsFixture();
+    jobs.jobs[0].name = jobName;
+    expect(() =>
+      verifyRecoverableReleaseDraft(
+        releaseFixture(),
+        runAttemptFixture(),
+        jobs,
+        RELEASE_TAG,
+        SOURCE_SHA,
+      ),
+    ).toThrow(/exactly one FyAgent publish job/);
+  });
+
+  it("rejects both pre-split and reusable publish job names appearing in the same attempt", () => {
+    const jobs = jobsFixture();
+    jobs.jobs.push({
+      ...jobs.jobs[0],
+      name: "Attest and publish stable GitHub Release / Publish stable GitHub Release",
+    });
+    jobs.total_count = 2;
+    expect(() =>
+      verifyRecoverableReleaseDraft(
+        releaseFixture(),
+        runAttemptFixture(),
+        jobs,
+        RELEASE_TAG,
+        SOURCE_SHA,
+      ),
+    ).toThrow(/exactly one FyAgent publish job/);
+  });
+
   it.each([
     [
       "published release",

@@ -739,7 +739,7 @@
     ],
     [
       "tests/releaseWorkflow.test.ts",
-      "663d3f2e6e8484d195ba260133a5968833b17f7abbe5e771be7eddb8eebfe46a"
+      "56bf7f386067c0804d61d101c8dc8cf2e6c493038afd5f2f097e03aab984183f"
     ],
     [
       "tests/remainingPlatformSurface.test.ts",
@@ -756,6 +756,10 @@
     [
       "tests/taskAtomicWriter.test.ts",
       "805bbcc0a269f88662d77061e9777cb4334433a2b494f7761056bee6cb73a9d2"
+    ],
+    [
+      "tests/windowsFormalOfflineAdmission.test.ts",
+      "c765c8fd331b162f5efdfe70fef7f04a69bf8beffe068a39363fe79613e9a4f0"
     ],
     [
       "tests/windowsMsvcCross.test.ts",

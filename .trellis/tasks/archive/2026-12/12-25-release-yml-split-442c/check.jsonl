@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/backend/github-release-workflow.md", "reason": "Verify every fail-closed release invariant holds across the split reusable workflows."}
+{"file": ".trellis/spec/backend/supported-platform-governance.md", "reason": "Verify supported-platform structure assets stay sealed if workflow files are tracked."}

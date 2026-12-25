@@ -19,6 +19,12 @@ const RECOVERABLE_RUN_CONCLUSIONS = new Set([
 ]);
 const RECOVERABLE_STEP_CONCLUSIONS = new Set(["cancelled", "failure"]);
 const PUBLISH_JOB_NAME = "Publish stable GitHub Release";
+const REUSABLE_PUBLISH_JOB_NAME =
+  "Attest and publish stable GitHub Release / Publish stable GitHub Release";
+const ALLOWED_PUBLISH_JOB_NAMES = new Set([
+  PUBLISH_JOB_NAME,
+  REUSABLE_PUBLISH_JOB_NAME,
+]);
 const TRANSACTION_STEP_NAME =
   "Stage, re-download, and publish one stable Release transaction";
 
@@ -213,7 +219,9 @@ function validatePublishJob(jobsValue, marker, expectedSourceSha) {
   }
   const publishJobs = response.jobs.filter(
     (job) =>
-      job !== null && typeof job === "object" && job.name === PUBLISH_JOB_NAME,
+      job !== null &&
+      typeof job === "object" &&
+      ALLOWED_PUBLISH_JOB_NAMES.has(job.name),
   );
   if (publishJobs.length !== 1) {
     fail("originating attempt must contain exactly one FyAgent publish job");

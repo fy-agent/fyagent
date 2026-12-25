@@ -1,0 +1,794 @@
+name: Reusable Release Attestation and Publication
+
+on:
+  workflow_call:
+    inputs:
+      app_version:
+        required: true
+        type: string
+      release_tag:
+        required: true
+        type: string
+      source_sha:
+        required: true
+        type: string
+      workflow_sha:
+        required: true
+        type: string
+      release_mode:
+        required: true
+        type: string
+      repair:
+        required: true
+        type: string
+      windows_byte_source:
+        required: true
+        type: string
+      ci_run_id:
+        required: false
+        type: string
+      ci_run_attempt:
+        required: false
+        type: string
+      dispatch_mode:
+        required: false
+        type: string
+      dispatch_source_sha:
+        required: false
+        type: string
+      eligibility_result:
+        required: true
+        type: string
+      verify_assets_result:
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  attest:
+    name: Attest three installers and three evidence files
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      artifact-metadata: write
+      attestations: write
+      contents: read
+      id-token: write
+    env:
+      APP_VERSION: ${{ inputs.app_version }}
+    steps:
+      - name: Require successful attestation prerequisites
+        shell: bash
+        env:
+          ELIGIBILITY_RESULT: ${{ inputs.eligibility_result }}
+          VERIFY_ASSETS_RESULT: ${{ inputs.verify_assets_result }}
+        run: |
+          set -euo pipefail
+          if [ "$ELIGIBILITY_RESULT" != "success" ] || [ "$VERIFY_ASSETS_RESULT" != "success" ]; then
+            echo "Attestation prerequisites were not successful: eligibility=$ELIGIBILITY_RESULT verify-assets=$VERIFY_ASSETS_RESULT" >&2
+            exit 1
+          fi
+
+      - name: Checkout release contract verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.workflow_sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+
+      - name: Download verified subjects
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: verified-attestation-subjects
+          path: verified-subjects
+
+      - name: Recheck the exact six subjects
+        run: node scripts/release/verify-release-files.mjs subjects verified-subjects "$APP_VERSION"
+
+      - name: Generate mandatory GitHub artifact attestation
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: verified-subjects/*
+
+      - name: Assemble and verify exact seven Release attachments
+        shell: bash
+        env:
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          [ -s "$BUNDLE_PATH" ] || {
+            echo 'actions/attest did not return a non-empty Sigstore bundle' >&2
+            exit 1
+          }
+          node scripts/release/prepare-release-publication.mjs assemble \
+            verified-subjects "$BUNDLE_PATH" release-attachments "$APP_VERSION"
+
+      - name: Upload exact Release transaction payload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-attachments
+          path: release-attachments/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish stable GitHub Release
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && inputs.eligibility_result == 'success' && inputs.release_mode == 'formal' && needs.attest.result == 'success' }}
+    needs: [attest]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+    env:
+      APP_VERSION: ${{ inputs.app_version }}
+      RELEASE_APP_VERSION: ${{ inputs.app_version }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      RELEASE_SOURCE_SHA: ${{ inputs.source_sha }}
+      TRUSTED_WORKFLOW_SHA: ${{ inputs.workflow_sha }}
+      EXPECTED_CI_RUN_ID: ${{ inputs.ci_run_id }}
+      EXPECTED_CI_RUN_ATTEMPT: ${{ inputs.ci_run_attempt }}
+      RELEASE_DISPATCH_MODE: ${{ inputs.dispatch_mode }}
+      RELEASE_DISPATCH_SOURCE_SHA: ${{ inputs.dispatch_source_sha }}
+      WINDOWS_BYTE_SOURCE: ${{ inputs.windows_byte_source }}
+      REPAIR: ${{ inputs.repair }}
+      GITHUB_TOKEN: ${{ github.token }}
+      GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout immutable formal source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+          ref: ${{ inputs.source_sha }}
+
+      - name: Checkout repair eligibility scripts
+        if: inputs.repair == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+          path: repair-workflow
+          ref: ${{ inputs.workflow_sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+
+      - name: Revalidate frozen main release eligibility at publish start
+        shell: bash
+        env:
+          RELEASE_APP_VERSION: ${{ inputs.app_version }}
+          RELEASE_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          repair_json=false
+          if [ "$REPAIR" = true ]; then
+            repair_json=true
+            [ "$RELEASE_DISPATCH_MODE" = formal-repair ]
+            test "$(git -C repair-workflow rev-parse HEAD)" = "$TRUSTED_WORKFLOW_SHA"
+            if git -C repair-workflow merge-base --is-ancestor "$SOURCE_SHA" HEAD; then
+              repair_ancestor=true
+            else
+              repair_ancestor=false
+            fi
+            git -C repair-workflow -c core.quotePath=false diff --name-status --find-renames "$SOURCE_SHA" HEAD > "$RUNNER_TEMP/formal-repair.diff"
+            node repair-workflow/scripts/release/dev-release-eligibility.mjs assert-repair-diff \
+              --source-sha "$SOURCE_SHA" \
+              --workflow-sha "$TRUSTED_WORKFLOW_SHA" \
+              --ancestor "$repair_ancestor" \
+              --diff "$RUNNER_TEMP/formal-repair.diff" \
+              --tag-workflow .github/workflows/release.yml \
+              --executing-workflow repair-workflow/.github/workflows/release.yml
+          else
+            [ "$RELEASE_DISPATCH_MODE" != formal-repair ]
+          fi
+          frozen_eligibility="$RUNNER_TEMP/fyagent-frozen-release-eligibility.json"
+          jq -n \
+            --arg appVersion "$APP_VERSION" \
+            --arg releaseTag "$RELEASE_TAG" \
+            --arg sourceSha "$SOURCE_SHA" \
+            --arg workflowSha "$TRUSTED_WORKFLOW_SHA" \
+            --argjson repair "$repair_json" \
+            '{appVersion:$appVersion,releaseTag:$releaseTag,sourceSha:$sourceSha,
+              workflowSha:$workflowSha,ciRunId:null,
+              ciRunAttempt:null,mode:"formal",repair:$repair}' \
+            > "$frozen_eligibility"
+          if [ "$REPAIR" = true ]; then
+            node repair-workflow/scripts/release/verify-dev-release-remote.mjs \
+              --json \
+              --evidence "$RUNNER_TEMP/fyagent-publish-start-remote-evidence.json" \
+              --expected "$frozen_eligibility" \
+              > "$RUNNER_TEMP/fyagent-publish-start-eligibility.json"
+          else
+            node scripts/release/verify-dev-release-remote.mjs \
+              --json \
+              --evidence "$RUNNER_TEMP/fyagent-publish-start-remote-evidence.json" \
+              --expected "$frozen_eligibility" \
+              > "$RUNNER_TEMP/fyagent-publish-start-eligibility.json"
+          fi
+
+      - name: Download complete Release transaction payload
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-attachments
+          path: release-attachments
+
+      - name: Reprove offline Windows admission before publication
+        if: inputs.windows_byte_source == 'offline-sealed'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          node scripts/release/windows-formal-offline-admission.mjs print-dispatch \
+            --manifest docs/release/windows-formal-offline-admission.json \
+            --github-output "$RUNNER_TEMP/admission-dispatch.txt"
+          artifact_source="$(sed -n 's/^artifact_source_sha=//p' "$RUNNER_TEMP/admission-dispatch.txt")"
+          preflight_run="$(sed -n 's/^preflight_run_id=//p' "$RUNNER_TEMP/admission-dispatch.txt")"
+          preflight_attempt="$(sed -n 's/^preflight_run_attempt=//p' "$RUNNER_TEMP/admission-dispatch.txt")"
+          offline_run="$(sed -n 's/^offline_run_id=//p' "$RUNNER_TEMP/admission-dispatch.txt")"
+          offline_attempt="$(sed -n 's/^offline_run_attempt=//p' "$RUNNER_TEMP/admission-dispatch.txt")"
+          if git merge-base --is-ancestor "$artifact_source" HEAD; then
+            ancestor=true
+          else
+            ancestor=false
+          fi
+          git -c core.quotePath=false ls-tree -r "$artifact_source" > "$RUNNER_TEMP/artifact-tree.txt"
+          git -c core.quotePath=false ls-tree -r HEAD > "$RUNNER_TEMP/release-tree.txt"
+          git -c core.quotePath=false diff --name-status --find-renames "$artifact_source" HEAD > "$RUNNER_TEMP/release.diff"
+          artifact_wf_root="$(mktemp -d "$RUNNER_TEMP/fyagent-artifact-wf.XXXXXX")"
+          trap 'rm -rf "$artifact_wf_root"' EXIT
+          mkdir -p "$artifact_wf_root/.github/workflows"
+          git show "$artifact_source:.github/workflows/release.yml" > "$artifact_wf_root/.github/workflows/release.yml"
+          seen_reusables=" "
+          queue_reusables="$(sed -nE 's/^    uses:[[:space:]]+([^[:space:]#]+).*$/\1/p' "$artifact_wf_root/.github/workflows/release.yml")"
+          while [ -n "$queue_reusables" ]; do
+            next_queue=""
+            for ref in $queue_reusables; do
+              case "$ref" in
+                ./.github/workflows/_reusable-*.yml)
+                  name="${ref#./.github/workflows/}"
+                  [[ "$name" =~ ^_reusable-[a-z0-9-]+\.yml$ ]] || {
+                    echo "Invalid reusable workflow name in $artifact_source: $ref" >&2
+                    exit 1
+                  }
+                  case "$seen_reusables" in
+                    *" $name "*) continue ;;
+                  esac
+                  seen_reusables="${seen_reusables}${name} "
+                  git show "$artifact_source:.github/workflows/$name" > "$artifact_wf_root/.github/workflows/$name"
+                  nested="$(sed -nE 's/^    uses:[[:space:]]+([^[:space:]#]+).*$/\1/p' "$artifact_wf_root/.github/workflows/$name")"
+                  if [ -n "$nested" ]; then
+                    next_queue="${next_queue}"$'\n'"${nested}"
+                  fi
+                  ;;
+                *)
+                  echo "Unsupported reusable workflow reference in $artifact_source: $ref" >&2
+                  exit 1
+                  ;;
+              esac
+            done
+            queue_reusables="$next_queue"
+          done
+          gh api "repos/fy-agent/fyagent/actions/runs/${preflight_run}/attempts/${preflight_attempt}" > "$RUNNER_TEMP/preflight-run.json"
+          gh api "repos/fy-agent/fyagent/actions/runs/${offline_run}/attempts/${offline_attempt}" > "$RUNNER_TEMP/offline-run.json"
+          test "$(gh api "repos/fy-agent/fyagent/actions/runs/${preflight_run}" --jq .run_attempt)" = "$preflight_attempt"
+          test "$(gh api "repos/fy-agent/fyagent/actions/runs/${offline_run}" --jq .run_attempt)" = "$offline_attempt"
+          mkdir -p "$RUNNER_TEMP/publish-raw/x64" "$RUNNER_TEMP/publish-raw/arm64" "$RUNNER_TEMP/publish-sealed"
+          gh run download "$preflight_run" -n raw-windows-x64 -D "$RUNNER_TEMP/publish-raw/x64"
+          gh run download "$preflight_run" -n raw-windows-arm64 -D "$RUNNER_TEMP/publish-raw/arm64"
+          gh run download "$offline_run" -n offline-sealed-windows -D "$RUNNER_TEMP/publish-sealed"
+          node scripts/release/windows-formal-offline-admission.mjs assert-publish \
+            --manifest docs/release/windows-formal-offline-admission.json \
+            --policy docs/release/windows-offline-signing-policy.json \
+            --release-sha "$SOURCE_SHA" \
+            --ancestor "$ancestor" \
+            --artifact-tree "$RUNNER_TEMP/artifact-tree.txt" \
+            --release-tree "$RUNNER_TEMP/release-tree.txt" \
+            --diff "$RUNNER_TEMP/release.diff" \
+            --artifact-workflow "$artifact_wf_root/.github/workflows/release.yml" \
+            --release-workflow .github/workflows/release.yml \
+            --preflight-run "$RUNNER_TEMP/preflight-run.json" \
+            --offline-run "$RUNNER_TEMP/offline-run.json" \
+            --binding "$RUNNER_TEMP/publish-sealed/offline-binding.json" \
+            --raw-x64 "$RUNNER_TEMP/publish-raw/x64/FyAgent-${APP_VERSION}-Windows-x64-setup.exe" \
+            --raw-arm64 "$RUNNER_TEMP/publish-raw/arm64/FyAgent-${APP_VERSION}-Windows-arm64-setup.exe" \
+            --signed-x64 "release-attachments/FyAgent-${APP_VERSION}-Windows-x64-setup.exe" \
+            --signed-arm64 "release-attachments/FyAgent-${APP_VERSION}-Windows-arm64-setup.exe" \
+            --status release-attachments/signing-status.json \
+            --build-metadata release-attachments/build-metadata.json
+
+      - name: Fail closed before the one-time publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$WINDOWS_BYTE_SOURCE" in
+            rebuild|offline-sealed)
+              ;;
+            *)
+              echo "Unsupported Windows byte source: $WINDOWS_BYTE_SOURCE" >&2
+              exit 1
+              ;;
+          esac
+          case "$REPAIR" in
+            false)
+              case "$GITHUB_EVENT_NAME" in
+                push)
+                  ;;
+                workflow_dispatch)
+                  [ "$RELEASE_DISPATCH_MODE" = formal ]
+                  [ -z "$RELEASE_DISPATCH_SOURCE_SHA" ]
+                  ;;
+                *)
+                  echo "Unsupported formal publication event: $GITHUB_EVENT_NAME" >&2
+                  exit 1
+                  ;;
+              esac
+              [ "$GITHUB_REF" = "refs/tags/$RELEASE_TAG" ]
+              [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" = "$RELEASE_TAG" ]
+              [ "$GITHUB_WORKFLOW_REF" = "fy-agent/fyagent/.github/workflows/release.yml@refs/tags/$RELEASE_TAG" ]
+              [ "$GITHUB_WORKFLOW_SHA" = "$SOURCE_SHA" ] && [ "$TRUSTED_WORKFLOW_SHA" = "$SOURCE_SHA" ]
+              ;;
+            true)
+              [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]
+              [ "$RELEASE_DISPATCH_MODE" = formal-repair ]
+              [ "$RELEASE_DISPATCH_SOURCE_SHA" = "$SOURCE_SHA" ]
+              [ "$GITHUB_REF" = refs/heads/main ]
+              [ "$GITHUB_REF_TYPE" = branch ] && [ "$GITHUB_REF_NAME" = main ]
+              [ "$GITHUB_WORKFLOW_REF" = "fy-agent/fyagent/.github/workflows/release.yml@refs/heads/main" ]
+              [ "$GITHUB_WORKFLOW_SHA" = "$TRUSTED_WORKFLOW_SHA" ]
+              [ "$GITHUB_WORKFLOW_SHA" != "$SOURCE_SHA" ]
+              [ "$TRUSTED_WORKFLOW_SHA" != "$SOURCE_SHA" ]
+              test "$(git -C repair-workflow rev-parse HEAD)" = "$TRUSTED_WORKFLOW_SHA"
+              ;;
+            *)
+              echo "Unsupported repair flag: $REPAIR" >&2
+              exit 1
+              ;;
+          esac
+          [ "$RELEASE_TAG" = "v$APP_VERSION" ]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+          [ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$SOURCE_SHA" ]
+          node scripts/release/verify-release-files.mjs attachments release-attachments "$APP_VERSION"
+          case "$WINDOWS_BYTE_SOURCE" in
+            offline-sealed)
+              jq -e --arg version "$APP_VERSION" --arg source "$SOURCE_SHA" '
+                .schema == "fyagent-windows-signing-status/v1" and
+                .product == "FyAgent" and .version == $version and .sourceSha == $source and
+                .mode == "signed" and
+                .offlineAdmission.schema == "fyagent-windows-formal-offline-admission-proof/v1" and
+                .offlineAdmission.releaseSha == $source and
+                (([.assets[].signature.status] | unique) == ["Valid"]) and
+                (([.assets[].architecture] | sort) == ["arm64", "x64"]) and
+                (([.assets[].name] | sort) == ([
+                  "FyAgent-" + $version + "-Windows-arm64-setup.exe",
+                  "FyAgent-" + $version + "-Windows-x64-setup.exe"
+                ] | sort))
+              ' release-attachments/signing-status.json >/dev/null
+              ;;
+            rebuild)
+              jq -e --arg version "$APP_VERSION" --arg source "$SOURCE_SHA" '
+                .schema == "fyagent-windows-signing-status/v1" and
+                .product == "FyAgent" and .version == $version and .sourceSha == $source and
+                .mode == "signed" and
+                (([.assets[].signature.status] | unique) == ["Valid"]) and
+                (has("offlineAdmission") | not) and
+                (([.assets[].architecture] | sort) == ["arm64", "x64"]) and
+                (([.assets[].name] | sort) == ([
+                  "FyAgent-" + $version + "-Windows-arm64-setup.exe",
+                  "FyAgent-" + $version + "-Windows-x64-setup.exe"
+                ] | sort))
+              ' release-attachments/signing-status.json >/dev/null
+              ;;
+          esac
+          release_notes_path="docs/release-notes/${RELEASE_TAG}-en.md"
+          [ -s "$release_notes_path" ] || {
+            echo "English $RELEASE_TAG Release Notes are missing" >&2
+            exit 1
+          }
+
+      - name: Stage, re-download, and publish one stable Release transaction
+        shell: bash
+        run: |
+          set -euo pipefail
+          repository='fy-agent/fyagent'
+          api_root='https://api.github.com'
+          uploads_root='https://uploads.github.com'
+          transaction_root="$(mktemp -d "$RUNNER_TEMP/fyagent-release-transaction.XXXXXX")"
+          draft_created=false
+          publish_attempted=false
+          draft_id=''
+          draft_url=''
+          report_failure() {
+            status=$?
+            trap - EXIT
+            if [ "$status" -ne 0 ] && [ "$draft_created" = true ]; then
+              observed_state='unknown'
+              observed_json="$transaction_root/failure-release-state.json"
+              if observed_status="$(curl --silent --show-error \
+                --output "$observed_json" --write-out '%{http_code}' \
+                "${api_headers[@]}" "$api_root/repos/$repository/releases/$draft_id")" &&
+                [ "$observed_status" = 200 ] &&
+                jq -e --argjson id "$draft_id" --arg tag "$RELEASE_TAG" \
+                  '.id == $id and .tag_name == $tag and (.draft | type) == "boolean"' \
+                  "$observed_json" >/dev/null; then
+                observed_state="$(jq -r 'if .draft then "draft" else "published" end' "$observed_json")"
+              fi
+              echo "Release transaction failed after creating id=$draft_id url=$draft_url; publish_attempted=$publish_attempted; observed_state=$observed_state" >&2
+              case "$observed_state" in
+                draft)
+                  echo 'The API re-read shows that the Release remains a draft. This failed attempt leaves it untouched; a later formal retry may recover it only after exact source and originating-workflow provenance checks.' >&2
+                  ;;
+                published)
+                  echo 'The API re-read shows that the Release is published. Do not retry, patch, delete, or move the tag; perform an independent release verification and decision.' >&2
+                  ;;
+                *)
+                  echo 'The publish outcome is unknown. Do not retry, patch, delete, or move the tag until an operator has inspected the Release by ID.' >&2
+                  ;;
+              esac
+            fi
+            rm -rf "$transaction_root"
+            exit "$status"
+          }
+          trap report_failure EXIT
+
+          api_headers=(
+            -H "Accept: application/vnd.github+json"
+            -H "Authorization: Bearer $GH_TOKEN"
+            -H "X-GitHub-Api-Version: 2022-11-28"
+          )
+          existing_json="$transaction_root/existing.json"
+          printf '[]\n' > "$existing_json"
+          page=1
+          while :; do
+            page_json="$transaction_root/existing-page-$page.json"
+            page_headers="$transaction_root/existing-page-$page.headers"
+            page_status="$(curl --silent --show-error \
+              --dump-header "$page_headers" \
+              --output "$page_json" --write-out '%{http_code}' \
+              "${api_headers[@]}" \
+              "$api_root/repos/$repository/releases?per_page=100&page=$page")"
+            if [ "$page_status" != 200 ] || ! jq -e 'type == "array"' "$page_json" >/dev/null; then
+              echo "Cannot enumerate Release inventory page $page (HTTP $page_status)" >&2
+              exit 1
+            fi
+            jq -s '.[0] + .[1]' "$existing_json" "$page_json" \
+              > "$transaction_root/existing-next.json"
+            mv "$transaction_root/existing-next.json" "$existing_json"
+            if ! grep -Eqi '^link:.*rel="next"' "$page_headers"; then
+              break
+            fi
+            page=$((page + 1))
+            [ "$page" -le 1000 ] || {
+              echo 'Release inventory pagination exceeded the fail-closed safety bound' >&2
+              exit 1
+            }
+          done
+          matching_release_count="$(jq --arg tag "$RELEASE_TAG" '[.[] | select(.tag_name == $tag)] | length' "$existing_json")"
+          [ "$matching_release_count" -le 1 ] || {
+            echo "Multiple Releases unexpectedly claim $RELEASE_TAG; refusing recovery" >&2
+            exit 1
+          }
+          if [ "$matching_release_count" -eq 1 ]; then
+            recovery_release_json="$transaction_root/recovery-release.json"
+            jq --arg tag "$RELEASE_TAG" '[.[] | select(.tag_name == $tag)][0]' \
+              "$existing_json" > "$recovery_release_json"
+            jq -e '.draft == true' "$recovery_release_json" >/dev/null || {
+              echo "A published Release already exists for $RELEASE_TAG; published versions are immutable" >&2
+              exit 1
+            }
+
+            recovery_marker_json="$transaction_root/recovery-marker.json"
+            node scripts/release/verify-release-draft-ownership.mjs inspect \
+              "$recovery_release_json" "$RELEASE_TAG" "$SOURCE_SHA" \
+              > "$recovery_marker_json"
+            recovery_release_id="$(jq -r '.releaseId' "$recovery_marker_json")"
+            recovery_run_id="$(jq -r '.runId' "$recovery_marker_json")"
+            recovery_run_attempt="$(jq -r '.runAttempt' "$recovery_marker_json")"
+            [[ "$recovery_release_id" =~ ^[1-9][0-9]*$ ]]
+            [[ "$recovery_run_id" =~ ^[1-9][0-9]*$ ]]
+            [[ "$recovery_run_attempt" =~ ^[1-9][0-9]*$ ]]
+
+            recovery_run_json="$transaction_root/recovery-run-attempt.json"
+            recovery_run_status="$(curl --silent --show-error \
+              --output "$recovery_run_json" --write-out '%{http_code}' \
+              "${api_headers[@]}" \
+              "$api_root/repos/$repository/actions/runs/$recovery_run_id/attempts/$recovery_run_attempt")"
+            [ "$recovery_run_status" = 200 ] || {
+              echo "Cannot prove the originating Release workflow attempt for draft id=$recovery_release_id (HTTP $recovery_run_status)" >&2
+              exit 1
+            }
+            recovery_jobs_json="$transaction_root/recovery-jobs.json"
+            recovery_jobs_status="$(curl --silent --show-error \
+              --output "$recovery_jobs_json" --write-out '%{http_code}' \
+              "${api_headers[@]}" \
+              "$api_root/repos/$repository/actions/runs/$recovery_run_id/attempts/$recovery_run_attempt/jobs?per_page=100")"
+            [ "$recovery_jobs_status" = 200 ] || {
+              echo "Cannot prove the originating Release publish job for draft id=$recovery_release_id (HTTP $recovery_jobs_status)" >&2
+              exit 1
+            }
+            node scripts/release/verify-release-draft-ownership.mjs verify \
+              "$recovery_release_json" "$recovery_run_json" "$recovery_jobs_json" \
+              "$RELEASE_TAG" "$SOURCE_SHA" >/dev/null
+
+            recovery_fresh_json="$transaction_root/recovery-release-fresh.json"
+            recovery_fresh_status="$(curl --silent --show-error \
+              --output "$recovery_fresh_json" --write-out '%{http_code}' \
+              "${api_headers[@]}" \
+              "$api_root/repos/$repository/releases/$recovery_release_id")"
+            [ "$recovery_fresh_status" = 200 ] || {
+              echo "Cannot re-read owned draft id=$recovery_release_id immediately before recovery (HTTP $recovery_fresh_status)" >&2
+              exit 1
+            }
+            node scripts/release/verify-release-draft-ownership.mjs verify \
+              "$recovery_fresh_json" "$recovery_run_json" "$recovery_jobs_json" \
+              "$RELEASE_TAG" "$SOURCE_SHA" >/dev/null
+
+            recovery_delete_json="$transaction_root/recovery-delete.json"
+            if ! recovery_delete_status="$(curl --silent --show-error \
+              --request DELETE --output "$recovery_delete_json" --write-out '%{http_code}' \
+              "${api_headers[@]}" \
+              "$api_root/repos/$repository/releases/$recovery_release_id")"; then
+              echo "Owned draft deletion outcome is unknown for id=$recovery_release_id; refusing to create a replacement" >&2
+              exit 1
+            fi
+            [ "$recovery_delete_status" = 204 ] || {
+              echo "Owned draft deletion failed for id=$recovery_release_id (HTTP $recovery_delete_status)" >&2
+              exit 1
+            }
+            recovery_deleted_json="$transaction_root/recovery-deleted-state.json"
+            if ! recovery_deleted_status="$(curl --silent --show-error \
+              --output "$recovery_deleted_json" --write-out '%{http_code}' \
+              "${api_headers[@]}" \
+              "$api_root/repos/$repository/releases/$recovery_release_id")"; then
+              echo "Cannot confirm owned draft deletion for id=$recovery_release_id; refusing to create a replacement" >&2
+              exit 1
+            fi
+            [ "$recovery_deleted_status" = 404 ] || {
+              echo "Owned draft id=$recovery_release_id still resolves after deletion (HTTP $recovery_deleted_status); refusing replacement" >&2
+              exit 1
+            }
+            echo "Recovered owned failed draft id=$recovery_release_id for $RELEASE_TAG at $SOURCE_SHA"
+          fi
+
+          transaction_marker="fyagent-release-transaction:run=$GITHUB_RUN_ID;attempt=$GITHUB_RUN_ATTEMPT;source=$SOURCE_SHA"
+          signing_disclosure="$(jq -r '
+            [
+              "## Windows installer signing status",
+              "",
+              ("Mode: `" + .mode + "`; source: `" + .sourceSha + "`."
+                + (if .offlineAdmission then
+                    " Windows installer bytes were built at `" + .offlineAdmission.artifactSourceSha
+                    + "` and admitted only after the application tree matched that source."
+                  else "" end)
+                + " The installer rows below are backed by the published `signing-status.json` and `artifact-attestation.sigstore.json` evidence."),
+              "",
+              "| Architecture | Installer | Authenticode | Publisher | Timestamp | SHA-256 | Source SHA | Attestation |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- |"
+            ] +
+            (.assets
+              | sort_by(if .architecture == "x64" then 0 else 1 end)
+              | map(
+                  "| " + .architecture +
+                  " | `" + .name +
+                  "` | `" + .signature.status +
+                  "` | " + ((.signature.publisher // "Not signed") | gsub("[|\\r\\n]"; " ")) +
+                  " | " + (if .signature.timestampCertificate == null then "None" else "Verified" end) +
+                  " | `" + .sha256 +
+                  "` | `" + .sourceSha +
+                  "` | `" + .attestation.bundle +
+                  "` subject `" + .attestation.subjectName +
+                  "` digest `" + .attestation.subjectDigest + "` |"
+                ))
+            | join("\n")
+          ' release-attachments/signing-status.json)"
+          release_notes_path="docs/release-notes/${RELEASE_TAG}-en.md"
+          notes="$(cat "$release_notes_path")"
+          notes="${notes}"$'\n\n'"${signing_disclosure}"
+          draft_body="${notes}"$'\n\n'"<!-- ${transaction_marker} -->"
+          jq -n \
+            --arg tag "$RELEASE_TAG" \
+            --arg source "$SOURCE_SHA" \
+            --arg name "FyAgent $RELEASE_TAG" \
+            --arg body "$draft_body" \
+            '{tag_name:$tag,target_commitish:$source,name:$name,body:$body,draft:true,prerelease:false,generate_release_notes:false}' \
+            > "$transaction_root/create.json"
+          create_json="$transaction_root/created.json"
+          create_status="$(curl --silent --show-error \
+            --request POST --output "$create_json" --write-out '%{http_code}' \
+            "${api_headers[@]}" -H 'Content-Type: application/json' \
+            --data-binary @"$transaction_root/create.json" \
+            "$api_root/repos/$repository/releases")"
+          [ "$create_status" = 201 ] || {
+            echo "Draft creation failed with HTTP $create_status" >&2
+            exit 1
+          }
+          draft_id="$(jq -r '.id' "$create_json")"
+          draft_url="$(jq -r '.html_url' "$create_json")"
+          [[ "$draft_id" =~ ^[1-9][0-9]*$ ]]
+          draft_created=true
+          jq -e \
+            --argjson id "$draft_id" \
+            --arg tag "$RELEASE_TAG" \
+            --arg marker "$transaction_marker" \
+            --arg uploads "$uploads_root/repos/$repository/releases/$draft_id/assets{?name,label}" \
+            '.id == $id and .draft == true and .prerelease == false and
+             .tag_name == $tag and
+             (.body | contains($marker)) and .upload_url == $uploads and
+             (.assets | length) == 0' \
+            "$create_json" >/dev/null
+
+          upload_base="$uploads_root/repos/$repository/releases/$draft_id/assets"
+          local_attachments="$transaction_root/local-attachments.json"
+          node scripts/release/prepare-release-publication.mjs list \
+            release-attachments "$APP_VERSION" > "$local_attachments"
+          while IFS=$'\t' read -r asset_path asset_name asset_size; do
+            upload_json="$transaction_root/upload-$asset_name.json"
+            upload_status="$(curl --silent --show-error \
+              --request POST --output "$upload_json" --write-out '%{http_code}' \
+              "${api_headers[@]}" -H 'Content-Type: application/octet-stream' \
+              --data-binary @"$asset_path" \
+              "$upload_base?name=$asset_name")"
+            [ "$upload_status" = 201 ] || {
+              echo "Upload failed for $asset_name with HTTP $upload_status" >&2
+              exit 1
+            }
+            jq -e \
+              --arg name "$asset_name" \
+              --argjson size "$asset_size" \
+              '.name == $name and .state == "uploaded" and .size == $size and (.id | type) == "number"' \
+              "$upload_json" >/dev/null
+          done < <(jq -r '.[] | [.path, .name, .size] | @tsv' "$local_attachments")
+
+          assets_json="$transaction_root/assets.json"
+          assets_status="$(curl --silent --show-error \
+            --output "$assets_json" --write-out '%{http_code}' \
+            "${api_headers[@]}" \
+            "$api_root/repos/$repository/releases/$draft_id/assets?per_page=100")"
+          [ "$assets_status" = 200 ]
+          jq -e '
+            length == 7 and
+            (map(.id) | unique | length) == 7 and
+            (map(.name) | unique | length) == 7 and
+            all(.state == "uploaded" and .size > 0)
+          ' "$assets_json" >/dev/null
+
+          remote_root="$transaction_root/remote-release-attachments"
+          mkdir "$remote_root"
+          downloads_verified=false
+          for download_attempt in 1 2 3 4; do
+            rm -f "$remote_root"/*
+            download_failed=false
+            while IFS=$'\t' read -r asset_id asset_name; do
+              [[ "$asset_id" =~ ^[1-9][0-9]*$ ]]
+              [[ "$asset_name" =~ ^[A-Za-z0-9._-]+$ ]]
+              download_status="$(curl --silent --show-error --location \
+                --output "$remote_root/$asset_name" --write-out '%{http_code}' \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                -H 'Accept: application/octet-stream' \
+                "$api_root/repos/$repository/releases/assets/$asset_id")"
+              if [ "$download_status" != 200 ]; then
+                echo "Re-download attempt $download_attempt failed for $asset_name with HTTP $download_status" >&2
+                download_failed=true
+                break
+              fi
+            done < <(jq -r '.[] | [.id, .name] | @tsv' "$assets_json")
+
+            if [ "$download_failed" = false ] &&
+              node scripts/release/prepare-release-publication.mjs verify-downloads \
+                release-attachments "$remote_root" "$APP_VERSION"; then
+              downloads_verified=true
+              break
+            fi
+            if [ "$download_attempt" -lt 4 ]; then
+              echo "Release asset re-download is not stable yet; retrying after a bounded delay" >&2
+              sleep 5
+            fi
+          done
+          [ "$downloads_verified" = true ] || {
+            echo 'Re-downloaded Release attachments did not converge to the verified local payload' >&2
+            exit 1
+          }
+
+          prepublish_json="$transaction_root/prepublish.json"
+          prepublish_status="$(curl --silent --show-error \
+            --output "$prepublish_json" --write-out '%{http_code}' \
+            "${api_headers[@]}" "$api_root/repos/$repository/releases/$draft_id")"
+          [ "$prepublish_status" = 200 ] || {
+            echo "Cannot re-read the private draft immediately before publish (HTTP $prepublish_status)" >&2
+            exit 1
+          }
+          jq -e \
+            --argjson id "$draft_id" \
+            --arg tag "$RELEASE_TAG" \
+            --arg marker "$transaction_marker" \
+            --slurpfile expected "$assets_json" \
+            '.id == $id and .draft == true and .prerelease == false and
+             .tag_name == $tag and (.body | contains($marker)) and
+             ((.assets | map({id,name,size,state}) | sort_by(.id)) ==
+              ($expected[0] | map({id,name,size,state}) | sort_by(.id)))' \
+            "$prepublish_json" >/dev/null
+
+          jq -n \
+            --arg name "FyAgent $RELEASE_TAG" \
+            --arg body "$notes" \
+            '{name:$name,body:$body,draft:false,prerelease:false,make_latest:"true"}' \
+            > "$transaction_root/publish.json"
+          published_json="$transaction_root/published.json"
+          if [ "$REPAIR" = true ]; then
+            node repair-workflow/scripts/release/verify-dev-release-remote.mjs \
+              --json \
+              --evidence "$transaction_root/final-remote-evidence.json" \
+              --expected "$RUNNER_TEMP/fyagent-frozen-release-eligibility.json" \
+              > "$transaction_root/final-release-eligibility.json"
+          else
+            node scripts/release/verify-dev-release-remote.mjs \
+              --json \
+              --evidence "$transaction_root/final-remote-evidence.json" \
+              --expected "$RUNNER_TEMP/fyagent-frozen-release-eligibility.json" \
+              > "$transaction_root/final-release-eligibility.json"
+          fi
+          publish_attempted=true
+          publish_status="$(curl --silent --show-error \
+            --request PATCH --output "$published_json" --write-out '%{http_code}' \
+            "${api_headers[@]}" -H 'Content-Type: application/json' \
+            --data-binary @"$transaction_root/publish.json" \
+            "$api_root/repos/$repository/releases/$draft_id")"
+          [ "$publish_status" = 200 ] || {
+            echo "Final publish failed with HTTP $publish_status" >&2
+            exit 1
+          }
+          jq -e \
+            --argjson id "$draft_id" \
+            --arg tag "$RELEASE_TAG" \
+            --arg body "$notes" \
+            '.id == $id and .draft == false and .prerelease == false and
+             .tag_name == $tag and
+             .name == ("FyAgent " + $tag) and .body == $body and
+             (.published_at | type) == "string" and (.assets | length) == 7' \
+            "$published_json" >/dev/null
+
+          published_confirm_json="$transaction_root/published-confirmed.json"
+          published_confirm_status="$(curl --silent --show-error \
+            --output "$published_confirm_json" --write-out '%{http_code}' \
+            "${api_headers[@]}" "$api_root/repos/$repository/releases/$draft_id")"
+          [ "$published_confirm_status" = 200 ] || {
+            echo "Cannot confirm the published Release by ID (HTTP $published_confirm_status)" >&2
+            exit 1
+          }
+          jq -e \
+            --argjson id "$draft_id" \
+            --arg tag "$RELEASE_TAG" \
+            --arg body "$notes" \
+            --slurpfile expected "$assets_json" \
+            '.id == $id and .draft == false and .prerelease == false and
+             .tag_name == $tag and .name == ("FyAgent " + $tag) and
+             .body == $body and (.published_at | type) == "string" and
+             ((.assets | map({id,name,size,state}) | sort_by(.id)) ==
+              ($expected[0] | map({id,name,size,state}) | sort_by(.id)))' \
+            "$published_confirm_json" >/dev/null
+
+          latest_json="$transaction_root/latest.json"
+          latest_status="$(curl --silent --show-error \
+            --output "$latest_json" --write-out '%{http_code}' \
+            "${api_headers[@]}" "$api_root/repos/$repository/releases/latest")"
+          [ "$latest_status" = 200 ]
+          jq -e --argjson id "$draft_id" '.id == $id and .draft == false and .prerelease == false' \
+            "$latest_json" >/dev/null
+          draft_created=false
+          publish_attempted=false
