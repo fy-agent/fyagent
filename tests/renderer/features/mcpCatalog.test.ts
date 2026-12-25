@@ -54,6 +54,7 @@ describe("MCP curated catalog", () => {
       "duckduckgo",
       "keenable",
       "aimlapi",
+      "health-vietnam",
       "cloudbase",
       "aliyun-dms",
       "aliyun-dataworks",
@@ -63,7 +64,7 @@ describe("MCP curated catalog", () => {
       "dbhub",
       "starrocks",
     ]);
-    expect(MCP_CATALOG).toHaveLength(37);
+    expect(MCP_CATALOG).toHaveLength(38);
     expect(MCP_CATALOG.every((entry) => entry.installable)).toBe(true);
     expect(catalogRequiresConfig(item("playwright"))).toBe(false);
     expect(catalogRequiresConfig(item("antv-chart"))).toBe(false);
@@ -686,5 +687,22 @@ describe("MCP curated catalog", () => {
     expect(JSON.stringify({ ...aiml, build: undefined })).not.toContain(
       "sk-live-123",
     );
+  });
+
+  it("builds Health Vietnam zero-auth read-only clinical MCP preset", () => {
+    const hv = item("health-vietnam");
+    expect(hv.categories).toEqual(["basics"]);
+    expect(hv.providerGroup).toBe("general");
+    expect(hv.provenance).toBe("official");
+    expect(hv.privilege).toBe("read");
+    expect(hv.fields).toEqual([]);
+    expect(catalogRequiresConfig(hv)).toBe(false);
+    expect(() => hv.build({}, [], "macos")).toThrow(UserFacingError);
+    for (const platform of ["macos", "windows"] as const) {
+      expect(hv.build({}, ["claude", "codex"], platform).server).toEqual({
+        type: "http",
+        url: "https://healthvietnam.com/mcp",
+      });
+    }
   });
 });
