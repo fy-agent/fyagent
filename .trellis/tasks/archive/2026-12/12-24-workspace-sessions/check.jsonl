@@ -1,0 +1,4 @@
+{"file":".trellis/spec/frontend/navigation.md","reason":"工作台路由与会话读取和恢复行为"}
+{"file":".trellis/spec/frontend/component-guidelines.md","reason":"工作台路由与会话读取和恢复行为"}
+{"file":".trellis/spec/backend/session-migration.md","reason":"工作台路由与会话读取和恢复行为"}
+{"file":".trellis/spec/backend/reversible-user-config.md","reason":"工作台路由与会话读取和恢复行为"}
