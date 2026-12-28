@@ -256,7 +256,7 @@ export function ServerDetail({
             onClick={onInspect}
             disabled={busy}
           >
-            本地协议诊断
+            终端调试命令
           </Button>
           <Button
             className="fy-control-button-danger"

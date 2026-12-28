@@ -13,6 +13,34 @@ import { useDatabaseRecoverySession } from "./useDatabaseRecoverySession";
 
 import "./database-recovery.css";
 
+function formatBackupTimestamp(createdAt: string): string {
+  if (!createdAt) return "时间未知";
+  const date = new Date(createdAt);
+  if (Number.isNaN(date.getTime())) return "时间未知";
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  const seconds = String(date.getSeconds()).padStart(2, "0");
+  return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
+}
+
+function formatBackupSize(sizeBytes: number): string {
+  if (!Number.isFinite(sizeBytes) || sizeBytes < 0) return "大小未知";
+  if (sizeBytes < 1024) return `${sizeBytes} B`;
+  if (sizeBytes < 1024 * 1024) {
+    const kb = sizeBytes / 1024;
+    return `${kb >= 100 ? Math.round(kb) : Number(kb.toFixed(1))} KB`;
+  }
+  if (sizeBytes < 1024 * 1024 * 1024) {
+    const mb = sizeBytes / (1024 * 1024);
+    return `${mb >= 100 ? Math.round(mb) : Number(mb.toFixed(2))} MB`;
+  }
+  const gb = sizeBytes / (1024 * 1024 * 1024);
+  return `${Number(gb.toFixed(2))} GB`;
+}
+
 function resultCopy(outcome: DatabaseRestoreOutcome): string {
   if (outcome.publication === "unknown") {
     return "无法确认数据库是否已替换。请保留现有数据库和备份，可检查当前数据库，勿重复恢复。";
@@ -147,10 +175,8 @@ export function DatabaseRecoveryDialog({
                 <span>
                   <code>{entry.filename}</code>
                   <small>
-                    {entry.createdAt
-                      ? new Date(entry.createdAt).toLocaleString("zh-CN")
-                      : "时间未知"}{" "}
-                    · {entry.sizeBytes.toLocaleString("zh-CN")} 字节
+                    {formatBackupTimestamp(entry.createdAt)} ·{" "}
+                    {formatBackupSize(entry.sizeBytes)}
                   </small>
                 </span>
               </label>

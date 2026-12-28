@@ -668,7 +668,7 @@ describe("WorkspaceTransferDialog", () => {
     expect(screen.queryByTestId("import-pack-summary")).toBeNull();
     expect(confirmBtn).toBeDisabled();
 
-    // Pack B fails -> stays empty, confirm stays disabled, mouse & keyboard produce 0 writes
+    // Pack B fails -> stays empty, confirm button is hidden, 0 writes
     await act(async () => {
       rejectPackB(new Error("迁移包校验失败：文件已损坏"));
     });
@@ -677,11 +677,9 @@ describe("WorkspaceTransferDialog", () => {
     );
     expect(screen.queryByText("/tmp/pack-a.fyagent-pack")).toBeNull();
     expect(screen.queryByTestId("import-pack-summary")).toBeNull();
-    expect(confirmBtn).toBeDisabled();
-
-    await user.click(confirmBtn);
-    confirmBtn.focus();
-    await user.keyboard("{Enter}{ }");
+    expect(
+      screen.queryByRole("button", { name: "确认导入所选内容" }),
+    ).not.toBeInTheDocument();
     expect(ports.workspaceTransfer.applyImport).not.toHaveBeenCalled();
   });
 
@@ -796,8 +794,8 @@ describe("WorkspaceTransferDialog", () => {
       "无效的迁移包格式",
     );
     expect(
-      screen.getByRole("button", { name: "确认导入所选内容" }),
-    ).toBeDisabled();
+      screen.queryByRole("button", { name: "确认导入所选内容" }),
+    ).not.toBeInTheDocument();
 
     await user.click(
       screen.getByRole("button", { name: "选择 .fyagent-pack 迁移包" }),
@@ -1673,7 +1671,13 @@ describe("WorkspaceTransferDialog #495 passphrase lock sync", () => {
       );
       const dialog = await screen.findByRole("dialog");
 
-      // Same pack, same selections; only the passphrase must be entered again.
+      // Reopening resets back to the default export tab.
+      expect(
+        within(dialog).getByRole("tab", { name: "导出迁移包" }),
+      ).toHaveAttribute("aria-selected", "true");
+
+      // Switching back to import keeps the same pack and selections; only the passphrase must be entered again.
+      await user.click(within(dialog).getByRole("tab", { name: "导入迁移包" }));
       expect(
         within(dialog).getByTestId("import-pack-summary"),
       ).toBeInTheDocument();
@@ -1681,7 +1685,6 @@ describe("WorkspaceTransferDialog #495 passphrase lock sync", () => {
       const passphrase =
         within(dialog).getByPlaceholderText("输入导出时设置的迁移口令");
       expect(passphrase).toHaveValue("");
-      await waitFor(() => expect(passphrase).toHaveFocus());
       expect(
         within(dialog).getByRole("checkbox", { name: /导入 MCP 清单/ }),
       ).not.toBeChecked();
@@ -1798,6 +1801,10 @@ describe("WorkspaceTransferDialog #495 passphrase lock sync", () => {
 
     await user.click(screen.getByRole("button", { name: "重新打开环境迁移" }));
     const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByRole("tab", { name: "导出迁移包" }),
+    ).toHaveAttribute("aria-selected", "true");
+    await user.click(within(dialog).getByRole("tab", { name: "导入迁移包" }));
     const reopenedPassphrase =
       within(dialog).getByPlaceholderText("输入导出时设置的迁移口令");
     expect(reopenedPassphrase).toHaveValue("");
@@ -1806,6 +1813,60 @@ describe("WorkspaceTransferDialog #495 passphrase lock sync", () => {
     expect(within(dialog).queryByText(/已解锁/)).toBeNull();
     expect(reopenedPassphrase).toBeVisible();
     expect(reopenedPassphrase).toHaveValue("x");
+  });
+
+  it("hides the WSL tab when unsupported, discloses export encryption boundary, resets tab on reopen, and hides confirm on apply failure", async () => {
+    const user = userEvent.setup();
+    const ports = encryptedImportPorts();
+    ports.workspaceTransfer.listWslDistros = vi.fn(async () => ({
+      supported: false,
+      available: false,
+      distros: [],
+      message: "WSL 同步仅适用于 Windows。",
+    }));
+    ports.workspaceTransfer.applyImport = vi.fn(async () => {
+      throw new Error("partial write failure");
+    });
+
+    renderControlledDialog(ports);
+
+    // Non-Windows / unsupported WSL hides the WSL tab and updates description
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("tab", { name: "同步到 WSL" }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.getByText(
+        /打包换机迁移包带到新电脑，或直接将配置同步到 SSH 远程主机。/,
+      ),
+    ).toBeVisible();
+
+    // Explicit export encryption boundary disclosure is visible
+    const boundary = screen.getByTestId("export-encryption-boundary");
+    expect(boundary).toHaveTextContent(/加密口令仅保护 API Key 及敏感连接凭据/);
+    expect(boundary).toHaveTextContent(/未加密压缩方式/);
+
+    // Switch to SSH tab, close, and reopen -> resets to default export tab
+    await user.click(screen.getByRole("tab", { name: "推送到 SSH 远端" }));
+    expect(
+      screen.getByRole("tab", { name: "推送到 SSH 远端" }),
+    ).toHaveAttribute("aria-selected", "true");
+    await user.click(screen.getByRole("button", { name: "关闭" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await user.click(screen.getByRole("button", { name: "重新打开环境迁移" }));
+    const reopened = await screen.findByRole("dialog");
+    expect(
+      within(reopened).getByRole("tab", { name: "导出迁移包" }),
+    ).toHaveAttribute("aria-selected", "true");
+
+    // Failed applyImport hides the bottom confirm button in error state
+    await loadAndUnlockEncryptedPack(user);
+    await user.click(screen.getByRole("button", { name: "确认导入所选内容" }));
+    expect(await screen.findByText(/导入未全部完成/)).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "确认导入所选内容" }),
+    ).not.toBeInTheDocument();
   });
 });
 

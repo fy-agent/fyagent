@@ -114,6 +114,12 @@ describe("About dialog via System & Safety drawer", () => {
     });
     const dialog = await screen.findByRole("dialog", { name: "关于 FyAgent" });
     expect(await within(dialog).findByText("当前版本 v9.8.7")).toBeVisible();
+    expect(
+      within(dialog).queryByRole("button", { name: "变更历史" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "本机备份与恢复" }),
+    ).toBeVisible();
     expect(readVersion).toHaveBeenCalledTimes(1);
     expect(openExternal).not.toHaveBeenCalled();
     const details = within(dialog).getByText("发布与许可").closest("details");

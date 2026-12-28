@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -16,6 +17,11 @@ import { Button } from "@/shared/ui/Button";
 import { PersistentSurface } from "@/shared/ui/PersistentSurface";
 
 const entry = { filename: "selected.db", sizeBytes: 4096, createdAt: "" };
+const secondEntry = {
+  filename: "older.db",
+  sizeBytes: 1_572_864,
+  createdAt: "2026-10-07T08:05:09Z",
+};
 const committed = {
   contractVersion: 1,
   phase: "readback",
@@ -108,10 +114,14 @@ function setup() {
 }
 
 describe("finite database recovery dialog through the native adapter", () => {
-  it("discloses the actual selected leaf, cancels without writing and releases the modal", async () => {
+  it("discloses the actual selected leaf, cancels without writing and releases the modal when multiple backups exist", async () => {
     const { user, open, select, list, restore } = setup();
+    list.mockResolvedValue([entry, secondEntry]);
     expect(list).not.toHaveBeenCalled();
     await open();
+    expect(screen.getByRole("button", { name: "确认恢复" })).toBeDisabled();
+    expect(screen.getByText(/时间未知 · 4 KB/u)).toBeVisible();
+    expect(screen.getByText(/1\.5 MB/u)).toBeVisible();
     await select();
     expect(screen.getByText(/原副本会保留/u)).toBeVisible();
     await user.click(screen.getByRole("button", { name: "关闭" }));
@@ -122,6 +132,34 @@ describe("finite database recovery dialog through the native adapter", () => {
     expect(restore).not.toHaveBeenCalled();
     await open();
     expect(screen.getByRole("button", { name: "确认恢复" })).toBeDisabled();
+  });
+
+  it("default-selects a sole backup with friendly metadata while still requiring explicit confirmation", async () => {
+    const { user, open, list, restore } = setup();
+    const soleBackup = {
+      filename: "sole-backup.db",
+      sizeBytes: 1536,
+      createdAt: "2026-10-07T08:05:09Z",
+    };
+    list.mockResolvedValue([soleBackup]);
+    await open();
+    const radio = await screen.findByRole("radio", {
+      name: /sole-backup\.db/u,
+    });
+    expect(radio).toBeChecked();
+    expect(screen.getByText(/1\.5 KB/u)).toBeVisible();
+    expect(
+      screen.getByText(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} · 1\.5 KB/u),
+    ).toBeVisible();
+    expect(screen.getByText(/原副本会保留/u)).toBeVisible();
+    expect(screen.getByRole("button", { name: "关闭" })).toHaveFocus();
+    expect(screen.getByRole("button", { name: "确认恢复" })).toBeEnabled();
+    expect(restore).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "关闭" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    expect(restore).not.toHaveBeenCalled();
   });
 
   it("admits a double click once and sends only the filename", async () => {
@@ -356,7 +394,9 @@ describe("finite database recovery dialog through the native adapter", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
     );
     await open();
-    expect(await screen.findByText("new-session.db")).toBeVisible();
+    expect(
+      await screen.findByRole("radio", { name: /new-session\.db/u }),
+    ).toBeVisible();
     await act(async () => pending.resolve([entry]));
     expect(
       screen.queryByRole("radio", { name: /selected\.db/u }),
@@ -416,11 +456,19 @@ describe("finite database recovery dialog through the native adapter", () => {
     const { user, open, restore } = setup();
     await open();
     await user.click(screen.getByText("恢复前说明与限制"));
-    expect(screen.getByText("私有 .db 备份")).toBeVisible();
-    expect(screen.getByText("换机迁移")).toBeVisible();
-    expect(screen.getByText(/可能含登录凭据，请勿分享/u)).toBeVisible();
-    expect(screen.getByText(/迁移到其他设备后需重新登录/u)).toBeVisible();
-    expect(screen.getByText(/旧版明文密钥仍需妥善保管/u)).toBeVisible();
+    const details = screen.getByText("恢复前说明与限制").closest("details");
+    expect(details).not.toBeNull();
+    expect(within(details!).getByText("私有 .db 备份")).toBeVisible();
+    expect(within(details!).getByText("换机迁移")).toBeVisible();
+    expect(
+      within(details!).getByText(/可能含登录凭据，请勿分享/u),
+    ).toBeVisible();
+    expect(
+      within(details!).getByText(/迁移到其他设备后需重新登录/u),
+    ).toBeVisible();
+    expect(
+      within(details!).getByText(/旧版明文密钥仍需妥善保管/u),
+    ).toBeVisible();
     expect(screen.queryByText("脱敏 SQL")).not.toBeInTheDocument();
     expect(screen.queryByText("云快照")).not.toBeInTheDocument();
     expect(restore).not.toHaveBeenCalled();

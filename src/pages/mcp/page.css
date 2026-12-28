@@ -319,6 +319,27 @@
   overflow-wrap: anywhere;
 }
 
+.fy-mcp-inspector-steps {
+  display: grid;
+  gap: 12px;
+  padding-left: 20px;
+  margin: 8px 0;
+}
+
+.fy-mcp-inspector-step {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fy-mcp-inspector-step-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .fy-mcp-remote-probe-summary {
   display: flex;
   flex-wrap: wrap;

@@ -2841,7 +2841,7 @@ export async function installRichTauriFeatureFixture(
                 : "";
             if (!url) {
               throw new Error(
-                "仅支持对远程 HTTP/SSE MCP 服务器发起主动握手，本地 stdio 请使用本地协议诊断",
+                "仅支持对远程 HTTP/SSE MCP 服务器发起主动握手，本地 stdio 请使用终端调试命令",
               );
             }
             return {
