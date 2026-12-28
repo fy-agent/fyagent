@@ -129,8 +129,11 @@ pub(crate) fn lease_busy(source: &std::io::Error) -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        source.raw_os_error()
-            == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
+        use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        matches!(
+            source.raw_os_error().map(|code| code as u32),
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        )
     }
 }
 

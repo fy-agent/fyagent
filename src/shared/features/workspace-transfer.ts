@@ -19,6 +19,7 @@ export class WorkspacePackExportError extends Error {
   constructor(
     readonly code: WorkspacePackExportErrorCode,
     readonly safeValidationMessage?: string,
+    readonly suggestedFileName?: string,
   ) {
     super(code);
     this.name = "WorkspacePackExportError";
@@ -148,7 +149,22 @@ export function parseWorkspacePackExportOutcome(
 export function classifyWorkspacePackExportError(error: unknown): {
   code: WorkspacePackExportErrorCode;
   safeValidationMessage?: string;
+  suggestedFileName?: string;
 } {
+  if (
+    isPlainRecord(error) &&
+    error.code === "workspace_pack_overwrite_confirmation_required"
+  ) {
+    const name = error.suggestedFileName;
+    if (
+      typeof name === "string" &&
+      name.endsWith(WORKSPACE_PACK_EXTENSION) &&
+      normalizeWorkspacePackDefaultName(name) === name
+    ) {
+      return { code: error.code, suggestedFileName: name };
+    }
+    return { code: error.code };
+  }
   if (error instanceof WorkspacePackExportError) {
     return {
       code: error.code,

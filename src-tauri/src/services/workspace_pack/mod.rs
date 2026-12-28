@@ -463,11 +463,45 @@ fn export_error(error: ExportFailure) -> String {
     .into()
 }
 
+pub(crate) fn valid_export_name(name: &str) -> bool {
+    name.len() <= 200
+        && name.ends_with(".fyagent-pack")
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ExportPickerError {
+    Confirmation {
+        code: String,
+        #[serde(rename = "suggestedFileName")]
+        suggested_file_name: String,
+    },
+    Message(String),
+}
+
+impl From<&str> for ExportPickerError {
+    fn from(message: &str) -> Self {
+        Self::Message(message.to_owned())
+    }
+}
+
 /// Only a native dialog selection may confirm replacement of an existing file.
-pub(crate) fn remember_export_selection(selected: PathBuf) -> Result<String, String> {
+pub(crate) fn remember_export_selection(selected: PathBuf) -> Result<String, ExportPickerError> {
     let target = final_export_path(&selected);
-    let destination =
-        ExportDestination::capture(&target, selected == target).map_err(export_error)?;
+    let destination = ExportDestination::capture(&target, selected == target).map_err(|error| {
+        let name = target.file_name().and_then(|s| s.to_str());
+        match (&error, name) {
+            (ExportFailure::ConfirmationRequired, Some(name)) if valid_export_name(name) => {
+                ExportPickerError::Confirmation {
+                    code: export_error(error),
+                    suggested_file_name: name.to_owned(),
+                }
+            }
+            _ => ExportPickerError::Message(export_error(error)),
+        }
+    })?;
     let result = selected
         .to_str()
         .ok_or("workspace_pack_export_failed")?
@@ -1079,6 +1113,26 @@ pub fn apply_workspace_pack_import(
 mod tests {
     use super::*;
     use crate::services::workspace_pack::schema::{ProjectedDialogueTurn, ProjectedSessionEntry};
+
+    #[test]
+    #[serial_test::serial]
+    fn extensionless_picker_conflict_returns_only_the_final_name_without_authorizing_export() {
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("my-archive");
+        let target = root.path().join("my-archive.fyagent-pack");
+        fs::write(&target, b"existing").unwrap();
+
+        let error = remember_export_selection(selected.clone()).unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap(),
+            serde_json::json!({
+                "code": "workspace_pack_overwrite_confirmation_required",
+                "suggestedFileName": "my-archive.fyagent-pack",
+            })
+        );
+        assert!(selected_destination(&selected, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"existing");
+    }
 
     #[test]
     fn a_partial_secret_entry_cannot_restore_other_redacted_fields() {

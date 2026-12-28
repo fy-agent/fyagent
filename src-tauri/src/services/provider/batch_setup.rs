@@ -988,16 +988,13 @@ fn apply_workbuddy_checked(
 ) -> BatchTargetOutcome {
     let status = match futures::executor::block_on(get_workbuddy_status()) {
         Ok(s) => s,
-        Err(_) => {
+        Err(error) => {
+            let mut receipt = error.into_save_receipt();
+            receipt.outcome = Outcome::NotWritten;
             return BatchTargetOutcome {
                 target: BatchSetupTargetId::Workbuddy,
                 status: BatchTargetStatus::Failed,
-                receipt: TargetReceipt::failure(
-                    spec.target.as_str(),
-                    Stage::Readback,
-                    "readback_failed",
-                    Outcome::NotWritten,
-                ),
+                receipt,
                 message: "无法读取 WorkBuddy 当前状态，本次未写入".to_string(),
                 paths: Vec::new(),
             };
@@ -1045,15 +1042,13 @@ fn apply_workbuddy_checked(
                 )
                 .unwrap();
             }
-            let verified = futures::executor::block_on(get_workbuddy_model_ids())
-                .map(|readback| {
-                    readback.revision.as_ref() == Some(&revision)
-                        && collect_model_ids(spec)
-                            .iter()
-                            .all(|id| readback.ids.contains(id))
-                })
-                .unwrap_or(false);
-            if verified {
+            let readback = futures::executor::block_on(get_workbuddy_model_ids());
+            if readback.as_ref().is_ok_and(|actual| {
+                actual.revision.as_ref() == Some(&revision)
+                    && collect_model_ids(spec)
+                        .iter()
+                        .all(|id| actual.ids.contains(id))
+            }) {
                 BatchTargetOutcome {
                     target: BatchSetupTargetId::Workbuddy,
                     status: BatchTargetStatus::Applied,
@@ -1071,7 +1066,9 @@ fn apply_workbuddy_checked(
                         ..TargetReceipt::failure(
                             "workbuddy",
                             Stage::Readback,
-                            "readback_failed",
+                            readback.err().map_or("readback_failed", |error| {
+                                error.into_save_receipt().reason
+                            }),
                             Outcome::Unknown,
                         )
                         .revisions(before, None)
@@ -1081,7 +1078,10 @@ fn apply_workbuddy_checked(
                 }
             }
         }
-        Ok(SaveWorkBuddyModelsOutcome::ConcurrentModification) => BatchTargetOutcome {
+        Ok(
+            SaveWorkBuddyModelsOutcome::ConcurrentModification
+            | SaveWorkBuddyModelsOutcome::OverwriteConfirmationRequired { .. },
+        ) => BatchTargetOutcome {
             target: BatchSetupTargetId::Workbuddy,
             status: BatchTargetStatus::Failed,
             receipt: TargetReceipt::failure(
@@ -1089,22 +1089,33 @@ fn apply_workbuddy_checked(
                 Stage::Write,
                 "external_change",
                 Outcome::NotWritten,
-            ),
+            )
+            .revisions(before, None),
             message: "检测到外部并发修改，已放弃覆盖以保护原文件".to_string(),
             paths,
         },
-        _ => BatchTargetOutcome {
-            target: BatchSetupTargetId::Workbuddy,
-            status: BatchTargetStatus::Failed,
-            receipt: TargetReceipt::failure(
-                spec.target.as_str(),
-                Stage::Write,
-                "write_failed",
-                Outcome::Unknown,
-            ),
-            message: "无法确认 WorkBuddy 配置是否已保存。请检查当前配置后再试。".to_string(),
-            paths,
-        },
+        Err(error) => {
+            let mut receipt = error.into_save_receipt().revisions(before, None);
+            let message = match receipt.outcome {
+                Outcome::NotWritten if receipt.stage == Stage::Lock => {
+                    "配置文件正被占用，未写入 WorkBuddy 配置。请稍后重试。"
+                }
+                Outcome::NotWritten => "未写入 WorkBuddy 配置。请检查配置和文件权限后再试。",
+                Outcome::RollbackVerified => {
+                    receipt.after_revision = Some(receipt.before_revision.clone());
+                    "WorkBuddy 配置保存失败，已恢复原配置。"
+                }
+                Outcome::RollbackFailed => "WorkBuddy 配置恢复失败，请检查当前配置和备份。",
+                _ => "无法确认 WorkBuddy 配置是否已保存。请检查当前配置后再试。",
+            };
+            BatchTargetOutcome {
+                target: BatchSetupTargetId::Workbuddy,
+                status: BatchTargetStatus::Failed,
+                receipt,
+                message: message.into(),
+                paths,
+            }
+        }
     }
 }
 
@@ -1753,6 +1764,58 @@ mod tests {
                 .reason,
             "preview_stale"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn workbuddy_batch_reports_snapshot_contention_before_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::config::TestHomeGuard::set(temp.path());
+        let mut spec = review_spec();
+        spec.target = BatchSetupTargetId::Workbuddy;
+        let paths = crate::services::workbuddy::current_paths();
+        let _held = crate::services::change_snapshot::SnapshotDraft::capture(
+            "model_save",
+            "WorkBuddy",
+            vec!["workbuddy".into()],
+            vec![paths.models.clone()],
+        )
+        .unwrap();
+        let result = apply_workbuddy(&spec, "synthetic-private-key");
+        assert_eq!(
+            result.receipt,
+            TargetReceipt::failure(
+                "workbuddy",
+                Stage::Lock,
+                "lock_unavailable",
+                Outcome::NotWritten
+            )
+            .revisions("missing", None)
+        );
+        assert!(!paths.models.exists());
+        assert!(!paths.backup.exists());
+        assert!(!serde_json::to_string(&result)
+            .unwrap()
+            .contains("synthetic-private-key"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn workbuddy_batch_reports_invalid_request_without_exposing_the_input() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::config::TestHomeGuard::set(temp.path());
+        let mut spec = review_spec();
+        spec.target = BatchSetupTargetId::Workbuddy;
+        spec.base_url = "not-a-url".into();
+        let result = apply_workbuddy(&spec, "synthetic-private-key");
+        assert_eq!(result.receipt.stage, Stage::PathPolicy);
+        assert_eq!(result.receipt.reason, "invalid_request");
+        assert_eq!(result.receipt.outcome, Outcome::NotWritten);
+        assert_eq!(result.receipt.before_revision, "missing");
+        let serialized = serde_json::to_string(&result).unwrap();
+        assert!(!serialized.contains("synthetic-private-key"));
+        assert!(!serialized.contains(&spec.base_url));
+        assert!(!crate::services::workbuddy::current_paths().models.exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
