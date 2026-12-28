@@ -23,6 +23,11 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 
 const filename = "backup-20261007.db";
 const backup = { filename, sizeBytes: 1024, createdAt: "2026-10-07T00:00:00Z" };
+const olderBackup = {
+  filename: "backup-20261006.db",
+  sizeBytes: 2048,
+  createdAt: "2026-10-06T00:00:00Z",
+};
 const committed: DatabaseRestoreOutcome = {
   contractVersion: 1,
   phase: "readback",
@@ -120,7 +125,7 @@ function fixture(
 beforeEach(() => invoke.mockReset());
 
 describe("About database recovery composition", () => {
-  it("opens the public entry without a write, requires a selected backup, and returns focus on Escape", async () => {
+  it("opens the public entry without a write, default-selects a sole backup without writing, and returns focus on Escape", async () => {
     const { user, open, list, restore } = fixture();
     expect(list).not.toHaveBeenCalled();
     const dialog = await open();
@@ -133,10 +138,7 @@ describe("About database recovery composition", () => {
       ).toHaveFocus(),
     );
     expect(list).toHaveBeenCalledTimes(1);
-    expect(
-      within(dialog).getByRole("button", { name: "确认恢复" }),
-    ).toBeDisabled();
-    await user.click(within(dialog).getByRole("radio"));
+    expect(within(dialog).getByRole("radio")).toBeChecked();
     expect(
       within(dialog).getByRole("button", { name: "确认恢复" }),
     ).toBeEnabled();
@@ -148,6 +150,22 @@ describe("About database recovery composition", () => {
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "系统与安全" })).toHaveFocus(),
     );
+    expect(restore).not.toHaveBeenCalled();
+  });
+
+  it("requires an explicit radio selection when multiple backups exist", async () => {
+    const { user, open, list, restore } = fixture();
+    list.mockResolvedValue([backup, olderBackup]);
+    const dialog = await open();
+    expect(
+      within(dialog).getByRole("button", { name: "确认恢复" }),
+    ).toBeDisabled();
+    await user.click(
+      within(dialog).getByRole("radio", { name: new RegExp(filename) }),
+    );
+    expect(
+      within(dialog).getByRole("button", { name: "确认恢复" }),
+    ).toBeEnabled();
     expect(restore).not.toHaveBeenCalled();
   });
 
