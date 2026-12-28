@@ -114,6 +114,13 @@ import { transportOf } from "./constants";
 import "./page.css";
 
 const INSTALLED_SPLIT_LABELS = ["调整列表与详情的宽度", "调整详情与分配的宽度"];
+const SINGLE_SPLIT_LABELS = ["调整详情与分配的宽度"];
+const SINGLE_DETAIL_PANE_SIZING = {
+  minWidths: [360, 220],
+  defaultWidths: [undefined, 280],
+  maxWidths: [undefined, 360],
+  flexiblePane: 0,
+} as const;
 const MAX_MCP_MATRIX_BATCH_OPERATIONS = 512;
 
 export function McpPage({
@@ -1213,6 +1220,56 @@ export function McpPage({
                 title="没有匹配的 MCP"
                 description="请尝试名称、命令、标签或来源。"
               />
+            ) : servers.length === 1 && selected ? (
+              wideLayout ? (
+                <SplitPanes
+                  key="mcp-single-detail"
+                  {...SINGLE_DETAIL_PANE_SIZING}
+                  className="fy-mcp-single-split"
+                  separatorLabels={SINGLE_SPLIT_LABELS}
+                  forceStacked={compactLayout}
+                >
+                  <ServerDetail
+                    key={selected.id}
+                    originRef={dialogOriginRef}
+                    server={selected}
+                    busy={busy}
+                    onToggle={(app, enabled) => toggle(selected, app, enabled)}
+                    onEdit={() => setEditing(selected)}
+                    onInspect={() => setInspecting(selected)}
+                    onDelete={() => {
+                      setDeleteError(null);
+                      setDeleteTarget(selected);
+                    }}
+                    showAssignment={false}
+                    assignmentPanel={assignmentPanel}
+                  />
+                  <section className="fy-feature-panel fy-feature-assign-scroll">
+                    {assignmentPanel}
+                  </section>
+                </SplitPanes>
+              ) : (
+                <div
+                  className="fy-mcp-single-detail"
+                  data-single-item-layout="true"
+                >
+                  <ServerDetail
+                    key={selected.id}
+                    originRef={dialogOriginRef}
+                    server={selected}
+                    busy={busy}
+                    onToggle={(app, enabled) => toggle(selected, app, enabled)}
+                    onEdit={() => setEditing(selected)}
+                    onInspect={() => setInspecting(selected)}
+                    onDelete={() => {
+                      setDeleteError(null);
+                      setDeleteTarget(selected);
+                    }}
+                    showAssignment
+                    assignmentPanel={assignmentPanel}
+                  />
+                </div>
+              )
             ) : (
               <SplitPanes
                 {...DETAIL_PANE_SIZING}
@@ -1268,7 +1325,6 @@ export function McpPage({
                 {selected && wideLayout && (
                   <section className="fy-feature-panel fy-feature-assign-scroll">
                     {assignmentPanel}
-                    <hr />
                   </section>
                 )}
               </SplitPanes>

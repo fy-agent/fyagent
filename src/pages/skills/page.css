@@ -65,7 +65,7 @@
   max-width: 100%;
 }
 
-.fy-skills-page .fy-feature-toolbar {
+.fy-skills-page .fy-feature-toolbar:not(.fy-installed-toolbar) {
   align-items: flex-start;
 }
 
@@ -115,6 +115,8 @@
   }
 
   .fy-skills-page .fy-feature-toolbar.fy-installed-toolbar {
+    flex-wrap: nowrap;
+    min-height: 38px;
     gap: 8px;
     margin-bottom: 8px;
   }
