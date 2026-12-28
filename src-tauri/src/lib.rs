@@ -1821,6 +1821,15 @@ pub fn run() {
             app_state.app_updater.attach(app.handle());
             crate::services::secret::lifecycle::install(app.handle(), &app_state.db);
             app.manage(app_state);
+            if managed_auth
+                .recover_codex_on_startup(
+                    app.handle(),
+                    services::managed_auth::consumers::codex::live_codex_requires_restart_for_app,
+                )
+                .is_err()
+            {
+                log::warn!("[ManagedAuth] Codex ownership remains suspended pending reconciliation");
+            }
             let recovery_app=app.handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let host=recovery_app.state::<services::workbench::Host>();

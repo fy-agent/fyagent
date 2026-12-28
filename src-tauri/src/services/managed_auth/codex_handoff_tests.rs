@@ -166,6 +166,51 @@ fn codex_handoff_switch_succeeds_without_faults() {
 }
 
 #[test]
+#[serial_test::serial]
+fn codex_handoff_startup_waits_for_registered_app_state() {
+    let f = Switch::new();
+    let _home = TestHome::set(f._dir.path());
+    f.inject(
+        "refresh_owner ON managed_auth_credentials WHEN NEW.refresh_owner = 'fyagent'",
+        "IGNORE",
+    );
+    assert!(f.switch().is_err());
+    f.db.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER handoff_fault;")
+        .unwrap();
+    let intent = f.service.config_dir.join("codex-handoff-v1.json");
+    f.service.startup().unwrap();
+    assert_eq!(
+        f.service.recover_codex_handoff(),
+        Err(ManagedAuthReasonCode::PendingRestart)
+    );
+    let app = tauri::test::mock_app();
+    let stopped = |_: &crate::store::AppState| false;
+    assert_eq!(
+        f.service.recover_codex_on_startup(app.handle(), stopped),
+        Err(ManagedAuthReasonCode::PendingRestart)
+    );
+    assert!(intent.is_file());
+    assert_eq!(
+        f.credential(&f.outgoing).refresh_owner,
+        RefreshOwner::Unavailable
+    );
+
+    app.manage(crate::store::AppState::new(f.db.clone()));
+    f.service
+        .recover_codex_on_startup(app.handle(), stopped)
+        .unwrap();
+    assert!(!intent.try_exists().unwrap());
+    assert_eq!(f.credential(&f.outgoing).refresh_owner, RefreshOwner::Fyagent);
+    assert_eq!(
+        f.credential(&f.target.credential).refresh_owner,
+        RefreshOwner::CodexNative
+    );
+}
+
+#[test]
 fn codex_handoff_recovery_observes_postimage_and_never_replays_it() {
     let f = Switch::new();
     f.inject(
@@ -185,7 +230,7 @@ fn codex_handoff_recovery_observes_postimage_and_never_replays_it() {
         .execute_batch("DROP TRIGGER handoff_fault;")
         .unwrap();
     f.service.startup().unwrap();
-    f.service.recover_codex_handoff().unwrap();
+    f.service.recover_codex_handoff_with(|| false).unwrap();
     assert!(std::fs::read(&file).unwrap() == after);
     let connections = f.service.repository.list_connections().unwrap();
     let binding = connections
@@ -218,7 +263,7 @@ fn codex_handoff_external_edit_blocks_recovery() {
     assert!(f.switch().is_err());
     let file = auth_path_in(&f.service.codex_home());
     std::fs::write(&file, b"external").unwrap();
-    assert!(f.service.recover_codex_handoff().is_err());
+    assert!(f.service.recover_codex_handoff_with(|| false).is_err());
     assert!(f.switch().is_err());
     assert_eq!(std::fs::read(&file).unwrap(), b"external");
     assert_eq!(
@@ -282,6 +327,7 @@ fn codex_handoff_vault_ahead_retries_after_restart() {
             .execute_batch("DROP TRIGGER handoff_fault;")
             .unwrap();
         f.service.startup().unwrap();
+        f.service.recover_codex_handoff_with(|| false).unwrap();
         assert_eq!(
             f.switch(),
             Err(ManagedAuthReasonCode::ExternalChangeDetected),
@@ -322,7 +368,7 @@ fn codex_handoff_selector_only_interruption_never_replays_auth() {
         .unwrap();
     // The files now look like an interruption after selector commit, but B was exposed.
     std::fs::write(&path, &old).unwrap();
-    f.service.recover_codex_handoff().unwrap();
+    f.service.recover_codex_handoff_with(|| false).unwrap();
     assert!(std::fs::read(&path).unwrap() == old);
     assert_eq!(
         std::fs::read(&config).unwrap(),
@@ -338,7 +384,7 @@ fn codex_handoff_selector_only_interruption_never_replays_auth() {
         RefreshOwner::CodexNative
     );
     assert!(fence::require(&f.service.secrets, &f.target.credential, GrantState::Active).is_err());
-    f.service.recover_codex_handoff().unwrap();
+    f.service.recover_codex_handoff_with(|| false).unwrap();
     let selected = f
         .service
         .repository
@@ -366,7 +412,7 @@ fn codex_handoff_relocated_empty_home_cannot_release_grant() {
     assert!(auth_path_in(&home).exists());
     std::fs::rename(&home, f.service.config_dir.join("prior-home")).unwrap();
     std::fs::create_dir(&home).unwrap();
-    assert!(f.service.recover_codex_handoff().is_err());
+    assert!(f.service.recover_codex_handoff_with(|| false).is_err());
     assert_eq!(
         f.service
             .repository
@@ -1565,7 +1611,7 @@ fn codex_handoff_lost_receipt_then_original_file_retries_retirement_without_reac
         "status ON managed_auth_credentials WHEN NEW.status='requires_reauth'",
         "IGNORE",
     );
-    assert!(f.service.recover_codex_handoff().is_err());
+    assert!(f.service.recover_codex_handoff_with(|| false).is_err());
     assert!(fence::require(&f.service.secrets, &f.target.credential, GrantState::Active).is_err());
     f.db.conn
         .lock()
@@ -1581,6 +1627,7 @@ fn codex_handoff_lost_receipt_then_original_file_retries_retirement_without_reac
     drop(f.service);
     f.service = ManagedAuthService::new(f.db.clone(), SecretService::new(vault), root);
     f.service.startup().unwrap();
+    f.service.recover_codex_handoff_with(|| false).unwrap();
     assert!(!intent.try_exists().unwrap());
     f.service.recover_codex_handoff().unwrap();
     f.service.recover_codex_handoff().unwrap();
