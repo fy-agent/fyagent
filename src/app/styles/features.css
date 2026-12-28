@@ -95,7 +95,17 @@
   margin-bottom: 0;
 }
 .fy-feature-toolbar.fy-installed-toolbar {
+  flex-wrap: nowrap;
   align-items: center;
+  min-height: 38px;
+}
+.fy-feature-toolbar.fy-installed-toolbar > .fy-feature-search {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.fy-feature-toolbar.fy-installed-toolbar .fy-control-input {
+  height: 38px;
+  min-height: 38px;
 }
 .fy-feature-toolbar > .fy-view-mode-switch {
   flex: 0 0 auto;
@@ -104,6 +114,7 @@
 .fy-view-mode-switch {
   display: inline-flex;
   align-items: center;
+  min-height: 38px;
   gap: 3px;
   padding: 3px;
   border: 1px solid var(--fy-border);
@@ -117,6 +128,7 @@
   border-radius: var(--fy-radius-control);
   background: transparent;
   color: var(--fy-text-secondary);
+  line-height: 1.25;
   white-space: nowrap;
   flex-shrink: 0;
 }

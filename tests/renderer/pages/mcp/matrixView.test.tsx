@@ -998,4 +998,59 @@ describe("McpPage assignment matrix view", () => {
     // Preserves uncertainty rather than inferring deletion from failed immediate readbacks
     expect(screen.queryByText(/资源已被移除/)).toBeNull();
   });
+
+  it("omits the redundant left list pane for a single installed MCP and renders no stray hr in the assignment rail", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
+    ports.mcp.getAll = vi.fn(async () => ({
+      solo: mcpFixture("solo", "Solo MCP", ["claude"]),
+    }));
+
+    const { container } = render(
+      <FeatureProvider ports={ports}>
+        <McpPage />
+      </FeatureProvider>,
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "Solo MCP" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("region", { name: "MCP 列表" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("已安装 · 1")).not.toBeInTheDocument();
+    expect(
+      container.querySelector(".fy-feature-assign-scroll hr"),
+    ).not.toBeInTheDocument();
+
+    // Filtering out the only item still yields the empty-search state.
+    await user.type(screen.getByRole("searchbox", { name: "搜索 MCP" }), "zzz");
+    expect(
+      await screen.findByRole("heading", { name: "没有匹配的 MCP" }),
+    ).toBeVisible();
+  });
+
+  it("shows the installed list pane for multiple MCP servers without a stray hr in the assignment rail", async () => {
+    const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
+    ports.mcp.getAll = vi.fn(async () => ({
+      alpha: mcpFixture("alpha", "Alpha", ["claude"]),
+      bravo: mcpFixture("bravo", "Bravo", ["codex"]),
+    }));
+
+    const { container } = render(
+      <FeatureProvider ports={ports}>
+        <McpPage />
+      </FeatureProvider>,
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "已安装 · 2" }),
+    ).toBeVisible();
+    expect(screen.getByRole("region", { name: "MCP 列表" })).toBeVisible();
+    expect(
+      container.querySelector(".fy-feature-assign-scroll hr"),
+    ).not.toBeInTheDocument();
+  });
 });

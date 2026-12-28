@@ -157,6 +157,23 @@ describe("Discovery install confirmation", () => {
     );
   });
 
+  it("sorts detected installed targets before uninstalled targets in InstallDialog", async () => {
+    const user = userEvent.setup();
+    renderDiscovery([], ["claude-code", "opencode"]);
+    await user.click(cardAction("Time", "安装"));
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "安装 Time" }),
+    );
+
+    const targetGroup = dialog.getByRole("group", { name: "安装目标" });
+    await waitFor(() => {
+      const labels = within(targetGroup)
+        .getAllByRole("checkbox")
+        .map((box) => box.getAttribute("aria-label"));
+      expect(labels.slice(0, 2)).toEqual(["Claude Code", "OpenCode"]);
+    });
+  });
+
   it("hides the auto-detected target hint once the user modifies target checkboxes", async () => {
     const user = userEvent.setup();
     renderDiscovery([], ["codex", "claude-code"]);

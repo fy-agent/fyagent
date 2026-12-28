@@ -1666,4 +1666,58 @@ describe("BulkAssignment #499 independent review Batch 2", () => {
     await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(onClose).toHaveBeenCalledOnce();
   });
+
+  it("promotes 仅重试失败项 to primary CTA when failed items exist without conflicts or pending verification", async () => {
+    const user = userEvent.setup();
+    const items = [
+      makeItem({ id: "ok-item", apps: { codex: false } }),
+      makeItem({ id: "fail-item", apps: { codex: false } }),
+    ];
+
+    render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        onClose={vi.fn()}
+        onExecute={async (plan, onResult) => {
+          onResult({
+            id: "ok-item",
+            name: "ok-item",
+            status: "confirmed",
+            target: plan.target,
+          });
+          onResult({
+            id: "fail-item",
+            name: "fail-item",
+            status: "failed",
+            target: plan.target,
+          });
+        }}
+      />,
+    );
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "codex",
+    );
+    await user.click(screen.getByRole("button", { name: "选择筛选结果" }));
+    await user.click(screen.getByRole("button", { name: "预览所选 · 2" }));
+    await user.click(screen.getByRole("button", { name: "确认执行 · 2" }));
+
+    const retryFailedBtn = await screen.findByRole("button", {
+      name: "仅重试失败项",
+    });
+    expect(retryFailedBtn).toBeEnabled();
+    expect(retryFailedBtn).toHaveClass("fy-control-button-primary");
+
+    await user.click(retryFailedBtn);
+    expect(
+      screen.getByRole("checkbox", { name: "选择 fail-item" }),
+    ).toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: "选择 ok-item" }),
+    ).not.toBeChecked();
+  });
 });

@@ -852,7 +852,10 @@ describe("MCP management", () => {
         .getAllByRole("switch")
         .map((node) => node.getAttribute("aria-label")),
     ).toEqual(MCP_TARGETS.map((app) => `${app.label} MCP 分配`));
-    expect(screen.getByText(/stdio · 3 个分配/)).toBeVisible();
+    expect(
+      screen.queryByRole("region", { name: "MCP 列表" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("已分配 3 个目标")).toBeVisible();
     const detail = screen.getByRole("region", { name: "MCP 详情" });
     expect(
       within(detail).getAllByText("未记录导入来源", { exact: true }).length,

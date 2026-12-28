@@ -1399,7 +1399,13 @@ export function BulkAssignmentDialog({
                         {verifying ? "核对中…" : "刷新核对"}
                       </Button>
                     ) : null}
-                    {hasFailedItems && hasConflictItems ? (
+                    <Button
+                      disabled={locked}
+                      onClick={() => retry("unfinished")}
+                    >
+                      选择未完成项重新预览
+                    </Button>
+                    {hasFailedItems ? (
                       <Button
                         className="fy-control-button-primary"
                         disabled={locked}
@@ -1408,12 +1414,6 @@ export function BulkAssignmentDialog({
                         仅重试失败项
                       </Button>
                     ) : null}
-                    <Button
-                      disabled={locked}
-                      onClick={() => retry("unfinished")}
-                    >
-                      选择未完成项重新预览
-                    </Button>
                   </>
                 )
               ) : running ? (
