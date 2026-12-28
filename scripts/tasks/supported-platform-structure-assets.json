@@ -322,8 +322,12 @@
       "ac87cea6f83a162dfc90094a45c9d34f45f6e0f03884a44455ab7c9a082579d0"
     ],
     [
+      "src-tauri/src/services/change_snapshot/receipts.rs",
+      "69edbaf6bfe3b4734915340ef7294248c49dff895c72575ff39c2936a6805f50"
+    ],
+    [
       "src-tauri/src/services/change_snapshot/storage.rs",
-      "290c08605a3ea54eec5967226b33bf15d876e4c9f5f849e798fe70be51d8e220"
+      "2864747805978a148dadda7c128867ee2be716e4ac63abe669fcc0d266d63568"
     ],
     [
       "src-tauri/src/services/change_snapshot/tests.rs",
@@ -535,7 +539,7 @@
     ],
     [
       "src-tauri/src/services/workbuddy/config.rs",
-      "2f646f368cacc058a25a61ebdfcd31a10637a391117080123929ca597e245267"
+      "aec8090133f4d879c4957a6495248c604735bb6601df43482725b41056aa0d36"
     ],
     [
       "src-tauri/src/services/workbuddy/mod.rs",

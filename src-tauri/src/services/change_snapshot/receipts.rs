@@ -87,6 +87,23 @@ impl TargetReceipt {
         self
     }
 
+    pub(crate) fn from_io(
+        target: &str,
+        stage: Stage,
+        source: &std::io::Error,
+        outcome: Outcome,
+    ) -> Self {
+        if super::storage::lease_busy(source) || source.kind() == std::io::ErrorKind::WouldBlock {
+            return Self::failure(target, Stage::Lock, "lock_unavailable", outcome);
+        }
+        let reason = match source.kind() {
+            std::io::ErrorKind::PermissionDenied => "permission_denied",
+            std::io::ErrorKind::StorageFull => "storage_full",
+            _ => stage.reason(),
+        };
+        Self::failure(target, stage, reason, outcome)
+    }
+
     pub fn from_error(target: &str, stage: Stage, error: &AppError, outcome: Outcome) -> Self {
         let mut stage = stage;
         let mut outcome = outcome;
@@ -97,16 +114,9 @@ impl TargetReceipt {
             }
             AppError::Conflict(_) => "external_change",
             AppError::InvalidInput(_) => "invalid_request",
-            AppError::Io { source, .. } | AppError::IoContext { source, .. } => match source.kind()
-            {
-                std::io::ErrorKind::PermissionDenied => "permission_denied",
-                std::io::ErrorKind::StorageFull => "storage_full",
-                std::io::ErrorKind::WouldBlock => {
-                    stage = Stage::Lock;
-                    "lock_unavailable"
-                }
-                _ => stage.reason(),
-            },
+            AppError::Io { source, .. } | AppError::IoContext { source, .. } => {
+                return Self::from_io(target, stage, source, outcome);
+            }
             AppError::Config(code) => match code.as_str() {
                 "config_file_not_regular"
                 | "config_directory_not_regular"
@@ -309,6 +319,30 @@ mod tests {
                 .outcome,
             Outcome::Unknown
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_contention_is_a_lock_failure_without_changing_write_certainty() {
+        use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        for code in [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION] {
+            let source = || std::io::Error::from_raw_os_error(code as i32);
+            for (error, outcome) in [
+                (AppError::io("SECRET", source()), Outcome::NotWritten),
+                (
+                    AppError::IoContext {
+                        context: "SECRET".into(),
+                        source: source(),
+                    },
+                    Outcome::Unknown,
+                ),
+            ] {
+                assert_eq!(
+                    TargetReceipt::from_error("workbuddy", Stage::Snapshot, &error, outcome),
+                    TargetReceipt::failure("workbuddy", Stage::Lock, "lock_unavailable", outcome)
+                );
+            }
+        }
     }
 
     #[test]

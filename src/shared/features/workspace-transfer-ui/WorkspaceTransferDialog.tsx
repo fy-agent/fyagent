@@ -53,11 +53,7 @@ type ExportRunState =
   | { kind: "idle" }
   | { kind: "picking" }
   | { kind: "exporting" }
-  | {
-      kind: "confirm_overwrite";
-      displayFileName: string;
-      suggestedFileName: string;
-    }
+  | { kind: "confirm_overwrite"; suggestedFileName: string }
   | { kind: "succeeded"; outcome: WorkspacePackExportOutcome }
   | { kind: "cancelled" }
   | { kind: "failed"; message: string }
@@ -775,16 +771,11 @@ export function WorkspaceTransferDialog({
       if (
         classified.code === "workspace_pack_overwrite_confirmation_required"
       ) {
-        // Never expose raw filesystem paths or bypass native save dialog confirmation.
-        // Compute a safe .fyagent-pack filename suggestion so the user re-confirms in native picker.
-        const rawName = extractFileName(targetPath);
-        const displayFileName = ensureWorkspacePackExtension(rawName);
-        const suggestedFileName =
-          normalizeWorkspacePackDefaultName(displayFileName);
         setExportRun({
           kind: "confirm_overwrite",
-          displayFileName,
-          suggestedFileName,
+          suggestedFileName: normalizeWorkspacePackDefaultName(
+            extractFileName(ensureWorkspacePackExtension(targetPath)),
+          ),
         });
         return;
       }
@@ -818,11 +809,10 @@ export function WorkspaceTransferDialog({
     exportInFlightRef.current = true;
     setExportInFlight(true);
     setExportRun({ kind: "picking" });
+    const defaultFileName =
+      suggestedName ??
+      `fyagent-${new Date().toISOString().slice(0, 10)}.fyagent-pack`;
     try {
-      const today = new Date().toISOString().slice(0, 10);
-      const defaultFileName = normalizeWorkspacePackDefaultName(
-        suggestedName ?? `fyagent-${today}.fyagent-pack`,
-      );
       const targetPath =
         await ports.workspaceTransfer.pickExportPath(defaultFileName);
       if (!mountedRef.current || runId !== exportRunIdRef.current) return;
@@ -854,8 +844,18 @@ export function WorkspaceTransferDialog({
         exportOptions.includeApiKeys ? exportPassphrase.trim() : null,
         runId,
       );
-    } catch {
+    } catch (err) {
       if (!mountedRef.current || runId !== exportRunIdRef.current) return;
+      const classified = classifyWorkspacePackExportError(err);
+      if (
+        classified.code === "workspace_pack_overwrite_confirmation_required"
+      ) {
+        setExportRun({
+          kind: "confirm_overwrite",
+          suggestedFileName: classified.suggestedFileName ?? defaultFileName,
+        });
+        return;
+      }
       setExportRun({
         kind: "failed",
         message: "无法打开保存位置窗口，请重试。",
@@ -1609,13 +1609,13 @@ export function WorkspaceTransferDialog({
                     <div className="fy-transfer-receipt-title">
                       <Badge tone="warning">需重新确认保存位置</Badge>
                       <code className="fy-transfer-receipt-filename">
-                        {exportRun.displayFileName}
+                        {exportRun.suggestedFileName}
                       </code>
                     </div>
                   </div>
                   <p className="fy-transfer-receipt-summary">
                     目标位置存在同名迁移包，或打包期间文件状态已变化。请重新在保存面板中确认最终文件名{" "}
-                    <code>{exportRun.displayFileName}</code>{" "}
+                    <code>{exportRun.suggestedFileName}</code>{" "}
                     后再导出，未确认前不会覆盖现有文件。
                   </p>
                   <div className="fy-transfer-chip-row">

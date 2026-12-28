@@ -3,6 +3,7 @@
 //! The renderer branches on `code` and localizes `messageKey`; neither raw
 //! configuration data nor request credentials are serialized across IPC.
 
+use crate::services::change_snapshot::receipts::{Outcome, Stage, TargetReceipt};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -98,6 +99,7 @@ pub struct WorkBuddyErrorDto {
 pub struct WorkBuddyError {
     code: WorkBuddyErrorCode,
     details: WorkBuddyErrorDetails,
+    receipt: Option<Box<TargetReceipt>>,
 }
 
 impl WorkBuddyError {
@@ -105,7 +107,40 @@ impl WorkBuddyError {
         Self {
             code,
             details: WorkBuddyErrorDetails::default(),
+            receipt: None,
         }
+    }
+
+    pub(super) fn with_receipt(mut self, receipt: TargetReceipt) -> Self {
+        self.receipt = Some(Box::new(receipt));
+        self
+    }
+
+    pub(crate) fn into_save_receipt(self) -> TargetReceipt {
+        use WorkBuddyErrorCode::*;
+        if let Some(receipt) = self.receipt {
+            return *receipt;
+        }
+        let (stage, reason, outcome) = match self.code {
+            ConfigReadFailed | ConfigInvalidJson | ConfigRootUnsupported | ConfigModelsNotArray => {
+                (Stage::Readback, "readback_failed", Outcome::NotWritten)
+            }
+            ConfigBackupFailed => (Stage::Backup, "backup_failed", Outcome::NotWritten),
+            ConfigWriteFailed => (Stage::Write, "write_failed", Outcome::NotWritten),
+            ConfigConcurrentModification | OverwriteTokenExpired | OverwriteTokenInvalid => {
+                (Stage::Write, "external_change", Outcome::NotWritten)
+            }
+            InvalidUrl | ApiKeyRequired | ConfigInvalidEntry | ConfigNoTargetModels => {
+                (Stage::PathPolicy, "invalid_request", Outcome::NotWritten)
+            }
+            InternalError
+            | FetchHttpError
+            | FetchTimeout
+            | FetchRedirectRejected
+            | FetchResponseTooLarge
+            | FetchInvalidSchema => (Stage::Readback, "worker_failed", Outcome::Unknown),
+        };
+        TargetReceipt::failure("workbuddy", stage, reason, outcome)
     }
 
     pub fn with_http_status(mut self, status: u16) -> Self {

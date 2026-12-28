@@ -495,7 +495,7 @@ describe("WorkspaceTransferDialog", () => {
     expect(screen.queryByTestId("export-result-receipt")).toBeNull();
   });
 
-  it("re-opens native save picker with final .fyagent-pack filename on workspace_pack_overwrite_confirmation_required without exposing raw paths", async () => {
+  it("re-opens native save with the normalized filename when the picker rejects before export", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
 
@@ -504,25 +504,21 @@ describe("WorkspaceTransferDialog", () => {
     );
     ports.workspaceTransfer.pickExportPath = vi
       .fn()
-      .mockResolvedValueOnce("/tmp/my-archive")
+      .mockRejectedValueOnce({
+        code: "workspace_pack_overwrite_confirmation_required",
+        suggestedFileName: "my-archive.fyagent-pack",
+      })
       .mockResolvedValueOnce("/tmp/my-archive.fyagent-pack");
-    ports.workspaceTransfer.exportPack = vi
-      .fn()
-      .mockRejectedValueOnce(
-        new WorkspacePackExportError(
-          "workspace_pack_overwrite_confirmation_required",
-        ),
-      )
-      .mockResolvedValueOnce({
-        path: "/tmp/my-archive.fyagent-pack",
-        packId: "fypk-overwrite-1",
-        compressedBytes: 220_000,
-        uncompressedBytes: 600_000,
-        fileSha256: "e".repeat(64),
-        hasEncryptedSecrets: false,
-        counts: makeExportPreview().counts,
-        warnings: [],
-      });
+    ports.workspaceTransfer.exportPack = vi.fn().mockResolvedValueOnce({
+      path: "/tmp/my-archive.fyagent-pack",
+      packId: "fypk-overwrite-1",
+      compressedBytes: 220_000,
+      uncompressedBytes: 600_000,
+      fileSha256: "e".repeat(64),
+      hasEncryptedSecrets: false,
+      counts: makeExportPreview().counts,
+      warnings: [],
+    });
 
     renderDialog(ports);
     await user.click(screen.getByRole("button", { name: "生成换机迁移包" }));
@@ -531,6 +527,8 @@ describe("WorkspaceTransferDialog", () => {
       expect.stringMatching(/\.fyagent-pack$/),
     );
     const confirmCard = await screen.findByTestId("export-overwrite-confirm");
+    expect(ports.workspaceTransfer.pickExportPath).toHaveBeenCalledTimes(1);
+    expect(ports.workspaceTransfer.exportPack).not.toHaveBeenCalled();
     expect(within(confirmCard).getByText("需重新确认保存位置")).toBeVisible();
     expect(
       within(confirmCard).getAllByText("my-archive.fyagent-pack").length,
@@ -556,7 +554,7 @@ describe("WorkspaceTransferDialog", () => {
       "my-archive.fyagent-pack",
     );
     await waitFor(() =>
-      expect(ports.workspaceTransfer.exportPack).toHaveBeenCalledTimes(2),
+      expect(ports.workspaceTransfer.exportPack).toHaveBeenCalledTimes(1),
     );
     expect(ports.workspaceTransfer.exportPack).toHaveBeenLastCalledWith(
       expect.objectContaining({
@@ -565,6 +563,70 @@ describe("WorkspaceTransferDialog", () => {
     );
     const receipt = await screen.findByTestId("export-result-receipt");
     expect(within(receipt).getByText("my-archive.fyagent-pack")).toBeVisible();
+  });
+
+  it.each([
+    "workspace_pack_overwrite_confirmation_required",
+    {
+      code: "workspace_pack_overwrite_confirmation_required",
+      suggestedFileName: "/private/unsafe.fyagent-pack",
+    },
+  ])("uses a safe fallback on picker cancellation (%#)", async (error) => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.workspaceTransfer.previewExport = vi.fn(async () =>
+      makeExportPreview(),
+    );
+    const pick = vi
+      .fn()
+      .mockRejectedValueOnce(error)
+      .mockResolvedValueOnce(null);
+    ports.workspaceTransfer.pickExportPath = pick;
+    ports.workspaceTransfer.exportPack = vi.fn();
+
+    renderDialog(ports);
+    await user.click(screen.getByRole("button", { name: "生成换机迁移包" }));
+    const card = await screen.findByTestId("export-overwrite-confirm");
+    expect(card).not.toHaveTextContent("unsafe");
+    await user.click(
+      within(card).getByRole("button", { name: "重新选择并确认保存位置" }),
+    );
+    expect(pick).toHaveBeenLastCalledWith(pick.mock.calls[0]![0]);
+    expect(
+      await screen.findByText("已取消本次导出，未生成新的迁移包。"),
+    ).toBeVisible();
+    expect(ports.workspaceTransfer.exportPack).not.toHaveBeenCalled();
+  });
+
+  it("requires a new native selection if the destination changes during export", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.workspaceTransfer.previewExport = vi.fn(async () =>
+      makeExportPreview(),
+    );
+    const pick = vi
+      .fn()
+      .mockResolvedValueOnce("/tmp/changed")
+      .mockResolvedValueOnce(null);
+    ports.workspaceTransfer.pickExportPath = pick;
+    ports.workspaceTransfer.exportPack = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new WorkspacePackExportError(
+          "workspace_pack_overwrite_confirmation_required",
+        ),
+      );
+
+    renderDialog(ports);
+    await user.click(screen.getByRole("button", { name: "生成换机迁移包" }));
+    const card = await screen.findByTestId("export-overwrite-confirm");
+    expect(card).toHaveTextContent("changed.fyagent-pack");
+    expect(card).not.toHaveTextContent("/tmp/");
+    await user.click(
+      within(card).getByRole("button", { name: "重新选择并确认保存位置" }),
+    );
+    expect(pick).toHaveBeenLastCalledWith("changed.fyagent-pack");
+    expect(ports.workspaceTransfer.exportPack).toHaveBeenCalledTimes(1);
   });
 
   it("routes workspace_pack_export_unknown and unparseable rejections to unknown state without leaking raw errors or auto-retrying", async () => {

@@ -148,11 +148,12 @@ impl WindowsModelsSnapshot {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum WindowsCommitError {
     Concurrent,
-    Backup,
-    Primary,
+    Read(io::Error),
+    Backup(io::Error),
+    Primary(io::Error),
 }
 
 enum TargetExpectation<'a> {
@@ -254,30 +255,30 @@ impl WindowsWorkBuddyStorage {
         snapshot: &mut WindowsModelsSnapshot,
         replacement: &[u8],
     ) -> Result<(), WindowsCommitError> {
-        self.recheck().map_err(|_| WindowsCommitError::Backup)?;
+        self.recheck().map_err(WindowsCommitError::Backup)?;
         if !self
             .snapshot_matches(snapshot)
-            .map_err(|_| WindowsCommitError::Concurrent)?
+            .map_err(WindowsCommitError::Read)?
         {
             return Err(WindowsCommitError::Concurrent);
         }
         if let Some(original) = snapshot.bytes() {
             self.write_named_atomically(BACKUP_FILE_NAME, original, TargetExpectation::Discover)
-                .map_err(|_| WindowsCommitError::Backup)?;
+                .map_err(WindowsCommitError::Backup)?;
         }
-        self.recheck().map_err(|_| WindowsCommitError::Primary)?;
+        self.recheck().map_err(WindowsCommitError::Primary)?;
         if !self
             .snapshot_matches(snapshot)
-            .map_err(|_| WindowsCommitError::Primary)?
+            .map_err(WindowsCommitError::Read)?
         {
-            return Err(WindowsCommitError::Primary);
+            return Err(WindowsCommitError::Concurrent);
         }
         let primary_expectation = match snapshot.leaf.as_ref() {
             Some(leaf) => TargetExpectation::Existing(leaf),
             None => TargetExpectation::Missing,
         };
         self.write_named_atomically(MODELS_FILE_NAME, replacement, primary_expectation)
-            .map_err(|_| WindowsCommitError::Primary)
+            .map_err(WindowsCommitError::Primary)
     }
 
     /// Compensate the exact subscription publication while retaining the same
@@ -1362,10 +1363,10 @@ mod tests {
 
         let storage = WindowsWorkBuddyStorage::open(&home, false).unwrap();
         let mut snapshot = storage.snapshot_models().unwrap();
-        assert_eq!(
+        assert!(matches!(
             storage.commit(&mut snapshot, b"replacement"),
-            Err(WindowsCommitError::Backup)
-        );
+            Err(WindowsCommitError::Backup(_))
+        ));
         assert_eq!(fs::read(workbuddy.join("models.json")).unwrap(), b"primary");
         assert_eq!(
             fs::read(backup_target.join("sentinel")).unwrap(),
