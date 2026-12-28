@@ -500,6 +500,7 @@ describe("automatic CI workflow", () => {
         "Check Rust workspace",
         "Run Clippy",
         "Run Rust tests",
+        "Test Windows helper runtime",
         "Exercise Credential Manager SecretRef CRUD",
       ],
       "windows-native-contracts": [

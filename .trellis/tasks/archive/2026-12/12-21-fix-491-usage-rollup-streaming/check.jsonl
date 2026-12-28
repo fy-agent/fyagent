@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/backend/usage-quota-dashboard.md", "reason": "核验去重幂等性、cost_complete 不变量与分桶统计"}
+{"file": ".trellis/spec/backend/local-proxy-pipeline.md", "reason": "核验各厂商流式 SSE 用量采集与有界内存"}

@@ -242,7 +242,7 @@ fn replace_source(source: &Path, dest: &Path, before: &str, after: &str) -> Resu
             // TempDir must not destroy the retained old tree on drop.
             let retained = stage.keep();
             bail!(
-                "Skill 替换失败: {error}; 前像恢复失败: {restore}; 已保留于 {}",
+                "无法替换 Skill：{error}；也无法恢复原版本：{restore}。原版本保留在 {}",
                 retained.display()
             );
         }
@@ -252,7 +252,7 @@ fn replace_source(source: &Path, dest: &Path, before: &str, after: &str) -> Resu
         // Never overwrite unexpected post-publish content during recovery.
         let retained = stage.keep();
         bail!(
-            "Skill 更新源读回不一致；更新前像已保留于 {}",
+            "更新后的 Skill 文件与下载内容不一致。原版本保留在 {}",
             retained.display()
         );
     }
@@ -296,7 +296,7 @@ pub(super) fn commit(
             if !same_record(&metadata.skill, &pending.before)?
                 || revision(&backup.join("skill"))?.as_deref() != Some(&pending.source_before)
             {
-                bail!("Skill 更新前像已变化，已拒绝继续写入");
+                bail!("原版本备份已变化，无法继续更新 Skill");
             }
             pending
         }
@@ -367,7 +367,7 @@ pub(super) fn commit(
         bail!("Skill 源在未完成更新后被修改，已保留外部变化");
     }
     if revision(dest)?.as_deref() != Some(&pending.source_after) {
-        bail!("Skill 更新源读回不一致，旧版本备份已保留");
+        bail!("更新后的 Skill 文件与预期不一致，已保留原版本备份");
     }
     let updated = if same_version(current, &pending.desired)? {
         db.get_installed_skill(&current.id)?
@@ -434,7 +434,7 @@ pub(super) fn commit(
             }
             SkillService::sync_skill_projection(&current.directory, &target.target, true)?;
             if revision(&path)?.as_deref() != Some(&pending.source_after) {
-                bail!("目标同步后的读回不一致");
+                bail!("目标软件中的 Skill 文件与新版本不一致");
             }
             Ok(())
         })();

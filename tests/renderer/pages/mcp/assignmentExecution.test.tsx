@@ -1382,9 +1382,7 @@ it.each(["mixed", "lost-again", "cross-target"] as const)(
     }
     const results = await dialog.findByRole("region", { name: "核对结果" });
     expect(results).toHaveTextContent("已确认净变更 2 项");
-    expect(within(results).getAllByText("完成：分配状态已读回")).toHaveLength(
-      2,
-    );
+    expect(within(results).getAllByText("完成：分配已更新")).toHaveLength(2);
     expect(results).not.toHaveTextContent(/冲突|结果未知/);
     expect(locks()).toHaveLength(0);
     if (crossTarget) await user.selectOptions(targets, "claude");

@@ -4,6 +4,7 @@ This contract applies to text that a product user or repository visitor reads:
 
 - production Renderer headings, descriptions, notices, dialogs, progress text,
   controls, tooltips, and accessible names;
+- native descriptions, error messages and export text shown to users;
 - future localization only through the explicit [Localization](./localization.md) contract;
 - root READMEs and public documentation under `docs/**`.
 
@@ -59,7 +60,7 @@ Keep product terms when users must identify or act on them:
 Desktop lifecycle launch is **「打开软件」**, not 「打开应用」 and not a
 helper/XPC/transaction label.
 
-Do not expose internal-only concepts (Change Plan/Job IDs, adapters, projections, compensation mechanics, sequence numbers, revisions, digests, opaque tokens, readiness/authoritative/optimistic wiring) or defensive post-action disclaimers that undercut completed operations — e.g., `写入副作用`, `恢复回执`, `权威回执`, `不代表外部软件已加载`, `分配状态不代表连接已验证`, `不代表连接或实际运行`, `尚未确认软件连接`, `安装来源尚未确认`. `tests/renderer/app/userFacingCopy.test.ts` enforces `forbiddenFragments` across all `src/**` and `retiredCopy` across `src/pages/**`; `docs/**` and READMEs require manual review. An internal reason code may map to ordinary language, but the code itself is not user copy.
+Do not expose internal-only concepts (Change Plan/Job IDs, adapters, projections, compensation mechanics, sequence numbers, revisions, digests, opaque tokens, readiness/authoritative/optimistic wiring) or defensive post-action disclaimers that undercut completed operations — e.g., `写入副作用`, `恢复回执`, `权威回执`, `不代表外部软件已加载`, `分配状态不代表连接已验证`, `不代表连接或实际运行`, `尚未确认软件连接`, `安装来源尚未确认`. An internal reason code may map to ordinary language, but the code itself is not user copy.
 
 ### Success, failure, and uncertainty
 
@@ -270,9 +271,17 @@ mise run build:renderer
 mise run format:check
 ```
 
-`tests/renderer/app/userFacingCopy.test.ts` checks all eight page families for
-reviewed retired narration, not AI authorship. `featurePages.test.tsx` checks
-single-owner metadata, actual switch state, paths and secrets. Browser
+`tests/renderer/app/userFacingCopy.test.ts` checks forbidden jargon and retired
+narration across `src/**`, including shared features and widgets. It also checks
+Chinese string literals in `src-tauri/src/**` and `src-tauri/user-helper/src/**`
+(excluding test-only code, comments and qualified internal logging calls) and
+Markdown in `docs/user-manual/**`,
+including the English and Japanese translations. Diagnostics identify the file,
+line and matched fragment. Exceptions for legitimate vendor or domain terms
+must match an exact path and full literal, not exempt a file. These checks do not
+judge authorship or replace manual review of meaning, translations, READMEs
+and other public docs. `featurePages.test.tsx` checks single-owner metadata,
+actual switch state, paths and secrets. Browser
 `responsive-density.spec.ts` and `scroll-ownership.spec.ts` check the compact
 layout, readable body text, controls and document content across themes and
 engines. These are regression guards, not substitutes for reviewing meaning or

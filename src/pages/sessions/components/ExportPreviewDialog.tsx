@@ -225,7 +225,7 @@ export function ExportPreviewDialog({
       setExportError({
         phase: "迁移包文件保存",
         message: parsed.message,
-        writeSummary: "保存结果未确认；未调用目标恢复，未写入目标会话。",
+        writeSummary: "无法确认迁移包是否已保存。目标会话未写入。",
         nextStep:
           "保存路径与选择已保留。核对该位置的迁移包，修正保存位置后继续。",
       });

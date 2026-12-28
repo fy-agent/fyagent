@@ -80,9 +80,7 @@ describe("cloneFieldPlan", () => {
     expect(result.plans).toHaveLength(1);
     expect(result.plans[0].isLossy).toBe(true);
     expect(result.plans[0].dropped.join("；")).toMatch(/其余\s*2\s*个模型/);
-    expect(result.plans[0].overwritten.join("；")).toMatch(
-      /不等于目标软件已真实采用|真实采用/,
-    );
+    expect(result.plans[0].overwritten.join("；")).toMatch(/检查设置是否生效/);
     expect(result.plans[0].overwritten.join("；")).not.toContain("已生效");
   });
 

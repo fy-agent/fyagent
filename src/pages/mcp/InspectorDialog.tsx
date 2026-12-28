@@ -21,13 +21,30 @@ export function InspectorDialog({
   onClose: () => void;
 }) {
   const [message, setMessage] = useState<string | null>(null);
+  const [copiedStep, setCopiedStep] = useState<"init" | "tools" | null>(null);
   const copy = async () => {
     try {
       const config = buildMcpInspectorConfig(server.server);
       await navigator.clipboard.writeText(config);
+      setCopiedStep(null);
       setMessage("配置已复制，请保存为本机文件 mcp-inspector.json");
     } catch {
+      setCopiedStep(null);
       setMessage("无法复制配置，请检查命令或地址，并允许访问剪贴板后重试");
+    }
+  };
+  const copyCommand = async (
+    step: "init" | "tools",
+    command: string,
+    label: string,
+  ) => {
+    try {
+      await navigator.clipboard.writeText(command);
+      setCopiedStep(step);
+      setMessage(`已复制${label}，请粘贴到本机终端运行`);
+    } catch {
+      setCopiedStep(null);
+      setMessage(`无法复制${label}，请允许访问剪贴板或手动选中命令复制`);
     }
   };
   return (
@@ -37,8 +54,8 @@ export function InspectorDialog({
         if (!open) onClose();
       }}
       originRef={originRef}
-      title="本地协议诊断"
-      description="源配置可能包含凭据，复制时已遮住；实际诊断前请仅在本机补入凭据。FyAgent 不会执行服务器命令或改变分配状态。"
+      title="终端调试命令"
+      description="源配置可能包含凭据，复制时已遮住；实际调试前请仅在本机补入凭据。FyAgent 不会执行服务器命令或改变分配状态。"
       actions={
         <>
           <Button onClick={onClose}>关闭</Button>
@@ -46,16 +63,45 @@ export function InspectorDialog({
         </>
       }
     >
+      <InlineNotice tone="info">
+        尚未在本机运行测试：这里仅提供调试配置与终端命令，需复制到本机终端手动执行并查看结果。
+      </InlineNotice>
       <p>将配置保存为 mcp-inspector.json 后，在本机终端按顺序运行：</p>
-      <ol>
-        <li>
-          先检查启动、连接和初始化：
+      <ol className="fy-mcp-inspector-steps">
+        <li className="fy-mcp-inspector-step">
+          <div className="fy-mcp-inspector-step-header">
+            <span>先检查启动、连接和初始化：</span>
+            <Button
+              onClick={() =>
+                void copyCommand(
+                  "init",
+                  MCP_INSPECTOR_INITIALIZE_COMMAND,
+                  "第 1 步命令",
+                )
+              }
+            >
+              {copiedStep === "init" ? "已复制第 1 步命令" : "复制第 1 步命令"}
+            </Button>
+          </div>
           <pre className="fy-feature-code fy-mcp-inspector-command">
             {MCP_INSPECTOR_INITIALIZE_COMMAND}
           </pre>
         </li>
-        <li>
-          初始化成功后检查工具发现：
+        <li className="fy-mcp-inspector-step">
+          <div className="fy-mcp-inspector-step-header">
+            <span>初始化成功后检查工具发现：</span>
+            <Button
+              onClick={() =>
+                void copyCommand(
+                  "tools",
+                  MCP_INSPECTOR_TOOLS_COMMAND,
+                  "第 2 步命令",
+                )
+              }
+            >
+              {copiedStep === "tools" ? "已复制第 2 步命令" : "复制第 2 步命令"}
+            </Button>
+          </div>
           <pre className="fy-feature-code fy-mcp-inspector-command">
             {MCP_INSPECTOR_TOOLS_COMMAND}
           </pre>

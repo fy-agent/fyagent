@@ -98,7 +98,7 @@ fn project_prompt_set_to_path(
         .collect::<Vec<_>>()
         .join(", ");
     Ok(Some(format!(
-        "多个 Prompt 同时启用，已按稳定顺序投影第一个；enabled IDs: {ids}"
+        "有多条提示词处于启用状态，只写入了一条。请检查启用设置（条目 ID：{ids}）。"
     )))
 }
 
@@ -148,7 +148,7 @@ impl PromptService {
                 id: id.clone(),
                 name: format!("{} 全局提示词", app.as_str()),
                 content,
-                description: Some("由当前生效文件自动投影".to_string()),
+                description: Some("从当前生效的文件自动导入".to_string()),
                 enabled: true,
                 created_at: None,
                 updated_at: None,

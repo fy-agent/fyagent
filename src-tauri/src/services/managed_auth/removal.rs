@@ -14,6 +14,8 @@ enum Step {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemovalReceipt {
+    #[serde(skip)]
+    tombstone_verified: bool,
     refresh: Step,
     connections: Step,
     local: Step,
@@ -24,6 +26,7 @@ pub struct RemovalReceipt {
 impl RemovalReceipt {
     fn new() -> Self {
         Self {
+            tombstone_verified: false,
             refresh: Step::Unknown,
             connections: Step::NotStarted,
             local: Step::NotStarted,
@@ -135,6 +138,8 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             if fence::require(&self.secrets, c, GrantState::Deleted).is_err() {
                 fence::advance(&self.secrets, c, None, GrantState::Deleted, false)?;
             }
+            // The native fence is durable even if the first SQLite update fails.
+            receipt.tombstone_verified = true;
             if c.status != CredentialStatus::Revoked {
                 self.repository.set_status(
                     &c.credential_id,
@@ -230,14 +235,10 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         drop(_authority);
         let mut result = match cleanup {
             Err(e)
-                if matches!(receipt.refresh, Step::Unknown)
-                    && !rows.iter().any(|r| {
-                        self.repository
-                            .get_credential(&r.credential.credential_id)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|c| c.status == CredentialStatus::Revoked)
-                    }) =>
+                if !receipt.tombstone_verified
+                    && !selected
+                        .iter()
+                        .any(|c| c.status == CredentialStatus::Revoked) =>
             {
                 return Err(e)
             }

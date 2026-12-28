@@ -45,7 +45,7 @@ pub(super) fn apply_and_commit(
         .map(|(target, enabled)| {
             LiveChange::capture(target, enabled).map_err(|err| {
                 AppError::Message(format!(
-                    "读取 {} 的 MCP 配置前像失败：{err}",
+                    "无法读取 {} 的现有 MCP 配置，本次未修改配置：{err}",
                     target.as_str()
                 ))
             })

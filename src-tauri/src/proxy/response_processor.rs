@@ -8,9 +8,10 @@ use super::{
     handler_config::{StreamUsageEventFilter, UsageParserConfig},
     handler_context::{RequestContext, StreamingTimeoutConfig},
     hyper_client::{ProxyResponse, MAX_RESPONSE_BODY_BYTES},
+    providers::streaming_gemini::merge_gemini_usage_metadata,
     server::ProxyState,
     sse::{strip_sse_field, SseBuffer},
-    usage::parser::TokenUsage,
+    usage::parser::{openai_cache_read_tokens, openai_cache_write_tokens, TokenUsage},
     ProxyError,
 };
 use crate::database::PRICING_SOURCE_REQUEST;
@@ -21,7 +22,7 @@ use futures::stream::{Stream, StreamExt};
 use serde_json::Value;
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, OnceLock,
     },
     time::Duration,
@@ -194,7 +195,7 @@ pub async fn handle_streaming(
     let stream = response.bytes_stream();
 
     // 创建使用量收集器；关闭 usage logging 时不要在流式热路径上解析每个 SSE event。
-    let usage_collector = create_usage_collector(ctx, state, status.as_u16(), parser_config);
+    let usage_collector = create_usage_collector(ctx, state, status.as_u16(), parser_config).await;
 
     // 获取流式超时配置
     let timeout_config = ctx.streaming_timeout_config();
@@ -245,7 +246,7 @@ pub async fn handle_non_streaming(
     );
 
     // 解析并记录使用量。关闭 usage logging 时直接跳过，避免非流式响应整包 JSON parse。
-    if usage_logging_enabled(state) {
+    if usage_logging_enabled(state).await {
         if let Ok(json_value) = serde_json::from_slice::<Value>(&body_bytes) {
             // 解析使用量
             if let Some(usage) = (parser_config.response_parser)(&json_value) {
@@ -273,7 +274,8 @@ pub async fn handle_non_streaming(
                     &ctx.request_model,
                     status.as_u16(),
                     false,
-                );
+                )
+                .await;
             } else {
                 let model = json_value
                     .get("model")
@@ -290,7 +292,8 @@ pub async fn handle_non_streaming(
                     &ctx.request_model,
                     status.as_u16(),
                     false,
-                );
+                )
+                .await;
                 log::debug!(
                     "[{}] 未能解析 usage 信息，跳过记录",
                     parser_config.app_type_str
@@ -310,7 +313,8 @@ pub async fn handle_non_streaming(
                 &ctx.request_model,
                 status.as_u16(),
                 false,
-            );
+            )
+            .await;
         }
     } else {
         log::debug!("[{}] usage logging 已关闭，跳过非流式 usage 解析", ctx.tag);
@@ -353,6 +357,485 @@ pub async fn process_response(
 
 type UsageCallbackWithTiming = Arc<dyn Fn(Vec<Value>, Option<u64>) + Send + Sync + 'static>;
 
+const META_FLAG_ID: u8 = 1;
+const META_FLAG_MODEL: u8 = 2;
+
+fn non_empty_str_field(obj: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+#[derive(Default)]
+struct StreamMeta {
+    id: Option<String>,
+    model: Option<String>,
+    response_id: Option<String>,
+    model_version: Option<String>,
+}
+
+impl StreamMeta {
+    fn capture(&mut self, obj: &serde_json::Map<String, Value>) -> u8 {
+        if self.id.is_none() {
+            self.id = non_empty_str_field(obj, "id");
+        }
+        if self.model.is_none() {
+            self.model = non_empty_str_field(obj, "model");
+        }
+        if self.response_id.is_none() {
+            self.response_id = non_empty_str_field(obj, "responseId");
+        }
+        if self.model_version.is_none() {
+            self.model_version = non_empty_str_field(obj, "modelVersion");
+        }
+        self.flags()
+    }
+
+    fn flags(&self) -> u8 {
+        let mut flags = 0u8;
+        if self.id.is_some() {
+            flags |= META_FLAG_ID;
+        }
+        if self.model.is_some() {
+            flags |= META_FLAG_MODEL;
+        }
+        flags
+    }
+
+    fn into_fallback_object(self) -> Option<Value> {
+        let mut map = serde_json::Map::new();
+        if let Some(id) = self.id {
+            map.insert("id".to_string(), Value::String(id));
+        }
+        if let Some(model) = self.model {
+            map.insert("model".to_string(), Value::String(model));
+        }
+        if let Some(response_id) = self.response_id {
+            map.insert("responseId".to_string(), Value::String(response_id));
+        }
+        if let Some(model_version) = self.model_version {
+            map.insert("modelVersion".to_string(), Value::String(model_version));
+        }
+        (!map.is_empty()).then_some(Value::Object(map))
+    }
+}
+
+/// 仅投影消费的标量计数，丢弃所有未知扩展键与嵌套正文。
+#[derive(Default, Clone, Copy)]
+struct ClaudeUsageFields {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+}
+
+impl ClaudeUsageFields {
+    fn project(usage: &Value) -> Option<Self> {
+        let obj = usage.as_object()?;
+        let fields = Self {
+            input_tokens: obj.get("input_tokens").and_then(Value::as_u64),
+            output_tokens: obj.get("output_tokens").and_then(Value::as_u64),
+            cache_read_input_tokens: obj.get("cache_read_input_tokens").and_then(Value::as_u64),
+            cache_creation_input_tokens: obj
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_u64),
+        };
+        (fields.input_tokens.is_some()
+            || fields.output_tokens.is_some()
+            || fields.cache_read_input_tokens.is_some()
+            || fields.cache_creation_input_tokens.is_some())
+        .then_some(fields)
+    }
+
+    fn to_json(self) -> Value {
+        let mut map = serde_json::Map::new();
+        if let Some(v) = self.input_tokens {
+            map.insert("input_tokens".to_string(), Value::from(v));
+        }
+        if let Some(v) = self.output_tokens {
+            map.insert("output_tokens".to_string(), Value::from(v));
+        }
+        if let Some(v) = self.cache_read_input_tokens {
+            map.insert("cache_read_input_tokens".to_string(), Value::from(v));
+        }
+        if let Some(v) = self.cache_creation_input_tokens {
+            map.insert("cache_creation_input_tokens".to_string(), Value::from(v));
+        }
+        Value::Object(map)
+    }
+}
+
+#[derive(Default)]
+struct ClaudeStartAccum {
+    id: Option<String>,
+    model: Option<String>,
+    usage: Option<ClaudeUsageFields>,
+}
+
+#[derive(Default)]
+struct ClaudeStreamAccum {
+    start: Option<ClaudeStartAccum>,
+    delta: Option<ClaudeUsageFields>,
+    delta_input_from_delta: bool,
+}
+
+impl ClaudeStreamAccum {
+    fn ingest_start(&mut self, obj: &serde_json::Map<String, Value>) {
+        let msg = obj.get("message").and_then(Value::as_object);
+        let id = msg.and_then(|m| non_empty_str_field(m, "id"));
+        let model = msg.and_then(|m| non_empty_str_field(m, "model"));
+        let usage = msg
+            .and_then(|m| m.get("usage"))
+            .and_then(ClaudeUsageFields::project);
+        self.start = Some(ClaudeStartAccum { id, model, usage });
+    }
+
+    fn ingest_delta(&mut self, obj: &serde_json::Map<String, Value>) {
+        let Some(incoming) = obj.get("usage").and_then(ClaudeUsageFields::project) else {
+            return;
+        };
+        let target = self.delta.get_or_insert_default();
+        if let Some(output) = incoming.output_tokens {
+            if output > 0 || target.output_tokens.is_none() {
+                target.output_tokens = Some(output);
+            }
+        }
+        if let Some(input) = incoming.input_tokens {
+            let start_input = self
+                .start
+                .as_ref()
+                .and_then(|s| s.usage)
+                .and_then(|u| u.input_tokens)
+                .unwrap_or(0);
+            let current_input = target.input_tokens.unwrap_or(start_input);
+            let should_use_delta_input = input > 0
+                && (current_input == 0
+                    || input < current_input
+                    || (self.delta_input_from_delta && input <= current_input));
+            if should_use_delta_input {
+                target.input_tokens = Some(input);
+                self.delta_input_from_delta = true;
+                if let Some(cr) = incoming.cache_read_input_tokens {
+                    target.cache_read_input_tokens = Some(cr);
+                }
+                if let Some(cc) = incoming.cache_creation_input_tokens {
+                    target.cache_creation_input_tokens = Some(cc);
+                }
+            } else if target.input_tokens.is_none() {
+                target.input_tokens = Some(input);
+            }
+        }
+        if let Some(cr) = incoming.cache_read_input_tokens {
+            if cr > 0 || target.cache_read_input_tokens.is_none() {
+                target.cache_read_input_tokens = Some(cr);
+            }
+        }
+        if let Some(cc) = incoming.cache_creation_input_tokens {
+            if cc > 0 || target.cache_creation_input_tokens.is_none() {
+                target.cache_creation_input_tokens = Some(cc);
+            }
+        }
+    }
+
+    fn push_events(self, out: &mut Vec<Value>) {
+        if let Some(start) = self.start {
+            let mut msg_out = serde_json::Map::new();
+            if let Some(id) = start.id {
+                msg_out.insert("id".to_string(), Value::String(id));
+            }
+            if let Some(model) = start.model {
+                msg_out.insert("model".to_string(), Value::String(model));
+            }
+            if let Some(usage) = start.usage {
+                msg_out.insert("usage".to_string(), usage.to_json());
+            }
+            let mut ev = serde_json::Map::new();
+            ev.insert(
+                "type".to_string(),
+                Value::String("message_start".to_string()),
+            );
+            if !msg_out.is_empty() {
+                ev.insert("message".to_string(), Value::Object(msg_out));
+            }
+            out.push(Value::Object(ev));
+        }
+        if let Some(delta) = self.delta {
+            let mut ev = serde_json::Map::new();
+            ev.insert(
+                "type".to_string(),
+                Value::String("message_delta".to_string()),
+            );
+            ev.insert("usage".to_string(), delta.to_json());
+            out.push(Value::Object(ev));
+        }
+    }
+}
+
+/// OpenAI Chat Completions / Codex Responses / Images 的 O(1) 类型化用量累加器。
+#[derive(Default, Clone, Copy)]
+struct OpenAiUsageFields {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_creation_tokens: Option<u64>,
+}
+
+impl OpenAiUsageFields {
+    fn fold_from(&mut self, usage_val: &Value) -> bool {
+        let Some(obj) = usage_val.as_object() else {
+            return false;
+        };
+        if obj.is_empty() {
+            return false;
+        }
+        let mut matched = false;
+        let mut fold = |slot: &mut Option<u64>, incoming: Option<u64>| {
+            if let Some(v) = incoming {
+                if v > 0 || slot.is_none() {
+                    *slot = Some(v);
+                }
+                matched = true;
+            }
+        };
+        fold(
+            &mut self.prompt_tokens,
+            obj.get("prompt_tokens").and_then(Value::as_u64),
+        );
+        fold(
+            &mut self.completion_tokens,
+            obj.get("completion_tokens").and_then(Value::as_u64),
+        );
+        fold(
+            &mut self.input_tokens,
+            obj.get("input_tokens").and_then(Value::as_u64),
+        );
+        fold(
+            &mut self.output_tokens,
+            obj.get("output_tokens").and_then(Value::as_u64),
+        );
+        fold(
+            &mut self.cache_read_tokens,
+            openai_cache_read_tokens(usage_val).map(u64::from),
+        );
+        fold(
+            &mut self.cache_creation_tokens,
+            openai_cache_write_tokens(usage_val).map(u64::from),
+        );
+        matched
+    }
+
+    fn is_empty(&self) -> bool {
+        self.prompt_tokens.is_none()
+            && self.completion_tokens.is_none()
+            && self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.cache_read_tokens.is_none()
+            && self.cache_creation_tokens.is_none()
+    }
+
+    fn to_json(self) -> Value {
+        let mut map = serde_json::Map::new();
+        if let Some(v) = self.prompt_tokens {
+            map.insert("prompt_tokens".to_string(), Value::from(v));
+        }
+        if let Some(v) = self.completion_tokens {
+            map.insert("completion_tokens".to_string(), Value::from(v));
+        }
+        if let Some(v) = self.input_tokens {
+            map.insert("input_tokens".to_string(), Value::from(v));
+        }
+        if let Some(v) = self.output_tokens {
+            map.insert("output_tokens".to_string(), Value::from(v));
+        }
+        if let Some(v) = self.cache_read_tokens {
+            map.insert("cache_read_input_tokens".to_string(), Value::from(v));
+        }
+        if let Some(v) = self.cache_creation_tokens {
+            map.insert("cache_creation_input_tokens".to_string(), Value::from(v));
+        }
+        Value::Object(map)
+    }
+}
+
+#[derive(Default)]
+struct OpenAiStreamAccum {
+    id: Option<String>,
+    model: Option<String>,
+    usage: OpenAiUsageFields,
+    has_usage: bool,
+}
+
+impl OpenAiStreamAccum {
+    fn fold(&mut self, obj: &serde_json::Map<String, Value>, usage_val: &Value) {
+        if self.usage.fold_from(usage_val) {
+            self.has_usage = true;
+            if let Some(id) = non_empty_str_field(obj, "id") {
+                self.id = Some(id);
+            }
+            if let Some(model) = non_empty_str_field(obj, "model") {
+                self.model = Some(model);
+            }
+        }
+    }
+
+    fn into_event(self, meta: &StreamMeta) -> Option<Value> {
+        if !self.has_usage || self.usage.is_empty() {
+            return None;
+        }
+        let mut out = serde_json::Map::new();
+        if let Some(id) = self.id.or_else(|| meta.id.clone()) {
+            out.insert("id".to_string(), Value::String(id));
+        }
+        if let Some(model) = self.model.or_else(|| meta.model.clone()) {
+            out.insert("model".to_string(), Value::String(model));
+        }
+        out.insert("usage".to_string(), self.usage.to_json());
+        Some(Value::Object(out))
+    }
+}
+
+#[derive(Default)]
+struct ResponsesCompletedAccum {
+    id: Option<String>,
+    model: Option<String>,
+    usage: OpenAiUsageFields,
+}
+
+impl ResponsesCompletedAccum {
+    fn merge_from(&mut self, obj: &serde_json::Map<String, Value>) {
+        if let Some(resp) = obj.get("response").and_then(Value::as_object) {
+            if let Some(id) = non_empty_str_field(resp, "id") {
+                self.id = Some(id);
+            }
+            if let Some(model) = non_empty_str_field(resp, "model") {
+                self.model = Some(model);
+            }
+            if let Some(usage_val) = resp.get("usage") {
+                self.usage.fold_from(usage_val);
+            }
+        }
+    }
+
+    fn into_event(self) -> Value {
+        let mut resp_out = serde_json::Map::new();
+        if let Some(id) = self.id {
+            resp_out.insert("id".to_string(), Value::String(id));
+        }
+        if let Some(model) = self.model {
+            resp_out.insert("model".to_string(), Value::String(model));
+        }
+        if !self.usage.is_empty() {
+            resp_out.insert("usage".to_string(), self.usage.to_json());
+        }
+        let mut ev = serde_json::Map::new();
+        ev.insert(
+            "type".to_string(),
+            Value::String("response.completed".to_string()),
+        );
+        if !resp_out.is_empty() {
+            ev.insert("response".to_string(), Value::Object(resp_out));
+        }
+        Value::Object(ev)
+    }
+}
+
+/// 按协议分槽的 O(1) 有界无损流式用量聚合器。
+///
+/// 不再维护定长 FIFO 事件队列（避免超过 16 帧后淘汰早期 prompt/cache 证据），
+/// 且所有协议仅投影实际消费的标量计费与归因字段，彻底免疫未知扩展键导致的内存增长。
+#[derive(Default)]
+struct CollectedUsageEvents {
+    meta: StreamMeta,
+    gemini_usage: Option<Value>,
+    claude: ClaudeStreamAccum,
+    responses_completed: Option<ResponsesCompletedAccum>,
+    openai: OpenAiStreamAccum,
+}
+
+impl CollectedUsageEvents {
+    /// 剥离正文内容并按协议无损折叠计费与元数据字段，返回当前已捕获的元数据位掩码。
+    fn ingest(&mut self, event: Value) -> u8 {
+        let Some(obj) = event.as_object() else {
+            return self.meta.flags();
+        };
+        let meta_flags = self.meta.capture(obj);
+
+        // 1. Gemini: 每块均带 usageMetadata，直接按 5 个类型化字段就地合并并丢弃正文与扩展键
+        if let Some(usage_meta) = obj.get("usageMetadata") {
+            merge_gemini_usage_metadata(&mut self.gemini_usage, usage_meta);
+            return meta_flags;
+        }
+
+        // 2. 按协议事件类型紧凑投影并折叠
+        if let Some(event_type) = obj.get("type").and_then(Value::as_str) {
+            match event_type {
+                "message_start" => {
+                    self.claude.ingest_start(obj);
+                    return meta_flags;
+                }
+                "message_delta" => {
+                    self.claude.ingest_delta(obj);
+                    return meta_flags;
+                }
+                "response.completed" => {
+                    self.responses_completed
+                        .get_or_insert_default()
+                        .merge_from(obj);
+                    return meta_flags;
+                }
+                _ => {}
+            }
+        }
+
+        // 3. OpenAI Chat Completions / Images 顶层 usage：跳过 usage: null 与空 usage: {}，
+        //    按字段折叠到 O(1) 累加器，确保任意长度流均不会丢失早期 prompt/cache 证据。
+        if let Some(usage_val) = obj.get("usage") {
+            self.openai.fold(obj, usage_val);
+        }
+
+        meta_flags
+    }
+
+    fn take_events(&mut self) -> Vec<Value> {
+        let mut out = Vec::new();
+        let meta = std::mem::take(&mut self.meta);
+        let claude = std::mem::take(&mut self.claude);
+        claude.push_events(&mut out);
+
+        if let Some(completed) = self.responses_completed.take() {
+            out.push(completed.into_event());
+        }
+
+        let openai = std::mem::take(&mut self.openai);
+        if let Some(openai_event) = openai.into_event(&meta) {
+            out.push(openai_event);
+        }
+
+        if let Some(gemini_usage) = self.gemini_usage.take() {
+            let mut gemini_event = serde_json::Map::new();
+            if let Some(response_id) = meta.response_id.clone() {
+                gemini_event.insert("responseId".to_string(), Value::String(response_id));
+            }
+            if let Some(model_version) = meta.model_version.clone() {
+                gemini_event.insert("modelVersion".to_string(), Value::String(model_version));
+            }
+            gemini_event.insert("usageMetadata".to_string(), gemini_usage);
+            out.push(Value::Object(gemini_event));
+        }
+
+        if out.is_empty() {
+            if let Some(fallback_meta) = meta.into_fallback_object() {
+                out.push(fallback_meta);
+            }
+        }
+
+        out
+    }
+}
+
 /// SSE 使用量收集器
 #[derive(Clone)]
 pub struct SseUsageCollector {
@@ -360,7 +843,9 @@ pub struct SseUsageCollector {
 }
 
 struct SseUsageCollectorInner {
-    events: Mutex<Vec<Value>>,
+    collected: Mutex<CollectedUsageEvents>,
+    /// 位掩码：bit 0 = 已捕获 `id`，bit 1 = 已捕获 `model`；两者独立捕获，避免单字段锁死后续元数据。
+    meta_flags: AtomicU8,
     first_output_time: OnceLock<std::time::Instant>,
     start_time: std::time::Instant,
     on_complete: UsageCallbackWithTiming,
@@ -378,7 +863,8 @@ impl SseUsageCollector {
         let on_complete: UsageCallbackWithTiming = Arc::new(callback);
         Self {
             inner: Arc::new(SseUsageCollectorInner {
-                events: Mutex::new(Vec::new()),
+                collected: Mutex::new(CollectedUsageEvents::default()),
+                meta_flags: AtomicU8::new(0),
                 first_output_time: OnceLock::new(),
                 start_time,
                 on_complete,
@@ -389,10 +875,33 @@ impl SseUsageCollector {
     }
 
     pub fn should_collect(&self, data: &str) -> bool {
-        self.inner
+        let passed = self
+            .inner
             .should_collect
             .map(|filter| filter(data))
-            .unwrap_or(true)
+            .unwrap_or(true);
+        if !passed {
+            return false;
+        }
+        // 热路径剪枝：OpenAI 兼容流几乎每个内容增量块都带 `"usage": null`。
+        // 独立追踪 `id` 与 `model` 捕获状态：仅当本帧不再提供任何尚未捕获的元数据字段时，
+        // 才跳过只含 null usage 的分块，避免在每个 delta 上做 JSON 反序列化。
+        let is_null_usage_only = !data.contains("\"response.completed\"")
+            && !data.contains("\"message_start\"")
+            && !data.contains("\"message_delta\"")
+            && !data.contains("\"usageMetadata\"")
+            && (data.contains("\"usage\":null") || data.contains("\"usage\": null"))
+            && !data.contains("\"usage\":{")
+            && !data.contains("\"usage\": {");
+        if is_null_usage_only {
+            let flags = self.inner.meta_flags.load(Ordering::Relaxed);
+            let need_id = (flags & META_FLAG_ID) == 0 && data.contains("\"id\"");
+            let need_model = (flags & META_FLAG_MODEL) == 0 && data.contains("\"model\"");
+            if !need_id && !need_model {
+                return false;
+            }
+        }
+        true
     }
 
     /// 观察一行 SSE data，记下首个输出事件的时间（`first_token_ms`）。
@@ -409,10 +918,11 @@ impl SseUsageCollector {
         }
     }
 
-    /// 推送 SSE 事件
+    /// 推送 SSE 事件（内部自动剥离正文并保持 O(1) 有界内存）
     pub async fn push(&self, event: Value) {
-        let mut events = self.inner.events.lock().await;
-        events.push(event);
+        let mut collected = self.inner.collected.lock().await;
+        let flags = collected.ingest(event);
+        self.inner.meta_flags.fetch_or(flags, Ordering::Relaxed);
     }
 
     /// 完成收集并触发回调
@@ -422,8 +932,8 @@ impl SseUsageCollector {
         }
 
         let events = {
-            let mut guard = self.inner.events.lock().await;
-            std::mem::take(&mut *guard)
+            let mut guard = self.inner.collected.lock().await;
+            guard.take_events()
         };
 
         let first_token_ms = self
@@ -492,18 +1002,13 @@ impl Drop for SseUsageFinishGuard {
 // ============================================================================
 
 /// 创建使用量收集器
-pub(crate) fn create_usage_collector(
+pub(crate) async fn create_usage_collector(
     ctx: &RequestContext,
     state: &ProxyState,
     status_code: u16,
     parser_config: &UsageParserConfig,
 ) -> Option<SseUsageCollector> {
-    let logging_enabled = state
-        .config
-        .try_read()
-        .map(|c| c.enable_logging)
-        .unwrap_or(true);
-    if !logging_enabled {
+    if !usage_logging_enabled(state).await {
         return None;
     }
 
@@ -590,7 +1095,7 @@ pub(crate) fn create_usage_collector(
 }
 
 /// 异步记录使用量
-fn spawn_log_usage(
+async fn spawn_log_usage(
     state: &ProxyState,
     ctx: &RequestContext,
     usage: TokenUsage,
@@ -599,11 +1104,9 @@ fn spawn_log_usage(
     status_code: u16,
     is_streaming: bool,
 ) {
-    // Check enable_logging before spawning the log task
-    if let Ok(config) = state.config.try_read() {
-        if !config.enable_logging {
-            return;
-        }
+    // Check enable_logging before spawning the log task (async read, guard dropped before I/O)
+    if !usage_logging_enabled(state).await {
+        return;
     }
 
     let state = state.clone();
@@ -638,12 +1141,10 @@ fn spawn_log_usage(
     });
 }
 
-pub(crate) fn usage_logging_enabled(state: &ProxyState) -> bool {
-    state
-        .config
-        .try_read()
-        .map(|config| config.enable_logging)
-        .unwrap_or(true)
+/// 异步读取当前代理的 `enable_logging` 权威配置，并在返回前立即释放读锁，
+/// 避免配置写锁竞争时 `try_read().unwrap_or(true)` 发生 fail-open 越权写库。
+pub(crate) async fn usage_logging_enabled(state: &ProxyState) -> bool {
+    state.config.read().await.enable_logging
 }
 
 /// 内部使用量记录函数
@@ -668,6 +1169,10 @@ async fn log_usage_internal(
     session_id: Option<String>,
 ) {
     use super::usage::logger::UsageLogger;
+
+    if !usage_logging_enabled(state).await {
+        return;
+    }
 
     let dedup_scope = super::usage::parser::dedup_scope_for_app(app_type, provider_id);
     let request_id = usage.dedup_request_id(dedup_scope);
@@ -720,6 +1225,58 @@ async fn log_usage_internal(
         .is_err()
     {
         log::warn!("[USG-001] 记录使用量失败: usage write failed");
+    }
+}
+
+/// 解析单个 SSE 事件块（按规范以 `\n` 拼接多行 `data:`），更新首字时间并向收集器送入 usage 事件。
+async fn inspect_sse_event_block(
+    tag: &str,
+    event_text: &str,
+    collector: &Option<SseUsageCollector>,
+) {
+    if event_text.trim().is_empty() {
+        return;
+    }
+    let event_name = event_text
+        .lines()
+        .find_map(|line| strip_sse_field(line, "event"));
+    let mut data_lines: Vec<&str> = Vec::new();
+    for line in event_text.lines() {
+        if let Some(data) = strip_sse_field(line, "data") {
+            data_lines.push(data);
+        }
+    }
+    if data_lines.is_empty() {
+        return;
+    }
+    let joined;
+    let data: &str = if data_lines.len() == 1 {
+        data_lines[0]
+    } else {
+        joined = data_lines.join("\n");
+        &joined
+    };
+
+    if let Some(c) = collector {
+        c.observe_data(event_name, data);
+    }
+    if data.trim() != "[DONE]" {
+        let collected = match collector {
+            Some(c) if c.should_collect(data) => match serde_json::from_str::<Value>(data) {
+                Ok(json_value) => {
+                    c.push(json_value).await;
+                    true
+                }
+                Err(_) => false,
+            },
+            _ => false,
+        };
+        log::trace!(
+            "[{tag}] <<< SSE data: bytes={}, usage_collected={collected} (content omitted)",
+            data.len()
+        );
+    } else {
+        log::debug!("[{tag}] <<< SSE: [DONE]");
     }
 }
 
@@ -798,39 +1355,7 @@ pub fn create_logged_passthrough_stream(
                                     break 'upstream;
                                 }
                             };
-                            if !event_text.trim().is_empty() {
-                                let event_name = event_text
-                                    .lines()
-                                    .find_map(|line| strip_sse_field(line, "event"));
-                                // 提取 data 部分；只有 usage collector 存在时才解析 JSON。
-                                for line in event_text.lines() {
-                                    if let Some(data) = strip_sse_field(line, "data") {
-                                        if let Some(c) = &collector {
-                                            c.observe_data(event_name, data);
-                                        }
-                                        if data.trim() != "[DONE]" {
-                                            let collected = match &collector {
-                                                Some(c) if c.should_collect(data) => {
-                                                    match serde_json::from_str::<Value>(data) {
-                                                        Ok(json_value) => {
-                                                            c.push(json_value).await;
-                                                            true
-                                                        }
-                                                        Err(_) => false,
-                                                    }
-                                                }
-                                                _ => false,
-                                            };
-                                            log::trace!(
-                                                "[{tag}] <<< SSE data: bytes={}, usage_collected={collected} (content omitted)",
-                                                data.len()
-                                            );
-                                        } else {
-                                            log::debug!("[{tag}] <<< SSE: [DONE]");
-                                        }
-                                    }
-                                }
-                            }
+                            inspect_sse_event_block(tag, &event_text, &collector).await;
                         }
                     }
 
@@ -842,7 +1367,13 @@ pub fn create_logged_passthrough_stream(
                     break;
                 }
                 None => {
-                    // 流正常结束
+                    // 流正常结束：刷新尾部残留帧，防止剥离末尾 \n\n 的代理网关丢失最后一个计费事件。
+                    if inspect_sse_events {
+                        let tail = buffer.take_tail();
+                        if !tail.trim().is_empty() {
+                            inspect_sse_event_block(tag, &tail, &collector).await;
+                        }
+                    }
                     break;
                 }
             }
@@ -1465,5 +1996,407 @@ mod tests {
             .map_err(|e| AppError::Database(e.to_string()))?;
         assert_eq!(count, 1);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn passthrough_stream_flushes_tail_without_trailing_blank_line_and_joins_multiline_data()
+    {
+        // 复现 5E：流末尾缺少 `\n\n` 时必须在 EOF 调用 take_tail() 冲刷最后一帧，
+        // 同时按 SSE 规范用 `\n` 拼接同一事件内的多行 `data:`。
+        let collected = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let collected_cb = collected.clone();
+        let collector = SseUsageCollector::new(
+            std::time::Instant::now(),
+            Some(super::super::handler_config::codex_stream_usage_event_filter),
+            move |events, _| {
+                *collected_cb.lock().unwrap() = events;
+            },
+        );
+
+        let upstream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "data: {\"id\":\"chatcmpl-5e\",\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\n",
+            ));
+            // 多行 data 且末尾没有 \n\n
+            yield Ok(Bytes::from(
+                "data: {\"choices\":[],\ndata: \"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50}}",
+            ));
+        };
+        let stream = create_logged_passthrough_stream(
+            upstream,
+            "test-5e",
+            Some(collector),
+            StreamingTimeoutConfig {
+                first_byte_timeout: 0,
+                idle_timeout: 0,
+            },
+            None,
+        );
+        futures::pin_mut!(stream);
+        while stream.next().await.is_some() {}
+
+        let events = collected.lock().unwrap().clone();
+        let usage = TokenUsage::from_openai_stream_events(&events)
+            .expect("EOF tail and multiline data must be parsed");
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.output_tokens, 50);
+        assert_eq!(usage.message_id.as_deref(), Some("chatcmpl-5e"));
+        assert_eq!(usage.model.as_deref(), Some("gpt-4o"));
+    }
+
+    #[tokio::test]
+    async fn sse_usage_collector_bounds_memory_across_thousands_of_chunks() {
+        // 1) OpenAI: 2000 个带 "usage": null 的正文块 + 1 个真实 usage + 1 个空 usage: {}
+        let openai_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let openai_cb = openai_events.clone();
+        let collector = SseUsageCollector::new(
+            std::time::Instant::now(),
+            Some(super::super::handler_config::codex_stream_usage_event_filter),
+            move |events, _| {
+                *openai_cb.lock().unwrap() = events;
+            },
+        );
+        let null_chunk = r#"{"id":"cmpl-1","model":"gpt-4o","choices":[{"delta":{"content":"aaaa"}}],"usage":null}"#;
+        assert!(collector.should_collect(null_chunk));
+        collector
+            .push(serde_json::from_str(null_chunk).unwrap())
+            .await;
+        // 首包元数据捕获后，后续 "usage": null 分块在预过滤阶段即直接跳过
+        for _ in 0..2000 {
+            assert!(!collector.should_collect(null_chunk));
+        }
+        let final_chunk = r#"{"choices":[],"usage":{"prompt_tokens":320,"completion_tokens":80}}"#;
+        assert!(collector.should_collect(final_chunk));
+        collector
+            .push(serde_json::from_str(final_chunk).unwrap())
+            .await;
+        collector
+            .push(serde_json::json!({"choices": [], "usage": {}}))
+            .await;
+        collector.finish().await;
+
+        let captured = openai_events.lock().unwrap().clone();
+        assert_eq!(
+            captured.len(),
+            1,
+            "collector must retain only compact usage events"
+        );
+        assert!(
+            captured[0].get("choices").is_none(),
+            "content payload must be stripped"
+        );
+        let parsed = TokenUsage::from_openai_stream_events(&captured).unwrap();
+        assert_eq!((parsed.input_tokens, parsed.output_tokens), (320, 80));
+        assert_eq!(parsed.message_id.as_deref(), Some("cmpl-1"));
+
+        // 2) Gemini: 2000 个带大正文和 usageMetadata 的块，合并为单条 O(1) 事件
+        let gemini_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let gemini_cb = gemini_events.clone();
+        let collector =
+            SseUsageCollector::new(std::time::Instant::now(), None, move |events, _| {
+                *gemini_cb.lock().unwrap() = events;
+            });
+        for i in 1..=2000u64 {
+            let mut chunk = serde_json::json!({
+                "responseId": "gem-stream-1",
+                "modelVersion": "gemini-2.5-pro",
+                "candidates": [{"content": {"parts": [{"text": "payload"}]}}],
+                "usageMetadata": {
+                    "promptTokenCount": 500,
+                    "candidatesTokenCount": i,
+                    "totalTokenCount": 500 + i
+                }
+            });
+            if i == 1 {
+                chunk["usageMetadata"]["cachedContentTokenCount"] = serde_json::json!(200);
+            }
+            collector.push(chunk).await;
+        }
+        collector.finish().await;
+
+        let captured = gemini_events.lock().unwrap().clone();
+        assert_eq!(
+            captured.len(),
+            1,
+            "Gemini chunks must collapse into a single merged event"
+        );
+        assert!(captured[0].get("candidates").is_none());
+        let parsed = TokenUsage::from_gemini_stream_chunks(&captured).unwrap();
+        assert_eq!(
+            (
+                parsed.input_tokens,
+                parsed.output_tokens,
+                parsed.cache_read_tokens
+            ),
+            (500, 2000, 200)
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_collector_preserves_early_prompt_and_cache_across_17_and_10000_usage_chunks() {
+        for total_chunks in [17u32, 10_000u32] {
+            let captured_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let cb = captured_events.clone();
+            let collector = SseUsageCollector::new(
+                std::time::Instant::now(),
+                Some(super::super::handler_config::codex_stream_usage_event_filter),
+                move |events, _| {
+                    *cb.lock().unwrap() = events;
+                },
+            );
+
+            // 第 1 帧携带唯一的 prompt_tokens + cached_tokens 证据
+            let first = serde_json::json!({
+                "id": "cmpl-long",
+                "model": "gpt-4o",
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 1,
+                    "prompt_tokens_details": { "cached_tokens": 30 },
+                    "ext_first": "ignored"
+                }
+            });
+            collector.push(first).await;
+
+            // 后续 (total_chunks - 1) 帧仅携带累计 completion_tokens 与成千上万个不同扩展键
+            for i in 2..=total_chunks {
+                let delta = serde_json::json!({
+                    "usage": {
+                        "completion_tokens": i,
+                        format!("ext_key_{i}"): "x".repeat(64)
+                    }
+                });
+                collector.push(delta).await;
+            }
+            collector.finish().await;
+
+            let events = captured_events.lock().unwrap().clone();
+            assert_eq!(events.len(), 1);
+            let serialized_bytes = serde_json::to_vec(&events).unwrap().len();
+            assert!(
+                serialized_bytes < 512,
+                "retained bytes ({serialized_bytes}) must stay O(1) across {total_chunks} chunks"
+            );
+            let parsed = TokenUsage::from_openai_stream_events(&events)
+                .expect("early prompt and cache evidence must survive arbitrary delta chunks");
+            assert_eq!(parsed.input_tokens, 120);
+            assert_eq!(parsed.output_tokens, total_chunks);
+            assert_eq!(parsed.cache_read_tokens, 30);
+            assert!(parsed.cache_read_reported);
+            assert_eq!(parsed.message_id.as_deref(), Some("cmpl-long"));
+            assert_eq!(parsed.model.as_deref(), Some("gpt-4o"));
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_collector_bounds_retained_bytes_and_keys_across_10000_extension_frames() {
+        let captured_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let cb = captured_events.clone();
+        let collector =
+            SseUsageCollector::new(std::time::Instant::now(), None, move |events, _| {
+                *cb.lock().unwrap() = events;
+            });
+
+        for i in 1..=10_000u64 {
+            let mut usage_meta = serde_json::json!({
+                "promptTokenCount": 500,
+                "candidatesTokenCount": i,
+                "totalTokenCount": 500 + i
+            });
+            usage_meta[format!("vendorExtension{i}")] = serde_json::json!("payload-blob-123456");
+            if i == 1 {
+                usage_meta["cachedContentTokenCount"] = serde_json::json!(200);
+            }
+            collector
+                .push(serde_json::json!({
+                    "responseId": "gem-10k",
+                    "modelVersion": "gemini-2.5-pro",
+                    "usageMetadata": usage_meta
+                }))
+                .await;
+        }
+        collector.finish().await;
+
+        let events = captured_events.lock().unwrap().clone();
+        assert_eq!(events.len(), 1);
+        let usage_obj = events[0]["usageMetadata"].as_object().unwrap();
+        assert!(
+            usage_obj.len() <= 5,
+            "retained usageMetadata keys must stay <= 5, got {}",
+            usage_obj.len()
+        );
+        let serialized_bytes = serde_json::to_vec(&events).unwrap().len();
+        assert!(
+            serialized_bytes < 512,
+            "retained Gemini event bytes ({serialized_bytes}) must stay bounded O(1)"
+        );
+        let parsed = TokenUsage::from_gemini_stream_chunks(&events).unwrap();
+        assert_eq!(
+            (
+                parsed.input_tokens,
+                parsed.output_tokens,
+                parsed.cache_read_tokens
+            ),
+            (500, 10_000, 200)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_collect_captures_id_and_model_independently_in_either_order() {
+        for id_first in [true, false] {
+            let captured_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let cb = captured_events.clone();
+            let collector = SseUsageCollector::new(
+                std::time::Instant::now(),
+                Some(super::super::handler_config::codex_stream_usage_event_filter),
+                move |events, _| {
+                    *cb.lock().unwrap() = events;
+                },
+            );
+
+            let id_only =
+                r#"{"id":"cmpl-split","choices":[{"delta":{"content":"a"}}],"usage":null}"#;
+            let model_only =
+                r#"{"model":"gpt-4o-mini","choices":[{"delta":{"content":"b"}}],"usage":null}"#;
+            let both_null = r#"{"id":"cmpl-split","model":"gpt-4o-mini","choices":[{"delta":{"content":"c"}}],"usage":null}"#;
+            let final_usage =
+                r#"{"choices":[],"usage":{"prompt_tokens":80,"completion_tokens":20}}"#;
+
+            let (first, second) = if id_first {
+                (id_only, model_only)
+            } else {
+                (model_only, id_only)
+            };
+
+            assert!(
+                collector.should_collect(first),
+                "first partial metadata chunk must pass (id_first={id_first})"
+            );
+            collector.push(serde_json::from_str(first).unwrap()).await;
+
+            assert!(
+                collector.should_collect(second),
+                "second complementary metadata chunk must NOT be suppressed (id_first={id_first})"
+            );
+            collector.push(serde_json::from_str(second).unwrap()).await;
+
+            // 两者都捕获完成后，后续 null-usage 块才被快速过滤
+            assert!(!collector.should_collect(both_null));
+            assert!(collector.should_collect(final_usage));
+            collector
+                .push(serde_json::from_str(final_usage).unwrap())
+                .await;
+            collector.finish().await;
+
+            let events = captured_events.lock().unwrap().clone();
+            let parsed = TokenUsage::from_openai_stream_events(&events).unwrap();
+            assert_eq!(parsed.message_id.as_deref(), Some("cmpl-split"));
+            assert_eq!(parsed.model.as_deref(), Some("gpt-4o-mini"));
+            assert_eq!((parsed.input_tokens, parsed.output_tokens), (80, 20));
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_completed_sparse_repeat_preserves_prior_measured_usage() {
+        let captured_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let cb = captured_events.clone();
+        let collector = SseUsageCollector::new(
+            std::time::Instant::now(),
+            Some(super::super::handler_config::codex_stream_usage_event_filter),
+            move |events, _| {
+                *cb.lock().unwrap() = events;
+            },
+        );
+
+        collector
+            .push(serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp-p23",
+                    "model": "gpt-5.4",
+                    "usage": {
+                        "input_tokens": 120,
+                        "output_tokens": 45,
+                        "input_tokens_details": { "cached_tokens": 30 }
+                    }
+                }
+            }))
+            .await;
+        // 重复的空 usage / null usage response.completed 不得擦除先前有效用量
+        collector
+            .push(serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp-p23",
+                    "usage": {}
+                }
+            }))
+            .await;
+        collector
+            .push(serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp-p23",
+                    "usage": null
+                }
+            }))
+            .await;
+        collector.finish().await;
+
+        let events = captured_events.lock().unwrap().clone();
+        let parsed = TokenUsage::from_codex_stream_events_auto(&events)
+            .expect("sparse repeated response.completed must not erase measured usage");
+        assert_eq!(parsed.input_tokens, 120);
+        assert_eq!(parsed.output_tokens, 45);
+        assert_eq!(parsed.cache_read_tokens, 30);
+        assert!(parsed.cache_read_reported);
+        assert_eq!(parsed.message_id.as_deref(), Some("resp-p23"));
+        assert_eq!(parsed.model.as_deref(), Some("gpt-5.4"));
+    }
+
+    #[tokio::test]
+    async fn claude_collector_preserves_positive_output_across_trailing_zero_placeholder_delta() {
+        let captured_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let cb = captured_events.clone();
+        let collector = SseUsageCollector::new(
+            std::time::Instant::now(),
+            Some(super::super::handler_config::claude_stream_usage_event_filter),
+            move |events, _| {
+                *cb.lock().unwrap() = events;
+            },
+        );
+
+        collector
+            .push(serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg-p24",
+                    "model": "claude-sonnet-4-5",
+                    "usage": { "input_tokens": 1000, "output_tokens": 1 }
+                }
+            }))
+            .await;
+        collector
+            .push(serde_json::json!({
+                "type": "message_delta",
+                "usage": { "output_tokens": 200 }
+            }))
+            .await;
+        // 尾块占位 output_tokens: 0 不得覆写已观测到的 200
+        collector
+            .push(serde_json::json!({
+                "type": "message_delta",
+                "usage": { "output_tokens": 0 }
+            }))
+            .await;
+        collector.finish().await;
+
+        let events = captured_events.lock().unwrap().clone();
+        let parsed = TokenUsage::from_claude_stream_events(&events)
+            .expect("native Claude collector must preserve 1000/200");
+        assert_eq!(parsed.input_tokens, 1000);
+        assert_eq!(parsed.output_tokens, 200);
+        assert_eq!(parsed.message_id.as_deref(), Some("msg-p24"));
+        assert_eq!(parsed.model.as_deref(), Some("claude-sonnet-4-5"));
     }
 }

@@ -70,7 +70,9 @@ value and explicit `null` clears the per-request override.
 
 1. Stream to `downloads/<asset>.part`. Resume only after validating the range
    response. Cancellation retains resumable bytes. A failed candidate discards
-   its part before trying the next channel.
+   its part before trying the next channel. Local cache, part-open, size-drift,
+   write or sync failures report the `cache` stage (`cache_failed`) and abort
+   immediately without switching channels or removing existing partial bytes.
 2. Verify exact `sizeBytes`, SHA-256 and platform signature before promotion.
    Windows uses Authenticode with the Certum publisher and certificate SHA-256
    from `docs/release/windows-offline-signing-policy.json`. macOS checks the
@@ -111,6 +113,7 @@ log or script can contribute to the measured total.
 | --- | --- |
 | Expected revision differs | Reject the request before modifying state. |
 | No eligible asset or all sources fail | A manual operation reports stage and reason. |
+| Local cache, part-open, size-drift, write or sync failure during download | Report `cache` stage (`cache_failed`) and abort without switching channels or removing existing partial bytes. |
 | Failed size, hash, signature or prelaunch recheck | Block the action, invalidate the affected installer and report the failure. |
 | Checking, downloading, verifying or handing off | Reject manual cache cleanup. |
 | Missing, malformed or unverifiable pending record | Never install from a guessed path. |

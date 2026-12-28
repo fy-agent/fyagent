@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/usage-quota-dashboard.md", "reason": "用量与配额面板聚合、字段可用性与钻取契约"}
+{"file": ".trellis/spec/backend/local-proxy-pipeline.md", "reason": "本地代理流式转换与用量记录管线契约"}
+{"file": ".trellis/spec/backend/database-persistence.md", "reason": "SQLite Schema 版本冻结与事务边界契约"}
+{"file": ".trellis/spec/backend/modular-boundaries.md", "reason": "Rust 命令层与服务层职责边界契约"}

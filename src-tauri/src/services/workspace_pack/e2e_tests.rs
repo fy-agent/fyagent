@@ -1560,7 +1560,7 @@ fn legacy_v1_skill_entry_preserves_existing_install_and_allows_fresh_install() {
     assert!(outcome
         .warnings
         .iter()
-        .any(|w| w.contains("未确认 Skill 文件完整性")));
+        .any(|w| w.contains("无法确认迁移包中的 Skill 文件是否完整")));
     assert_eq!(skill_tree(&installed), before);
     assert_eq!(skill_tree(&live), before);
     assert_eq!(

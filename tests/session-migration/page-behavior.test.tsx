@@ -591,7 +591,7 @@ describe("session migration page batch export behavior", () => {
     await user.click(
       within(dialogB).getByRole("button", { name: "解析会话包" }),
     );
-    await within(dialogB).findByText("已写入，待读回验证", { exact: true });
+    await within(dialogB).findByText("已写入，历史待核对", { exact: true });
     await user.click(
       within(dialogB).getByRole("button", { name: "重新核对导入结果" }),
     );
@@ -880,7 +880,7 @@ describe("session migration page batch export behavior", () => {
       }),
     ).toBeVisible();
     expect(
-      screen.queryByText("已写入目标存储 · 待读回验证", { exact: true }),
+      screen.queryByText("已写入目标会话 · 历史待核对", { exact: true }),
     ).not.toBeInTheDocument();
   });
 
@@ -1017,7 +1017,7 @@ describe("session migration page batch export behavior", () => {
 
     // Select A: auto-verify resolves with nativeWritten + lastError (no throw)
     await user.click(screen.getByText("来源 A", { exact: true }));
-    await screen.findByText("目标读回校验失败");
+    await screen.findByText("目标历史核对未通过");
     expect(screen.getByRole("button", { name: "重新校验" })).toBeVisible();
     expect(screen.queryByText(/SECRET/u)).toBeNull();
 
@@ -1030,7 +1030,7 @@ describe("session migration page batch export behavior", () => {
 
     // Switch back to A: A still retains its failure feedback and retry button
     await user.click(screen.getByText("来源 A", { exact: true }));
-    expect(await screen.findByText("目标读回校验失败")).toBeVisible();
+    expect(await screen.findByText("目标历史核对未通过")).toBeVisible();
     const retryBtn = screen.getByRole("button", { name: "重新校验" });
     expect(retryBtn).toBeVisible();
 
@@ -1191,7 +1191,7 @@ describe("session migration page batch export behavior", () => {
     });
 
     await user.click(screen.getByRole("button", { name: /恢复记录/u }));
-    await user.click(screen.getByText("目标存储读回核验通过", { exact: true }));
+    await user.click(screen.getByText("目标历史核对通过", { exact: true }));
     await screen.findByText("已恢复到 Codex", {
       exact: true,
       selector: ".fy-status-banner-title",
@@ -2070,7 +2070,7 @@ describe("issue #493 page deadlock recovery", () => {
     expect(screen.getByText(UNRESOLVED_TOAST, { exact: true })).toBeVisible();
     await user.click(screen.getByRole("button", { name: /恢复记录/u }));
     await user.click(
-      await screen.findByText("已写入目标存储 · 待读回验证", {
+      await screen.findByText("已写入目标会话 · 历史待核对", {
         exact: true,
         selector: ".fy-attempt-stage-badge",
       }),
@@ -2159,7 +2159,7 @@ describe("issue #493 page deadlock recovery", () => {
     // stale cachedSecondFailed sits in queryClient cache.
     listShouldFail = true;
     await user.click(
-      await screen.findByText("已写入目标存储 · 待读回验证", {
+      await screen.findByText("已写入目标会话 · 历史待核对", {
         exact: true,
         selector: ".fy-attempt-stage-badge",
       }),

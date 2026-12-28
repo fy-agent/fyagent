@@ -518,7 +518,9 @@ describe("ProjectHome (AC-6A / AC-6C / AC-6D)", () => {
     });
     // Readback still had the item -> must NOT claim success.
     expect(
-      await screen.findByText("索引删除结果未确认，请核对当前记录后重试。"),
+      await screen.findByText(
+        "无法确认索引是否已删除。请先核对当前记录，再决定是否重试。",
+      ),
     ).toBeVisible();
     expect(screen.queryByText(/已删除该条索引/)).toBeNull();
 

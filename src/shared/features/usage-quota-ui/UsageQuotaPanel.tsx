@@ -3,8 +3,15 @@ import { CaretDownIcon } from "@phosphor-icons/react/dist/csr/CaretDown";
 import { CaretUpIcon } from "@phosphor-icons/react/dist/csr/CaretUp";
 import { WarningCircleIcon } from "@phosphor-icons/react/dist/csr/WarningCircle";
 import { XIcon } from "@phosphor-icons/react/dist/csr/X";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useIsFetching, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { classNames } from "../../design-system/classNames";
 import { detectRuntime } from "../../platform/runtime";
@@ -30,12 +37,15 @@ import {
   formatTimestampFull,
   formatTimestampShort,
   formatTokenCount,
+  formatUsageQuotaError,
   formatUsageSourceLabel,
+  formatUsageSyncSourceErrors,
   formatUsdCost,
   getUsageSourceKind,
   isStaleTimestamp,
   pickDefaultTrendDate,
   quotaChannelIdentity,
+  sanitizeUsageReasonMessage,
   UNAVAILABLE_LABEL,
   USAGE_APP_OPTIONS,
   USAGE_RANGE_OPTIONS,
@@ -85,7 +95,7 @@ function MetricText({
     return (
       <span
         className="fy-uq-unavailable-inline"
-        title={metric.reason.message}
+        title={sanitizeUsageReasonMessage(metric.reason, UNAVAILABLE_LABEL)}
         data-unavailable="true"
       >
         {UNAVAILABLE_LABEL}
@@ -107,11 +117,13 @@ function QuotaChannelCard({
   openSessionId,
   globalRefreshEpoch,
   enabled,
+  onNativeQuotaStart,
 }: {
   descriptor: QuotaChannelDescriptor;
   openSessionId: number;
   globalRefreshEpoch: number;
   enabled: boolean;
+  onNativeQuotaStart: () => () => void;
 }) {
   const { ports } = useFeatures();
   const queryClient = useQueryClient();
@@ -140,15 +152,20 @@ function QuotaChannelCard({
   const query = useQuery({
     queryKey,
     queryFn: async ({ signal }) => {
-      const reading = await ports.usageQuota.quota({
-        kind: descriptor.kind,
-        appType: descriptor.appType,
-        providerId: descriptor.providerId,
-      });
-      if (signal.aborted) {
-        throw new DOMException("Quota request superseded", "AbortError");
+      const finishNativeQuota = onNativeQuotaStart();
+      try {
+        const reading = await ports.usageQuota.quota({
+          kind: descriptor.kind,
+          appType: descriptor.appType,
+          providerId: descriptor.providerId,
+        });
+        if (signal.aborted) {
+          throw new DOMException("Quota request superseded", "AbortError");
+        }
+        return reading;
+      } finally {
+        finishNativeQuota();
       }
-      return reading;
     },
     enabled,
     retry: false,
@@ -171,6 +188,13 @@ function QuotaChannelCard({
     [reading?.queriedAt],
     enabled,
   );
+  const prevGlobalEpochRef = useRef(globalRefreshEpoch);
+  useEffect(() => {
+    if (prevGlobalEpochRef.current !== globalRefreshEpoch) {
+      prevGlobalEpochRef.current = globalRefreshEpoch;
+      markFreshNow();
+    }
+  }, [globalRefreshEpoch, markFreshNow]);
   const stale = reading ? isStaleTimestamp(reading.queriedAt, nowMs) : false;
   const appLabel = formatAppLabel(descriptor.appType);
   const showAppBadge = appLabel !== descriptor.label;
@@ -224,9 +248,7 @@ function QuotaChannelCard({
               {UNAVAILABLE_LABEL}
             </span>
             <p className="fy-uq-quota-reason">
-              {query.error instanceof Error
-                ? query.error.message
-                : "暂时无法读取该渠道额度"}
+              {formatUsageQuotaError(query.error, "quota")}
             </p>
           </div>
         ) : !reading || reading.availability === "unavailable" ? (
@@ -235,7 +257,11 @@ function QuotaChannelCard({
               {UNAVAILABLE_LABEL}
             </span>
             <p className="fy-uq-quota-reason">
-              {reading?.reason?.message ?? "该渠道暂未返回可读取的额度数据"}
+              {sanitizeUsageReasonMessage(
+                reading?.reason,
+                "该渠道暂未返回可读取的额度数据",
+                "quota",
+              )}
             </p>
           </div>
         ) : reading.items.length === 0 ? (
@@ -249,12 +275,17 @@ function QuotaChannelCard({
           <ul className="fy-uq-quota-items">
             {reading.items.map((item, idx) => {
               const isPercent = item.unit === "%";
-              const clampedPercent = isPercent
-                ? Math.max(0, Math.min(100, item.remaining))
-                : 0;
-              const exhausted = item.remaining <= 0;
+              const hasFiniteRemaining = Number.isFinite(item.remaining);
+              const clampedPercent =
+                isPercent && hasFiniteRemaining
+                  ? Math.max(0, Math.min(100, item.remaining))
+                  : 0;
+              const exhausted = hasFiniteRemaining && item.remaining <= 0;
               const low =
-                isPercent && item.remaining > 0 && item.remaining <= 15;
+                isPercent &&
+                hasFiniteRemaining &&
+                item.remaining > 0 &&
+                item.remaining <= 15;
               const resetLabel = formatResetTime(item.resetsAt);
               const itemLabel = formatQuotaItemName(item.name);
 
@@ -284,7 +315,7 @@ function QuotaChannelCard({
                       </span>
                     </div>
                   </div>
-                  {isPercent ? (
+                  {isPercent && hasFiniteRemaining ? (
                     <div
                       className="fy-uq-meter"
                       role="progressbar"
@@ -361,18 +392,22 @@ function BreakdownSection({
 
   const maxAppTokens = useMemo(() => {
     if (!matchedBreakdown) return 0;
-    return matchedBreakdown.byApp.reduce(
-      (max, item) => Math.max(max, item.metrics.totalTokens.value ?? 0),
-      0,
-    );
+    return matchedBreakdown.byApp.reduce((max, item) => {
+      const value = item.metrics.totalTokens.value;
+      return value !== null && Number.isFinite(value)
+        ? Math.max(max, value)
+        : max;
+    }, 0);
   }, [matchedBreakdown]);
 
   const maxModelTokens = useMemo(() => {
     if (!matchedBreakdown) return 0;
-    return matchedBreakdown.byModel.reduce(
-      (max, item) => Math.max(max, item.metrics.totalTokens.value ?? 0),
-      0,
-    );
+    return matchedBreakdown.byModel.reduce((max, item) => {
+      const value = item.metrics.totalTokens.value;
+      return value !== null && Number.isFinite(value)
+        ? Math.max(max, value)
+        : max;
+    }, 0);
   }, [matchedBreakdown]);
 
   if (!selectedDate) return null;
@@ -419,7 +454,7 @@ function BreakdownSection({
 
       {error ? (
         <InlineNotice tone="error">
-          {error instanceof Error ? error.message : "读取当日明细失败。"}
+          {formatUsageQuotaError(error, "breakdown")}
         </InlineNotice>
       ) : loading || !matchedBreakdown ? (
         <div
@@ -438,12 +473,13 @@ function BreakdownSection({
             ) : (
               <ul className="fy-uq-rank-list">
                 {matchedBreakdown.byApp.map((row) => {
+                  const tokenValue = row.metrics.totalTokens.value;
                   const ratio =
-                    maxAppTokens > 0 && row.metrics.totalTokens.value !== null
-                      ? Math.max(
-                          0.03,
-                          row.metrics.totalTokens.value / maxAppTokens,
-                        )
+                    maxAppTokens > 0 &&
+                    tokenValue !== null &&
+                    Number.isFinite(tokenValue) &&
+                    tokenValue > 0
+                      ? Math.max(0.03, Math.min(1, tokenValue / maxAppTokens))
                       : 0;
                   return (
                     <li key={row.appType} className="fy-uq-rank-item">
@@ -502,12 +538,13 @@ function BreakdownSection({
             ) : (
               <ul className="fy-uq-rank-list">
                 {matchedBreakdown.byModel.map((row) => {
+                  const tokenValue = row.metrics.totalTokens.value;
                   const ratio =
-                    maxModelTokens > 0 && row.metrics.totalTokens.value !== null
-                      ? Math.max(
-                          0.03,
-                          row.metrics.totalTokens.value / maxModelTokens,
-                        )
+                    maxModelTokens > 0 &&
+                    tokenValue !== null &&
+                    Number.isFinite(tokenValue) &&
+                    tokenValue > 0
+                      ? Math.max(0.03, Math.min(1, tokenValue / maxModelTokens))
                       : 0;
                   const isActive = activeModel.trim() === row.model;
                   return (
@@ -580,7 +617,10 @@ function BreakdownSection({
                 className="fy-uq-coverage-note"
                 data-testid="uq-session-coverage-reason"
               >
-                {matchedBreakdown.sessionCoverageReason.message}
+                {sanitizeUsageReasonMessage(
+                  matchedBreakdown.sessionCoverageReason,
+                  "仅包含具备会话 ID 的明细记录",
+                )}
               </p>
             ) : null}
             {matchedBreakdown.topSessions.length === 0 ? (
@@ -676,6 +716,37 @@ export function UsageQuotaPanel({
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncFeedback, setSyncFeedback] = useState<SyncFeedback | null>(null);
   const [quotaRefreshEpoch, setQuotaRefreshEpoch] = useState(0);
+  const [inFlightNativeQuotaCount, setInFlightNativeQuotaCount] = useState(0);
+  const inFlightNativeQuotaRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const beginNativeQuota = useCallback(() => {
+    inFlightNativeQuotaRef.current += 1;
+    if (mountedRef.current) {
+      setInFlightNativeQuotaCount(inFlightNativeQuotaRef.current);
+    }
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      inFlightNativeQuotaRef.current = Math.max(
+        0,
+        inFlightNativeQuotaRef.current - 1,
+      );
+      if (mountedRef.current) {
+        setInFlightNativeQuotaCount(inFlightNativeQuotaRef.current);
+      }
+    };
+  }, []);
+  const refreshAllLockRef = useRef(false);
+  const fetchingChannelCount = useIsFetching({
+    queryKey: featureKeys.usageQuotaChannelPrefix,
+  });
   const [discoveredModelsByApp, setDiscoveredModelsByApp] = useState<
     Record<string, string[]>
   >({});
@@ -782,7 +853,10 @@ export function UsageQuotaPanel({
       latestSync,
       allUnavailable,
       primaryUnavailableReason: allUnavailable
-        ? (sources.find((s) => s.reason)?.reason?.message ?? null)
+        ? sanitizeUsageReasonMessage(
+            sources.find((s) => s.reason)?.reason,
+            "暂未检测到可用的本机用量来源",
+          )
         : null,
     };
   }, [dashboard, nowMs]);
@@ -965,10 +1039,11 @@ export function UsageQuotaPanel({
         warnings.push(`有 ${result.errors.length} 项来源未能完整读取`);
       }
       if (warnings.length > 0) {
+        const safeErrors = formatUsageSyncSourceErrors(result.errors);
         setSyncFeedback({
           tone: "warning",
           message: `已同步本机日志（新增 ${result.imported} 条，扫描 ${result.filesScanned} 个文件），${warnings.join("，")}。`,
-          ...(result.errors.length > 0 ? { errors: result.errors } : {}),
+          ...(safeErrors.length > 0 ? { errors: safeErrors } : {}),
         });
       } else {
         setSyncFeedback({
@@ -979,10 +1054,7 @@ export function UsageQuotaPanel({
     } catch (error) {
       setSyncFeedback({
         tone: "error",
-        message:
-          error instanceof Error
-            ? error.message
-            : "同步本机日志失败，请稍后重试。",
+        message: formatUsageQuotaError(error, "sync"),
       });
     } finally {
       setSyncBusy(false);
@@ -996,7 +1068,7 @@ export function UsageQuotaPanel({
         chartMetric === "tokens"
           ? point.metrics.totalTokens.value
           : point.metrics.estimatedCostUsd.value;
-      if (raw !== null && raw > max) max = raw;
+      if (raw !== null && Number.isFinite(raw) && raw > max) max = raw;
     }
     return max;
   }, [trends, chartMetric]);
@@ -1056,7 +1128,9 @@ export function UsageQuotaPanel({
                   </span>
                 </div>
                 {src.reason ? (
-                  <p className="fy-uq-source-reason">{src.reason.message}</p>
+                  <p className="fy-uq-source-reason">
+                    {sanitizeUsageReasonMessage(src.reason, "该来源暂不可用")}
+                  </p>
                 ) : null}
               </li>
             );
@@ -1172,9 +1246,7 @@ export function UsageQuotaPanel({
 
       {dashboardQuery.isError ? (
         <InlineNotice tone="error">
-          {dashboardQuery.error instanceof Error
-            ? dashboardQuery.error.message
-            : "读取本机用量数据失败，请重试。"}
+          {formatUsageQuotaError(dashboardQuery.error, "dashboard")}
         </InlineNotice>
       ) : null}
 
@@ -1271,7 +1343,10 @@ export function UsageQuotaPanel({
                     {UNAVAILABLE_LABEL}
                   </div>
                   <p className="fy-uq-kpi-reason">
-                    {summary.totalTokens.reason.message}
+                    {sanitizeUsageReasonMessage(
+                      summary.totalTokens.reason,
+                      UNAVAILABLE_LABEL,
+                    )}
                   </p>
                 </>
               )}
@@ -1316,7 +1391,8 @@ export function UsageQuotaPanel({
               <div className="fy-uq-kpi-head">
                 <span className="fy-uq-kpi-label">输入缓存命中率</span>
               </div>
-              {summary.cacheHitRate.value !== null ? (
+              {summary.cacheHitRate.value !== null &&
+              Number.isFinite(summary.cacheHitRate.value) ? (
                 <>
                   <div className="fy-uq-kpi-value fy-uq-num">
                     {formatCacheHitRate(summary.cacheHitRate.value)}
@@ -1325,7 +1401,10 @@ export function UsageQuotaPanel({
                     className="fy-uq-meter"
                     role="progressbar"
                     aria-label="输入缓存命中率"
-                    aria-valuenow={Math.round(summary.cacheHitRate.value * 100)}
+                    aria-valuenow={Math.min(
+                      100,
+                      Math.max(0, Math.round(summary.cacheHitRate.value * 100)),
+                    )}
                     aria-valuemin={0}
                     aria-valuemax={100}
                   >
@@ -1344,9 +1423,14 @@ export function UsageQuotaPanel({
                   <div className="fy-uq-kpi-value is-unavailable">
                     {UNAVAILABLE_LABEL}
                   </div>
-                  <p className="fy-uq-kpi-reason">
-                    {summary.cacheHitRate.reason.message}
-                  </p>
+                  {summary.cacheHitRate.value === null ? (
+                    <p className="fy-uq-kpi-reason">
+                      {sanitizeUsageReasonMessage(
+                        summary.cacheHitRate.reason,
+                        UNAVAILABLE_LABEL,
+                      )}
+                    </p>
+                  ) : null}
                 </>
               )}
             </article>
@@ -1371,7 +1455,10 @@ export function UsageQuotaPanel({
                     {UNAVAILABLE_LABEL}
                   </div>
                   <p className="fy-uq-kpi-reason">
-                    {summary.estimatedCostUsd.reason.message}
+                    {sanitizeUsageReasonMessage(
+                      summary.estimatedCostUsd.reason,
+                      UNAVAILABLE_LABEL,
+                    )}
                   </p>
                 </>
               )}
@@ -1513,16 +1600,23 @@ export function UsageQuotaPanel({
                       ? point.metrics.totalTokens
                       : point.metrics.estimatedCostUsd;
                   const isSelected = point.date === effectiveSelectedDate;
-                  const isUnavailable = metric.value === null;
-                  const numericValue = metric.value ?? 0;
+                  const isUnavailable =
+                    metric.value === null || !Number.isFinite(metric.value);
+                  const numericValue = isUnavailable ? 0 : (metric.value ?? 0);
                   const heightPercent =
                     isUnavailable || numericValue <= 0 || maxChartValue <= 0
                       ? 0
-                      : Math.max(6, (numericValue / maxChartValue) * 100);
+                      : Math.max(
+                          6,
+                          Math.min(100, (numericValue / maxChartValue) * 100),
+                        );
                   const cacheShare =
                     chartMetric === "tokens" &&
-                    point.metrics.totalTokens.value &&
-                    point.metrics.cacheReadTokens.value !== null
+                    point.metrics.totalTokens.value !== null &&
+                    Number.isFinite(point.metrics.totalTokens.value) &&
+                    point.metrics.totalTokens.value > 0 &&
+                    point.metrics.cacheReadTokens.value !== null &&
+                    Number.isFinite(point.metrics.cacheReadTokens.value)
                       ? Math.max(
                           0,
                           Math.min(
@@ -1548,7 +1642,7 @@ export function UsageQuotaPanel({
                       trends.length - 1 - index >= compactTailGap);
                   const valueDescription =
                     metric.value === null
-                      ? `${UNAVAILABLE_LABEL}（${metric.reason.message}）`
+                      ? `${UNAVAILABLE_LABEL}（${sanitizeUsageReasonMessage(metric.reason, UNAVAILABLE_LABEL)}）`
                       : chartMetric === "tokens"
                         ? `${formatExactCount(metric.value)} Token`
                         : formatUsdCost(metric.value);
@@ -1662,34 +1756,55 @@ export function UsageQuotaPanel({
           </div>
           <Button
             className="fy-uq-icon-btn"
-            disabled={channelsQuery.isFetching}
+            disabled={
+              channelsQuery.isFetching ||
+              fetchingChannelCount > 0 ||
+              inFlightNativeQuotaCount > 0
+            }
             onClick={() => {
+              if (
+                refreshAllLockRef.current ||
+                channelsQuery.isFetching ||
+                fetchingChannelCount > 0 ||
+                inFlightNativeQuotaRef.current > 0
+              ) {
+                return;
+              }
+              refreshAllLockRef.current = true;
               markFreshNow();
               setQuotaRefreshEpoch((n) => n + 1);
-              void channelsQuery.refetch();
+              void channelsQuery.refetch().finally(() => {
+                refreshAllLockRef.current = false;
+              });
             }}
           >
             <ArrowsClockwiseIcon
               size={14}
-              className={classNames(channelsQuery.isFetching && "fy-uq-spin")}
+              className={classNames(
+                (channelsQuery.isFetching ||
+                  fetchingChannelCount > 0 ||
+                  inFlightNativeQuotaCount > 0) &&
+                  "fy-uq-spin",
+              )}
               aria-hidden="true"
             />
             <span>全部刷新</span>
           </Button>
         </header>
 
+        {channelsQuery.isError ? (
+          <InlineNotice tone="error">
+            {formatUsageQuotaError(channelsQuery.error, "channels")}
+          </InlineNotice>
+        ) : null}
+
         {channelsQuery.isPending ? (
           <div className="fy-uq-inline-loading">
             <Spinner label="正在加载额度渠道列表" />
             <span>正在加载额度渠道…</span>
           </div>
-        ) : channelsQuery.isError ? (
-          <InlineNotice tone="error">
-            {channelsQuery.error instanceof Error
-              ? channelsQuery.error.message
-              : "读取额度渠道列表失败。"}
-          </InlineNotice>
-        ) : channelsQuery.data.length === 0 ? (
+        ) : channelsQuery.data === undefined ? null : channelsQuery.data
+            .length === 0 ? (
           <p className="fy-uq-empty-hint">当前未检测到已配置的额度渠道。</p>
         ) : (
           <div className="fy-uq-quota-grid">
@@ -1700,6 +1815,7 @@ export function UsageQuotaPanel({
                 openSessionId={openSessionId}
                 globalRefreshEpoch={quotaRefreshEpoch}
                 enabled={enabled}
+                onNativeQuotaStart={beginNativeQuota}
               />
             ))}
           </div>

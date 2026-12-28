@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/frontend/index.md", "reason": "Frontend spec entry point and quality checklist."}
+{"file": ".trellis/spec/frontend/modular-boundaries.md", "reason": "Keep src/domain/** pure with no renderer cache or browser globals."}
+{"file": ".trellis/spec/frontend/type-safety.md", "reason": "Closed strict TypeScript contracts for vendor registry and presets."}
+{"file": ".trellis/spec/frontend/reuse.md", "reason": "Single-source reuse rules for shared static metadata."}

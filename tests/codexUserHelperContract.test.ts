@@ -839,7 +839,7 @@ describe("Codex current-user helper static contract", () => {
       "struct AdmittedHelperProcess",
       "\nstruct HelperLifetime",
     );
-    expect(admittedProcess).toContain("_process_handle: OwnedWin32Handle");
+    expect(admittedProcess).toContain("process_handle: OwnedWin32Handle");
 
     const lifetime = section(
       parentHelper,
@@ -912,7 +912,26 @@ describe("Codex current-user helper static contract", () => {
     expect(parentHelper).not.toMatch(
       /drain_after_cancel|DrainSettlement|cancel_drain/u,
     );
-    expect(parentHelper).not.toMatch(/GetExitCodeProcess|TerminateProcess/u);
+    expect(parentHelper).not.toMatch(/GetExitCodeProcess/u);
+    const pinnedRunner = section(
+      parentHelper,
+      "fn run_pinned_user_helper",
+      "\nfn generate_nonce",
+    );
+    expect(pinnedRunner).not.toMatch(
+      /TerminateProcess|reap_tool_process|finish_failed_tool/u,
+    );
+    expect(cancelAndQuarantine).not.toMatch(
+      /TerminateProcess|reap_tool_process|finish_failed_tool/u,
+    );
+    const cancelTool = section(
+      parentHelper,
+      "fn cancel_tool_and_wait",
+      "\n    fn cleanup_bridge",
+    );
+    expect(cancelTool).toMatch(
+      /self\.has_no_package_resources\(\)[\s\S]+?reap_tool_process/u,
+    );
   });
 
   it("probes the actual ProgramData volume during Windows preflight", () => {
@@ -1108,7 +1127,7 @@ describe("Codex current-user helper static contract", () => {
     expect(helperLibrary).toMatch(/SETTLED_FAILURE_EXIT_CODE:\s*u8\s*=\s*10/u);
     expect(main).toContain("ExitCode::from(SETTLED_FAILURE_EXIT_CODE)");
     expect(parentHelper).not.toMatch(
-      /GetExitCodeProcess|SETTLED_FAILURE_EXIT_CODE|TerminateProcess/u,
+      /GetExitCodeProcess|SETTLED_FAILURE_EXIT_CODE/u,
     );
   });
 });

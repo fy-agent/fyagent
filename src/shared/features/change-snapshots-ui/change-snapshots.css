@@ -1,3 +1,15 @@
+.fy-toast-stack {
+  position: fixed;
+  z-index: 320;
+  right: 24px;
+  bottom: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  max-width: calc(100vw - 32px);
+  pointer-events: none;
+}
+
 .fy-undo-toast-region {
   position: fixed;
   z-index: 320;
@@ -9,8 +21,22 @@
   pointer-events: none;
 }
 
-body:has([role="dialog"]:not([aria-label="变更历史"])) .fy-undo-toast-region {
-  z-index: 190;
+.fy-toast-stack .fy-undo-toast-region,
+.fy-toast-stack .fy-toast-host {
+  position: static;
+  z-index: auto;
+  right: auto;
+  bottom: auto;
+}
+
+.fy-toast-stack
+  .fy-undo-toast-region:not(:empty):not([data-modal-blocked="true"])
+  + .fy-toast-host:not(:empty) {
+  margin-top: 10px;
+}
+
+.fy-undo-toast-region[data-modal-blocked="true"] {
+  display: none;
 }
 
 .fy-undo-toast {

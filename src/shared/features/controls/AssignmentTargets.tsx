@@ -205,7 +205,7 @@ export function AssignmentFeedback({
           <div className="fy-feature-card-meta">
             <span>
               {pending.length
-                ? `${item.name}（${pending.map((lock) => assignmentTargetLabel(lock.target)).join("、")}）：${pending.some((lock) => lock.reason === "submitted_readback_failed") ? "已提交，待核对（已收到提交记录但读回状态失败）" : "结果待核对（未收到最终状态返回）"}，已锁定禁止重复写入，请先执行只读核对。`
+                ? `${item.name}（${pending.map((lock) => assignmentTargetLabel(lock.target)).join("、")}）：${pending.some((lock) => lock.reason === "submitted_readback_failed") ? "已提交，待核对（无法读取最新设置）" : "无法确认是否已更新"}。请先核对设置，不要重复提交。`
                 : `${item.name} 仍有操作正在后台执行，已锁定禁止重复提交。`}
             </span>
             {pending.length > 0 && (

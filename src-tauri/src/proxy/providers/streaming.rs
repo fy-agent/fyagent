@@ -75,6 +75,9 @@ struct Usage {
     cache_read_input_tokens: Option<u32>,
     #[serde(default)]
     cache_creation_input_tokens: Option<u32>,
+    /// DeepSeek Chat documented cache-hit field (fallback when standard details absent)
+    #[serde(default)]
+    prompt_cache_hit_tokens: Option<u32>,
 }
 
 /// Nested token details from OpenAI format
@@ -811,17 +814,22 @@ pub(crate) fn create_anthropic_sse_stream_observed<E: std::error::Error + Send +
     }
 }
 
-/// Extract cache_read tokens from Usage, checking both direct field and nested details
+/// Extract cache_read tokens from Usage, checking direct field, OpenAI details, and DeepSeek fallback
 fn extract_cache_read_tokens(usage: &Usage) -> Option<u32> {
     // Direct field takes priority (compatible servers)
     if let Some(v) = usage.cache_read_input_tokens {
         return Some(v);
     }
     // OpenAI standard: prompt_tokens_details.cached_tokens
-    usage
+    if let Some(v) = usage
         .prompt_tokens_details
         .as_ref()
         .and_then(|d| d.cached_tokens)
+    {
+        return Some(v);
+    }
+    // DeepSeek Chat documented cache-hit field
+    usage.prompt_cache_hit_tokens
 }
 
 /// Extract cache-write tokens from direct compatibility fields or OpenAI details.
@@ -2198,5 +2206,19 @@ mod tests {
         assert_eq!(delta["usage"]["input_tokens"], 600);
         assert_eq!(delta["usage"]["output_tokens"], 250);
         assert_eq!(delta["usage"]["cache_read_input_tokens"], 400);
+    }
+
+    #[tokio::test]
+    async fn deepseek_prompt_cache_hit_tokens_propagates_to_anthropic_usage() {
+        // 复现 5G-2：DeepSeek 流式 chunk 仅上报 prompt_cache_hit_tokens 时正确提取并扣减 input_tokens
+        let chunk = "data: {\"id\":\"chatcmpl-ds-5g2\",\"model\":\"deepseek-chat\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":50,\"prompt_cache_hit_tokens\":600,\"prompt_cache_miss_tokens\":400}}\n\ndata: [DONE]\n\n";
+        let events = collect_events(vec![chunk.to_string()]).await;
+        let delta = events
+            .iter()
+            .find(|event| event_type(event) == Some("message_delta"))
+            .expect("message_delta should be emitted");
+        assert_eq!(delta["usage"]["input_tokens"], 400);
+        assert_eq!(delta["usage"]["output_tokens"], 50);
+        assert_eq!(delta["usage"]["cache_read_input_tokens"], 600);
     }
 }

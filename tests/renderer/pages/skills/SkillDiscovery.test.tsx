@@ -1,6 +1,7 @@
 import {
   act,
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -974,5 +975,70 @@ describe("Skills discovery scenes, multi-source search, and pre-install preview"
       screen.queryByRole("navigation", { name: "Skill 市场分页" }),
     ).not.toBeInTheDocument();
     expect(screen.getByText(/已显示 2 条 skills\.sh 结果/)).toBeVisible();
+  });
+
+  it("does not flash 没有发现结果 during the 300ms debounce window when typing >= 2 characters in skills.sh", async () => {
+    const ports = createBrowserFeaturePorts();
+    ports.skills.searchSkillsSh = vi.fn(async (query: string) => ({
+      query,
+      totalCount: 1,
+      skills: [
+        {
+          source: "skills_sh" as const,
+          compatibleApps: ["codex" as const],
+          key: "acme/skills:review-fast",
+          name: "Review Fast",
+          directory: "review-fast",
+          repoOwner: "acme",
+          repoName: "skills",
+          repoBranch: "HEAD",
+          installs: 88,
+          readmeUrl: "https://github.com/acme/skills",
+        },
+      ],
+    }));
+
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillDiscovery
+          busy={false}
+          defaultTarget="codex"
+          onInstall={vi.fn(async () => undefined)}
+        />
+      </FeatureProvider>,
+    );
+
+    const sourceSwitch = await screen.findByRole("group", {
+      name: "发现来源切换",
+    });
+    fireEvent.click(
+      within(sourceSwitch).getByRole("button", { name: "skills.sh" }),
+    );
+    expect(
+      await screen.findByText(/输入至少 2 个字符搜索 skills\.sh/),
+    ).toBeVisible();
+
+    const searchbox = screen.getByRole("searchbox", {
+      name: "搜索 Skill 市场",
+    });
+    fireEvent.change(searchbox, { target: { value: "review" } });
+
+    // Synchronously and inside the 300ms debounce window: loading state is shown, NEVER "没有发现结果"
+    expect(screen.getByText("正在加载发现内容")).toBeVisible();
+    expect(screen.queryByText("没有发现结果")).toBeNull();
+    expect(ports.skills.searchSkillsSh).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    });
+    expect(screen.getByText("正在加载发现内容")).toBeVisible();
+    expect(screen.queryByText("没有发现结果")).toBeNull();
+    expect(ports.skills.searchSkillsSh).not.toHaveBeenCalled();
+
+    expect(
+      await screen.findByRole("heading", { name: "Review Fast" }),
+    ).toBeVisible();
+    expect(ports.skills.searchSkillsSh).toHaveBeenCalledWith("review", 21, 0);
+    expect(screen.queryByText("没有发现结果")).toBeNull();
   });
 });

@@ -61,7 +61,7 @@ function readbackMismatchFeedback(
 ): SessionFailureFeedback {
   return {
     ...restoreAttemptFeedback(attempt),
-    phase: "目标读回校验失败",
+    phase: "目标历史核对未通过",
     message: parseMigrationError(attempt.lastError).message,
     nextStep: READBACK_NEXT_STEP,
   };
@@ -73,7 +73,7 @@ function readbackCallFeedback(
 ): SessionFailureFeedback {
   return {
     ...restoreAttemptFeedback(attempt),
-    phase: "目标读回调用失败",
+    phase: "无法读取目标历史",
     message: parseMigrationError(error).message,
     nextStep: READBACK_NEXT_STEP,
   };

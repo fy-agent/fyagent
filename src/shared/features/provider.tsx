@@ -11,6 +11,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 
@@ -30,6 +31,111 @@ interface FeatureContextValue {
   setInstallTarget: (target: SkillTargetId) => void;
   notify: (message: Omit<ToastMessage, "id">) => number;
   dismissToast: (id: number) => void;
+}
+
+export interface ToastHostSnapshot {
+  readonly toasts: readonly ToastMessage[];
+  readonly hostOwner: symbol | null;
+}
+
+export interface ToastHostStore {
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly getSnapshot: () => ToastHostSnapshot;
+  readonly claimHost: (owner: symbol) => () => void;
+  readonly notify: (message: Omit<ToastMessage, "id">) => number;
+  readonly dismissToast: (id: number) => void;
+  readonly dispose: () => void;
+}
+
+function createToastHostStore(): ToastHostStore {
+  let toasts: ToastMessage[] = [];
+  let hostOwners: symbol[] = [];
+  let snapshot: ToastHostSnapshot = { toasts, hostOwner: null };
+  const listeners = new Set<() => void>();
+  const timers = new Map<number, number>();
+
+  const emit = () => {
+    snapshot = { toasts, hostOwner: hostOwners[0] ?? null };
+    for (const listener of listeners) {
+      listener();
+    }
+  };
+
+  const dismissToast = (id: number) => {
+    const timer = timers.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      timers.delete(id);
+    }
+    const next = toasts.filter((toast) => toast.id !== id);
+    if (next.length === toasts.length) return;
+    toasts = next;
+    emit();
+  };
+
+  const notify = (message: Omit<ToastMessage, "id">) => {
+    const id = Date.now() + Math.random();
+    toasts = [...toasts, { ...message, id }];
+    emit();
+    const timer = window.setTimeout(() => {
+      timers.delete(id);
+      const next = toasts.filter((toast) => toast.id !== id);
+      if (next.length !== toasts.length) {
+        toasts = next;
+        emit();
+      }
+    }, 4200);
+    timers.set(id, timer);
+    return id;
+  };
+
+  const claimHost = (owner: symbol) => {
+    if (!hostOwners.includes(owner)) {
+      hostOwners = [...hostOwners, owner];
+      emit();
+    }
+    return () => {
+      if (!hostOwners.includes(owner)) return;
+      hostOwners = hostOwners.filter((entry) => entry !== owner);
+      emit();
+    };
+  };
+
+  const dispose = () => {
+    for (const timer of timers.values()) {
+      window.clearTimeout(timer);
+    }
+    timers.clear();
+  };
+
+  return {
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot: () => snapshot,
+    claimHost,
+    notify,
+    dismissToast,
+    dispose,
+  };
+}
+
+const ToastHostContext = createContext<ToastHostStore | null>(null);
+
+export function useOptionalToastHostStore(): ToastHostStore | null {
+  return useContext(ToastHostContext);
+}
+
+function ProviderToastViewport({ store }: { store: ToastHostStore }) {
+  const { toasts, hostOwner } = useSyncExternalStore(
+    store.subscribe,
+    store.getSnapshot,
+    store.getSnapshot,
+  );
+  return hostOwner === null ? <ToastViewport messages={toasts} /> : null;
 }
 
 export interface OpenExternalOptions {
@@ -112,36 +218,17 @@ export function FeatureProvider({
   useEffect(() => updater.connect(), [updater]);
   const queryClient = useMemo(() => createFeatureQueryClient(ports), [ports]);
   const [installTarget, setInstallTarget] = useState<SkillTargetId>("claude");
-  const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const toastTimers = useRef(new Map<number, number>());
-  const dismissToast = useCallback((id: number) => {
-    const timer = toastTimers.current.get(id);
-    if (timer !== undefined) {
-      window.clearTimeout(timer);
-      toastTimers.current.delete(id);
-    }
-    setToasts((current) => current.filter((toast) => toast.id !== id));
-  }, []);
-  const notify = useCallback((message: Omit<ToastMessage, "id">) => {
-    const id = Date.now() + Math.random();
-    setToasts((current) => [...current, { ...message, id }]);
-    const timer = window.setTimeout(() => {
-      toastTimers.current.delete(id);
-      setToasts((current) => current.filter((toast) => toast.id !== id));
-    }, 4200);
-    toastTimers.current.set(id, timer);
-    return id;
-  }, []);
-  useEffect(
-    () => () => {
-      for (const timer of toastTimers.current.values())
-        window.clearTimeout(timer);
-      toastTimers.current.clear();
-    },
-    [],
-  );
+  const [toastStore] = useState(createToastHostStore);
+  useEffect(() => () => toastStore.dispose(), [toastStore]);
+  const { notify, dismissToast } = toastStore;
   const value = useMemo(
-    () => ({ ports, installTarget, setInstallTarget, notify, dismissToast }),
+    () => ({
+      ports,
+      installTarget,
+      setInstallTarget,
+      notify,
+      dismissToast,
+    }),
     [dismissToast, installTarget, notify, ports],
   );
   const openLock = useRef(false);
@@ -176,12 +263,14 @@ export function FeatureProvider({
   return (
     <QueryClientProvider client={queryClient}>
       <FeatureContext.Provider value={value}>
-        <ExternalOpenContext.Provider value={openValue}>
-          <AppUpdaterContext.Provider value={updater}>
-            <ProjectEditingProvider>{children}</ProjectEditingProvider>
-          </AppUpdaterContext.Provider>
-          <ToastViewport messages={toasts} />
-        </ExternalOpenContext.Provider>
+        <ToastHostContext.Provider value={toastStore}>
+          <ExternalOpenContext.Provider value={openValue}>
+            <AppUpdaterContext.Provider value={updater}>
+              <ProjectEditingProvider>{children}</ProjectEditingProvider>
+            </AppUpdaterContext.Provider>
+            <ProviderToastViewport store={toastStore} />
+          </ExternalOpenContext.Provider>
+        </ToastHostContext.Provider>
       </FeatureContext.Provider>
     </QueryClientProvider>
   );

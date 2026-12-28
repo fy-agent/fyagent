@@ -19,6 +19,7 @@ export class WorkspacePackExportError extends Error {
   constructor(
     readonly code: WorkspacePackExportErrorCode,
     readonly safeValidationMessage?: string,
+    readonly suggestedFileName?: string,
   ) {
     super(code);
     this.name = "WorkspacePackExportError";
@@ -148,7 +149,22 @@ export function parseWorkspacePackExportOutcome(
 export function classifyWorkspacePackExportError(error: unknown): {
   code: WorkspacePackExportErrorCode;
   safeValidationMessage?: string;
+  suggestedFileName?: string;
 } {
+  if (
+    isPlainRecord(error) &&
+    error.code === "workspace_pack_overwrite_confirmation_required"
+  ) {
+    const name = error.suggestedFileName;
+    if (
+      typeof name === "string" &&
+      name.endsWith(WORKSPACE_PACK_EXTENSION) &&
+      normalizeWorkspacePackDefaultName(name) === name
+    ) {
+      return { code: error.code, suggestedFileName: name };
+    }
+    return { code: error.code };
+  }
   if (error instanceof WorkspacePackExportError) {
     return {
       code: error.code,
@@ -316,10 +332,33 @@ export interface SshTargetSpec {
   identityFile?: string | null;
 }
 
+export type SshHostKeyTrustStatus =
+  | "known"
+  | "unknown_first_time"
+  | "probe_failed";
+
+export interface SshHostKeyFingerprint {
+  algorithm: string;
+  fingerprintSha256: string;
+}
+
+export interface SshHostKeyCheck {
+  status: SshHostKeyTrustStatus;
+  lookupHost: string;
+  fingerprints?: SshHostKeyFingerprint[];
+  message?: string;
+}
+
+export interface SshHostKeyConfirmation {
+  confirmed: boolean;
+  expectedFingerprints: string[];
+}
+
 export interface SshConnectionTestResult {
   ok: boolean;
   remoteHome?: string;
   message: string;
+  hostKey?: SshHostKeyCheck;
 }
 
 export type RemoteFileCategory =
@@ -391,6 +430,7 @@ export interface RemotePushRequest {
   target: SshTargetSpec;
   selection: RemotePushSelection;
   pathMapping?: RemotePathMapping | null;
+  hostKeyConfirmation?: SshHostKeyConfirmation | null;
 }
 
 export interface RemotePushFilePreview {
@@ -410,6 +450,7 @@ export interface RemotePushPreviewResult {
   files: RemotePushFilePreview[];
   totalBytes: number;
   warnings: string[];
+  hostKey?: SshHostKeyCheck;
 }
 
 export interface RemotePushFileOutcome {

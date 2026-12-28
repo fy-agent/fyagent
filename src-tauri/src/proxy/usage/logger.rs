@@ -4,8 +4,13 @@ use super::calculator::{CostBreakdown, CostCalculator, ModelPricing};
 use super::parser::TokenUsage;
 use crate::database::{Database, PRICING_SOURCE_REQUEST, PRICING_SOURCE_RESPONSE};
 use crate::error::AppError;
-use crate::services::sql_helpers::{INPUT_TOKEN_SEMANTICS_FRESH, INPUT_TOKEN_SEMANTICS_TOTAL};
-use crate::services::usage_stats::{find_model_pricing_row, is_placeholder_pricing_model};
+use crate::services::sql_helpers::{
+    is_cache_inclusive_app, INPUT_TOKEN_SEMANTICS_FRESH, INPUT_TOKEN_SEMANTICS_TOTAL,
+};
+use crate::services::usage_stats::{
+    find_model_pricing, find_model_pricing_row, is_cost_complete, is_placeholder_pricing_model,
+    CostEvidence,
+};
 use rusqlite::OptionalExtension;
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
@@ -73,6 +78,8 @@ pub struct RequestLog {
     pub pricing_model: String,
     pub usage: TokenUsage,
     pub cost: Option<CostBreakdown>,
+    /// 是否具备完整计价证据；`None` 时由 `log_request` 结合 `is_cost_complete` 推导。
+    pub cost_complete: Option<bool>,
     pub latency_ms: u64,
     pub first_token_ms: Option<u64>,
     pub status_code: u16,
@@ -120,12 +127,31 @@ impl<'a> UsageLogger<'a> {
             };
 
         let created_at = chrono::Utc::now().timestamp();
-        let input_token_semantics =
-            if crate::services::sql_helpers::is_cache_inclusive_app(log.app_type.as_str()) {
-                INPUT_TOKEN_SEMANTICS_TOTAL
+        let input_token_semantics = if is_cache_inclusive_app(log.app_type.as_str()) {
+            INPUT_TOKEN_SEMANTICS_TOTAL
+        } else {
+            INPUT_TOKEN_SEMANTICS_FRESH
+        };
+        let validated_complete = if log.cost.is_none() {
+            false
+        } else {
+            let lookup_model = if !is_placeholder_pricing_model(&log.pricing_model) {
+                log.pricing_model.as_str()
             } else {
-                INPUT_TOKEN_SEMANTICS_FRESH
+                log.model.as_str()
             };
+            let pricing = find_model_pricing(&conn, lookup_model);
+            is_cost_complete(
+                &log.app_type,
+                input_token_semantics,
+                CostEvidence::from_usage(&log.usage),
+                pricing.as_ref(),
+            )
+        };
+        let cost_complete = match log.cost_complete {
+            Some(false) => false,
+            Some(true) | None => validated_complete,
+        };
         let semantic = UsageSemantic::from_log(log, input_token_semantics);
         let existing = Self::load_existing_semantic(&conn, &log.request_id)?;
 
@@ -208,7 +234,7 @@ impl<'a> UsageLogger<'a> {
                     log.usage.cache_creation_reported,
                     log.usage.input_reported,
                     log.usage.output_reported,
-                    log.cost.is_some(),
+                    cost_complete,
                 ],
             )
             .map_err(|e| AppError::Database(format!("记录请求日志失败: {e}")))?;
@@ -279,6 +305,7 @@ impl<'a> UsageLogger<'a> {
             pricing_model: String::new(),
             usage: TokenUsage::default(),
             cost: None,
+            cost_complete: Some(false),
             latency_ms,
             first_token_ms: None,
             status_code,
@@ -320,6 +347,7 @@ impl<'a> UsageLogger<'a> {
             pricing_model: String::new(),
             usage: TokenUsage::default(),
             cost: None,
+            cost_complete: Some(false),
             latency_ms,
             first_token_ms: None,
             status_code,
@@ -406,6 +434,17 @@ impl<'a> UsageLogger<'a> {
             pricing.as_ref(),
             Decimal::ONE,
         );
+        let input_token_semantics = if is_cache_inclusive_app(app_type.as_str()) {
+            INPUT_TOKEN_SEMANTICS_TOTAL
+        } else {
+            INPUT_TOKEN_SEMANTICS_FRESH
+        };
+        let cost_complete = is_cost_complete(
+            &app_type,
+            input_token_semantics,
+            CostEvidence::from_usage(&usage),
+            pricing.as_ref(),
+        );
 
         let log = RequestLog {
             request_id,
@@ -416,6 +455,7 @@ impl<'a> UsageLogger<'a> {
             pricing_model,
             usage,
             cost,
+            cost_complete: Some(cost_complete),
             latency_ms,
             first_token_ms,
             status_code,
@@ -452,6 +492,7 @@ mod tests {
                 ..Default::default()
             },
             cost: None,
+            cost_complete: None,
             latency_ms: 10,
             first_token_ms: Some(2),
             status_code: 200,
@@ -739,6 +780,7 @@ mod tests {
             pricing_model: String::new(),
             usage: TokenUsage::default(),
             cost: None,
+            cost_complete: None,
             latency_ms: 1,
             first_token_ms: None,
             status_code: 200,
@@ -758,6 +800,176 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(semantics, INPUT_TOKEN_SEMANTICS_TOTAL);
+        Ok(())
+    }
+
+    #[test]
+    fn log_with_calculation_preserves_cost_incomplete_when_cache_read_unreported(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = crate::database::lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO model_pricing (
+                    model_id, display_name, input_cost_per_million, output_cost_per_million,
+                    cache_read_cost_per_million, cache_creation_cost_per_million
+                 ) VALUES ('codex-tier-proxy', 'Codex Tier Proxy', '2.0', '8.0', '0.2', '0')",
+                [],
+            )?;
+        }
+        let logger = UsageLogger::new(&db);
+
+        let unreported = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 100,
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: false,
+            ..Default::default()
+        };
+        logger.log_with_calculation(
+            "proxy-unrep".to_string(),
+            "p1".to_string(),
+            "codex".to_string(),
+            "codex-tier-proxy".to_string(),
+            "codex-tier-proxy".to_string(),
+            "codex-tier-proxy".to_string(),
+            unreported,
+            50,
+            None,
+            200,
+            None,
+            Some("codex".to_string()),
+            true,
+        )?;
+
+        let reported = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 100,
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
+            ..Default::default()
+        };
+        logger.log_with_calculation(
+            "proxy-rep".to_string(),
+            "p1".to_string(),
+            "codex".to_string(),
+            "codex-tier-proxy".to_string(),
+            "codex-tier-proxy".to_string(),
+            "codex-tier-proxy".to_string(),
+            reported,
+            50,
+            None,
+            200,
+            None,
+            Some("codex".to_string()),
+            true,
+        )?;
+
+        let conn = crate::database::lock_conn!(db.conn);
+        let unrep_complete: bool = conn.query_row(
+            "SELECT cost_complete FROM proxy_request_logs WHERE request_id = 'proxy-unrep'",
+            [],
+            |r| r.get(0),
+        )?;
+        let rep_complete: bool = conn.query_row(
+            "SELECT cost_complete FROM proxy_request_logs WHERE request_id = 'proxy-rep'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(
+            !unrep_complete,
+            "代理直录缺 cache_read_reported 且存在价差时 cost_complete 应为 0"
+        );
+        assert!(rep_complete);
+        Ok(())
+    }
+
+    #[test]
+    fn log_request_cannot_bypass_completeness_via_override_or_missing_pricing(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = crate::database::lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO model_pricing (
+                    model_id, display_name, input_cost_per_million, output_cost_per_million,
+                    cache_read_cost_per_million, cache_creation_cost_per_million
+                 ) VALUES ('logger-p14-model', 'Logger P14', '2.0', '8.0', '0.2', '0')",
+                [],
+            )?;
+        }
+        let logger = UsageLogger::new(&db);
+        let dummy_cost = Some(CostBreakdown {
+            input_cost: Decimal::new(2, 3),
+            output_cost: Decimal::ZERO,
+            cache_read_cost: Decimal::ZERO,
+            cache_creation_cost: Decimal::ZERO,
+            total_cost: Decimal::new(2, 3),
+        });
+
+        // 1) 即使显式传入 Some(true)，缺 output_reported 时仍不得置为 cost_complete=1
+        let mut missing_out = request_log("logger-override-missing-out", 1000);
+        missing_out.model = "logger-p14-model".to_string();
+        missing_out.pricing_model = "logger-p14-model".to_string();
+        missing_out.usage = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 0,
+            input_reported: true,
+            output_reported: false,
+            cache_read_reported: true,
+            ..Default::default()
+        };
+        missing_out.cost = dummy_cost.clone();
+        missing_out.cost_complete = Some(true);
+        logger.log_request(&missing_out)?;
+
+        // 2) 定价查不到且传入 cost 时，不得置为 cost_complete=1
+        let mut missing_price = request_log("logger-missing-pricing", 1000);
+        missing_price.app_type = "claude".to_string();
+        missing_price.model = "unpriced-logger-model".to_string();
+        missing_price.pricing_model = "unpriced-logger-model".to_string();
+        missing_price.usage = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 100,
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
+            ..Default::default()
+        };
+        missing_price.cost = dummy_cost.clone();
+        missing_price.cost_complete = None;
+        logger.log_request(&missing_price)?;
+
+        // 3) 对照：定价存在且显式零输出上报 -> cost_complete=1
+        let mut valid_zero_out = request_log("logger-valid-zero-out", 1000);
+        valid_zero_out.model = "logger-p14-model".to_string();
+        valid_zero_out.pricing_model = "logger-p14-model".to_string();
+        valid_zero_out.usage = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 0,
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
+            ..Default::default()
+        };
+        valid_zero_out.cost = dummy_cost;
+        valid_zero_out.cost_complete = Some(true);
+        logger.log_request(&valid_zero_out)?;
+
+        let conn = crate::database::lock_conn!(db.conn);
+        let complete_of = |id: &str| -> bool {
+            conn.query_row(
+                "SELECT cost_complete FROM proxy_request_logs WHERE request_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(!complete_of("logger-override-missing-out"));
+        assert!(!complete_of("logger-missing-pricing"));
+        assert!(complete_of("logger-valid-zero-out"));
         Ok(())
     }
 }

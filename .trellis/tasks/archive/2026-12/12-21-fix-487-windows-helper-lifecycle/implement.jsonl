@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/windows-agent-runtime-security.md", "reason": "Windows 受控 CLI/Helper 路由与错误矩阵契约"}
+{"file": ".trellis/spec/backend/windows-runtime-security.md", "reason": "Windows Explorer 用户权限与令牌判定边界"}
+{"file": ".trellis/spec/backend/claude-code-cli.md", "reason": "Claude Code CLI 生命周期与预检契约"}
+{"file": ".trellis/spec/backend/supported-platform-governance.md", "reason": "平台敏感源码结构资产 SHA 清单维护契约"}

@@ -19,6 +19,7 @@ use std::fs;
 #[cfg(target_os = "macos")]
 use std::{fs::File, fs::OpenOptions, io::Write};
 
+use crate::services::change_snapshot::receipts::{Outcome, Stage, TargetReceipt};
 use crate::services::change_snapshot::{transaction_lock, SnapshotDraft};
 use hmac::{Hmac, Mac};
 use serde_json::{Map, Value};
@@ -108,13 +109,47 @@ pub(crate) async fn save_workbuddy_models(
     save_workbuddy_models_at(current_paths(), request).await
 }
 
+fn read_failure(error: io::Error) -> WorkBuddyError {
+    WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed).with_receipt(TargetReceipt::from_io(
+        "workbuddy",
+        Stage::Readback,
+        &error,
+        Outcome::NotWritten,
+    ))
+}
+
+fn backup_failure(error: io::Error) -> WorkBuddyError {
+    WorkBuddyError::new(WorkBuddyErrorCode::ConfigBackupFailed).with_receipt(
+        TargetReceipt::from_io("workbuddy", Stage::Backup, &error, Outcome::NotWritten),
+    )
+}
+
+fn write_failure(error: io::Error, outcome: Outcome) -> WorkBuddyError {
+    WorkBuddyError::new(WorkBuddyErrorCode::ConfigWriteFailed).with_receipt(TargetReceipt::from_io(
+        "workbuddy",
+        Stage::Write,
+        &error,
+        outcome,
+    ))
+}
+
+fn history_failure(
+    error: crate::error::AppError,
+    stage: Stage,
+    outcome: Outcome,
+) -> WorkBuddyError {
+    WorkBuddyError::new(WorkBuddyErrorCode::ConfigBackupFailed).with_receipt(
+        TargetReceipt::from_error("workbuddy", stage, &error, outcome),
+    )
+}
+
 async fn save_workbuddy_models_at(
     paths: WorkBuddyPaths,
     request: SaveWorkBuddyModelsRequest,
 ) -> Result<SaveWorkBuddyModelsOutcome, WorkBuddyError> {
     tokio::task::spawn_blocking(move || {
         let _transaction = transaction_lock()
-            .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigBackupFailed))?;
+            .map_err(|error| history_failure(error, Stage::Lock, Outcome::NotWritten))?;
         let _guard = write_lock().blocking_lock();
         save_with_history_locked(&paths, &request, true)
     })
@@ -142,16 +177,12 @@ pub(crate) fn get_workbuddy_status_at(
     #[cfg(target_os = "windows")]
     let (loaded, backup_exists) = match open_windows_storage(paths, false) {
         Ok(storage) => {
-            let bytes = storage
-                .read_models()
-                .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed))?;
-            let backup_exists = storage
-                .backup_exists()
-                .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed))?;
+            let bytes = storage.read_models().map_err(read_failure)?;
+            let backup_exists = storage.backup_exists().map_err(read_failure)?;
             (load_config_bytes(bytes)?, backup_exists)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => (load_config_bytes(None)?, false),
-        Err(_) => return Err(WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed)),
+        Err(error) => return Err(read_failure(error)),
     };
 
     #[cfg(target_os = "macos")]
@@ -183,13 +214,9 @@ pub(super) fn load_readonly_config_at(
 ) -> Result<LoadedConfig, WorkBuddyError> {
     #[cfg(target_os = "windows")]
     let loaded = match open_windows_storage(paths, false) {
-        Ok(storage) => load_config_bytes(
-            storage
-                .read_models()
-                .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed))?,
-        )?,
+        Ok(storage) => load_config_bytes(storage.read_models().map_err(read_failure)?)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => load_config_bytes(None)?,
-        Err(_) => return Err(WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed)),
+        Err(error) => return Err(read_failure(error)),
     };
 
     #[cfg(target_os = "macos")]
@@ -205,18 +232,14 @@ pub(crate) fn load_workbuddy_files(
     {
         let (loaded, backup_bytes) = match open_windows_storage(paths, false) {
             Ok(storage) => {
-                let bytes = storage
-                    .read_models()
-                    .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed))?;
-                let backup_bytes = storage
-                    .read_backup()
-                    .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed))?;
+                let bytes = storage.read_models().map_err(read_failure)?;
+                let backup_bytes = storage.read_backup().map_err(read_failure)?;
                 (load_config_bytes(bytes)?, backup_bytes)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 (load_config_bytes(None)?, None)
             }
-            Err(_) => return Err(WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed)),
+            Err(error) => return Err(read_failure(error)),
         };
         Ok((loaded, backup_bytes))
     }
@@ -227,7 +250,7 @@ pub(crate) fn load_workbuddy_files(
         let backup_bytes = match fs::read(&paths.backup) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => return Err(WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed)),
+            Err(error) => return Err(read_failure(error)),
         };
         Ok((loaded, backup_bytes))
     }
@@ -294,14 +317,12 @@ fn save_with_history_locked(
     #[cfg(target_os = "windows")]
     let (mut loaded, mut windows_state) = match open_windows_storage(paths, false) {
         Ok(storage) => {
-            let snapshot = storage
-                .snapshot_models()
-                .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed))?;
+            let snapshot = storage.snapshot_models().map_err(read_failure)?;
             let loaded = load_config_bytes(snapshot.bytes().map(<[u8]>::to_vec))?;
             (loaded, Some((storage, snapshot)))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => (load_config_bytes(None)?, None),
-        Err(_) => return Err(WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed)),
+        Err(error) => return Err(read_failure(error)),
     };
 
     #[cfg(target_os = "macos")]
@@ -367,7 +388,7 @@ fn save_with_history_locked(
                 vec!["workbuddy".into()],
                 expected.iter().map(|(path, _)| path.clone()).collect(),
             )
-            .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigBackupFailed))?,
+            .map_err(|error| history_failure(error, Stage::Snapshot, Outcome::NotWritten))?,
         )
     } else {
         None
@@ -378,22 +399,18 @@ fn save_with_history_locked(
     // preimage validated above must still be present at commit time.
     #[cfg(target_os = "windows")]
     let current_matches = if let Some((storage, snapshot)) = windows_state.as_mut() {
-        storage
-            .snapshot_matches(snapshot)
-            .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed))?
+        storage.snapshot_matches(snapshot).map_err(read_failure)?
             && snapshot.bytes() == loaded.exists.then_some(loaded.original_bytes.as_slice())
     } else {
         match open_windows_storage(paths, false) {
             Ok(storage) => {
-                let snapshot = storage
-                    .snapshot_models()
-                    .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed))?;
+                let snapshot = storage.snapshot_models().map_err(read_failure)?;
                 let matches = snapshot.bytes().is_none();
                 windows_state = Some((storage, snapshot));
                 matches
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-            Err(_) => return Err(WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed)),
+            Err(error) => return Err(read_failure(error)),
         }
     };
 
@@ -401,7 +418,7 @@ fn save_with_history_locked(
     let current_bytes = match fs::read(&paths.models) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => return Err(WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed)),
+        Err(error) => return Err(read_failure(error)),
     };
     #[cfg(target_os = "macos")]
     let current_matches = {
@@ -418,10 +435,8 @@ fn save_with_history_locked(
             Some(state) => state,
             None => {
                 let storage = open_windows_storage(paths, true)
-                    .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigWriteFailed))?;
-                let snapshot = storage
-                    .snapshot_models()
-                    .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed))?;
+                    .map_err(|error| write_failure(error, Outcome::NotWritten))?;
+                let snapshot = storage.snapshot_models().map_err(read_failure)?;
                 if snapshot.bytes().is_some() {
                     return Ok(SaveWorkBuddyModelsOutcome::ConcurrentModification);
                 }
@@ -433,16 +448,14 @@ fn save_with_history_locked(
             Err(super::windows_storage::WindowsCommitError::Concurrent) => {
                 return Ok(SaveWorkBuddyModelsOutcome::ConcurrentModification);
             }
-            Err(error) => {
-                return Err(WorkBuddyError::new(match error {
-                    super::windows_storage::WindowsCommitError::Backup => {
-                        WorkBuddyErrorCode::ConfigBackupFailed
-                    }
-                    super::windows_storage::WindowsCommitError::Primary => {
-                        WorkBuddyErrorCode::ConfigWriteFailed
-                    }
-                    super::windows_storage::WindowsCommitError::Concurrent => unreachable!(),
-                }));
+            Err(super::windows_storage::WindowsCommitError::Read(error)) => {
+                return Err(read_failure(error));
+            }
+            Err(super::windows_storage::WindowsCommitError::Backup(error)) => {
+                return Err(backup_failure(error));
+            }
+            Err(super::windows_storage::WindowsCommitError::Primary(error)) => {
+                return Err(write_failure(error, Outcome::NotWritten));
             }
         }
     }
@@ -450,9 +463,9 @@ fn save_with_history_locked(
     #[cfg(target_os = "macos")]
     if loaded.exists {
         write_credential_file_atomically(&paths.backup, &loaded.original_bytes)
-            .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigBackupFailed))?;
-    } else if fs::create_dir_all(&paths.directory).is_err() {
-        return Err(WorkBuddyError::new(WorkBuddyErrorCode::ConfigWriteFailed));
+            .map_err(backup_failure)?;
+    } else if let Err(error) = fs::create_dir_all(&paths.directory) {
+        return Err(write_failure(error, Outcome::NotWritten));
     }
 
     #[cfg(target_os = "macos")]
@@ -466,7 +479,7 @@ fn save_with_history_locked(
     let snapshot = match draft {
         Some(draft) => draft
             .commit_expected(Value::Null, &expected)
-            .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigBackupFailed))?,
+            .map_err(|error| history_failure(error, Stage::Snapshot, Outcome::Unknown))?,
         None => None,
     };
     Ok(SaveWorkBuddyModelsOutcome::Saved {
@@ -648,23 +661,21 @@ fn load_config(path: &Path) -> Result<LoadedConfig, WorkBuddyError> {
     use std::io::Read;
     let bytes = match File::open(path) {
         Ok(file) => {
-            let metadata = file
-                .metadata()
-                .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed))?;
+            let metadata = file.metadata().map_err(read_failure)?;
             if !metadata.is_file() || metadata.len() > super::document::MAX_CONFIG_BYTES {
                 return Err(WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed));
             }
             let mut bytes = Vec::new();
             file.take(super::document::MAX_CONFIG_BYTES + 1)
                 .read_to_end(&mut bytes)
-                .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed))?;
+                .map_err(read_failure)?;
             if bytes.len() as u64 > super::document::MAX_CONFIG_BYTES {
                 return Err(WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed));
             }
             Some(bytes)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => return Err(WorkBuddyError::new(WorkBuddyErrorCode::ConfigReadFailed)),
+        Err(error) => return Err(read_failure(error)),
     };
     load_config_bytes(bytes)
 }
@@ -1001,15 +1012,27 @@ fn write_primary_with_recovery(
         }
         _ => Ok(()),
     });
-    result.map_err(|_| {
+    result.map_err(|error| {
         use sha2::Digest;
         // Only this writer knows the exact preimage and possible publication.
         // A validation/read/backup error must never restore an unrelated old
         // backup. A later external edit must survive failed compensation.
         let expected = format!("{:x}", Sha256::digest(replacement));
-        let _ =
-            crate::config::restore_file_preimage_if_owned(&paths.models, preimage, Some(&expected));
-        WorkBuddyError::new(WorkBuddyErrorCode::ConfigWriteFailed)
+        match crate::config::restore_file_preimage_if_owned(
+            &paths.models,
+            preimage,
+            Some(&expected),
+        ) {
+            Ok(()) => write_failure(error, Outcome::RollbackVerified),
+            Err(_) => WorkBuddyError::new(WorkBuddyErrorCode::ConfigWriteFailed).with_receipt(
+                TargetReceipt::failure(
+                    "workbuddy",
+                    Stage::Rollback,
+                    "rollback_failed",
+                    Outcome::RollbackFailed,
+                ),
+            ),
+        }
     })
 }
 
@@ -1203,6 +1226,35 @@ mod tests {
     use sha2::Digest;
 
     #[test]
+    fn backup_and_history_failures_keep_their_stage_without_exposing_native_details() {
+        let backup = backup_failure(io::Error::new(io::ErrorKind::StorageFull, "private detail"));
+        let snapshot = history_failure(
+            crate::error::AppError::Database("private detail".into()),
+            Stage::Snapshot,
+            Outcome::Unknown,
+        );
+        assert_eq!(backup.to_dto(), snapshot.to_dto());
+        assert_eq!(
+            backup.into_save_receipt(),
+            TargetReceipt::failure(
+                "workbuddy",
+                Stage::Backup,
+                "storage_full",
+                Outcome::NotWritten
+            )
+        );
+        assert_eq!(
+            snapshot.into_save_receipt(),
+            TargetReceipt::failure(
+                "workbuddy",
+                Stage::Snapshot,
+                "snapshot_failed",
+                Outcome::Unknown
+            )
+        );
+    }
+
+    #[test]
     fn overwrite_capabilities_exceed_the_required_random_entropy_floor() {
         let first = new_opaque_capability_token();
         let second = new_opaque_capability_token();
@@ -1234,7 +1286,11 @@ mod tests {
         fs::create_dir_all(&paths.directory).unwrap();
         fs::write(&paths.backup, b"unrelated old backup").unwrap();
         PRIMARY_WRITE_FAULT.with(|slot| *slot.borrow_mut() = Some(PrimaryWriteFault::AfterPublish));
-        assert!(write_primary_with_recovery(&paths, None, b"new publication").is_err());
+        let receipt = write_primary_with_recovery(&paths, None, b"new publication")
+            .unwrap_err()
+            .into_save_receipt();
+        assert_eq!(receipt.stage, Stage::Write);
+        assert_eq!(receipt.outcome, Outcome::RollbackVerified);
         assert!(!paths.models.exists());
         assert_eq!(fs::read(&paths.backup).unwrap(), b"unrelated old backup");
     }
@@ -1250,7 +1306,11 @@ mod tests {
         PRIMARY_WRITE_FAULT.with(|slot| {
             *slot.borrow_mut() = Some(PrimaryWriteFault::ExternalEdit(external.to_vec()));
         });
-        assert!(write_primary_with_recovery(&paths, Some(original), b"new publication").is_err());
+        let receipt = write_primary_with_recovery(&paths, Some(original), b"new publication")
+            .unwrap_err()
+            .into_save_receipt();
+        assert_eq!(receipt.stage, Stage::Rollback);
+        assert_eq!(receipt.outcome, Outcome::RollbackFailed);
         assert_eq!(fs::read(&paths.models).unwrap(), external);
     }
 

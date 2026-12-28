@@ -1,11 +1,12 @@
 //! Windows helper observation and single-lifetime gate semantics.
 use crate::codex_desktop::error::{InstallerError, InstallerErrorCode};
-use fyagent_user_helper::{GrokToolAction, UserHelperAction};
+use fyagent_user_helper::UserHelperAction;
 use std::{
     sync::{Condvar, Mutex},
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy)]
 pub(super) enum PipePhase {
     Handshake,
     Operation,
@@ -43,41 +44,14 @@ impl<T> PipeRead<T> {
     }
 }
 
-pub(super) fn read_only_request(action: UserHelperAction) -> bool {
-    matches!(
-        action,
-        UserHelperAction::GrokTool {
-            action: GrokToolAction::Observe | GrokToolAction::Preflight,
-            ..
-        } | UserHelperAction::ClaudeTool {
-            action: GrokToolAction::Observe | GrokToolAction::Preflight
-        }
-    )
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ReadOnlyFailureDisposition {
-    ReleaseGate,
-    Quarantine,
-}
-
-/// Decides whether a post-admission helper failure may safely release the
-/// single helper gate back to `Idle`.
-///
-/// Only read-only requests (`Observe` / `Preflight`) that hold no package pin
-/// or bridge and whose child process exit has been confirmed may release the
-/// gate. Write actions, pinned lifetimes, and unreaped children always fail
-/// closed into quarantine.
-pub(super) fn read_only_failure_disposition(
+/// Exit proves that an unpinned CLI worker is gone, not that its changes
+/// succeeded. Package deployment can outlive its worker and needs terminal proof.
+pub(super) fn can_release_failed_helper(
     action: UserHelperAction,
     has_package_resources: bool,
     process_reaped: bool,
-) -> ReadOnlyFailureDisposition {
-    if read_only_request(action) && !has_package_resources && process_reaped {
-        ReadOnlyFailureDisposition::ReleaseGate
-    } else {
-        ReadOnlyFailureDisposition::Quarantine
-    }
+) -> bool {
+    !action.requires_package_bridge() && !has_package_resources && process_reaped
 }
 
 const HELPER_BUSY_PLATFORM_CODE: &str = "helper_busy";
@@ -169,6 +143,7 @@ fn helper_quarantine_error() -> InstallerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fyagent_user_helper::GrokToolAction;
 
     fn platform_code(error: &InstallerError) -> Option<String> {
         error.to_dto().details.platform_error_code
@@ -189,28 +164,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_observe_and_preflight_may_return_after_quarantine() {
-        for (action, allowed) in [
-            (GrokToolAction::Observe, true),
-            (GrokToolAction::Preflight, true),
-            (GrokToolAction::Install, false),
-            (GrokToolAction::Update, false),
-        ] {
-            assert_eq!(
-                read_only_request(UserHelperAction::GrokTool {
-                    action,
-                    expected_owner: None
-                }),
-                allowed
-            );
-            assert_eq!(
-                read_only_request(UserHelperAction::ClaudeTool { action }),
-                allowed
-            );
-        }
-        assert!(!read_only_request(UserHelperAction::CodexMsixInstall));
-    }
     #[test]
     fn helper_gate_waits_for_an_active_lifetime_to_finish() {
         let gate = Mutex::new(HelperGateState::<()>::Idle);
@@ -273,84 +226,29 @@ mod tests {
     }
 
     #[test]
-    fn read_only_failure_releases_gate_only_when_unpinned_and_reaped() {
+    fn only_reaped_unpinned_cli_failures_allow_immediate_gate_reentry() {
         for action in [
-            UserHelperAction::GrokTool {
-                action: GrokToolAction::Observe,
-                expected_owner: None,
-            },
-            UserHelperAction::GrokTool {
-                action: GrokToolAction::Preflight,
-                expected_owner: None,
-            },
-            UserHelperAction::ClaudeTool {
-                action: GrokToolAction::Observe,
-            },
-            UserHelperAction::ClaudeTool {
-                action: GrokToolAction::Preflight,
-            },
+            GrokToolAction::Observe,
+            GrokToolAction::Preflight,
+            GrokToolAction::Install,
+            GrokToolAction::Update,
         ] {
-            assert_eq!(
-                read_only_failure_disposition(action, false, true),
-                ReadOnlyFailureDisposition::ReleaseGate
-            );
-            assert_eq!(
-                read_only_failure_disposition(action, false, false),
-                ReadOnlyFailureDisposition::Quarantine
-            );
-            assert_eq!(
-                read_only_failure_disposition(action, true, true),
-                ReadOnlyFailureDisposition::Quarantine
-            );
-        }
-
-        for write_action in [
-            UserHelperAction::GrokTool {
-                action: GrokToolAction::Install,
-                expected_owner: None,
-            },
-            UserHelperAction::GrokTool {
-                action: GrokToolAction::Update,
-                expected_owner: None,
-            },
-            UserHelperAction::ClaudeTool {
-                action: GrokToolAction::Install,
-            },
-            UserHelperAction::ClaudeTool {
-                action: GrokToolAction::Update,
-            },
-            UserHelperAction::CodexMsixInstall,
-        ] {
-            assert_eq!(
-                read_only_failure_disposition(write_action, false, true),
-                ReadOnlyFailureDisposition::Quarantine
-            );
-        }
-    }
-
-    #[test]
-    fn released_read_only_failure_allows_immediate_subsequent_gate_entry() {
-        let gate = Mutex::new(HelperGateState::<()>::Idle);
-        let released = Condvar::new();
-        enter_helper_gate(&gate, &released, Duration::ZERO).unwrap();
-        assert_eq!(
-            read_only_failure_disposition(
+            for request in [
                 UserHelperAction::GrokTool {
-                    action: GrokToolAction::Observe,
+                    action,
                     expected_owner: None,
                 },
-                false,
-                true,
-            ),
-            ReadOnlyFailureDisposition::ReleaseGate
-        );
-        leave_helper_gate(&gate, &released);
-        assert!(matches!(*gate.lock().unwrap(), HelperGateState::Idle));
-
-        // Subsequent scan or install must acquire the gate immediately instead
-        // of hitting a permanent process-wide quarantine.
-        enter_helper_gate(&gate, &released, Duration::ZERO)
-            .expect("released read-only failure must not permanently quarantine the gate");
-        leave_helper_gate(&gate, &released);
+                UserHelperAction::ClaudeTool { action },
+            ] {
+                assert!(can_release_failed_helper(request, false, true));
+                assert!(!can_release_failed_helper(request, false, false));
+                assert!(!can_release_failed_helper(request, true, true));
+            }
+        }
+        assert!(!can_release_failed_helper(
+            UserHelperAction::CodexMsixInstall,
+            false,
+            true
+        ));
     }
 }

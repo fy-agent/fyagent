@@ -484,10 +484,24 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         Ok(outcome)
     }
 
+    pub(crate) fn recover_codex_on_startup<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        needs_restart: impl Fn(&crate::store::AppState) -> bool,
+    ) -> Result<(), Reason> {
+        if self.fail_closed_snapshot().secret_unavailable {
+            return Err(Reason::SecretUnavailable);
+        }
+        self.recover_codex_handoff_with(|| {
+            app.try_state::<crate::store::AppState>()
+                .is_none_or(|state| needs_restart(&state))
+        })
+    }
+
     pub(in crate::services::managed_auth) fn recover_codex_handoff(&self) -> Result<(), Reason> {
         self.recover_codex_handoff_with(|| {
             self.with_app_state(codex::live_codex_requires_restart_for_app)
-                .unwrap_or(!cfg!(test))
+                .unwrap_or(true)
         })
     }
 

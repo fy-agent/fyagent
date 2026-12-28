@@ -26,6 +26,16 @@ import {
   type WslSyncRequest,
 } from "../../../features/workspace-transfer";
 
+function rejectExport(error: unknown): never {
+  const { code, safeValidationMessage, suggestedFileName } =
+    classifyWorkspacePackExportError(error);
+  throw new WorkspacePackExportError(
+    code,
+    safeValidationMessage,
+    suggestedFileName,
+  );
+}
+
 function validateExportOutcome(outcome: unknown): WorkspacePackExportOutcome {
   const parsed = parseWorkspacePackExportOutcome(outcome);
   if (!parsed) {
@@ -39,7 +49,7 @@ export function createWorkspaceTransferPort(): WorkspaceTransferPort {
     pickExportPath: (defaultName: string) =>
       invoke<string | null>("pick_workspace_pack_export_path", {
         defaultName: normalizeWorkspacePackDefaultName(defaultName),
-      }),
+      }).catch(rejectExport),
     pickImportFile: () => invoke<string | null>("pick_workspace_pack_file"),
     previewExport: (options: WorkspacePackExportOptions) =>
       invoke<WorkspacePackExportPreview>("preview_workspace_pack_export", {
@@ -48,13 +58,7 @@ export function createWorkspaceTransferPort(): WorkspaceTransferPort {
     exportPack: (request: WorkspacePackExportRequest) =>
       invoke<unknown>("export_workspace_pack", {
         request,
-      }).then(validateExportOutcome, (error) => {
-        const classified = classifyWorkspacePackExportError(error);
-        throw new WorkspacePackExportError(
-          classified.code,
-          classified.safeValidationMessage,
-        );
-      }),
+      }).then(validateExportOutcome, rejectExport),
     inspectPack: (request: WorkspacePackInspectRequest) =>
       invoke<WorkspacePackImportPreview>("inspect_workspace_pack", { request }),
     applyImport: (request: WorkspacePackImportRequest) =>

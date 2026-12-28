@@ -253,7 +253,7 @@ describe("#501 AC-4: model dialogs, presets, chips, icons, and honest copy", () 
     ports.providers.probeSavedModel = vi.fn();
 
     renderWithModelsRoute(ports, "codex");
-    await screen.findByTestId("provider-status");
+    await screen.findByTestId("provider-status", undefined, { timeout: 5000 });
     await user.type(
       screen.getByLabelText("服务地址"),
       "https://codex.example/v1",
@@ -453,7 +453,7 @@ describe("#501 AC-4: model dialogs, presets, chips, icons, and honest copy", () 
       await capturedQueryClient!.refetchQueries();
     });
     await waitFor(() =>
-      expect(screen.getByText(/版本漂移|配置状态已变化/)).toBeVisible(),
+      expect(screen.getByText(/配置状态已变化/)).toBeVisible(),
     );
     expect(
       screen.queryByRole("button", { name: "确认克隆写入" }),

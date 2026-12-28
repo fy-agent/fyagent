@@ -929,7 +929,7 @@ function ProjectHomeWorkspace({
           text:
             readback.current?.id === prevProjectId
               ? "未能切换到目标项目，已核对本地记录仍停留在当前项目，你可以重试。"
-              : "切换结果未确认，已同步当前本地项目状态，请核对后再试。",
+              : "无法确认是否已切换。已刷新本地项目列表，请核对后再试。",
         });
       } catch {
         if (!mountedRef.current || reqId !== viewRequestIdRef.current) return;
@@ -1399,7 +1399,7 @@ function ProjectHomeWorkspace({
           text:
             reason === "dropped_receipt"
               ? "重新读取当前项目后，该条记录仍在列表中，请核对后重试。"
-              : "索引删除结果未确认，请核对当前记录后重试。",
+              : "无法确认索引是否已删除。请先核对当前记录，再决定是否重试。",
         });
         return;
       }
@@ -1561,7 +1561,7 @@ function ProjectHomeWorkspace({
         }
         setFeedback({
           tone: "warning",
-          text: "索引删除结果未确认，请核对当前记录后重试。",
+          text: "无法确认索引是否已删除。请先核对当前记录，再决定是否重试。",
         });
         return;
       }
@@ -1888,7 +1888,7 @@ function ProjectHomeWorkspace({
               ? `已在本地成果列表中定位「${resolution.item.title}」，该条请求结果尚未核实，请先核对服务记录。`
               : resolution.item.stage === "unknown" &&
                   resolution.item.manuallyReviewed === true
-                ? `已在本地成果列表中定位「${resolution.item.title}」，该条记录已人工核对，结果仍未确认完成。`
+                ? `已在本地成果列表中定位「${resolution.item.title}」，已人工核对这条记录，但仍无法确认任务是否完成。`
                 : `已在本地成果列表中定位「${resolution.item.title}」，该条记录暂不支持直接查看正文。`,
       });
       return;
@@ -2825,7 +2825,7 @@ function ProjectHomeWorkspace({
                               ) : item.stage === "unknown" ? (
                                 <p className="fy-project-home-muted">
                                   {isManuallyReviewedUnknown
-                                    ? "已人工核对，未确认完成，不计入完成"
+                                    ? "已人工核对，但不计为已完成"
                                     : stageMeta.evidenceHint}
                                 </p>
                               ) : null}

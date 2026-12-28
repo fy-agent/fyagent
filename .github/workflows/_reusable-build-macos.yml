@@ -1,0 +1,337 @@
+name: Reusable macOS Build
+
+on:
+  workflow_call:
+    inputs:
+      app_version:
+        required: true
+        type: string
+      release_tag:
+        required: true
+        type: string
+      source_sha:
+        required: true
+        type: string
+      release_mode:
+        required: true
+        type: string
+      ci_run_id:
+        required: false
+        type: string
+      ci_run_attempt:
+        required: false
+        type: string
+    secrets:
+      FYAGENT_APPLE_CERTIFICATE_P12_BASE64:
+        required: false
+      FYAGENT_APPLE_CERTIFICATE_PASSWORD:
+        required: false
+      FYAGENT_APPLE_ID:
+        required: false
+      FYAGENT_APPLE_APP_SPECIFIC_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    name: macOS Universal Developer ID app and notarized DMG
+    permissions:
+      contents: read
+    runs-on: macos-15
+    timeout-minutes: 360
+    env:
+      APP_VERSION: ${{ inputs.app_version }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      RELEASE_MODE: ${{ inputs.release_mode }}
+      EXPECTED_CI_RUN_ID: ${{ inputs.ci_run_id }}
+      EXPECTED_CI_RUN_ATTEMPT: ${{ inputs.ci_run_attempt }}
+    steps:
+      - name: Checkout immutable source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source_sha }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+        with:
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Resolve locked toolchain facts
+        id: toolchain-facts
+        run: node scripts/ci/verify-toolchain.mjs --emit-github-output
+
+      - name: Setup uv and managed Python
+        id: setup-uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: ${{ steps.toolchain-facts.outputs.uv-version }}
+          python-version: ${{ steps.toolchain-facts.outputs.python-version }}
+          enable-cache: false
+
+      - name: Setup Rust with both universal targets
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          toolchain: 1.97.1
+          target: aarch64-apple-darwin,x86_64-apple-darwin
+          cache: false
+
+      - name: Verify frozen source and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+          pnpm run version:check -- --tag "$RELEASE_TAG"
+          node_version="$(node --version)"
+          pnpm_version="$(pnpm --version)"
+          rust_version="$(rustc --version)"
+          [ "$node_version" = 'v24.19.0' ]
+          [ "$pnpm_version" = '10.12.3' ]
+          case "$rust_version" in 'rustc 1.97.1 '*) ;; *) echo "Rust drift: $rust_version" >&2; exit 1;; esac
+          {
+            printf 'ACTUAL_NODE_VERSION=%s\n' "$node_version"
+            printf 'ACTUAL_PNPM_VERSION=%s\n' "$pnpm_version"
+            printf 'ACTUAL_RUST_VERSION=%s\n' "$rust_version"
+          } >> "$GITHUB_ENV"
+
+      - name: Synchronize locked DMG layout Python environment
+        run: uv sync --locked --group dmg-layout
+
+      - name: Install locked frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build nested privileged helper and client
+        shell: bash
+        env:
+          FYAGENT_REQUIRE_PRIVILEGED_HELPER: "1"
+        run: |
+          set -euo pipefail
+          scripts/release/build-macos-privileged-helper.sh
+
+      - name: Build universal macOS app with privileged client linkage
+        env:
+          FYAGENT_PRIVILEGED_CLIENT_DYLIB: ${{ github.workspace }}/src-tauri/macos-privileged-helper/dist/libFyAgentPrivilegedClient.dylib
+        run: |
+          set -euo pipefail
+          # The helper/client are sealed into formal artifacts now, but the
+          # production runtime remains compile-time disabled until a dedicated
+          # notarized HIL candidate proves Bless/XPC/rollback on real hardware.
+          pnpm tauri build \
+            --target universal-apple-darwin \
+            --bundles app \
+            --features macos-privileged-client
+
+      - name: Embed nested privileged helper
+        shell: bash
+        env:
+          FYAGENT_REQUIRE_PRIVILEGED_HELPER: "1"
+        run: |
+          set -euo pipefail
+          bundle_root='src-tauri/target/universal-apple-darwin/release/bundle/macos'
+          shopt -s nullglob
+          app_paths=("$bundle_root"/*.app)
+          [ "${#app_paths[@]}" -eq 1 ] && [ -d "${app_paths[0]}" ] && [ "$(basename "${app_paths[0]}")" = 'FyAgent.app' ] || {
+            echo "Expected exactly one raw universal FyAgent.app before embedding the privileged helper" >&2
+            exit 1
+          }
+          scripts/release/embed-macos-privileged-helper.sh "${app_paths[0]}"
+          scripts/release/verify-macos-privileged-helper.sh --structure-only "${app_paths[0]}"
+
+      - name: Seal and verify the Developer ID app
+        id: app
+        if: inputs.release_mode == 'formal'
+        shell: bash
+        env:
+          FYAGENT_APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.FYAGENT_APPLE_CERTIFICATE_P12_BASE64 }}
+          FYAGENT_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.FYAGENT_APPLE_CERTIFICATE_PASSWORD }}
+          FYAGENT_APPLE_ID: ${{ secrets.FYAGENT_APPLE_ID }}
+          FYAGENT_APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.FYAGENT_APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          bundle_root='src-tauri/target/universal-apple-darwin/release/bundle/macos'
+          shopt -s nullglob
+          app_paths=("$bundle_root"/*.app)
+          [ "${#app_paths[@]}" -eq 1 ] && [ -d "${app_paths[0]}" ] && [ "$(basename "${app_paths[0]}")" = 'FyAgent.app' ] || {
+            echo "Expected exactly one raw universal FyAgent.app" >&2
+            exit 1
+          }
+          app_path="${app_paths[0]}"
+          plist="$app_path/Contents/Info.plist"
+          bundle_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+          bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")"
+          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")"
+          if [ "$bundle_version" != "$APP_VERSION" ] || [ "$bundle_id" != 'com.fyagent.desktop' ]; then
+            echo "macOS bundle identity drifted: version=$bundle_version id=$bundle_id" >&2
+            exit 1
+          fi
+          binary="$app_path/Contents/MacOS/$executable"
+          archs="$(lipo -archs "$binary")"
+          if [[ " $archs " != *' arm64 '* ]] || [[ " $archs " != *' x86_64 '* ]]; then
+            echo "FyAgent executable is not universal: $archs" >&2
+            exit 1
+          fi
+
+          scripts/release/macos-developer-id.sh prepare
+          scripts/release/macos-developer-id.sh sign-app "$app_path"
+          scripts/release/verify-macos-signed-app.sh --signature-only "$app_path"
+          printf 'app_path=%s\n' "$app_path" >> "$GITHUB_OUTPUT"
+          printf 'executable=%s\n' "$executable" >> "$GITHUB_OUTPUT"
+
+      - name: Create and notarize the styled Developer ID DMG
+        if: inputs.release_mode == 'formal'
+        shell: bash
+        env:
+          FYAGENT_NOTARY_WAIT_SECONDS: "9000"
+          APP_PATH: ${{ steps.app.outputs.app_path }}
+          APP_EXECUTABLE: ${{ steps.app.outputs.executable }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          dmg_path="release-assets/FyAgent-${APP_VERSION}-macOS.dmg"
+          mount_point="$RUNNER_TEMP/fyagent-dmg-mount"
+          rm -rf "$mount_point"
+          mkdir -p "$mount_point"
+          mounted=false
+          cleanup() {
+            status=$?
+            trap - EXIT
+            set +e
+            if [ "$mounted" = true ]; then hdiutil detach "$mount_point"; fi
+            rm -rf "$mount_point"
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          scripts/release/macos-developer-id.sh notarize-app "$APP_PATH"
+          scripts/release/macos-developer-id.sh staple-app "$APP_PATH"
+          scripts/release/verify-macos-signed-app.sh "$APP_PATH"
+
+          source_digest="$(shasum -a 256 "$APP_PATH/Contents/MacOS/$APP_EXECUTABLE" | awk '{print $1}')"
+          scripts/release/create-macos-dmg.sh \
+            --app "$APP_PATH" \
+            --output "$dmg_path" \
+            --background src-tauri/icons/dmg-background.png
+          scripts/release/macos-developer-id.sh sign-dmg "$dmg_path"
+          scripts/release/macos-developer-id.sh notarize-dmg "$dmg_path"
+          scripts/release/verify-macos-signed-dmg.sh "$dmg_path"
+
+          mounted=true
+          hdiutil attach "$dmg_path" -readonly -nobrowse -noautoopen -mountpoint "$mount_point"
+          [ -d "$mount_point/FyAgent.app" ]
+          [ -L "$mount_point/Applications" ]
+          [ "$(readlink "$mount_point/Applications")" = "/Applications" ]
+          [ -f "$mount_point/.background/background.png" ]
+          [ -f "$mount_point/.DS_Store" ]
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$mount_point/FyAgent.app/Contents/Info.plist")" = "$APP_VERSION" ]
+          [ "$(shasum -a 256 "$mount_point/FyAgent.app/Contents/MacOS/$APP_EXECUTABLE" | awk '{print $1}')" = "$source_digest" ]
+          scripts/release/verify-macos-signed-app.sh "$mount_point/FyAgent.app"
+          hdiutil detach "$mount_point"
+          mounted=false
+          node scripts/release/prepare-release-publication.mjs verify-target \
+            release-assets "$APP_VERSION" macos-universal
+
+      - name: Package secret-free macOS preflight DMG
+        if: inputs.release_mode == 'preflight'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle_root='src-tauri/target/universal-apple-darwin/release/bundle/macos'
+          shopt -s nullglob
+          app_paths=("$bundle_root"/*.app)
+          [ "${#app_paths[@]}" -eq 1 ] && [ -d "${app_paths[0]}" ] && [ "$(basename "${app_paths[0]}")" = 'FyAgent.app' ] || {
+            echo 'Expected exactly one raw universal FyAgent.app for preflight' >&2
+            exit 1
+          }
+          app_path="${app_paths[0]}"
+          plist="$app_path/Contents/Info.plist"
+          bundle_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+          bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")"
+          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")"
+          if [ "$bundle_version" != "$APP_VERSION" ] || [ "$bundle_id" != 'com.fyagent.desktop' ]; then
+            echo "macOS preflight bundle identity drifted: version=$bundle_version id=$bundle_id" >&2
+            exit 1
+          fi
+          binary="$app_path/Contents/MacOS/$executable"
+          archs="$(lipo -archs "$binary")"
+          if [[ " $archs " != *' arm64 '* ]] || [[ " $archs " != *' x86_64 '* ]]; then
+            echo "FyAgent preflight executable is not universal: $archs" >&2
+            exit 1
+          fi
+
+          mkdir -p release-assets
+          dmg_path="release-assets/FyAgent-${APP_VERSION}-macOS.dmg"
+          mount_point="$RUNNER_TEMP/fyagent-preflight-dmg-mount"
+          rm -rf "$mount_point"
+          mkdir -p "$mount_point"
+          mounted=false
+          cleanup() {
+            status=$?
+            trap - EXIT
+            set +e
+            if [ "$mounted" = true ]; then hdiutil detach "$mount_point"; fi
+            rm -rf "$mount_point"
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          source_digest="$(shasum -a 256 "$binary" | awk '{print $1}')"
+          scripts/release/create-macos-dmg.sh \
+            --app "$app_path" \
+            --output "$dmg_path" \
+            --background src-tauri/icons/dmg-background.png
+          mounted=true
+          hdiutil attach "$dmg_path" -readonly -nobrowse -noautoopen -mountpoint "$mount_point"
+          [ -d "$mount_point/FyAgent.app" ]
+          [ -L "$mount_point/Applications" ]
+          [ "$(readlink "$mount_point/Applications")" = "/Applications" ]
+          [ -f "$mount_point/.background/background.png" ]
+          [ -f "$mount_point/.DS_Store" ]
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$mount_point/FyAgent.app/Contents/Info.plist")" = "$APP_VERSION" ]
+          [ "$(shasum -a 256 "$mount_point/FyAgent.app/Contents/MacOS/$executable" | awk '{print $1}')" = "$source_digest" ]
+          hdiutil detach "$mount_point"
+          mounted=false
+          node scripts/release/prepare-release-publication.mjs verify-target \
+            release-assets "$APP_VERSION" macos-universal
+
+      - name: Remove the temporary Developer ID keychain
+        if: ${{ always() && inputs.release_mode == 'formal' }}
+        shell: bash
+        run: |
+          scripts/release/macos-developer-id.sh teardown
+
+      - name: Record macOS build metadata
+        env:
+          TARGET_GROUP: macos-universal
+          TARGET_PLATFORM: macos
+          TARGET_ARCHITECTURE: universal
+          REQUESTED_RUNNER_LABEL: macos-15
+          ACTUAL_RUNNER_OS: ${{ runner.os }}
+          ACTUAL_RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          mkdir -p platform-metadata
+          node scripts/release/write-platform-metadata.mjs platform-metadata/macos-universal.json
+
+      - name: Upload macOS installers
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: installers-macos-universal
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload macOS build metadata
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: metadata-macos-universal
+          path: platform-metadata/*
+          if-no-files-found: error
+          retention-days: 7

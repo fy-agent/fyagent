@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/frontend/dialog-lifecycle.md", "reason": "模态框生命周期与焦点/层级契约"}
+{"file": ".trellis/spec/frontend/assignments.md", "reason": "分配矩阵批量操作与状态同步契约"}
+{"file": ".trellis/spec/frontend/user-facing-copy.md", "reason": "安全错误文案与零内部路径泄露契约"}
+{"file": ".trellis/spec/backend/reversible-user-config.md", "reason": "10 秒撤销提示与快照恢复边界"}

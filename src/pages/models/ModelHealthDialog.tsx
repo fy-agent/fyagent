@@ -1121,7 +1121,7 @@ export function ModelHealthDialog({
       setPreviewState(null);
       setConfirmedPreviewKey(null);
       setError(
-        "当前预览包含未确认安装或暂不可配置的应用，已拒绝写入，请重新预览。",
+        "无法确认部分软件已安装或可以配置。本次未修改配置，请重新预览。",
       );
       return;
     }
@@ -1681,7 +1681,7 @@ export function ModelHealthDialog({
     view === "clone"
       ? "写入前会备份。请到目标软件核对是否采用。"
       : view === "rotate"
-        ? "输入新 API Key，批量更新所选软件的密钥并保留各自原有模型与接口地址；配置写入并读回一致不代表目标软件已真实采用。"
+        ? "输入新 API Key，批量更新所选软件的密钥并保留各自原有模型与接口地址。请在所选软件中检查新密钥是否生效。"
         : "默认仅执行本地只读体检；联网测速、跨端克隆与 Key 轮换均需另行手动触发。";
 
   return (
@@ -1958,7 +1958,7 @@ export function ModelHealthDialog({
               <details className="fy-models-details">
                 <summary>测速说明</summary>
                 <p className="fy-model-health-meta">
-                  「配置已写」仅表示本地配置已保存；「已写回（读回一致）」仅表示文件写回后读回同值，二者均不代表目标软件已真实采用；「接口连通」表示已收到有效接口响应。修改模型后请在目标软件中重启或新建会话验证。
+                  「配置已写」表示已保存本地配置；「配置已核对」表示已核对保存的配置；「接口连通」表示接口响应正常。要检查模型设置是否生效，请重启目标软件或新建会话。
                 </p>
               </details>
               <ul
@@ -2255,7 +2255,7 @@ export function ModelHealthDialog({
           ) : null}
           {clonePreviewDrifted ? (
             <InlineNotice tone="warning">
-              检测到配置状态已变化（版本漂移），原克隆预览已失效，请重新点击「预览克隆范围」后再确认写入。
+              配置状态已变化，原克隆预览已失效。请重新点击「预览克隆范围」，核对后再确认。
             </InlineNotice>
           ) : null}
           {error ? <InlineNotice tone="error">{error}</InlineNotice> : null}
@@ -2273,7 +2273,7 @@ export function ModelHealthDialog({
                   <div>
                     <strong>
                       已仅针对 {activePreview.targets.length}{" "}
-                      个失败项重新生成最新预览（不含已写回项），前次确认已清除，请核对后再次确认。
+                      个失败项重新生成预览，已保存的配置不受影响。请核对后再次确认。
                     </strong>
                     {activePreview.retryChanges.length > 0 ? (
                       <ul>
@@ -2512,7 +2512,7 @@ export function ModelHealthDialog({
           ) : null}
           {rotatePreviewDrifted ? (
             <InlineNotice tone="warning">
-              检测到配置状态已变化（版本漂移），原轮换预览已失效，请重新点击「预览轮换范围」后再确认写入。
+              配置状态已变化，原轮换预览已失效。请重新点击「预览轮换范围」，核对后再确认。
             </InlineNotice>
           ) : null}
           {error ? <InlineNotice tone="error">{error}</InlineNotice> : null}
@@ -2522,7 +2522,7 @@ export function ModelHealthDialog({
               <strong>即将更新密钥的配置文件</strong>
               <p className="fy-preset-batch-paths">
                 仅替换对应供应商的 API
-                Key，完整保留原有模型、服务地址、聊天记录及其他手改字段，写入前自动备份；配置写入并读回一致不等于目标软件已真实采用。
+                Key，完整保留原有模型、服务地址、聊天记录及其他手改字段，写入前自动备份。请在所选软件中检查新密钥是否生效。
               </p>
               {activePreview.isRetry ? (
                 <InlineNotice
@@ -2533,7 +2533,7 @@ export function ModelHealthDialog({
                   <div>
                     <strong>
                       已仅针对 {activePreview.targets.length}{" "}
-                      个失败项重新生成最新预览（不含已写回项），前次确认已清除，请核对后再次确认。
+                      个失败项重新生成预览，已保存的配置不受影响。请核对后再次确认。
                     </strong>
                     {activePreview.retryChanges.length > 0 ? (
                       <ul>

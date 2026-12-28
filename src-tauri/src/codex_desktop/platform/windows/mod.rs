@@ -115,7 +115,9 @@ impl WindowsHelperDeadlines {
 
     const GROK_TOOL: Self = Self {
         connect: Duration::from_secs(30),
-        operation: Duration::from_secs(6 * 60),
+        // Shared by Claude and Grok: allow serial host, destination and
+        // version probes around the five-minute npm operation, plus handshake.
+        operation: Duration::from_secs(10 * 60),
         terminal_close: Duration::from_secs(5),
     };
 }

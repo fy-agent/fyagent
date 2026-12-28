@@ -322,7 +322,7 @@ export function buildCloneFieldPlans(
         .filter(Boolean)
         .join(" · ");
       overwritten.push(
-        `覆盖 ${targetLabel} 现有配置（${priorSummary || "已有第三方配置"}），写入前自动生成备份；配置文件写入与读回一致不等于目标软件已真实采用，完成后请在目标软件中重启或新建会话验证`,
+        `覆盖 ${targetLabel} 现有配置（${priorSummary || "已有第三方配置"}），写入前自动生成备份；保存后请重启目标软件或新建会话，检查设置是否生效`,
       );
       if (dest.credentialSource === "oauth") {
         overwritten.push(
@@ -331,7 +331,7 @@ export function buildCloneFieldPlans(
       }
     } else {
       overwritten.push(
-        `在 ${targetLabel} 新建模型配置项（无已有第三方配置被覆盖）；配置文件写入与读回一致不等于目标软件已真实采用，完成后请在目标软件中重启或新建会话验证`,
+        `在 ${targetLabel} 新建模型配置项（无已有第三方配置被覆盖）；保存后请重启目标软件或新建会话，检查设置是否生效`,
       );
     }
 

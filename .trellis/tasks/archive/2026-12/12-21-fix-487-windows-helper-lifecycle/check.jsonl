@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/backend/windows-agent-runtime-security.md", "reason": "核验 Helper 锁生命周期、取消退出与错误码映射"}
+{"file": ".trellis/spec/backend/supported-platform-governance.md", "reason": "核验 supported-platform:check 全绿"}

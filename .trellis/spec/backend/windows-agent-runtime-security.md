@@ -109,6 +109,15 @@ No generic command/path helper exists. Public invalid-EXE errors map to
   the `1.2.3` command-shape fixture.
 - Closed desktop Agent EXE install uses its own protected package bridge.
   Trusted desktop launch is not an install bypass.
+- Claude and Grok share a ten-minute operation budget, including handshake,
+  serial probes, npm and verification. No finite wait may encode `INFINITE`.
+  Each CLI command tree is bound to the helper's lifetime and observes cancel.
+  After admission, a CLI pipe failure signals cancel and disconnects the pipe.
+  Wait two seconds for exit, then terminate via the authenticated process
+  handle and wait at most two more seconds. Return the original error either
+  way. Only confirmed exit releases the gate; otherwise retain the lifetime
+  without blocking the CLI writer. Pinned package jobs still require terminal
+  proof: helper exit alone does not prove deployment stopped.
 
 ### Read-only installation preflight
 
@@ -126,7 +135,8 @@ A sibling cache, npm identity, or other dest drift is `ToolTargetChanged` (30).
 Capacity is checked against the transferred budget before ready; insufficient
 space is `InsufficientDiskSpace` (28) and a conflicting `@iarna/toml` document
 is `ToolCandidateConflict` (29), not a generic tool failure. Claude preflight
-queries cache as well as prefix.
+checks Native ownership before requiring Node; npm preflight queries cache
+as well as prefix.
 Wire action IDs 18–20 are Grok preflight with the closed owner choices, and 21
 is Claude preflight; `ToolPermissionDenied` is bounded error 27. A permission
 failure is not reported as a missing runtime. The parent preserves
@@ -162,6 +172,9 @@ identity/admission/quarantine behavior and returns actionable redacted errors.
 | Explorer has no desktop view (`FindWindowSW` without dispatch) | Retry only the lookup (3 attempts, 500 ms apart) before any `ShellExecute`; then the same public launcher code, helper platform code `shell_desktop_unavailable`, one redacted `warn` log line. No second launch route. |
 | Grok/Claude helper busy past the bounded wait, or never launched (`helper_busy`, `shell_desktop_unavailable`, `helper_launch_not_invoked`) | Nothing ran. Tooling reports the fixed unconfirmed message and readiness is `unknown` with Install kept. |
 | Explorer helper launch acknowledgement times out (`MayHaveLaunched`, platform code `helper_launch_pending`) | Observe and Preflight report an unconfirmed observation. Readiness stays `unknown` with Install kept. Install and Update report lifecycle failure. |
+| Observe or Preflight times out (`grok_tool_timed_out`) | Observation unconfirmed, not an absent desktop user or a failed install verification. |
+| Grok detected without a normalized version | Report a broken installation with a safe diagnostic. |
+| Grok npm plan fails | Only `grok_tool_execution_failed` permits another registry. Preserve every other failure. |
 | Downloaded installer is submitted to trusted launch | Reject; use closed install helper. |
 | Formal elevated parent attempts direct CLI or CLI-backed Auth | Fail before user process. |
 | Formal Grok/Claude lifecycle | Matching closed helper; no generic/elevated fallback. |
@@ -203,6 +216,9 @@ identity/admission/quarantine behavior and returns actionable redacted errors.
 - Formal boundary tests keep non-Grok generic tools fail-closed, route Grok to
   ordinary-user helper and Claude to its dedicated helper, and reject direct
   CLI/Auth execution.
+- Native tests exercise cancelled CLI processes, stalled helper termination,
+  gate reentry after admitted failure, and process administrator membership
+  against Windows' effective-token check on a non-impersonating thread.
 - Static/helper protocol tests prove there is no generic verb/path/URL/raw
   stdout DTO and bind the compact plan framing to exact version, registry index
   and allow-scripts bit only.

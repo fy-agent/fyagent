@@ -530,7 +530,7 @@ fn cap_message_text(raw: &str) -> String {
         return cleaned;
     }
     let prefix: String = cleaned.chars().take(MAX_SESSION_MESSAGE_CHARS).collect();
-    format!("{prefix}\n\n[...内容超过 64 KiB，已在轻量投影中折叠...]")
+    format!("{prefix}\n\n[此条内容过长，精简记录中已省略剩余部分。]")
 }
 
 fn extract_portable_turns(messages: &[SessionMessage]) -> (Vec<ProjectedDialogueTurn>, usize) {

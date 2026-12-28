@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/frontend/user-facing-copy.md", "reason": "核验严禁包裹原始 error.message 与路径脱敏"}
+{"file": ".trellis/spec/frontend/assignments.md", "reason": "核验矩阵并发锁、漂移标记与撤销失效键"}

@@ -115,7 +115,7 @@ describe("bulk assignment selection and confirmation", () => {
     await user.click(screen.getByRole("button", { name: "确认执行 · 1" }));
     expect(
       await screen.findByText(
-        "读取或执行失败；不能确认完成。请刷新后重新预览。",
+        "读取或执行出错，无法确认分配是否完成。请刷新后重新预览。",
       ),
     ).toBeInTheDocument();
     expect(

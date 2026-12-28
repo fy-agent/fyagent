@@ -761,7 +761,7 @@ export function PresetBatchDrawer({
       )
     ) {
       setPreviewState(null);
-      setError("当前预览包含未确认安装或不支持该模板的应用，请重新预览。");
+      setError("无法确认部分软件已安装或支持该模板，请重新预览。");
       return;
     }
     if (

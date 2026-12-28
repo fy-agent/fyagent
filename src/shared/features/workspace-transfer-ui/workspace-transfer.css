@@ -293,3 +293,43 @@
   font-size: 13px;
   color: var(--fy-text-secondary);
 }
+
+.fy-transfer-hostkey-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--fy-radius-compact);
+  border: 1px solid var(--fy-warning);
+  background: var(--fy-surface-inset);
+  font-size: 12px;
+  min-width: 0;
+}
+
+.fy-transfer-hostkey-desc {
+  margin: 0;
+  color: var(--fy-text-secondary);
+}
+
+.fy-transfer-fingerprint-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fy-transfer-fingerprint-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.fy-transfer-fingerprint-row code {
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  user-select: text;
+}

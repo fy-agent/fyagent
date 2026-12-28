@@ -327,7 +327,7 @@ pub fn encode_pack_container_from_json(
     let final_total = 8 + 4 + manifest_json.len() + 4 + payload_zst.len() + 4 + secrets_json.len();
     if final_total as u64 > HARD_LIMIT_BYTES {
         return Err(format!(
-            "迁移包压缩后体积为 {:.1} MiB，超出 100 MiB 硬上限，请改用精简会话投影或缩小时间范围",
+            "迁移包压缩后为 {:.1} MiB，超过 100 MiB 上限。请改用精简会话记录或缩小时间范围。",
             final_total as f64 / (1024.0 * 1024.0)
         ));
     }

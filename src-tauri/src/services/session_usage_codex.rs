@@ -22,13 +22,15 @@ use crate::services::session_usage::{
     estimated_latency_ms, metadata_modified_nanos, parse_timestamp_millis, update_sync_state,
     update_sync_state_on_conn, SessionSyncResult,
 };
+use crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_LEGACY;
 use crate::services::usage_stats::{
-    find_model_pricing, has_suspected_codex_session_duplicate, should_skip_session_insert, DedupKey,
+    find_model_pricing, has_suspected_codex_session_duplicate, is_cost_complete,
+    should_skip_session_insert, CostEvidence, DedupKey,
 };
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader};
 #[cfg(target_os = "macos")]
@@ -155,6 +157,14 @@ struct ParentTokenTimeline {
 }
 
 impl ParentTokenTimeline {
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(
+            self.events
+                .capacity()
+                .saturating_mul(std::mem::size_of::<TimestampedTokenSignature>()),
+        )
+    }
+
     fn signatures_before(
         &self,
         cutoff: DateTime<Utc>,
@@ -181,6 +191,7 @@ impl ParentTokenTimeline {
 struct CachedParentTimeline {
     stamp: ParentFileStamp,
     timeline: Arc<ParentTokenTimeline>,
+    last_used: u64,
 }
 
 #[derive(Debug)]
@@ -188,6 +199,7 @@ struct CachedReplayPrefix {
     modified: i64,
     size: u64,
     prefix: usize,
+    last_used: u64,
 }
 
 #[derive(Debug)]
@@ -539,18 +551,147 @@ struct PendingEntry {
     reason: PendingReason,
     parent_id: Option<String>,
     consecutive_unchanged: u32,
+    last_used: u64,
 }
+
+const MAX_CACHED_PARENT_TIMELINES: usize = 256;
+/// 单份缓存父时间线最多保留的 token 事件数；超出后改为按 cutoff 流式过滤而不进入全局缓存。
+const MAX_PARENT_TIMELINE_EVENTS: usize = 8_192;
+/// 全部已缓存父时间线的总内存字节预算（8 MiB），防止少数超大父文件突破内存上限。
+const MAX_CACHED_PARENT_TIMELINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CACHED_REPLAY_PREFIXES: usize = 1024;
+const MAX_PENDING_ENTRIES: usize = 1024;
+const MAX_EMITTED_FINGERPRINTS: usize = 2048;
 
 #[derive(Debug, Default)]
 struct CodexReplayCaches {
     parent_timelines: HashMap<PathBuf, CachedParentTimeline>,
+    cached_parent_timeline_bytes: usize,
     replay_prefixes: HashMap<PathBuf, CachedReplayPrefix>,
     pending: HashMap<PathBuf, PendingEntry>,
     emitted_fingerprints: HashSet<String>,
+    emitted_fingerprint_order: VecDeque<String>,
+    access_seq: u64,
     #[cfg(test)]
     recorded_logs: Vec<RecordedSyncLog>,
     #[cfg(test)]
     parent_signature_lookups: u32,
+}
+
+impl CodexReplayCaches {
+    fn next_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.access_seq
+    }
+
+    fn insert_parent_timeline(
+        &mut self,
+        path: PathBuf,
+        stamp: ParentFileStamp,
+        timeline: Arc<ParentTokenTimeline>,
+    ) {
+        let entry_bytes = timeline.estimated_bytes();
+        if timeline.events.len() > MAX_PARENT_TIMELINE_EVENTS
+            || entry_bytes > MAX_CACHED_PARENT_TIMELINE_BYTES
+        {
+            return;
+        }
+        if let Some(prev) = self.parent_timelines.remove(&path) {
+            self.cached_parent_timeline_bytes = self
+                .cached_parent_timeline_bytes
+                .saturating_sub(prev.timeline.estimated_bytes());
+        }
+        while !self.parent_timelines.is_empty()
+            && (self.parent_timelines.len() >= MAX_CACHED_PARENT_TIMELINES
+                || self
+                    .cached_parent_timeline_bytes
+                    .saturating_add(entry_bytes)
+                    > MAX_CACHED_PARENT_TIMELINE_BYTES)
+        {
+            if let Some(oldest_key) = self
+                .parent_timelines
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some(removed) = self.parent_timelines.remove(&oldest_key) {
+                    self.cached_parent_timeline_bytes = self
+                        .cached_parent_timeline_bytes
+                        .saturating_sub(removed.timeline.estimated_bytes());
+                }
+            } else {
+                break;
+            }
+        }
+        let last_used = self.next_seq();
+        self.cached_parent_timeline_bytes = self
+            .cached_parent_timeline_bytes
+            .saturating_add(entry_bytes);
+        self.parent_timelines.insert(
+            path,
+            CachedParentTimeline {
+                stamp,
+                timeline,
+                last_used,
+            },
+        );
+    }
+
+    fn insert_replay_prefix(&mut self, path: PathBuf, modified: i64, size: u64, prefix: usize) {
+        if !self.replay_prefixes.contains_key(&path)
+            && self.replay_prefixes.len() >= MAX_CACHED_REPLAY_PREFIXES
+        {
+            if let Some(oldest_key) = self
+                .replay_prefixes
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.replay_prefixes.remove(&oldest_key);
+            }
+        }
+        let last_used = self.next_seq();
+        self.replay_prefixes.insert(
+            path,
+            CachedReplayPrefix {
+                modified,
+                size,
+                prefix,
+                last_used,
+            },
+        );
+    }
+
+    fn insert_pending(&mut self, path: PathBuf, mut entry: PendingEntry) {
+        if !self.pending.contains_key(&path) && self.pending.len() >= MAX_PENDING_ENTRIES {
+            if let Some(oldest_key) = self
+                .pending
+                .iter()
+                .min_by_key(|(_, item)| item.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.pending.remove(&oldest_key);
+            }
+        }
+        entry.last_used = self.next_seq();
+        self.pending.insert(path, entry);
+    }
+
+    fn record_emitted_fingerprint(&mut self, fingerprint: String) {
+        if self.emitted_fingerprints.contains(&fingerprint) {
+            return;
+        }
+        while self.emitted_fingerprints.len() >= MAX_EMITTED_FINGERPRINTS {
+            if let Some(oldest) = self.emitted_fingerprint_order.pop_front() {
+                self.emitted_fingerprints.remove(&oldest);
+            } else {
+                self.emitted_fingerprints.clear();
+                break;
+            }
+        }
+        self.emitted_fingerprints.insert(fingerprint.clone());
+        self.emitted_fingerprint_order.push_back(fingerprint);
+    }
 }
 
 static CODEX_REPLAY_CACHES: OnceLock<Mutex<CodexReplayCaches>> = OnceLock::new();
@@ -1572,12 +1713,16 @@ fn parent_signatures_before(
     let file = fs::File::open(parent_path).map_err(|_| ParentLookupError::IoFailure)?;
     let stamp = ParentFileStamp::from_file(&file);
     let cached_timeline = stamp.and_then(|stamp| {
-        replay_caches().lock().ok().and_then(|caches| {
+        replay_caches().lock().ok().and_then(|mut caches| {
+            let seq = caches.next_seq();
             caches
                 .parent_timelines
-                .get(parent_path)
+                .get_mut(parent_path)
                 .filter(|entry| entry.stamp == stamp)
-                .map(|entry| Arc::clone(&entry.timeline))
+                .map(|entry| {
+                    entry.last_used = seq;
+                    Arc::clone(&entry.timeline)
+                })
         })
     });
     if let Some(timeline) = cached_timeline {
@@ -1585,11 +1730,14 @@ fn parent_signatures_before(
     }
 
     let mut events = Vec::new();
+    let mut cacheable = true;
     let mut max_timestamp: Option<DateTime<Utc>> = None;
     let mut has_token_without_timestamp = false;
 
     // 必须扫描完整父文件，不能在首个未来时间戳处 break：rollout 写入顺序
-    // 不承诺时间戳严格单调。缓存完整时间线后，不同 child cutoff 只需内存过滤。
+    // 不承诺时间戳严格单调。正常规模父文件缓存完整时间线；一旦超过单文件
+    // 事件预算（MAX_PARENT_TIMELINE_EVENTS），退化为按 cutoff 在线过滤且不入缓存，
+    // 防止超大父文件把完整时间线常驻内存。
     for line in BufReader::new(file).lines() {
         let Ok(line) = line else {
             continue;
@@ -1624,12 +1772,34 @@ fn parent_signatures_before(
             has_token_without_timestamp = true;
             continue;
         };
-        events.push(TimestampedTokenSignature {
-            timestamp,
-            signature,
-        });
+        if cacheable && events.len() >= MAX_PARENT_TIMELINE_EVENTS {
+            cacheable = false;
+            events.retain(|event: &TimestampedTokenSignature| event.timestamp <= cutoff);
+        }
+        if cacheable || timestamp <= cutoff {
+            if !cacheable && events.len() >= MAX_PARENT_TIMELINE_EVENTS {
+                // 单父文件 cutoff 内事件数已超工作集硬上限：返回显式未决错误，
+                // 绝不无界分配内存，也不静默截断重放证据导致错误去重。
+                return Err(ParentLookupError::InvariantViolation);
+            }
+            events.push(TimestampedTokenSignature {
+                timestamp,
+                signature,
+            });
+        }
     }
 
+    if !cacheable {
+        if has_token_without_timestamp {
+            return Err(ParentLookupError::MalformedTimeline);
+        }
+        if max_timestamp.is_none_or(|timestamp| timestamp < cutoff) {
+            return Err(ParentLookupError::TimelineNotCaughtUp);
+        }
+        return Ok(events.into_iter().map(|event| event.signature).collect());
+    }
+
+    events.shrink_to_fit();
     let timeline = Arc::new(ParentTokenTimeline {
         events,
         max_timestamp,
@@ -1637,13 +1807,7 @@ fn parent_signatures_before(
     });
     let result = timeline.signatures_before(cutoff);
     if let (Some(stamp), Ok(mut caches)) = (stamp, replay_caches().lock()) {
-        caches.parent_timelines.insert(
-            parent_path.to_path_buf(),
-            CachedParentTimeline {
-                stamp,
-                timeline: Arc::clone(&timeline),
-            },
-        );
+        caches.insert_parent_timeline(parent_path.to_path_buf(), stamp, Arc::clone(&timeline));
     }
     result
 }
@@ -1661,17 +1825,16 @@ fn resolve_parent_signatures(
         return Err(ParentLookupError::MissingParent);
     };
 
-    let mut snapshots = Vec::with_capacity(candidates.len());
+    let mut first: Option<Vec<TokenUsageSignature>> = None;
     for candidate in candidates {
-        snapshots.push(parent_signatures_before(candidate, cutoff)?);
+        let snapshot = parent_signatures_before(candidate, cutoff)?;
+        match &first {
+            None => first = Some(snapshot),
+            Some(expected) if *expected == snapshot => {}
+            Some(_) => return Err(ParentLookupError::InvariantViolation),
+        }
     }
-    let Some(first) = snapshots.first() else {
-        return Err(ParentLookupError::MissingParent);
-    };
-    if snapshots.iter().skip(1).any(|snapshot| snapshot != first) {
-        return Err(ParentLookupError::InvariantViolation);
-    }
-    Ok(first.clone())
+    first.ok_or(ParentLookupError::MissingParent)
 }
 
 fn matching_replay_prefix(child: &[ParsedTokenEvent], parent: &[TokenUsageSignature]) -> usize {
@@ -1709,7 +1872,7 @@ fn emit_abnormal_diagnostic(
                 reason.as_label()
             );
             if let Ok(mut caches) = replay_caches().lock() {
-                caches.emitted_fingerprints.insert(fingerprint.clone());
+                caches.record_emitted_fingerprint(fingerprint.clone());
             }
             #[cfg(test)]
             push_recorded_log(RecordedSyncLog::PerFileWarn {
@@ -1723,7 +1886,7 @@ fn emit_abnormal_diagnostic(
                 reason.as_label()
             );
             if let Ok(mut caches) = replay_caches().lock() {
-                caches.emitted_fingerprints.insert(fingerprint.clone());
+                caches.record_emitted_fingerprint(fingerprint.clone());
             }
             #[cfg(test)]
             push_recorded_log(RecordedSyncLog::PerFileError {
@@ -1747,9 +1910,10 @@ fn mark_deferred(
         reason,
         parent_id,
         consecutive_unchanged: 1,
+        last_used: 0,
     };
     if let Ok(mut caches) = replay_caches().lock() {
-        caches.pending.insert(file_path.to_path_buf(), entry);
+        caches.insert_pending(file_path.to_path_buf(), entry);
     }
     emit_abnormal_diagnostic(file_path, reason, child, parent);
     deferred_result(reason)
@@ -1948,12 +2112,16 @@ fn sync_single_codex_file(
             // 先把查询结果拷出来再释放锁：Rust 2021 下 `if let .. else` 的临时值活到
             // else 分支结束，锁中毒时 Err 里仍攥着 guard，else 里再加锁会自锁。
             // None = 锁已中毒（不走缓存），Some(None) = 未命中。
-            let cached_prefix = replay_caches().lock().ok().map(|caches| {
+            let cached_prefix = replay_caches().lock().ok().map(|mut caches| {
+                let seq = caches.next_seq();
                 caches
                     .replay_prefixes
-                    .get(file_path)
+                    .get_mut(file_path)
                     .filter(|cached| cached.modified == file_modified && cached.size == file_size)
-                    .map(|cached| cached.prefix)
+                    .map(|cached| {
+                        cached.last_used = seq;
+                        cached.prefix
+                    })
             });
             match cached_prefix {
                 Some(Some(prefix)) => prefix,
@@ -1973,13 +2141,11 @@ fn sync_single_codex_file(
                         };
                     let prefix = matching_replay_prefix(&parsed.token_events, &parent_signatures);
                     if let Ok(mut caches) = replay_caches().lock() {
-                        caches.replay_prefixes.insert(
+                        caches.insert_replay_prefix(
                             file_path.to_path_buf(),
-                            CachedReplayPrefix {
-                                modified: file_modified,
-                                size: file_size,
-                                prefix,
-                            },
+                            file_modified,
+                            file_size,
+                            prefix,
                         );
                     }
                     prefix
@@ -2196,11 +2362,20 @@ fn insert_codex_session_entry_on_conn(
         ),
     };
 
-    let cost_complete = pricing.as_ref().is_some_and(|p| {
-        delta.cache_read_reported
-            || delta.input == 0
-            || p.cache_read_cost_per_million == p.input_cost_per_million
-    });
+    let cost_complete = is_cost_complete(
+        "codex",
+        INPUT_TOKEN_SEMANTICS_LEGACY,
+        CostEvidence {
+            input_tokens: delta.input,
+            cache_read_tokens: delta.cached_input,
+            cache_creation_tokens: 0,
+            input_reported: delta.input_reported,
+            output_reported: delta.output_reported,
+            cache_read_reported: delta.cache_read_reported,
+            cache_creation_reported: false,
+        },
+        pricing.as_ref(),
+    );
 
     let inserted_rows = conn
         .prepare_cached(
@@ -4897,5 +5072,146 @@ mod tests {
         assert!(complete("codex:tiered-reported"));
         assert!(complete("codex:flat-unreported"));
         Ok(())
+    }
+
+    fn test_parent_file_stamp(modified_nanos: i64, size: u64) -> ParentFileStamp {
+        ParentFileStamp {
+            modified_nanos,
+            size,
+            #[cfg(target_os = "macos")]
+            device: 1,
+            #[cfg(target_os = "macos")]
+            inode: 1,
+            #[cfg(windows)]
+            volume_serial: 1,
+            #[cfg(windows)]
+            file_id: [0; 16],
+        }
+    }
+
+    fn test_timeline_with_events(count: usize) -> Arc<ParentTokenTimeline> {
+        let mut events = Vec::with_capacity(count);
+        for i in 0..count {
+            events.push(TimestampedTokenSignature {
+                timestamp: DateTime::from_timestamp(1_700_000_000 + i as i64, 0).unwrap(),
+                signature: TokenUsageSignature {
+                    total: Some(TokenCountersSignature {
+                        input: Some(i as u64),
+                        cached_input: Some(0),
+                        output: Some(1),
+                        reasoning_output: None,
+                        total: Some(i as u64 + 1),
+                    }),
+                    last: None,
+                },
+            });
+        }
+        events.shrink_to_fit();
+        Arc::new(ParentTokenTimeline {
+            events,
+            max_timestamp: DateTime::from_timestamp(1_700_000_000 + count as i64, 0),
+            has_token_without_timestamp: false,
+        })
+    }
+
+    #[test]
+    fn codex_replay_caches_enforce_bounded_capacity() {
+        let mut caches = CodexReplayCaches::default();
+        let timeline = test_timeline_with_events(0);
+        let stamp = test_parent_file_stamp(1, 1);
+        for i in 0..(MAX_CACHED_PARENT_TIMELINES + 32) {
+            caches.insert_parent_timeline(
+                PathBuf::from(format!("parent-{i}.jsonl")),
+                stamp,
+                Arc::clone(&timeline),
+            );
+        }
+        assert_eq!(caches.parent_timelines.len(), MAX_CACHED_PARENT_TIMELINES);
+
+        // 带非空事件的时间线必须受总字节预算约束，超预算时自动淘汰最旧条目
+        let mut weighted_caches = CodexReplayCaches::default();
+        for i in 0..40 {
+            weighted_caches.insert_parent_timeline(
+                PathBuf::from(format!("heavy-parent-{i}.jsonl")),
+                stamp,
+                test_timeline_with_events(4_000),
+            );
+            assert!(
+                weighted_caches.cached_parent_timeline_bytes <= MAX_CACHED_PARENT_TIMELINE_BYTES,
+                "cached bytes {} exceeded budget {}",
+                weighted_caches.cached_parent_timeline_bytes,
+                MAX_CACHED_PARENT_TIMELINE_BYTES
+            );
+        }
+        assert!(weighted_caches.parent_timelines.len() < 40);
+
+        // 超过单文件事件上限的时间线直接拒绝入缓存，且不破坏既有缓存
+        let before_len = weighted_caches.parent_timelines.len();
+        weighted_caches.insert_parent_timeline(
+            PathBuf::from("oversized-parent.jsonl"),
+            stamp,
+            test_timeline_with_events(MAX_PARENT_TIMELINE_EVENTS + 1),
+        );
+        assert_eq!(weighted_caches.parent_timelines.len(), before_len);
+        assert!(!weighted_caches
+            .parent_timelines
+            .contains_key(&PathBuf::from("oversized-parent.jsonl")));
+
+        for i in 0..(MAX_CACHED_REPLAY_PREFIXES + 32) {
+            caches.insert_replay_prefix(PathBuf::from(format!("child-{i}.jsonl")), 1, 1, 0);
+        }
+        assert_eq!(caches.replay_prefixes.len(), MAX_CACHED_REPLAY_PREFIXES);
+
+        let wm = FileWatermark {
+            modified_nanos: 1,
+            size: 1,
+        };
+        for i in 0..(MAX_PENDING_ENTRIES + 32) {
+            caches.insert_pending(
+                PathBuf::from(format!("pending-{i}.jsonl")),
+                PendingEntry {
+                    child: wm,
+                    parent: None,
+                    reason: PendingReason::MissingParent,
+                    parent_id: None,
+                    consecutive_unchanged: 1,
+                    last_used: 0,
+                },
+            );
+        }
+        assert_eq!(caches.pending.len(), MAX_PENDING_ENTRIES);
+
+        for i in 0..(MAX_EMITTED_FINGERPRINTS + 32) {
+            caches.record_emitted_fingerprint(format!("fp-{i}"));
+        }
+        assert_eq!(caches.emitted_fingerprints.len(), MAX_EMITTED_FINGERPRINTS);
+        assert_eq!(
+            caches.emitted_fingerprint_order.len(),
+            MAX_EMITTED_FINGERPRINTS
+        );
+    }
+
+    #[test]
+    fn parent_signatures_before_rejects_oversized_cutoff_working_set_explicitly() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("huge-parent.jsonl");
+        let mut file = fs::File::create(&path).expect("create huge parent");
+        let cutoff = DateTime::from_timestamp(1_700_050_000, 0).unwrap();
+        let ts = "2023-11-14T22:13:20Z"; // 1_700_000_000 <= cutoff
+        for i in 0..=(MAX_PARENT_TIMELINE_EVENTS + 4) {
+            writeln!(
+                file,
+                r#"{{"timestamp":"{ts}","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{i},"cached_input_tokens":0,"output_tokens":1,"total_tokens":{}}}}}}}}}"#,
+                i + 1
+            )
+            .unwrap();
+        }
+        drop(file);
+
+        let err = parent_signatures_before(&path, cutoff).expect_err(
+            "oversized parent working set must fail explicitly rather than grow unboundedly",
+        );
+        assert_eq!(err, ParentLookupError::InvariantViolation);
     }
 }

@@ -9,6 +9,7 @@ import { TabsPrimitive as Tabs } from "./vendor";
 export type FeatureTabOption<T extends string> = {
   id: T;
   label: ReactNode;
+  disabled?: boolean;
 };
 
 function safeIdPart(value: string): string {
@@ -31,6 +32,7 @@ export function FeatureTabs<T extends string>({
   onChange,
   options,
   activationMode = "automatic",
+  disabled = false,
   className,
 }: {
   originRef?: DialogOriginRef;
@@ -40,6 +42,7 @@ export function FeatureTabs<T extends string>({
   onChange: (value: T) => void;
   options: ReadonlyArray<FeatureTabOption<T>>;
   activationMode?: "automatic" | "manual";
+  disabled?: boolean;
   className?: string;
 }) {
   // WebKit skips the display: contents list. Enter on the selected button,
@@ -52,8 +55,9 @@ export function FeatureTabs<T extends string>({
       activationMode={activationMode}
       orientation="horizontal"
       onValueChange={(nextValue) => {
+        if (disabled) return;
         const option = options.find((candidate) => candidate.id === nextValue);
-        if (option) {
+        if (option && !option.disabled) {
           if (originRef)
             originRef.current = document.getElementById(
               featureTabTriggerId(id, option.id),
@@ -84,6 +88,7 @@ export function FeatureTabs<T extends string>({
                 className="fy-feature-tab"
                 aria-controls={featureTabPanelId(id, option.id)}
                 selected={selected}
+                disabled={disabled || Boolean(option.disabled)}
                 {...(manualFocus ? {} : { tabIndex: selected ? 0 : -1 })}
               >
                 {option.label}
@@ -98,10 +103,12 @@ export function FeatureTabs<T extends string>({
 
 function FeatureTabTrigger({
   selected,
+  disabled = false,
   children,
   ...props
 }: {
   selected: boolean;
+  disabled?: boolean;
   tabIndex?: number;
   children: ReactNode;
   id: string;
@@ -111,9 +118,9 @@ function FeatureTabTrigger({
 }) {
   const ref = useRef<HTMLButtonElement>(null);
   const labelRef = useRef<HTMLSpanElement>(null);
-  usePressFeedback(ref, false, labelRef);
+  usePressFeedback(ref, disabled, labelRef);
   return (
-    <Tabs.Trigger {...props} ref={ref}>
+    <Tabs.Trigger {...props} disabled={disabled} ref={ref}>
       <SelectionLens active={selected} />
       <span ref={labelRef} className="fy-feature-tab-label">
         {children}

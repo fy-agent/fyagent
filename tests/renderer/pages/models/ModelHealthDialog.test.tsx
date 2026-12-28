@@ -228,7 +228,7 @@ describe("ModelHealthDialog", () => {
       ),
     ).toBeVisible();
     expect(screen.getByTestId("health-row-claude")).not.toHaveTextContent(
-      "尚未在目标工具内验证",
+      "请在目标软件中检查模型是否可用",
     );
     expect(screen.getByTestId("health-row-claude")).toHaveTextContent(
       "上次核验",
@@ -340,7 +340,7 @@ describe("ModelHealthDialog", () => {
     );
     await user.click(screen.getByRole("button", { name: "确认克隆写入" }));
     expect(await screen.findByText("已验证恢复原配置")).toBeVisible();
-    expect(screen.getByText("已写回（读回一致）")).toBeVisible();
+    expect(screen.getByText("配置已核对")).toBeVisible();
     expect(document.body.textContent).not.toContain("已生效");
     expect(document.body.textContent).not.toContain("已写入并生效");
     expect(document.body.textContent).not.toContain("RAW-CLONE-LEAK");
@@ -449,7 +449,7 @@ describe("ModelHealthDialog", () => {
         apiKey: "sk-rotated-999",
       }),
     );
-    expect(await screen.findAllByText("已写回（读回一致）")).toHaveLength(2);
+    expect(await screen.findAllByText("配置已核对")).toHaveLength(2);
     expect(document.body.textContent).not.toContain("已生效");
     expect(document.body.textContent).not.toContain("已写入并生效");
   });
@@ -1017,7 +1017,7 @@ describe("ModelHealthDialog", () => {
         screen.queryByRole("button", { name: "确认一键轮换" }),
       ).not.toBeInTheDocument(),
     );
-    expect(screen.getByText(/版本漂移|配置状态已变化/)).toBeVisible();
+    expect(screen.getByText(/配置状态已变化/)).toBeVisible();
   });
 
   it("rejects unexpected extra targets in retry preview, discards in-flight preview on overview drift, and blocks retry on contradictory receipts", async () => {
@@ -1586,7 +1586,7 @@ describe("ModelHealthDialog", () => {
       });
     });
 
-    expect(await screen.findAllByText("已写回（读回一致）")).toHaveLength(2);
+    expect(await screen.findAllByText("配置已核对")).toHaveLength(2);
     expect(
       screen.queryByRole("button", { name: "确认克隆写入" }),
     ).not.toBeInTheDocument();

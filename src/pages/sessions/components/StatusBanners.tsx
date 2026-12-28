@@ -230,7 +230,7 @@ export function StatusBanners({
         </div>
       )}
 
-      {/* 4. 正在自动读回校验 */}
+      {/* 4. 正在自动核对目标历史 */}
       {showNativeWrittenVerifying && (
         <div className="fy-status-banner banner-pending" role="status">
           <div className="fy-status-banner-icon">
@@ -247,7 +247,7 @@ export function StatusBanners({
         </div>
       )}
 
-      {/* 5. 写入目标存储待读回（自动校验未触发或外部记录） */}
+      {/* 5. 已写入目标会话，历史待核对（含外部记录） */}
       {showNativeWrittenPending && (
         <div className="fy-status-banner banner-warning" role="status">
           <div className="fy-status-banner-icon">
@@ -255,7 +255,7 @@ export function StatusBanners({
           </div>
           <div className="fy-status-banner-content">
             <div className="fy-status-banner-title">
-              已写入目标存储 · 待读回验证
+              已写入目标会话 · 历史待核对
             </div>
             <div className="fy-status-banner-desc">
               会话已写入目标软件，正在等待完成历史记录核对。
@@ -264,7 +264,7 @@ export function StatusBanners({
         </div>
       )}
 
-      {/* 6. 恢复并自动读回校验通过 */}
+      {/* 6. 恢复后自动核对目标历史通过 */}
       {showVerifiedSuccess && (
         <div className="fy-status-banner banner-success" role="status">
           <div className="fy-status-banner-icon">

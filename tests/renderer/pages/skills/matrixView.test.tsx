@@ -663,4 +663,321 @@ describe("SkillsPage assignment matrix view", () => {
     );
     expect(getUndoToastsSnapshot()).toHaveLength(0);
   });
+
+  it("maps 512-item and 64 MiB batch limits to safe Chinese copy without leaking paths, marks drifted conflicts as drifted, and locks view/tab switching during apply", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
+
+    let skills: InstalledSkill[] = [
+      skillFixture("skill-review", "代码审查", ["codex"]),
+    ];
+
+    ports.skills.getInstalled = vi.fn(async () =>
+      skills.map((item) => ({ ...item, apps: { ...item.apps } })),
+    );
+
+    let resolveInFlight!: () => void;
+    let attempt = 0;
+    ports.changeSnapshots.batchToggleSkillApp = vi.fn(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        await new Promise<void>((resolve) => {
+          resolveInFlight = resolve;
+        });
+        const err = Object.assign(new Error("单次最多分配 512 项"), {
+          outcome: "uncommitted",
+        });
+        throw err;
+      }
+      if (attempt === 2) {
+        throw Object.assign(new Error("Skill 批量快照超过 64 MiB"), {
+          outcome: "uncommitted",
+        });
+      }
+      if (attempt === 3) {
+        throw Object.assign(
+          new Error(
+            "EACCES: permission denied, open 'C:\\Users\\alice\\.claude\\skills\\secret'",
+          ),
+          { outcome: "uncommitted" },
+        );
+      }
+      // Attempt 4: backend throws Conflict AND on-disk identity actually drifted
+      skills = [
+        skillFixture(
+          "skill-review",
+          "代码审查",
+          ["codex"],
+          [],
+          "hash-drifted-on-disk",
+        ),
+      ];
+      throw Object.assign(new Error("并发冲突: Skill skill-review"), {
+        outcome: "uncommitted",
+      });
+    });
+
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillsPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "代码审查" });
+    const viewSwitch = screen.getByRole("group", {
+      name: "Skills 已安装视图切换",
+    });
+    await user.click(
+      within(viewSwitch).getByRole("button", { name: "分配矩阵" }),
+    );
+
+    const matrix = await screen.findByTestId("resource-assignment-matrix");
+    await user.click(
+      within(matrix).getByRole("checkbox", { name: "代码审查 · Claude Code" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "应用更改 (1)" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "确认应用 (1)" }),
+    );
+
+    // While batch apply is in flight, view switcher, discovery tab, 更多 trigger, and row link are disabled
+    await waitFor(() => {
+      expect(
+        within(viewSwitch).getByRole("button", { name: "列表详情" }),
+      ).toBeDisabled();
+      expect(screen.getByRole("tab", { name: "发现" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "更多" })).toBeDisabled();
+      expect(
+        within(matrix).getByRole("button", { name: "代码审查" }),
+      ).toBeDisabled();
+    });
+
+    resolveInFlight();
+
+    // 1. 512 limit error is mapped to safe Chinese copy (NOT swallowed into "请稍后重试。")
+    expect(
+      await within(matrix).findByText(/单次最多分配 512 项，请分批应用/),
+    ).toBeVisible();
+    expect(
+      within(viewSwitch).getByRole("button", { name: "列表详情" }),
+    ).toBeEnabled();
+    expect(screen.getByRole("tab", { name: "发现" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "更多" })).toBeEnabled();
+
+    // 2. 64 MiB batch snapshot limit copy advises splitting the batch rather than blaming a single skill
+    await user.click(
+      within(matrix).getByRole("button", { name: "应用更改 (1)" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "确认应用 (1)" }),
+    );
+    expect(
+      await within(matrix).findByText(
+        /本批变更涉及的技能文件总大小超出安全备份限额，请分批提交/,
+      ),
+    ).toBeVisible();
+
+    // 3. Unknown OS path error falls back to safe static copy with zero path leakage
+    await user.click(
+      within(matrix).getByRole("button", { name: "应用更改 (1)" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "确认应用 (1)" }),
+    );
+    expect(
+      await within(matrix).findByText(/批量分配未完成，请刷新状态后重试/),
+    ).toBeVisible();
+    expect(document.body.textContent).not.toContain("C:\\Users\\alice");
+
+    // 4. Conflict + post-error readback showing drifted identity sets drifted: true and clears stale draft
+    await user.click(
+      within(matrix).getByRole("button", { name: "应用更改 (1)" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "确认应用 (1)" }),
+    );
+    expect(
+      await within(matrix).findByText(
+        "已应用 0 项，1 项未完成，资源已变化，未自动应用，请核对后重新选择。",
+      ),
+    ).toBeVisible();
+    expect(within(matrix).queryByTestId("matrix-draft-bar")).toBeNull();
+  });
+
+  it("marks concurrently deleted Skill as drifted on uncommitted rejection and clears its stale draft", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
+
+    let skills: InstalledSkill[] = [
+      skillFixture("skill-review", "代码审查", ["codex"]),
+      skillFixture("skill-other", "其余技能", ["codex"]),
+    ];
+
+    ports.skills.getInstalled = vi.fn(async () =>
+      skills.map((item) => ({ ...item, apps: { ...item.apps } })),
+    );
+    ports.changeSnapshots.batchToggleSkillApp = vi.fn(async () => {
+      // Concurrent writer deletes `skill-review` while `skill-other` keeps the matrix mounted
+      skills = [skillFixture("skill-other", "其余技能", ["codex"])];
+      throw Object.assign(new Error("并发冲突: Skill skill-review 不存在"), {
+        outcome: "uncommitted",
+      });
+    });
+
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillsPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "代码审查" });
+    await user.click(
+      within(
+        screen.getByRole("group", { name: "Skills 已安装视图切换" }),
+      ).getByRole("button", { name: "分配矩阵" }),
+    );
+
+    const matrix = await screen.findByTestId("resource-assignment-matrix");
+    await user.click(
+      within(matrix).getByRole("checkbox", { name: "代码审查 · Claude Code" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "应用更改 (1)" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "确认应用 (1)" }),
+    );
+
+    expect(
+      await within(matrix).findByText(
+        "已应用 0 项，1 项未完成，资源已变化，未自动应用，请核对后重新选择。",
+      ),
+    ).toBeVisible();
+    expect(
+      within(matrix).getByText(/资源已被移除，未应用更改，请刷新核对/),
+    ).toBeVisible();
+    expect(within(matrix).queryByTestId("matrix-draft-bar")).toBeNull();
+  });
+
+  it("retains the failure reason above EmptyState when the sole Skill is concurrently deleted during an uncommitted matrix write", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
+
+    let skills: InstalledSkill[] = [
+      skillFixture("skill-only", "唯一技能", ["codex"]),
+    ];
+
+    ports.skills.getInstalled = vi.fn(async () =>
+      skills.map((item) => ({ ...item, apps: { ...item.apps } })),
+    );
+    ports.changeSnapshots.batchToggleSkillApp = vi.fn(async () => {
+      skills = [];
+      throw Object.assign(new Error("并发冲突: Skill skill-only 不存在"), {
+        outcome: "uncommitted",
+      });
+    });
+
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillsPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "唯一技能" });
+    await user.click(
+      within(
+        screen.getByRole("group", { name: "Skills 已安装视图切换" }),
+      ).getByRole("button", { name: "分配矩阵" }),
+    );
+
+    const matrix = await screen.findByTestId("resource-assignment-matrix");
+    await user.click(
+      within(matrix).getByRole("checkbox", { name: "唯一技能 · Claude Code" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "应用更改 (1)" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "确认应用 (1)" }),
+    );
+
+    // Even after the library refreshes to empty and unmounts the matrix, failure feedback stays visible
+    expect(
+      await screen.findByRole("heading", { name: "还没有安装 Skill" }),
+    ).toBeVisible();
+    expect(
+      screen.getByText(
+        "已应用 0 项，1 项未完成，资源已变化，未自动应用，请核对后重新选择。",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/资源已被移除，未应用更改，请刷新核对/),
+    ).toBeVisible();
+  });
+
+  it("retains uncertain failure feedback above EmptyState when immediate readbacks fail and only final refresh observes empty Skills", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
+
+    let readAttempt = 0;
+    ports.skills.getInstalled = vi.fn(async () => {
+      readAttempt += 1;
+      // Calls 1-2: initial mount + pre-write read -> 1 skill
+      if (readAttempt <= 2) {
+        return [skillFixture("skill-only", "唯一技能", ["codex"])];
+      }
+      // Calls 3-4: both immediate post-write readbacks fail
+      if (readAttempt <= 4) {
+        throw new Error("transient read failure");
+      }
+      // Call 5+: final query refresh observes empty list
+      return [];
+    });
+    ports.changeSnapshots.batchToggleSkillApp = vi.fn(async () => {
+      throw Object.assign(new Error("并发冲突"), {
+        outcome: "uncommitted",
+      });
+    });
+
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillsPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "唯一技能" });
+    await user.click(
+      within(
+        screen.getByRole("group", { name: "Skills 已安装视图切换" }),
+      ).getByRole("button", { name: "分配矩阵" }),
+    );
+
+    const matrix = await screen.findByTestId("resource-assignment-matrix");
+    await user.click(
+      within(matrix).getByRole("checkbox", { name: "唯一技能 · Claude Code" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "应用更改 (1)" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "确认应用 (1)" }),
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "还没有安装 Skill" }),
+    ).toBeVisible();
+    expect(
+      screen.getByText(
+        "已应用 0 项，1 项未完成，未能确认最终结果，请刷新状态后核对。",
+      ),
+    ).toBeVisible();
+    // Preserves uncertainty rather than inferring deletion from failed immediate readbacks
+    expect(screen.queryByText(/资源已被移除/)).toBeNull();
+  });
 });

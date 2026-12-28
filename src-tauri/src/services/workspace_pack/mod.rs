@@ -335,7 +335,7 @@ fn enforce_hard_budget_by_pruning_oldest_sessions(
                 counts.sessions_included = payload.sessions.len();
                 counts.sessions_excluded += trimmed;
                 warnings.push(format!(
-                    "为严格满足 100 MiB 硬上限，已自动裁剪最旧的 {trimmed} 条历史会话投影。"
+                    "为使迁移包不超过 100 MiB，已从包中省略最早的 {trimmed} 条会话记录。"
                 ));
             }
             return Ok(compressed.len() as u64);
@@ -463,11 +463,45 @@ fn export_error(error: ExportFailure) -> String {
     .into()
 }
 
+pub(crate) fn valid_export_name(name: &str) -> bool {
+    name.len() <= 200
+        && name.ends_with(".fyagent-pack")
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ExportPickerError {
+    Confirmation {
+        code: String,
+        #[serde(rename = "suggestedFileName")]
+        suggested_file_name: String,
+    },
+    Message(String),
+}
+
+impl From<&str> for ExportPickerError {
+    fn from(message: &str) -> Self {
+        Self::Message(message.to_owned())
+    }
+}
+
 /// Only a native dialog selection may confirm replacement of an existing file.
-pub(crate) fn remember_export_selection(selected: PathBuf) -> Result<String, String> {
+pub(crate) fn remember_export_selection(selected: PathBuf) -> Result<String, ExportPickerError> {
     let target = final_export_path(&selected);
-    let destination =
-        ExportDestination::capture(&target, selected == target).map_err(export_error)?;
+    let destination = ExportDestination::capture(&target, selected == target).map_err(|error| {
+        let name = target.file_name().and_then(|s| s.to_str());
+        match (&error, name) {
+            (ExportFailure::ConfirmationRequired, Some(name)) if valid_export_name(name) => {
+                ExportPickerError::Confirmation {
+                    code: export_error(error),
+                    suggested_file_name: name.to_owned(),
+                }
+            }
+            _ => ExportPickerError::Message(export_error(error)),
+        }
+    })?;
     let result = selected
         .to_str()
         .ok_or("workspace_pack_export_failed")?
@@ -668,10 +702,10 @@ fn write_imported_sessions_archive(
     let index_json =
         serde_json::to_vec_pretty(sessions).map_err(|e| format!("序列化会话档案索引失败: {e}"))?;
     atomic_write(&archive_dir.join("sessions-projection.json"), &index_json)
-        .map_err(|e| format!("写入会话投影索引失败: {e}"))?;
+        .map_err(|e| format!("写入会话记录索引失败：{e}"))?;
 
     // Render human-readable Markdown summary for quick browsing on the new machine.
-    let mut md = String::from("# FyAgent 迁移会话投影索引\n\n");
+    let mut md = String::from("# FyAgent 迁移会话索引\n\n");
     let mut strict_sessions: Vec<MigratableSession> = Vec::new();
     for (idx, session) in sessions.iter().enumerate() {
         let title = session.title.as_deref().unwrap_or("未命名会话");
@@ -687,12 +721,12 @@ fn write_imported_sessions_archive(
         if let Some(strict) = session.strict_session.as_ref() {
             strict_sessions.push(strict.clone());
             md.push_str(&format!(
-                "- 类型：原生无损投影（{} 条消息，可直接还原）\n\n",
+                "- 类型：会话还原记录（{} 条消息）\n\n",
                 strict.messages.len()
             ));
         } else {
             md.push_str(&format!(
-                "- 类型：轻量对话投影（{} 轮，已剔除 {} 个工具/推理块）\n\n",
+                "- 类型：精简对话记录（{} 轮，省略了 {} 段工具调用或推理内容）\n\n",
                 session.turns.len(),
                 session.omitted_tool_and_reasoning_blocks
             ));
@@ -1079,6 +1113,26 @@ pub fn apply_workspace_pack_import(
 mod tests {
     use super::*;
     use crate::services::workspace_pack::schema::{ProjectedDialogueTurn, ProjectedSessionEntry};
+
+    #[test]
+    #[serial_test::serial]
+    fn extensionless_picker_conflict_returns_only_the_final_name_without_authorizing_export() {
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("my-archive");
+        let target = root.path().join("my-archive.fyagent-pack");
+        fs::write(&target, b"existing").unwrap();
+
+        let error = remember_export_selection(selected.clone()).unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap(),
+            serde_json::json!({
+                "code": "workspace_pack_overwrite_confirmation_required",
+                "suggestedFileName": "my-archive.fyagent-pack",
+            })
+        );
+        assert!(selected_destination(&selected, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"existing");
+    }
 
     #[test]
     fn a_partial_secret_entry_cannot_restore_other_redacted_fields() {

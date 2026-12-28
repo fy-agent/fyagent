@@ -136,24 +136,24 @@ export function formatHealthOutcomeDisplay(
       if (mcpUnsynced) {
         return {
           badgeTone: "warning",
-          badgeLabel: "已写回（MCP 未同步）",
+          badgeLabel: "配置已核对（MCP 未同步）",
           summary:
-            "模型配置文件已写入且读回内容一致，但该软件的 MCP 配置未同步，尚不代表目标软件已真实采用；请前往 MCP 页面检查并重新同步，再重启或在目标软件中新建会话验证。",
+            "模型配置文件已保存并核对，但该软件的 MCP 配置未同步。请前往 MCP 页面检查并重新同步，再重启目标软件或新建会话，检查设置是否生效。",
         };
       }
       if (outcome.receipt.reason !== "confirmed") {
         return {
           badgeTone: "warning",
-          badgeLabel: "已写回，仍有未完成项",
+          badgeLabel: "配置已核对，其他设置待检查",
           summary:
-            "模型配置文件已写入且读回内容一致，但仍有部分关联设置需核对，尚不代表目标软件已真实采用；请核对相关配置并重启或在目标软件中新建会话验证。",
+            "模型配置文件已保存并核对。请检查其余相关设置，再重启目标软件或新建会话，检查设置是否生效。",
         };
       }
       return {
         badgeTone: "accent",
-        badgeLabel: "已写回（读回一致）",
+        badgeLabel: "配置已核对",
         summary:
-          "配置文件已写入且读回内容一致，尚不代表目标软件已真实采用；请重启或在目标软件中新建会话验证。",
+          "配置文件已保存并核对。请重启目标软件或新建会话，检查设置是否生效。",
       };
     }
     if (mcpUnsynced) {

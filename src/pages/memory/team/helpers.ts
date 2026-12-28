@@ -25,7 +25,7 @@ export const TEAM_STATE_META: Record<TeamState, StateMeta> = {
 export const TEAM_DRIFT_MESSAGE: Record<TeamDrift, string | null> = {
   none: null,
   changed:
-    "检测到本机团队规范或文件状态发生漂移，与上次记录不一致。请点击「刷新状态」核实本机状态，或重新导入核对后的规范包。",
+    "本机团队规范或文件与上次记录不一致。请点击「刷新状态」检查，或重新导入已核对的规范包。",
   unknown:
     "暂时无法核实本机团队规范与文件是否一致。请点击「刷新状态」重新核实，核实前不假定限制已完整同步。",
 };

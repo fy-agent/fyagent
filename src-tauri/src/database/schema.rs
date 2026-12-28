@@ -2050,7 +2050,7 @@ impl Database {
                 ON session_restore_attempts(target_provider_id, target_native_id);
             "#,
         )
-        .map_err(|error| AppError::Database(format!("创建会话迁移回执表失败: {error}")))
+        .map_err(|error| AppError::Database(format!("无法初始化会话迁移记录：{error}")))
     }
 
     /// v20 -> v21: add credential-free Managed Auth metadata and migration

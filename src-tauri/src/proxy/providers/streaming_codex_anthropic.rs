@@ -132,6 +132,18 @@ impl AnthropicToResponsesState {
                 if value.is_null() {
                     continue;
                 }
+                // Anthropic 流式响应里 message_delta 常省略或以 0 占位填充 input_tokens /
+                // cache_read_input_tokens / cache_creation_input_tokens，绝不能用 0 覆写
+                // message_start 已上报的非零真实值。
+                if value.as_u64() == Some(0)
+                    && self
+                        .anthropic_usage
+                        .get(key)
+                        .and_then(Value::as_u64)
+                        .is_some_and(|existing| existing > 0)
+                {
+                    continue;
+                }
                 self.anthropic_usage.insert(key.clone(), value.clone());
             }
         }
@@ -1340,5 +1352,36 @@ mod tests {
             );
             assert!(!merged.contains("\"type\":\"compaction\""), "{stop_reason}");
         }
+    }
+
+    #[tokio::test]
+    async fn message_delta_zero_usage_does_not_clobber_message_start() {
+        // 复现 5G-1：message_delta 中的 0 占位值不得覆写 message_start 中的非零输入/缓存计数
+        let input = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_5g1\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":500,\"cache_creation_input_tokens\":100,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":200}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+
+        let merged = run(input).await;
+        let completed = merged
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .find(|event| event.get("type").and_then(Value::as_str) == Some("response.completed"))
+            .expect("response.completed event must be emitted");
+        let usage = &completed["response"]["usage"];
+        assert_eq!(usage["input_tokens"], 1600);
+        assert_eq!(usage["output_tokens"], 200);
+        assert_eq!(usage["input_tokens_details"]["cached_tokens"], 500);
     }
 }

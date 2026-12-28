@@ -29,6 +29,7 @@ export function useDatabaseRecoverySession(
   const checkGeneration = useRef(0);
   const checkLock = useRef(false);
   const writeLock = useRef(false);
+  const restoreBlockedRef = useRef(false);
   const [backups, setBackups] = useState<DatabaseBackupEntry[]>([]);
   const [reading, setReading] = useState(false);
   const [loadedSession, setLoadedSession] = useState<typeof session | null>(
@@ -83,7 +84,11 @@ export function useDatabaseRecoverySession(
             return;
           setBackups(entries);
           setListError(false);
-          setSelected(null);
+          setSelected(
+            entries.length === 1 && !restoreBlockedRef.current
+              ? entries[0]!.filename
+              : null,
+          );
           setLoadedSession(session);
         },
         () => {
@@ -127,6 +132,11 @@ export function useDatabaseRecoverySession(
 
   const writesBlocked =
     unconfirmed || (outcome !== null && outcome.publication !== "notCommitted");
+  const retryExhausted = attempts >= MAX_RESTORE_ATTEMPTS;
+
+  useLayoutEffect(() => {
+    restoreBlockedRef.current = writesBlocked || retryExhausted;
+  }, [writesBlocked, retryExhausted]);
   const canRestore =
     active &&
     !loading &&
@@ -233,7 +243,7 @@ export function useDatabaseRecoverySession(
     checking,
     readability: readabilitySession === session ? readability : null,
     checkReadability,
-    retryExhausted: attempts >= MAX_RESTORE_ATTEMPTS,
+    retryExhausted,
     refresh,
     restore,
     revoke,

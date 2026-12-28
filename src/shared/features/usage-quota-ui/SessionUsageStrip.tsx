@@ -10,6 +10,7 @@ import {
   formatTokenCount,
   formatUsdCost,
   isStaleTimestamp,
+  sanitizeUsageReasonMessage,
   UNAVAILABLE_LABEL,
 } from "./formatters";
 import { useFreshnessClock } from "./useFreshnessClock";
@@ -77,11 +78,12 @@ export function SessionUsageStrip({
     metrics.estimatedCostUsd.value !== null;
 
   if (!hasAnyValue) {
-    const reasonText =
+    const reasonText = sanitizeUsageReasonMessage(
       metrics.totalTokens.value === null
-        ? metrics.totalTokens.reason.message
-        : (sources.find((s) => s.reason)?.reason?.message ??
-          "未找到此会话的本地用量明细");
+        ? metrics.totalTokens.reason
+        : sources.find((s) => s.reason)?.reason,
+      "未找到此会话的本地用量明细",
+    );
     return (
       <div
         className="fy-uq-session-strip is-unavailable"
@@ -119,7 +121,10 @@ export function SessionUsageStrip({
         ) : (
           <span
             className="fy-uq-unavailable-inline"
-            title={metrics.totalTokens.reason.message}
+            title={sanitizeUsageReasonMessage(
+              metrics.totalTokens.reason,
+              UNAVAILABLE_LABEL,
+            )}
           >
             {UNAVAILABLE_LABEL}
           </span>
@@ -156,7 +161,10 @@ export function SessionUsageStrip({
         ) : (
           <span
             className="fy-uq-unavailable-inline"
-            title={metrics.cacheHitRate.reason.message}
+            title={sanitizeUsageReasonMessage(
+              metrics.cacheHitRate.reason,
+              UNAVAILABLE_LABEL,
+            )}
           >
             {UNAVAILABLE_LABEL}
           </span>
@@ -176,7 +184,10 @@ export function SessionUsageStrip({
         ) : (
           <span
             className="fy-uq-unavailable-inline"
-            title={metrics.estimatedCostUsd.reason.message}
+            title={sanitizeUsageReasonMessage(
+              metrics.estimatedCostUsd.reason,
+              UNAVAILABLE_LABEL,
+            )}
           >
             {UNAVAILABLE_LABEL}
           </span>

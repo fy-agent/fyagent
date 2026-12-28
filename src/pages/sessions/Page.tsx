@@ -914,28 +914,29 @@ export function SessionsPage() {
         } else if (updated.stage === "nativeWritten" && updated.lastError) {
           const feedback: SessionFailureFeedback = {
             ...restoreAttemptFeedback(updated),
-            phase: "目标读回校验失败",
+            phase: "目标历史核对未通过",
             message: parseMigrationError(updated.lastError).message,
             nextStep: "可点击「重新校验」或重新核对导入结果，不再次写入。",
           };
           setAttemptReadbackError(attempt.attemptId, feedback);
           notify({
             tone: "error",
-            title: "自动读回校验失败",
+            title: "无法自动核对目标历史",
             description: feedback.message,
           });
         } else if (updated.stage === "needsReconciliation") {
           clearAttemptReadbackError(attempt.attemptId);
           notify({
             tone: "error",
-            title: "读回状态不一致",
-            description: "本地读回核对未完全匹配，需要对账，请勿重复写入。",
+            title: "目标历史与迁移内容不一致",
+            description:
+              "目标软件中的本地历史与迁移内容未完全匹配。请先检查目标历史，不要再次导入。",
           });
         } else if (updated.stage === "failed") {
           clearAttemptReadbackError(attempt.attemptId);
           notify({
             tone: "error",
-            title: "读回校验失败",
+            title: "无法核对目标历史",
             description: restoreAttemptFeedback(updated).writeSummary,
           });
         } else {
@@ -949,14 +950,14 @@ export function SessionsPage() {
       } catch (err) {
         const feedback: SessionFailureFeedback = {
           ...restoreAttemptFeedback(attempt),
-          phase: "目标读回调用失败",
+          phase: "无法读取目标历史",
           message: parseMigrationError(err).message,
           nextStep: "可点击「重新校验」或重新核对导入结果，不再次写入。",
         };
         setAttemptReadbackError(attempt.attemptId, feedback);
         notify({
           tone: "error",
-          title: "自动读回校验失败",
+          title: "无法自动核对目标历史",
           description: feedback.message,
         });
       } finally {
@@ -1032,7 +1033,7 @@ export function SessionsPage() {
         attemptId: activeAttempt.attemptId,
         feedback: {
           ...restoreAttemptFeedback(activeAttempt),
-          phase: "目标读回校验失败",
+          phase: "目标历史核对未通过",
           message: parseMigrationError(activeAttempt.lastError).message,
           nextStep: "可点击「重新校验」或重新核对导入结果，不再次写入。",
         },

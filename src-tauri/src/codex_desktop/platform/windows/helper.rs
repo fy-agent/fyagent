@@ -60,8 +60,9 @@ use windows::{
             },
             Threading::{
                 CreateEventW, GetCurrentThread, OpenProcess, OpenThreadToken,
-                QueryFullProcessImageNameW, SetEvent, WaitForSingleObject, PROCESS_NAME_WIN32,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                QueryFullProcessImageNameW, SetEvent, TerminateProcess, WaitForSingleObject,
+                PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
             },
             IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED},
         },
@@ -87,17 +88,16 @@ use crate::{
 };
 
 use super::super::helper_transport::{
-    enter_helper_gate, leave_helper_gate, quarantine_helper_gate, read_only_failure_disposition,
-    read_only_request, HelperGateState, PipePhase, PipeRead, ReadOnlyFailureDisposition,
+    can_release_failed_helper, enter_helper_gate, leave_helper_gate, quarantine_helper_gate,
+    HelperGateState, PipePhase, PipeRead,
 };
 
 const PIPE_DEFAULT_TIMEOUT_MS: u32 = 30_000;
 /// Longest time a helper request waits for an active helper lifetime to
 /// finish. Parallel readiness reads queue here instead of failing at once.
 const HELPER_GATE_WAIT: Duration = Duration::from_secs(30);
-/// Grace period for a cancelled or disconnected read-only helper child to exit
-/// cleanly before failing closed into quarantine.
-const READ_ONLY_CANCEL_WAIT: Duration = Duration::from_secs(2);
+const TOOL_CANCEL_WAIT: Duration = Duration::from_secs(2);
+const TOOL_TERMINATE_WAIT: Duration = Duration::from_secs(2);
 
 pub(super) struct SystemWindowsContextRevalidator;
 
@@ -291,6 +291,7 @@ fn run_unpinned_tool_helper(
     };
     let process = match lifetime.server().validate_client(
         context,
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
         lifetime
             .helper_image
             .as_ref()
@@ -361,6 +362,7 @@ fn run_unpinned_tool_helper(
                 &mut sequence,
                 operation_deadline,
                 deadlines.terminal_close,
+                PipePhase::Handshake,
             ) {
                 return fail_before_admission(gate, lifetime, error).map(|_| unreachable!());
             }
@@ -392,7 +394,9 @@ fn run_unpinned_tool_helper(
     }
     lifetime.mark_admitted();
     if sequence.mark_admitted().is_err() {
-        gate.quarantine(
+        return finish_failed_tool(
+            action,
+            gate,
             lifetime,
             helper_pipe_error("the helper admission transition was invalid"),
         );
@@ -406,10 +410,7 @@ fn run_unpinned_tool_helper(
         deadlines.terminal_close,
     ) {
         Ok(terminal) => finish_settled_tool(gate, lifetime, terminal),
-        Err(error) if read_only_request(action) => {
-            finish_or_retain_read_only_failure(action, gate, lifetime, error)
-        }
-        Err(error) => cancel_and_quarantine(gate, lifetime, error),
+        Err(error) => finish_failed_tool(action, gate, lifetime, error),
     }
 }
 
@@ -532,6 +533,7 @@ fn run_pinned_user_helper(
     };
     let process = match lifetime.server().validate_client(
         context,
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
         lifetime
             .helper_image
             .as_ref()
@@ -602,6 +604,7 @@ fn run_pinned_user_helper(
                 &mut sequence,
                 operation_deadline,
                 deadlines.terminal_close,
+                PipePhase::Handshake,
             ) {
                 return fail_before_admission(gate, lifetime, error);
             }
@@ -751,14 +754,8 @@ impl ParentControlEvent {
 
 struct AdmittedHelperProcess {
     // Retain the authenticated process object through settlement or quarantine.
-    _process_handle: OwnedWin32Handle,
+    process_handle: OwnedWin32Handle,
     _image: PinnedHelperImage,
-}
-
-impl AdmittedHelperProcess {
-    fn wait_for_exit(&self, cancel_wait: Duration) -> bool {
-        wait_for_process_exit(self._process_handle.raw(), cancel_wait)
-    }
 }
 
 struct HelperLifetime {
@@ -843,10 +840,13 @@ impl HelperLifetime {
         self.pin.is_none() && self.bridge.is_none()
     }
 
-    fn wait_for_read_only_exit(&self, cancel_wait: Duration) -> bool {
-        self.process
-            .as_ref()
-            .is_some_and(|process| process.wait_for_exit(cancel_wait))
+    fn cancel_tool_and_wait(&mut self) -> bool {
+        let _ = self.controls().cancel();
+        drop(self.server.take());
+        self.has_no_package_resources()
+            && self.process.as_ref().is_some_and(|process| {
+                reap_tool_process(process.process_handle.raw(), TOOL_CANCEL_WAIT)
+            })
     }
 
     fn cleanup_bridge(mut self) {
@@ -868,10 +868,16 @@ impl HelperLifetime {
 impl Drop for HelperLifetime {
     fn drop(&mut self) {
         if self.admitted && !self.settled {
+            // Unwinding a CLI worker must also release its caller. Its gate
+            // lease drops after this lifetime and only resets an active gate.
+            let unpinned = self.has_no_package_resources();
+            if unpinned && self.cancel_tool_and_wait() {
+                return;
+            }
             // A panic or task unwind after the irreversible admission signal
             // must not release either pin and then let the service publish a
             // terminal job. Move every handle into the same one-slot
-            // quarantine used by protocol failures, then stop unwinding.
+            // quarantine used by protocol failures. Only package jobs park.
             retain_quarantined_lifetime(Self {
                 pin: self.pin.take(),
                 bridge: self.bridge.take(),
@@ -882,6 +888,9 @@ impl Drop for HelperLifetime {
                 admitted: true,
                 settled: false,
             });
+            if unpinned {
+                return;
+            }
             loop {
                 std::thread::park();
             }
@@ -1018,6 +1027,7 @@ impl OneShotPipeServer {
     fn validate_client(
         &self,
         context: &InteractiveUserContext,
+        access: PROCESS_ACCESS_RIGHTS,
         expected_image: &PinnedHelperImage,
     ) -> Result<AdmittedHelperProcess, InstallerError> {
         let mut process_id = 0_u32;
@@ -1030,14 +1040,8 @@ impl OneShotPipeServer {
             return Err(helper_identity_error());
         }
 
-        let process = unsafe {
-            OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                false,
-                process_id,
-            )
-        }
-        .map_err(|error| peer_binding_error(self.raw(), &error))?;
+        let process = unsafe { OpenProcess(access, false, process_id) }
+            .map_err(|error| peer_binding_error(self.raw(), &error))?;
         let process = OwnedWin32Handle::new(process)?;
         let image = process_image_path(process.raw())?;
         let connected_image = PinnedHelperImage::open(&image)?;
@@ -1056,7 +1060,7 @@ impl OneShotPipeServer {
             return Err(helper_identity_error());
         }
         Ok(AdmittedHelperProcess {
-            _process_handle: process,
+            process_handle: process,
             _image: connected_image,
         })
     }
@@ -1227,7 +1231,13 @@ fn consume_protocol(
         }
     };
 
-    wait_for_clean_terminal_close(server, sequence, deadline, terminal_close_timeout)?;
+    wait_for_clean_terminal_close(
+        server,
+        sequence,
+        deadline,
+        terminal_close_timeout,
+        PipePhase::Operation,
+    )?;
     Ok(terminal)
 }
 
@@ -1236,9 +1246,10 @@ fn wait_for_clean_terminal_close(
     sequence: &mut HelperProtocolSequence,
     deadline: Instant,
     terminal_close_timeout: Duration,
+    phase: PipePhase,
 ) -> Result<(), InstallerError> {
-    let remaining = remaining_until(deadline, PipePhase::Operation)?.min(terminal_close_timeout);
-    match server.read_message(remaining, PipePhase::Operation)? {
+    let remaining = remaining_until(deadline, phase)?.min(terminal_close_timeout);
+    match server.read_message(remaining, phase)? {
         PipeMessageRead::Closed => Ok(()),
         PipeMessageRead::Message(message) => {
             let _ = sequence.accept(message);
@@ -1316,42 +1327,41 @@ fn log_helper_failure(error: &InstallerError) {
     );
 }
 
-fn finish_or_retain_read_only_failure(
+fn finish_failed_tool(
     action: UserHelperAction,
     gate: HelperGateLease,
     mut lifetime: HelperLifetime,
     error: InstallerError,
 ) -> Result<ToolOperationResult, InstallerError> {
-    // A read-only observation/preflight owns no package pin or installer job.
-    // Log the failure, signal cancel, disconnect the pipe so any blocked write
-    // wakes up, and wait briefly for the child to exit before releasing the
-    // single gate back to Idle. If child exit cannot be confirmed, fail closed
-    // into quarantine.
     log_helper_failure(&error);
-    let _ = lifetime.controls().cancel();
-    drop(lifetime.server.take());
-    let has_package_resources = !lifetime.has_no_package_resources();
-    let process_reaped =
-        !has_package_resources && lifetime.wait_for_read_only_exit(READ_ONLY_CANCEL_WAIT);
-    match read_only_failure_disposition(action, has_package_resources, process_reaped) {
-        ReadOnlyFailureDisposition::ReleaseGate => {
-            lifetime.mark_settled();
-            lifetime.cleanup_bridge();
-            gate.finish();
-        }
-        ReadOnlyFailureDisposition::Quarantine => {
-            log::warn!(
-                "read-only current-user helper did not exit within bounded wait window; retaining quarantined lifetime"
-            );
-            gate.retain(lifetime);
-        }
+    let reaped = lifetime.cancel_tool_and_wait();
+    if can_release_failed_helper(action, !lifetime.has_no_package_resources(), reaped) {
+        lifetime.mark_settled();
+        lifetime.cleanup_bridge();
+        gate.finish();
+    } else {
+        log::warn!("current-user tool helper exit unconfirmed; retaining quarantined lifetime");
+        gate.retain(lifetime);
     }
     Err(error)
 }
 
+fn reap_tool_process(handle: HANDLE, grace: Duration) -> bool {
+    if wait_for_process_exit(handle, grace) {
+        return true;
+    }
+    // Never reopen a PID. Even successful termination is asynchronous, and
+    // access denied can mean the process exited just after the first wait.
+    let _ = unsafe { TerminateProcess(handle, 1) };
+    wait_for_process_exit(handle, TOOL_TERMINATE_WAIT)
+}
+
+fn finite_wait_millis(timeout: Duration) -> u32 {
+    timeout.as_millis().min((u32::MAX - 1) as u128) as u32
+}
+
 fn wait_for_process_exit(handle: HANDLE, timeout: Duration) -> bool {
-    let millis = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
-    unsafe { WaitForSingleObject(handle, millis) == WAIT_OBJECT_0 }
+    unsafe { WaitForSingleObject(handle, finite_wait_millis(timeout)) == WAIT_OBJECT_0 }
 }
 
 fn cancel_and_quarantine(
@@ -1499,7 +1509,7 @@ fn wait_for_overlapped(
     overlapped: &OVERLAPPED,
     timeout: Duration,
 ) -> Result<u32, InstallerError> {
-    let milliseconds = timeout.as_millis().min(u32::MAX as u128) as u32;
+    let milliseconds = finite_wait_millis(timeout);
     let mut transferred = 0_u32;
     match unsafe {
         GetOverlappedResultEx(handle, overlapped, &mut transferred, milliseconds, false)
@@ -1521,7 +1531,7 @@ fn wait_for_pipe_read(
     timeout: Duration,
     phase: &PipePhase,
 ) -> Result<PipeRead<u32>, InstallerError> {
-    let milliseconds = timeout.as_millis().min(u32::MAX as u128) as u32;
+    let milliseconds = finite_wait_millis(timeout);
     let mut transferred = 0_u32;
     match unsafe {
         GetOverlappedResultEx(handle, overlapped, &mut transferred, milliseconds, false)
@@ -2126,6 +2136,7 @@ mod tests {
             &mut sequence,
             Instant::now() + timeout,
             timeout,
+            PipePhase::Operation,
         )
         .unwrap_err();
         assert_eq!(
@@ -2338,7 +2349,7 @@ mod tests {
     }
 
     #[test]
-    fn read_only_failure_wait_confirms_exited_and_quarantines_stalled_child() {
+    fn bounded_cleanup_confirms_crash_and_terminates_stalled_tool() {
         use std::process::{Command, Stdio};
 
         let mut exited = Command::new("cmd.exe")
@@ -2349,7 +2360,7 @@ mod tests {
             .expect("spawn exited child");
         let _ = exited.wait();
         let exited_handle = HANDLE(exited.as_raw_handle());
-        assert!(wait_for_process_exit(exited_handle, Duration::from_secs(1)));
+        assert!(reap_tool_process(exited_handle, Duration::ZERO));
 
         let mut stalled = Command::new("ping.exe")
             .args(["-n", "30", "127.0.0.1"])
@@ -2358,30 +2369,96 @@ mod tests {
             .spawn()
             .expect("spawn stalled child");
         let stalled_handle = HANDLE(stalled.as_raw_handle());
-        let exited_in_window = wait_for_process_exit(stalled_handle, Duration::from_millis(50));
-        let _ = stalled.kill();
-        let _ = stalled.wait();
-        assert!(
-            !exited_in_window,
-            "stalled child must fail closed into quarantine without forced kill"
-        );
+        assert!(reap_tool_process(stalled_handle, Duration::from_millis(50)));
+        assert!(stalled.try_wait().unwrap().is_some());
     }
 
     #[test]
-    fn read_only_failure_path_logs_reaps_and_only_quarantines_unconfirmed_exit() {
-        let source = production_source();
-        let read_only_fn = source
-            .split_once("fn finish_or_retain_read_only_failure(")
-            .expect("read-only failure recovery helper must exist")
-            .1
-            .split_once("\nfn wait_for_process_exit(")
-            .expect("read-only failure recovery helper must precede wait helper")
-            .0;
-        assert!(read_only_fn.contains("log_helper_failure(&error);"));
-        assert!(read_only_fn.contains("lifetime.controls().cancel()"));
-        assert!(read_only_fn.contains("read_only_failure_disposition("));
-        assert!(read_only_fn.contains("lifetime.mark_settled();"));
-        assert!(read_only_fn.contains("gate.finish();"));
-        assert!(read_only_fn.contains("gate.retain(lifetime);"));
+    fn cli_waits_are_finite_and_allow_serial_probes() {
+        use fyagent_user_helper::grok::{GROK_LIFECYCLE_TIMEOUT_SECS, GROK_VERSION_TIMEOUT_SECS};
+        assert_eq!(finite_wait_millis(Duration::MAX), u32::MAX - 1);
+        assert_eq!(
+            finite_wait_millis(Duration::from_millis(u32::MAX.into())),
+            u32::MAX - 1
+        );
+        let budget = WindowsHelperDeadlines::GROK_TOOL;
+        // Claude update includes discovery and revalidation prefix probes,
+        // Node version/arch, npm major and destination, and version readback.
+        let serial =
+            Duration::from_secs(GROK_LIFECYCLE_TIMEOUT_SECS + 10 * GROK_VERSION_TIMEOUT_SECS);
+        assert!(budget.operation > budget.connect * 3 + serial + budget.terminal_close);
+    }
+
+    #[test]
+    fn terminal_timeout_preserves_admission_phase() {
+        let (server, _client) = connected_test_pipe();
+        for (phase, expected) in [
+            (PipePhase::Handshake, "helper_handshake_interrupted"),
+            (PipePhase::Operation, "helper_pipe_interrupted"),
+        ] {
+            let error = wait_for_clean_terminal_close(
+                &server,
+                &mut HelperProtocolSequence::default(),
+                Instant::now() + Duration::from_secs(1),
+                Duration::from_millis(5),
+                phase,
+            )
+            .unwrap_err();
+            assert_eq!(platform_code(&error).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn admitted_write_disconnect_returns_original_error_and_releases_gate() {
+        let gate = HelperGateLease::acquire().unwrap();
+        let (server, client) = connected_test_pipe();
+        drop(client);
+        let controls = ParentControlEvents {
+            admission: ParentControlEvent(OwnedEvent::new().unwrap().0),
+            cancel: ParentControlEvent(OwnedEvent::new().unwrap().0),
+        };
+        let image = std::env::current_exe().unwrap();
+        let mut lifetime = HelperLifetime::without_package(
+            PinnedHelperImage::open(&image).unwrap(),
+            controls,
+            server,
+        );
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "exit 1"])
+            .spawn()
+            .unwrap();
+        let process =
+            unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, child.id()) }
+                .unwrap();
+        lifetime.set_process(AdmittedHelperProcess {
+            process_handle: OwnedWin32Handle::new(process).unwrap(),
+            _image: PinnedHelperImage::open(&image).unwrap(),
+        });
+        lifetime.mark_admitted();
+        let action = UserHelperAction::ClaudeTool {
+            action: GrokToolAction::Install,
+        };
+        let mut sequence = HelperProtocolSequence::default();
+        sequence.accept(HelperMessage::Hello { action }).unwrap();
+        sequence.mark_control_sent().unwrap();
+        sequence
+            .accept(started(TOOL_OPERATION_STARTED_IDENTITY))
+            .unwrap();
+        sequence.mark_admitted().unwrap();
+        let disconnect = consume_protocol(
+            lifetime.server(),
+            &mut sequence,
+            Arc::new(|_: JobProgress| {}),
+            Instant::now() + Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        let error = finish_failed_tool(action, gate, lifetime, disconnect).unwrap_err();
+        assert_eq!(
+            platform_code(&error).as_deref(),
+            Some("helper_pipe_interrupted")
+        );
+        assert!(child.try_wait().unwrap().is_some());
+        HelperGateLease::acquire().unwrap().finish();
     }
 }

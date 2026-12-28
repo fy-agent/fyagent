@@ -47,10 +47,10 @@ export function SessionStages({
       : stage === "nextTurnRequestVerified"
         ? "系统已验证下一轮请求；真实回复尚未核验"
         : stage === "restartReadbackVerified"
-          ? "系统已验证重启后读回；下一轮请求与回复尚未核验"
+          ? "已核对重启后的本地历史，尚未检查下一轮请求和回复"
           : stage === "targetOpened"
             ? "已记录打开目标软件；重启与续聊尚未核验"
-            : "软件实际打开、重启和真实续聊闭环尚未核验";
+            : "尚未核对软件能否打开、重启后能否查看历史和继续对话";
   return (
     <div
       className="fy-status-banner banner-info"
@@ -96,11 +96,11 @@ export function SessionStages({
                 ? restoreAttemptFeedback(attempt).writeSummary
                 : "目标写入待核对"}
           </dd>
-          <dt>目标读回</dt>
+          <dt>目标历史核对</dt>
           <dd>
-            {targetReadback ? "系统已核验目标本地历史" : "目标读回尚未核验通过"}
+            {targetReadback ? "系统已核验目标本地历史" : "目标历史尚未核对通过"}
           </dd>
-          <dt>实机闭环</dt>
+          <dt>打开与续聊</dt>
           <dd>{nativeLoop}</dd>
           <dt>系统恢复确认</dt>
           <dd>

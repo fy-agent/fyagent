@@ -86,6 +86,7 @@ export const featureKeys = {
     "day-breakdown",
   ] as const,
   usageQuotaSessionPrefix: [scope, "usage-quota", "session"] as const,
+  usageQuotaChannelPrefix: [scope, "usage-quota", "channel"] as const,
   usageQuotaDashboard: (
     days: 1 | 7 | 30,
     appType: string | null,

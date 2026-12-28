@@ -244,6 +244,16 @@ pub struct RequestLogDetail {
     pub input_token_semantics: i64,
     #[serde(skip)]
     cost_complete: bool,
+    #[serde(skip)]
+    cost_complete_raw: Option<bool>,
+    #[serde(skip)]
+    input_reported: bool,
+    #[serde(skip)]
+    output_reported: bool,
+    #[serde(skip)]
+    cache_read_reported: bool,
+    #[serde(skip)]
+    cache_creation_reported: bool,
     pub input_cost_usd: String,
     pub output_cost_usd: String,
     pub cache_read_cost_usd: String,
@@ -263,15 +273,17 @@ pub struct RequestLogDetail {
     pub pricing_model: Option<String>,
 }
 
-/// 把 27 列的查询结果映射为 `RequestLogDetail`。
+/// 把 32 列的查询结果映射为 `RequestLogDetail`。
 ///
-/// 调用方的 SELECT **必须**按以下顺序返回 27 列：
+/// 调用方的 SELECT **必须**按以下顺序返回 32 列：
 /// `request_id, provider_id, provider_name, app_type, model, request_model,
 ///  cost_multiplier, input_tokens, output_tokens, cache_read_tokens,
 ///  cache_creation_tokens, input_cost_usd, output_cost_usd, cache_read_cost_usd,
 ///  cache_creation_cost_usd, total_cost_usd, is_streaming, latency_ms,
 ///  first_token_ms, duration_ms, status_code, error_message, created_at,
-///  data_source, pricing_model, input_token_semantics, cost_complete`
+///  data_source, pricing_model, input_token_semantics, cost_complete,
+///  input_reported, output_reported, cache_read_reported, cache_creation_reported,
+///  cost_complete_raw`
 ///
 /// 不需要 provider_name 时（如 backfill）SELECT `NULL AS provider_name` 占位即可。
 fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLogDetail> {
@@ -305,6 +317,11 @@ fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reques
         pricing_model: row.get(24)?,
         input_token_semantics: row.get::<_, i64>(25)?,
         cost_complete: row.get(26)?,
+        input_reported: row.get(27)?,
+        output_reported: row.get(28)?,
+        cache_read_reported: row.get(29)?,
+        cache_creation_reported: row.get(30)?,
+        cost_complete_raw: row.get(31)?,
     })
 }
 
@@ -333,7 +350,7 @@ pub(crate) const SESSION_PROXY_DEDUP_WINDOW_SECONDS: i64 = 10 * 60;
 /// 防御 schema v9 之前可能写入的 NULL data_source 行（见
 /// `tests::create_legacy_nullable_logs_table`）。所有用到 data_source 的查询
 /// 都应通过此 helper 生成片段，避免遗漏。
-fn data_source_expr(log_alias: &str) -> String {
+pub(crate) fn data_source_expr(log_alias: &str) -> String {
     format!("COALESCE({log_alias}.data_source, 'proxy')")
 }
 
@@ -711,26 +728,51 @@ pub(crate) fn has_matching_proxy_usage_log(
 /// 已知局限（有意取舍，方向保守只漏不双）：窗口不含 session 维度，任一
 /// grokbuild 代理行会给 ±窗口内的全部会话事件投下阴影——接管/官方两态在
 /// 十分钟内交替或并行使用时，官方侧轮次会被跳过（漏记而非双算）。
+pub(crate) const GROK_PROXY_ACTIVITY_TS_SOURCE: &str = "grok_proxy_ts";
+
 pub(crate) fn has_recent_grokbuild_proxy_activity(
     conn: &Connection,
     created_at: i64,
 ) -> Result<bool, AppError> {
     let l_data_source = data_source_expr("l");
+    let low_ts = created_at.saturating_sub(SESSION_PROXY_DEDUP_WINDOW_SECONDS);
+    let high_ts = created_at.saturating_add(SESSION_PROXY_DEDUP_WINDOW_SECONDS);
     let sql = format!(
         "SELECT EXISTS (
             SELECT 1
             FROM proxy_request_logs l
             WHERE {l_data_source} = 'proxy'
               AND l.app_type = 'grokbuild'
-              AND l.created_at BETWEEN ?1 - ?2 AND ?1 + ?2
+              AND l.created_at BETWEEN ?1 AND ?2
         )"
     );
-    conn.query_row(
-        &sql,
-        params![created_at, SESSION_PROXY_DEDUP_WINDOW_SECONDS],
-        |row| row.get::<_, bool>(0),
+    let live_hit: bool = conn
+        .query_row(&sql, params![low_ts, high_ts], |row| row.get(0))
+        .map_err(|e| AppError::Database(format!("查询 Grok 接管活动失败: {e}")))?;
+    if live_hit {
+        return Ok(true);
+    }
+    if high_ts < 0 {
+        return Ok(false);
+    }
+    let low_key = format!("{:020}", low_ts.max(0));
+    let high_key = format!("{:020}", high_ts.max(0));
+    conn.prepare_cached(
+        "SELECT EXISTS (
+            SELECT 1
+            FROM session_usage_dedup
+            WHERE data_source = ?1
+              AND request_id >= ?2
+              AND request_id <= ?3
+        )",
     )
-    .map_err(|e| AppError::Database(format!("查询 Grok 接管活动失败: {e}")))
+    .and_then(|mut stmt| {
+        stmt.query_row(
+            params![GROK_PROXY_ACTIVITY_TS_SOURCE, &low_key, &high_key],
+            |row| row.get(0),
+        )
+    })
+    .map_err(|e| AppError::Database(format!("查询已归档 Grok 代理接管时间窗失败: {e}")))
 }
 
 static SUSPECTED_CODEX_DUPLICATE_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -1264,9 +1306,10 @@ impl Database {
             let effective_filter =
                 effective_usage_log_filter_for_range(&conn, "l", Some(start_ts), Some(end_ts))?;
             let fresh_input = fresh_input_sql("l");
+            let max_bucket_idx = bucket_count - 1;
             let sql = format!(
                 "SELECT
-                    CAST((l.created_at - ?1) / ?3 AS INTEGER) as bucket_idx,
+                    MIN(CAST((l.created_at - ?1) / ?3 AS INTEGER), ?4) as bucket_idx,
                     COUNT(*) as request_count,
                     COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0) as total_cost,
                     COALESCE(SUM({fresh_input} + l.output_tokens), 0) as total_tokens,
@@ -1281,14 +1324,24 @@ impl Database {
                 ORDER BY bucket_idx ASC"
             );
 
+            #[derive(Default)]
+            struct HourlyBucketAccum {
+                request_count: u64,
+                total_cost: f64,
+                total_tokens: u64,
+                total_input_tokens: u64,
+                total_output_tokens: u64,
+                total_cache_creation_tokens: u64,
+                total_cache_read_tokens: u64,
+            }
+
             let mut stmt = conn.prepare(&sql)?;
             let row_mapper = |row: &rusqlite::Row| {
                 Ok((
                     row.get::<_, i64>(0)?,
-                    DailyStats {
-                        date: String::new(),
+                    HourlyBucketAccum {
                         request_count: row.get::<_, i64>(1)? as u64,
-                        total_cost: format!("{:.6}", row.get::<_, f64>(2)?),
+                        total_cost: row.get::<_, f64>(2)?,
                         total_tokens: row.get::<_, i64>(3)? as u64,
                         total_input_tokens: row.get::<_, i64>(4)? as u64,
                         total_output_tokens: row.get::<_, i64>(5)? as u64,
@@ -1298,12 +1351,13 @@ impl Database {
                 ))
             };
 
-            let mut map: HashMap<i64, DailyStats> = HashMap::new();
+            let mut map: HashMap<i64, HourlyBucketAccum> = HashMap::new();
 
             let mut all_params: Vec<Box<dyn rusqlite::ToSql>> = vec![
                 Box::new(start_ts),
                 Box::new(end_ts),
                 Box::new(bucket_seconds),
+                Box::new(max_bucket_idx),
             ];
             all_params.extend(extra_params);
             let param_refs: Vec<&dyn rusqlite::ToSql> =
@@ -1315,9 +1369,24 @@ impl Database {
                     continue;
                 }
                 if bucket_idx >= bucket_count {
-                    bucket_idx = bucket_count - 1;
+                    bucket_idx = max_bucket_idx;
                 }
-                map.insert(bucket_idx, stat);
+                let entry = map.entry(bucket_idx).or_default();
+                entry.request_count = entry.request_count.saturating_add(stat.request_count);
+                entry.total_cost += stat.total_cost;
+                entry.total_tokens = entry.total_tokens.saturating_add(stat.total_tokens);
+                entry.total_input_tokens = entry
+                    .total_input_tokens
+                    .saturating_add(stat.total_input_tokens);
+                entry.total_output_tokens = entry
+                    .total_output_tokens
+                    .saturating_add(stat.total_output_tokens);
+                entry.total_cache_creation_tokens = entry
+                    .total_cache_creation_tokens
+                    .saturating_add(stat.total_cache_creation_tokens);
+                entry.total_cache_read_tokens = entry
+                    .total_cache_read_tokens
+                    .saturating_add(stat.total_cache_read_tokens);
             }
 
             let mut stats = Vec::with_capacity(bucket_count as usize);
@@ -1326,9 +1395,17 @@ impl Database {
                 let bucket_start = local_datetime_from_timestamp(bucket_start_ts)?;
                 let date = bucket_start.to_rfc3339();
 
-                if let Some(mut stat) = map.remove(&i) {
-                    stat.date = date;
-                    stats.push(stat);
+                if let Some(accum) = map.remove(&i) {
+                    stats.push(DailyStats {
+                        date,
+                        request_count: accum.request_count,
+                        total_cost: format!("{:.6}", accum.total_cost),
+                        total_tokens: accum.total_tokens,
+                        total_input_tokens: accum.total_input_tokens,
+                        total_output_tokens: accum.total_output_tokens,
+                        total_cache_creation_tokens: accum.total_cache_creation_tokens,
+                        total_cache_read_tokens: accum.total_cache_read_tokens,
+                    });
                 } else {
                     stats.push(DailyStats {
                         date,
@@ -1981,7 +2058,9 @@ impl Database {
                     l.input_cost_usd, l.output_cost_usd, l.cache_read_cost_usd, l.cache_creation_cost_usd, l.total_cost_usd,
                     l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
                     l.status_code, l.error_message, l.created_at, l.data_source, l.pricing_model,
-                    l.input_token_semantics, {priced}
+                    l.input_token_semantics, {priced},
+                    l.input_reported, l.output_reported, l.cache_read_reported,
+                    l.cache_creation_reported, l.cost_complete
              FROM proxy_request_logs l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              {where_clause}
@@ -2026,7 +2105,9 @@ impl Database {
                     l.input_cost_usd, l.output_cost_usd, l.cache_read_cost_usd, l.cache_creation_cost_usd, l.total_cost_usd,
                     l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
                     l.status_code, l.error_message, l.created_at, l.data_source, l.pricing_model,
-                    l.input_token_semantics, {priced}
+                    l.input_token_semantics, {priced},
+                    l.input_reported, l.output_reported, l.cache_read_reported,
+                    l.cache_creation_reported, l.cost_complete
              FROM proxy_request_logs l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              WHERE l.request_id = ?"
@@ -2147,12 +2228,81 @@ pub struct ProviderLimitStatus {
     pub monthly_exceeded: bool,
 }
 
-#[derive(Clone)]
-struct PricingInfo {
-    input: rust_decimal::Decimal,
-    output: rust_decimal::Decimal,
-    cache_read: rust_decimal::Decimal,
-    cache_creation: rust_decimal::Decimal,
+/// 单条请求的 token 与上报证据，用于判定本地计价是否完整可靠。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CostEvidence {
+    pub input_tokens: u32,
+    pub cache_read_tokens: u32,
+    pub cache_creation_tokens: u32,
+    pub input_reported: bool,
+    pub output_reported: bool,
+    pub cache_read_reported: bool,
+    pub cache_creation_reported: bool,
+}
+
+impl CostEvidence {
+    pub(crate) fn from_usage(usage: &crate::proxy::usage::parser::TokenUsage) -> Self {
+        Self {
+            input_tokens: usage.input_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_creation_tokens: usage.cache_creation_tokens,
+            input_reported: usage.input_reported,
+            output_reported: usage.output_reported,
+            cache_read_reported: usage.cache_read_reported,
+            cache_creation_reported: usage.cache_creation_reported,
+        }
+    }
+}
+
+/// 判定单条请求在给定定价与字段上报证据下的成本是否完整可靠。
+///
+/// 规则（同时覆盖含缓存输入与纯新增输入语义）：
+/// 1. 必须存在有效的本地定价行（显式 0 单价行视为合法免费定价，不等同于缺失定价）；
+/// 2. 所有单价 > 0 的基础计费分量（`input` / `output`）必须具备上报证据（显式上报
+///    `*_reported == true` 或对应 token 计数 > 0），缺失字段的默认 0 不得充当显式零值；
+/// 3. 对于 `input_tokens` 含缓存的协议（`codex` / `gemini` / `grokbuild`）且行语义非 `FRESH` 时，
+///    若 `input_tokens > 0`、上游未上报缓存读取量且缓存读取单价与常规输入单价存在价差，
+///    则按全价算出的仅是上限估算，`cost_complete` 必须为 `false`。
+pub(crate) fn is_cost_complete(
+    app_type: &str,
+    input_token_semantics: i64,
+    evidence: CostEvidence,
+    pricing: Option<&ModelPricing>,
+) -> bool {
+    let Some(pricing) = pricing else {
+        return false;
+    };
+    let cache_read_known = evidence.cache_read_reported || evidence.cache_read_tokens > 0;
+    let cache_creation_known =
+        evidence.cache_creation_reported || evidence.cache_creation_tokens > 0;
+
+    // 显式要求基础计费分量（input / output）具备上报证据；
+    // 不能仅因 output_tokens > 0（例如 Gemini 仅上报 thoughts 未上报 candidates output）
+    // 而放行缺失的 output_reported。
+    if !evidence.input_reported && pricing.input_cost_per_million > rust_decimal::Decimal::ZERO {
+        return false;
+    }
+    if !evidence.output_reported && pricing.output_cost_per_million > rust_decimal::Decimal::ZERO {
+        return false;
+    }
+
+    let inclusive = crate::services::sql_helpers::is_cache_inclusive_app(app_type)
+        && input_token_semantics != INPUT_TOKEN_SEMANTICS_FRESH;
+    if !inclusive {
+        return true;
+    }
+    let accounted_cache_creation =
+        if input_token_semantics == INPUT_TOKEN_SEMANTICS_TOTAL && cache_creation_known {
+            evidence.cache_creation_tokens
+        } else {
+            0
+        };
+    let unattributed_input = evidence
+        .input_tokens
+        .saturating_sub(accounted_cache_creation);
+    cache_read_known
+        || unattributed_input == 0
+        || pricing.cache_read_cost_per_million == pricing.input_cost_per_million
 }
 
 impl Database {
@@ -2183,9 +2333,11 @@ impl Database {
                         input_cost_usd, output_cost_usd, cache_read_cost_usd,
                         cache_creation_cost_usd, total_cost_usd, is_streaming, latency_ms,
                         first_token_ms, duration_ms, status_code, error_message, created_at,
-                        data_source, pricing_model, input_token_semantics, 0
+                        data_source, pricing_model, input_token_semantics, {priced},
+                        l.input_reported, l.output_reported, l.cache_read_reported,
+                        l.cache_creation_reported, l.cost_complete
              FROM proxy_request_logs l
-             WHERE NOT {priced}
+             WHERE (NOT {priced} OR l.cost_complete IS NULL)
                AND (input_tokens > 0 OR output_tokens > 0
                     OR cache_read_tokens > 0 OR cache_creation_tokens > 0)"
         );
@@ -2234,21 +2386,101 @@ impl Database {
     fn maybe_backfill_log_costs(
         conn: &Connection,
         log: &mut RequestLogDetail,
-        pricing_cache: &mut HashMap<String, PricingInfo>,
+        pricing_cache: &mut HashMap<String, ModelPricing>,
     ) -> Result<bool, AppError> {
         let has_usage = log.input_tokens > 0
             || log.output_tokens > 0
             || log.cache_read_tokens > 0
             || log.cache_creation_tokens > 0;
 
-        if log.cost_complete || !has_usage {
+        if log.cost_complete_raw == Some(true) || !has_usage {
             return Ok(false);
         }
 
-        let pricing = match Self::get_log_model_pricing_cached(conn, pricing_cache, log)? {
-            Some(info) => info,
-            None => return Ok(false),
+        let pricing = Self::get_log_model_pricing_cached(conn, pricing_cache, log)?;
+        let Some(pricing) = pricing else {
+            // 无本地定价行时，对历史 cost_complete IS NULL 且缺少必要计费证据的行
+            // （如含缓存输入但缺 cache_read 证据，或已写入 *_reported 标志却缺少 input/output 上报，
+            // 含 Gemini 仅由 thoughtsTokenCount 填充的 output_reported=0/output_tokens>0 行）
+            // 显式降级为 0，避免保留 NULL 在归档或读路径中被误视为已完整计价；
+            // 显式零倍率免费行不受此降级影响。
+            if log.cost_complete_raw.is_none() {
+                let zero_multiplier = rust_decimal::Decimal::from_str(log.cost_multiplier.trim())
+                    .map(|m| m.is_zero())
+                    .unwrap_or(false);
+                let inclusive = crate::services::sql_helpers::is_cache_inclusive_app(&log.app_type)
+                    && log.input_token_semantics != INPUT_TOKEN_SEMANTICS_FRESH;
+                let missing_cache_evidence = inclusive
+                    && log.input_tokens > 0
+                    && !log.cache_read_reported
+                    && log.cache_read_tokens == 0;
+                let has_io_reported_flags = log.input_reported || log.output_reported;
+                let missing_io_evidence = (!log.input_reported && log.input_tokens == 0)
+                    || (!log.output_reported && log.output_tokens == 0)
+                    || (has_io_reported_flags && (!log.input_reported || !log.output_reported));
+                if !zero_multiplier && (missing_cache_evidence || missing_io_evidence) {
+                    conn.execute(
+                        "UPDATE proxy_request_logs SET cost_complete = 0
+                         WHERE request_id = ?1 AND cost_complete IS NULL",
+                        [&log.request_id],
+                    )
+                    .map_err(|e| {
+                        AppError::Database(format!("无定价时降级历史不完整计价行失败: {e}"))
+                    })?;
+                    log.cost_complete = false;
+                    log.cost_complete_raw = Some(false);
+                }
+            }
+            return Ok(false);
         };
+        let legacy_pre_v28_io =
+            log.cost_complete_raw.is_none() && !log.input_reported && !log.output_reported;
+        let effective_input_reported =
+            log.input_reported || (legacy_pre_v28_io && log.input_tokens > 0);
+        let effective_output_reported =
+            log.output_reported || (legacy_pre_v28_io && log.output_tokens > 0);
+        let complete = is_cost_complete(
+            &log.app_type,
+            log.input_token_semantics,
+            CostEvidence {
+                input_tokens: log.input_tokens,
+                cache_read_tokens: log.cache_read_tokens,
+                cache_creation_tokens: log.cache_creation_tokens,
+                input_reported: effective_input_reported,
+                output_reported: effective_output_reported,
+                cache_read_reported: log.cache_read_reported,
+                cache_creation_reported: log.cache_creation_reported,
+            },
+            Some(&pricing),
+        );
+        if log.cost_complete {
+            // 历史 cost_complete IS NULL 且带有正数估算值的行：若在已知定价下不满足
+            // 完整证据要求（如含缓存价差但缺 cache_read_reported 或缺 output_reported），
+            // 显式降级为 cost_complete = 0，避免 usage_priced_sql / rollup 将估算值误计为已完整计价。
+            if log.cost_complete_raw.is_none() && !complete {
+                conn.execute(
+                    "UPDATE proxy_request_logs SET cost_complete = 0
+                     WHERE request_id = ?1 AND cost_complete IS NULL",
+                    [&log.request_id],
+                )
+                .map_err(|e| AppError::Database(format!("降级历史不完整计价行失败: {e}")))?;
+                log.cost_complete = false;
+                log.cost_complete_raw = Some(false);
+            }
+            return Ok(false);
+        }
+        if !complete {
+            if log.cost_complete_raw.is_none() {
+                conn.execute(
+                    "UPDATE proxy_request_logs SET cost_complete = 0
+                     WHERE request_id = ?1 AND cost_complete IS NULL",
+                    [&log.request_id],
+                )
+                .map_err(|e| AppError::Database(format!("标记历史不完整计价行失败: {e}")))?;
+                log.cost_complete_raw = Some(false);
+            }
+            return Ok(false);
+        }
         let multiplier =
             rust_decimal::Decimal::from_str(&log.cost_multiplier).unwrap_or_else(|e| {
                 log::warn!(
@@ -2278,15 +2510,17 @@ impl Database {
                 // v12 and earlier: input included cache reads but excluded cache writes.
                 (log.input_tokens as u64).saturating_sub(log.cache_read_tokens as u64)
             };
-        let input_cost =
-            rust_decimal::Decimal::from(billable_input_tokens) * pricing.input / million;
-        let output_cost =
-            rust_decimal::Decimal::from(log.output_tokens as u64) * pricing.output / million;
+        let input_cost = rust_decimal::Decimal::from(billable_input_tokens)
+            * pricing.input_cost_per_million
+            / million;
+        let output_cost = rust_decimal::Decimal::from(log.output_tokens as u64)
+            * pricing.output_cost_per_million
+            / million;
         let cache_read_cost = rust_decimal::Decimal::from(log.cache_read_tokens as u64)
-            * pricing.cache_read
+            * pricing.cache_read_cost_per_million
             / million;
         let cache_creation_cost = rust_decimal::Decimal::from(log.cache_creation_tokens as u64)
-            * pricing.cache_creation
+            * pricing.cache_creation_cost_per_million
             / million;
         // 总成本 = 基础成本之和 × 倍率
         let base_total = input_cost + output_cost + cache_read_cost + cache_creation_cost;
@@ -2319,14 +2553,15 @@ impl Database {
         .map_err(|e| AppError::Database(format!("更新请求成本失败: {e}")))?;
 
         log.cost_complete = true;
+        log.cost_complete_raw = Some(true);
         Ok(true)
     }
 
     fn get_model_pricing_cached(
         conn: &Connection,
-        cache: &mut HashMap<String, PricingInfo>,
+        cache: &mut HashMap<String, ModelPricing>,
         model: &str,
-    ) -> Result<Option<PricingInfo>, AppError> {
+    ) -> Result<Option<ModelPricing>, AppError> {
         if let Some(info) = cache.get(model) {
             return Ok(Some(info.clone()));
         }
@@ -2336,16 +2571,8 @@ impl Database {
             return Ok(None);
         };
 
-        let pricing = PricingInfo {
-            input: rust_decimal::Decimal::from_str(&input)
-                .map_err(|e| AppError::Database(format!("解析输入价格失败: {e}")))?,
-            output: rust_decimal::Decimal::from_str(&output)
-                .map_err(|e| AppError::Database(format!("解析输出价格失败: {e}")))?,
-            cache_read: rust_decimal::Decimal::from_str(&cache_read)
-                .map_err(|e| AppError::Database(format!("解析缓存读取价格失败: {e}")))?,
-            cache_creation: rust_decimal::Decimal::from_str(&cache_creation)
-                .map_err(|e| AppError::Database(format!("解析缓存写入价格失败: {e}")))?,
-        };
+        let pricing = ModelPricing::from_strings(&input, &output, &cache_read, &cache_creation)
+            .map_err(|e| AppError::Database(format!("解析模型定价失败: {e}")))?;
 
         cache.insert(model.to_string(), pricing.clone());
         Ok(Some(pricing))
@@ -2353,9 +2580,9 @@ impl Database {
 
     fn get_log_model_pricing_cached(
         conn: &Connection,
-        cache: &mut HashMap<String, PricingInfo>,
+        cache: &mut HashMap<String, ModelPricing>,
         log: &RequestLogDetail,
-    ) -> Result<Option<PricingInfo>, AppError> {
+    ) -> Result<Option<ModelPricing>, AppError> {
         // 写入时的计价基准已落库（v11+）：回填只按它重算，找不到就保持 0 成本
         // 等补价。不能换用 model/request_model 猜——路由接管 + request 计价模式下
         // 三者可能各不相同（model=上游回显、request_model=客户端别名、
@@ -2480,16 +2707,30 @@ fn query_model_pricing_exact(
     .map_err(|e| AppError::Database(format!("查询模型定价失败: {e}")))
 }
 
+fn escape_sql_like(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
 fn query_model_pricing_prefix(
     conn: &Connection,
     model_id: &str,
 ) -> Result<Option<(String, String, String, String)>, AppError> {
-    let pattern = format!("{model_id}-%");
+    let pattern = format!("{}-%", escape_sql_like(model_id));
     conn.query_row(
         "SELECT input_cost_per_million, output_cost_per_million,
                 cache_read_cost_per_million, cache_creation_cost_per_million
          FROM model_pricing
-         WHERE model_id LIKE ?1
+         WHERE model_id LIKE ?1 ESCAPE '\\'
          ORDER BY LENGTH(model_id) ASC
          LIMIT 1",
         [pattern],
@@ -2726,6 +2967,7 @@ fn should_try_pricing_prefix_match(model_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_LEGACY;
 
     fn local_ts(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
         match Local.with_ymd_and_hms(year, month, day, hour, minute, second) {
@@ -2755,9 +2997,10 @@ mod tests {
             "INSERT INTO proxy_request_logs (
                 request_id, provider_id, app_type, model, request_model,
                 input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                input_reported, output_reported, cache_read_reported, cache_creation_reported,
                 input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
                 total_cost_usd, latency_ms, status_code, created_at, data_source
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '0', '0', '0', '0', ?, 100, ?, ?, ?)",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 1, 1, '0', '0', '0', '0', ?, 100, ?, ?, ?)",
             params![
                 request_id,
                 provider_id,
@@ -2847,6 +3090,11 @@ mod tests {
             request_model: Some("detail-request-model".into()),
             cost_multiplier: "1.5".into(),
             cost_complete: true,
+            cost_complete_raw: None,
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
+            cache_creation_reported: true,
             input_tokens: 101,
             output_tokens: 202,
             cache_read_tokens: 303,
@@ -3940,11 +4188,13 @@ mod tests {
                 "INSERT INTO proxy_request_logs (
                     request_id, provider_id, app_type, model, request_model,
                     input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_reported, output_reported, cache_read_reported,
                     input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
                     total_cost_usd, latency_ms, status_code, created_at, data_source
                 ) VALUES (
                     'codex-request-model-fallback', '_codex_session', 'codex', 'unknown', 'gpt-5.5',
                     1000000, 0, 0, 0,
+                    1, 1, 1,
                     '0', '0', '0', '0',
                     '0', 100, 200, 1000, 'codex_session'
                 )",
@@ -3979,12 +4229,14 @@ mod tests {
                 "INSERT INTO proxy_request_logs (
                     request_id, provider_id, app_type, model, request_model,
                     input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_reported, output_reported,
                     input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
                     total_cost_usd, latency_ms, status_code, created_at, data_source
                 ) VALUES (
                     'takeover-unpriced-model', 'provider-1', 'claude',
                     'takeover-real-model-unpriced', 'claude-sonnet-4-6',
                     1000000, 0, 0, 0,
+                    1, 1,
                     '0', '0', '0', '0',
                     '0', 100, 200, 1000, 'proxy'
                 )",
@@ -4040,12 +4292,14 @@ mod tests {
                 "INSERT INTO proxy_request_logs (
                     request_id, provider_id, app_type, model, request_model, pricing_model,
                     input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_reported, output_reported,
                     input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
                     total_cost_usd, latency_ms, status_code, created_at, data_source
                 ) VALUES (
                     'persisted-pricing-model', 'provider-1', 'claude',
                     'claude-sonnet-4-6', 'claude-sonnet-4-6', 'kimi-k2-novel',
                     1000000, 0, 0, 0,
+                    1, 1,
                     '0', '0', '0', '0',
                     '0', 100, 200, 1000, 'proxy'
                 )",
@@ -5823,6 +6077,543 @@ mod tests {
         let result = find_model_pricing_row(&conn, "unknown-model-123")?;
         assert!(result.is_none(), "不应该匹配不存在的模型");
 
+        Ok(())
+    }
+
+    #[test]
+    fn backfill_preserves_cost_incomplete_when_cache_read_unreported() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let now = chrono::Utc::now().timestamp();
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO model_pricing (
+                    model_id, display_name, input_cost_per_million, output_cost_per_million,
+                    cache_read_cost_per_million, cache_creation_cost_per_million
+                 ) VALUES ('tier-backfill-model', 'Tier Backfill', '2.00', '8.00', '0.20', '0')",
+                [],
+            )?;
+            for (req_id, app_type, data_source, cache_read_reported) in [
+                ("codex-unrep", "codex", "codex_session", 0),
+                ("gemini-unrep", "gemini", "gemini_session", 0),
+                ("grok-unrep", "grokbuild", "grok_session", 0),
+                ("codex-rep", "codex", "codex_session", 1),
+            ] {
+                conn.execute(
+                    "INSERT INTO proxy_request_logs (
+                        request_id, provider_id, app_type, model, request_model,
+                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                        input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
+                        latency_ms, status_code, created_at, data_source,
+                        input_reported, output_reported, cache_read_reported, cost_complete
+                     ) VALUES (?1, '_p', ?2, 'tier-backfill-model', 'tier-backfill-model',
+                               1000, 100, 0, 0, '0', '0', '0', '0', '0',
+                               0, 200, ?3, ?4, 1, 1, ?5, 0)",
+                    params![req_id, app_type, now, data_source, cache_read_reported],
+                )?;
+            }
+        }
+
+        let conn = lock_conn!(db.conn);
+        let updated = Database::backfill_missing_usage_costs_on_conn(&conn, None)?;
+        assert_eq!(
+            updated, 1,
+            "仅 cache_read_reported=1 的行允许回填置位 cost_complete=1"
+        );
+
+        let read_row = |id: &str| -> (bool, bool, String) {
+            conn.query_row(
+                "SELECT cost_complete, cache_read_reported, total_cost_usd
+                 FROM proxy_request_logs WHERE request_id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        for id in ["codex-unrep", "gemini-unrep", "grok-unrep"] {
+            let (complete, reported, _) = read_row(id);
+            assert!(!complete, "{id} 不得被回填伪标为 cost_complete=1");
+            assert!(!reported);
+        }
+        let (complete, reported, total) = read_row("codex-rep");
+        assert!(complete);
+        assert!(reported);
+        assert_eq!(total, "0.002800");
+        Ok(())
+    }
+
+    #[test]
+    fn backfill_requires_input_and_output_evidence_with_explicit_zero_controls(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let now = chrono::Utc::now().timestamp();
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO model_pricing (
+                    model_id, display_name, input_cost_per_million, output_cost_per_million,
+                    cache_read_cost_per_million, cache_creation_cost_per_million
+                 ) VALUES
+                    ('p14-priced', 'P14 Priced', '2.00', '8.00', '0.20', '0'),
+                    ('p14-free', 'P14 Free', '0', '0', '0', '0')",
+                [],
+            )?;
+            let rows = [
+                // (id, app, model, semantics, in, out, cr, in_rep, out_rep, cr_rep)
+                (
+                    "gemini-missing-out",
+                    "gemini",
+                    "p14-priced",
+                    INPUT_TOKEN_SEMANTICS_LEGACY,
+                    1000,
+                    0,
+                    0,
+                    1,
+                    0,
+                    1,
+                ),
+                (
+                    "gemini-thoughts-only-missing-out",
+                    "gemini",
+                    "p14-priced",
+                    INPUT_TOKEN_SEMANTICS_LEGACY,
+                    1000,
+                    50,
+                    0,
+                    1,
+                    0,
+                    1,
+                ),
+                (
+                    "gemini-explicit-zero-out",
+                    "gemini",
+                    "p14-priced",
+                    INPUT_TOKEN_SEMANTICS_LEGACY,
+                    1000,
+                    0,
+                    0,
+                    1,
+                    1,
+                    1,
+                ),
+                (
+                    "gemini-missing-in",
+                    "gemini",
+                    "p14-priced",
+                    INPUT_TOKEN_SEMANTICS_LEGACY,
+                    0,
+                    200,
+                    0,
+                    0,
+                    1,
+                    1,
+                ),
+                (
+                    "gemini-explicit-zero-in",
+                    "gemini",
+                    "p14-priced",
+                    INPUT_TOKEN_SEMANTICS_LEGACY,
+                    0,
+                    200,
+                    0,
+                    1,
+                    1,
+                    0,
+                ),
+                (
+                    "claude-missing-out",
+                    "claude",
+                    "p14-priced",
+                    INPUT_TOKEN_SEMANTICS_FRESH,
+                    1000,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                ),
+                (
+                    "claude-missing-in",
+                    "claude",
+                    "p14-priced",
+                    INPUT_TOKEN_SEMANTICS_FRESH,
+                    0,
+                    200,
+                    0,
+                    0,
+                    1,
+                    0,
+                ),
+                (
+                    "claude-explicit-zero-out",
+                    "claude",
+                    "p14-priced",
+                    INPUT_TOKEN_SEMANTICS_FRESH,
+                    1000,
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                ),
+                (
+                    "free-model-explicit-zero-rates",
+                    "gemini",
+                    "p14-free",
+                    INPUT_TOKEN_SEMANTICS_LEGACY,
+                    1000,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                ),
+                (
+                    "unpriced-model-with-cache",
+                    "claude",
+                    "p14-missing-pricing",
+                    INPUT_TOKEN_SEMANTICS_FRESH,
+                    1000,
+                    200,
+                    50,
+                    1,
+                    1,
+                    1,
+                ),
+            ];
+            for (id, app, model, sem, inp, out, cr, ir, or_, crr) in rows {
+                conn.execute(
+                    "INSERT INTO proxy_request_logs (
+                        request_id, provider_id, app_type, model, request_model,
+                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                        input_token_semantics, input_reported, output_reported, cache_read_reported,
+                        total_cost_usd, cost_complete, latency_ms, status_code, created_at
+                     ) VALUES (?1, 'p1', ?2, ?3, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, '0', 0, 10, 200, ?11)",
+                    params![id, app, model, inp, out, cr, sem, ir, or_, crr, now],
+                )?;
+            }
+        }
+
+        let conn = lock_conn!(db.conn);
+        let updated = Database::backfill_missing_usage_costs_on_conn(&conn, None)?;
+        assert_eq!(updated, 4);
+
+        let complete_of = |id: &str| -> (bool, String) {
+            conn.query_row(
+                "SELECT cost_complete, total_cost_usd FROM proxy_request_logs WHERE request_id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        for blocked in [
+            "gemini-missing-out",
+            "gemini-thoughts-only-missing-out",
+            "gemini-missing-in",
+            "claude-missing-out",
+            "claude-missing-in",
+            "unpriced-model-with-cache",
+        ] {
+            let (complete, _) = complete_of(blocked);
+            assert!(
+                !complete,
+                "{blocked} 缺失计费分量证据或定价，不得标为完整计价"
+            );
+        }
+        assert_eq!(
+            complete_of("gemini-explicit-zero-out"),
+            (true, "0.002000".to_string())
+        );
+        assert_eq!(
+            complete_of("gemini-explicit-zero-in"),
+            (true, "0.001600".to_string())
+        );
+        assert_eq!(
+            complete_of("claude-explicit-zero-out"),
+            (true, "0.002000".to_string())
+        );
+        assert_eq!(
+            complete_of("free-model-explicit-zero-rates"),
+            (true, "0.000000".to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_null_cost_complete_positive_estimate_is_demoted_before_rollup() -> Result<(), AppError>
+    {
+        let db = Database::memory()?;
+        let old_ts = chrono::Utc::now().timestamp() - 40 * 86400;
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO model_pricing (
+                    model_id, display_name, input_cost_per_million, output_cost_per_million,
+                    cache_read_cost_per_million
+                 ) VALUES ('legacy-null-gem', 'Legacy Null Gem', '2.00', '8.00', '0.20')",
+                [],
+            )?;
+            // 历史行：cost_complete IS NULL、有正数估算 total_cost_usd，但缺 cache_read_reported
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_reported, output_reported, cache_read_reported,
+                    total_cost_usd, cost_complete, latency_ms, status_code, created_at, data_source
+                 ) VALUES ('legacy-null-est', '_gemini_session', 'gemini', 'legacy-null-gem', 'legacy-null-gem',
+                           1000, 10, 0, 0, 1, 1, 0, '0.002080', NULL, 0, 200, ?1, 'gemini_session')",
+                [old_ts],
+            )?;
+        }
+
+        assert_eq!(db.rollup_and_prune(30)?, 1);
+
+        let (request_count, priced_count): (i64, i64) = lock_conn!(db.conn).query_row(
+            "SELECT request_count, priced_count FROM usage_daily_rollups
+             WHERE model = 'legacy-null-gem'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(
+            (request_count, priced_count),
+            (1, 0),
+            "缺缓存证据的历史 NULL 估算行归档前必须降级为不完整，priced_count 应为 0"
+        );
+
+        // 无定价行对照：即使模型不在 model_pricing 中，历史 NULL 估算行缺缓存证据也必须
+        // 降级为 cost_complete=0 并以 priced_count=0 归档。
+        lock_conn!(db.conn).execute(
+            "INSERT INTO proxy_request_logs (
+                request_id, provider_id, app_type, model, request_model,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                input_reported, output_reported, cache_read_reported,
+                total_cost_usd, cost_complete, latency_ms, status_code, created_at, data_source
+             ) VALUES ('legacy-null-unpriced', '_gemini_session', 'gemini', 'unpriced-legacy-gem', 'unpriced-legacy-gem',
+                       1000, 10, 0, 0, 1, 1, 0, '0.002080', NULL, 0, 200, ?1, 'gemini_session')",
+            [old_ts],
+        )?;
+        assert_eq!(db.rollup_and_prune(30)?, 1);
+        let (unpriced_req, unpriced_priced): (i64, i64) = lock_conn!(db.conn).query_row(
+            "SELECT request_count, priced_count FROM usage_daily_rollups
+             WHERE model = 'unpriced-legacy-gem'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(
+            (unpriced_req, unpriced_priced),
+            (1, 0),
+            "无本地定价行的缺缓存历史 NULL 估算行也必须归档为 priced_count=0"
+        );
+
+        // 无定价 + 仅 thoughts 填充 output_tokens=50（output_reported=0, cache_read_reported=1）：
+        // 即使缓存已上报且 output_tokens > 0，缺少 output_reported 仍须在无定价时降级为 0 且归档为 priced_count=0。
+        lock_conn!(db.conn).execute(
+            "INSERT INTO proxy_request_logs (
+                request_id, provider_id, app_type, model, request_model,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                input_reported, output_reported, cache_read_reported,
+                total_cost_usd, cost_complete, latency_ms, status_code, created_at, data_source
+             ) VALUES ('legacy-null-thoughts-only', '_gemini_session', 'gemini', 'unpriced-thoughts-gem', 'unpriced-thoughts-gem',
+                       1000, 50, 0, 0, 1, 0, 1, '0.002080', NULL, 0, 200, ?1, 'gemini_session')",
+            [old_ts],
+        )?;
+        assert_eq!(db.rollup_and_prune(30)?, 1);
+        let (thoughts_req, thoughts_priced): (i64, i64) = lock_conn!(db.conn).query_row(
+            "SELECT request_count, priced_count FROM usage_daily_rollups
+             WHERE model = 'unpriced-thoughts-gem'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(
+            (thoughts_req, thoughts_priced),
+            (1, 0),
+            "无定价且仅含 thoughts（output_reported=0, output_tokens=50）的历史 NULL 估算行必须归档为 priced_count=0"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn daily_trends_24h_boundary_accumulates_into_bucket_23_instead_of_overwriting(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let end_ts = 1_700_086_400i64;
+        let start_ts = end_ts - 24 * 60 * 60;
+        {
+            let conn = lock_conn!(db.conn);
+            for i in 0..5 {
+                conn.execute(
+                    "INSERT INTO proxy_request_logs (
+                        request_id, provider_id, app_type, model,
+                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                        total_cost_usd, latency_ms, status_code, created_at
+                     ) VALUES (?1, 'p1', 'claude', 'claude-sonnet-4-5', 100, 10, 20, 4, '0.01', 10, 200, ?2)",
+                    params![format!("b23-{i}"), end_ts - 600 + i],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, latency_ms, status_code, created_at
+                 ) VALUES ('b23-boundary', 'p1', 'claude', 'claude-sonnet-4-5', 10, 5, 30, 6, '0.02', 10, 200, ?1)",
+                params![end_ts],
+            )?;
+        }
+
+        let trends = db.get_daily_trends(Some(start_ts), Some(end_ts), None, None, None)?;
+        assert_eq!(trends.len(), 24);
+        assert_eq!(trends[23].request_count, 6);
+        assert_eq!(trends[23].total_input_tokens, 510);
+        assert_eq!(trends[23].total_output_tokens, 55);
+        assert_eq!(trends[23].total_cache_read_tokens, 130);
+        assert_eq!(trends[23].total_cache_creation_tokens, 26);
+        // 趋势图 total_tokens 遵循小时/日聚合统一口径：fresh_input + output（缓存读写单独列示）
+        assert_eq!(trends[23].total_tokens, 510 + 55);
+        assert_eq!(trends[23].total_cost, "0.070000");
+        Ok(())
+    }
+
+    #[test]
+    fn query_model_pricing_prefix_escapes_sql_like_wildcards() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        conn.execute(
+            "INSERT INTO model_pricing (model_id, display_name, input_cost_per_million, output_cost_per_million)
+             VALUES ('gptX5-preview', 'Wrong Match', '99', '99'),
+                    ('gpt_5-preview', 'Exact Underscore Match', '1', '2'),
+                    ('gpt\\5-preview', 'Exact Backslash Match', '3', '4')",
+            [],
+        )?;
+
+        let row =
+            query_model_pricing_prefix(&conn, "gpt_5")?.expect("should match literal underscore");
+        assert_eq!(row.0, "1");
+
+        let backslash_row =
+            query_model_pricing_prefix(&conn, "gpt\\5")?.expect("should match literal backslash");
+        assert_eq!(backslash_row.0, "3");
+
+        // `%` 不得作为通配符匹配无关模型
+        assert!(query_model_pricing_prefix(&conn, "gpt%5")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn v27_legacy_cost_complete_null_preserved_and_backfilled_with_tariff_while_v28_thoughts_only_demoted(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT OR REPLACE INTO model_pricing (
+                    model_id, display_name, input_cost_per_million, output_cost_per_million,
+                    cache_read_cost_per_million, cache_creation_cost_per_million
+                 ) VALUES ('gemini-2.5-pro', 'Gemini 2.5 Pro', '1.25', '10.0', '0.31', '0')",
+                [],
+            )?;
+            // 1) v27 迁移已计价行：cost_complete IS NULL, input=1000, output=50, cache_read=100,
+            //    cache_read_reported=1, input_reported=0, output_reported=0（本地存在价目表时打开详情或归档前 backfill 不得降级！）
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, latency_ms, status_code, cost_multiplier, created_at,
+                    input_reported, output_reported, cache_read_reported, cost_complete
+                 ) VALUES (
+                    'v27-priced-with-tariff', 'p1', 'gemini', 'gemini-2.5-pro',
+                    1000, 50, 100, 0,
+                    '0.001656', 10, 200, '1.0', 1700000100,
+                    0, 0, 1, NULL
+                 )",
+                [],
+            )?;
+            // 2) v27 迁移零价待回填行：同等完整正数证据但 total_cost_usd='0' -> 必须正常回填并置 cost_complete=1！
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, latency_ms, status_code, cost_multiplier, created_at,
+                    input_reported, output_reported, cache_read_reported, cost_complete
+                 ) VALUES (
+                    'v27-zero-with-tariff', 'p1', 'gemini', 'gemini-2.5-pro',
+                    1000, 50, 100, 0,
+                    '0', 10, 200, '1.0', 1700000101,
+                    0, 0, 1, NULL
+                 )",
+                [],
+            )?;
+            // 3) 无本地价目表的 v27 已计价行对照
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, latency_ms, status_code, cost_multiplier, created_at,
+                    input_reported, output_reported, cache_read_reported, cost_complete
+                 ) VALUES (
+                    'v27-priced-no-tariff', 'p1', 'gemini', 'custom-unpriced-v27-model',
+                    1000, 50, 100, 0,
+                    '0.002000', 10, 200, '1.0', 1700000102,
+                    0, 0, 1, NULL
+                 )",
+                [],
+            )?;
+            // 4) v28 负向对照：input_reported=1, output_reported=0（纯思考 token 不完整行）必须降级为 cost_complete=0！
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, latency_ms, status_code, cost_multiplier, created_at,
+                    input_reported, output_reported, cache_read_reported, cost_complete
+                 ) VALUES (
+                    'v28-thoughts-only-control', 'p1', 'gemini', 'gemini-2.5-pro',
+                    1000, 50, 100, 0,
+                    '0.001656', 10, 200, '1.0', 1700000103,
+                    1, 0, 1, NULL
+                 )",
+                [],
+            )?;
+        }
+
+        let d1 = db.get_request_detail("v27-priced-with-tariff")?.unwrap();
+        assert!(
+            d1.cost_complete,
+            "Pass-14 P1 #1: v27 已计价行在本地有价目表时不得丢失覆盖"
+        );
+
+        let d2 = db.get_request_detail("v27-zero-with-tariff")?.unwrap();
+        assert!(
+            d2.cost_complete,
+            "Pass-14 P1 #1: v27 零价正数证据行应正常回填为完整计价"
+        );
+        assert!(d2.total_cost_usd.parse::<f64>().unwrap() > 0.0);
+
+        let d3 = db.get_request_detail("v27-priced-no-tariff")?.unwrap();
+        assert!(d3.cost_complete, "无本地价目表时 v27 已计价行继续保留覆盖");
+
+        let d4 = db.get_request_detail("v28-thoughts-only-control")?.unwrap();
+        assert!(
+            !d4.cost_complete,
+            "v28 (1,0) 纯思考负向对照必须降级为未完成计价"
+        );
+
+        let summary = db.get_usage_summary(None, None, Some("gemini"), None, None)?;
+        assert_eq!(summary.total_requests, 4);
+        let priced_sql = crate::services::sql_helpers::usage_priced_sql("l");
+        let priced_cnt: i64 = lock_conn!(db.conn).query_row(
+            &format!(
+                "SELECT COUNT(*) FROM proxy_request_logs l WHERE l.app_type = 'gemini' AND {priced_sql}"
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(priced_cnt, 3);
+        assert_eq!(db.rollup_and_prune(30)?, 4);
+        let rollup_priced_cnt: i64 = lock_conn!(db.conn).query_row(
+            "SELECT COALESCE(SUM(priced_count), 0) FROM usage_daily_rollups WHERE app_type = 'gemini'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(rollup_priced_cnt, 3);
         Ok(())
     }
 }
