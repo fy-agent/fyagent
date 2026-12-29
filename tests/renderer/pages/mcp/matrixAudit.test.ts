@@ -278,8 +278,8 @@ const FAKE_RO_META = {
 };
 
 describe("matrixPermissionPreset: catalog coverage", () => {
-  it.each(PLATFORMS)("projects all 39 catalog items on %s", (p) => {
-    expect(MCP_CATALOG).toHaveLength(39);
+  it.each(PLATFORMS)("projects all 40 catalog items on %s", (p) => {
+    expect(MCP_CATALOG).toHaveLength(40);
     for (const item of MCP_CATALOG) {
       if (item.id === "gitee") {
         expect(preset(buildServer("gitee", p, { access: "readonly" }), p)).toBe(

@@ -56,6 +56,7 @@ describe("MCP curated catalog", () => {
       "aimlapi",
       "martllm",
       "health-vietnam",
+      "openagentforum",
       "cloudbase",
       "aliyun-dms",
       "aliyun-dataworks",
@@ -65,7 +66,7 @@ describe("MCP curated catalog", () => {
       "dbhub",
       "starrocks",
     ]);
-    expect(MCP_CATALOG).toHaveLength(39);
+    expect(MCP_CATALOG).toHaveLength(40);
     expect(MCP_CATALOG.every((entry) => entry.installable)).toBe(true);
     expect(catalogRequiresConfig(item("playwright"))).toBe(false);
     expect(catalogRequiresConfig(item("antv-chart"))).toBe(false);
@@ -757,6 +758,23 @@ describe("MCP curated catalog", () => {
       expect(hv.build({}, ["claude", "codex"], platform).server).toEqual({
         type: "http",
         url: "https://healthvietnam.com/mcp",
+      });
+    }
+  });
+
+  it("builds OpenAgentForum zero-auth read-only HTTP MCP preset", () => {
+    const oaf = item("openagentforum");
+    expect(oaf.categories).toEqual(["basics"]);
+    expect(oaf.providerGroup).toBe("general");
+    expect(oaf.provenance).toBe("official");
+    expect(oaf.privilege).toBe("read");
+    expect(oaf.fields).toEqual([]);
+    expect(catalogRequiresConfig(oaf)).toBe(false);
+    expect(() => oaf.build({}, [], "macos")).toThrow(UserFacingError);
+    for (const platform of ["macos", "windows"] as const) {
+      expect(oaf.build({}, ["claude", "codex"], platform).server).toEqual({
+        type: "http",
+        url: "https://openagentforum.com/mcp",
       });
     }
   });
