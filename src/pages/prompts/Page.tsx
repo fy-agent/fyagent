@@ -3,11 +3,14 @@ import { useCallback, useMemo, useRef, useState, type MouseEvent } from "react";
 import { type BlockerFunction } from "react-router-dom";
 
 import { getPromptAppBrand } from "../../shared/assets/apps";
+import { extractConfigWriteSnapshotId } from "../../shared/features/config-write-receipt";
+import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import {
   errorMessage,
   isNativeOnlyError,
   UserFacingError,
 } from "../../shared/features/helpers";
+import type { ConfigWriteReceipt } from "../../shared/features/ports";
 import { useFeatures } from "../../shared/features/provider";
 import {
   featureKeys,
@@ -524,6 +527,11 @@ function PromptsWorkspace({
     const attemptedTargets = new Set<PromptAppId>();
     const succeeded: PromptAppId[] = [];
     const preservedEnabledTargets: PromptAppId[] = [];
+    const undoableSaves: Array<{
+      snapshotId: string;
+      targetApp: PromptAppId;
+      enabled: boolean;
+    }> = [];
     const failed: Array<{ target: PromptAppId; message: string }> = [];
     let savedCurrentPromptId: string | null = null;
     let allRefreshed = true;
@@ -597,7 +605,7 @@ function PromptsWorkspace({
 
         try {
           if (action === "save-current" || action === "save-draft") {
-            await ports.prompts.upsert(targetApp, {
+            const receipt = await ports.prompts.upsert(targetApp, {
               id: targetId,
               name: trimmedName,
               description: trimmedDesc,
@@ -606,6 +614,10 @@ function PromptsWorkspace({
               createdAt: targetCreatedAt,
               updatedAt: now,
             });
+            const snapshotId = extractConfigWriteSnapshotId(receipt);
+            if (snapshotId) {
+              undoableSaves.push({ snapshotId, targetApp, enabled: false });
+            }
             sessionTargetsRef.current.set(targetApp, {
               id: targetId,
               completedAction: preserveEnabled ? "save-and-enable" : action,
@@ -614,7 +626,7 @@ function PromptsWorkspace({
             if (preserveEnabled) preservedEnabledTargets.push(targetApp);
           } else {
             if (preserveEnabled) {
-              await ports.prompts.upsert(targetApp, {
+              const receipt = await ports.prompts.upsert(targetApp, {
                 id: targetId,
                 name: trimmedName,
                 description: trimmedDesc,
@@ -623,8 +635,12 @@ function PromptsWorkspace({
                 createdAt: targetCreatedAt,
                 updatedAt: now,
               });
+              const snapshotId = extractConfigWriteSnapshotId(receipt);
+              if (snapshotId) {
+                undoableSaves.push({ snapshotId, targetApp, enabled: false });
+              }
             } else {
-              await ports.prompts.upsert(targetApp, {
+              const upsertReceipt = await ports.prompts.upsert(targetApp, {
                 id: targetId,
                 name: trimmedName,
                 description: trimmedDesc,
@@ -633,7 +649,27 @@ function PromptsWorkspace({
                 createdAt: targetCreatedAt,
                 updatedAt: now,
               });
-              await ports.prompts.enable(targetApp, targetId);
+              const enableReceipt = await ports.prompts.enable(
+                targetApp,
+                targetId,
+              );
+              const enableSnapshotId =
+                extractConfigWriteSnapshotId(enableReceipt);
+              const upsertSnapshotId =
+                extractConfigWriteSnapshotId(upsertReceipt);
+              if (enableSnapshotId) {
+                undoableSaves.push({
+                  snapshotId: enableSnapshotId,
+                  targetApp,
+                  enabled: true,
+                });
+              } else if (upsertSnapshotId) {
+                undoableSaves.push({
+                  snapshotId: upsertSnapshotId,
+                  targetApp,
+                  enabled: false,
+                });
+              }
             }
             sessionTargetsRef.current.set(targetApp, {
               id: targetId,
@@ -716,6 +752,20 @@ function PromptsWorkspace({
                   ? "提示词已创建"
                   : "提示词已保存";
     notify({ tone: "success", title: successTitle });
+    for (const saved of undoableSaves) {
+      const verb = saved.enabled
+        ? "保存并启用"
+        : editorSeed.mode === "new"
+          ? "创建"
+          : "更新";
+      notifyUndoableChange({
+        snapshotId: saved.snapshotId,
+        summary: multi
+          ? `${verb} ${APP_LABELS[saved.targetApp]} 提示词「${trimmedName}」`
+          : `${verb}提示词「${trimmedName}」`,
+        apps: [saved.targetApp],
+      });
+    }
   };
 
   const importFromFile = async () => {
@@ -751,11 +801,25 @@ function PromptsWorkspace({
   };
 
   const togglePrompt = async (prompt: ManagedPrompt, enabled: boolean) => {
-    await write(enabled ? "提示词已启用" : "提示词已停用", () =>
-      enabled
-        ? ports.prompts.enable(app, prompt.id)
-        : ports.prompts.upsert(app, { ...prompt, enabled: false }),
+    let writeReceipt: ConfigWriteReceipt | void = undefined;
+    const result = await write(
+      enabled ? "提示词已启用" : "提示词已停用",
+      async () => {
+        writeReceipt = enabled
+          ? await ports.prompts.enable(app, prompt.id)
+          : await ports.prompts.upsert(app, { ...prompt, enabled: false });
+      },
     );
+    if (result === "refreshed") {
+      const snapshotId = extractConfigWriteSnapshotId(writeReceipt);
+      if (snapshotId) {
+        notifyUndoableChange({
+          snapshotId,
+          summary: `${enabled ? "启用" : "停用"}提示词「${prompt.name}」`,
+          apps: [app],
+        });
+      }
+    }
   };
 
   const requestDelete = (prompt: ManagedPrompt) => {
@@ -1038,9 +1102,20 @@ function PromptsWorkspace({
         onConfirm={async () => {
           const target = deleteTarget;
           if (!target) return;
-          const result = await write("提示词已删除", () =>
-            ports.prompts.delete(app, target.id),
-          );
+          let writeReceipt: ConfigWriteReceipt | void = undefined;
+          const result = await write("提示词已删除", async () => {
+            writeReceipt = await ports.prompts.delete(app, target.id);
+          });
+          if (result === "refreshed") {
+            const snapshotId = extractConfigWriteSnapshotId(writeReceipt);
+            if (snapshotId) {
+              notifyUndoableChange({
+                snapshotId,
+                summary: `删除提示词「${target.name}」`,
+                apps: [app],
+              });
+            }
+          }
           if (result !== "failed") setDeleteTarget(null);
         }}
       />

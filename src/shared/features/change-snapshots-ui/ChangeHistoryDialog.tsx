@@ -15,7 +15,6 @@ import {
 } from "../../ui/primitives";
 import {
   confirmUndoConflict,
-  isChangeSnapshotId,
   type ChangeSnapshotSummary,
 } from "../change-snapshots";
 import { useFeatures } from "../provider";
@@ -25,6 +24,12 @@ import {
   formatSnapshotActionLabel,
   formatSnapshotAppLabel,
   formatUndoErrorMessage,
+  resolveSnapshotDomain,
+  resolveSnapshotStatus,
+  SNAPSHOT_DOMAIN_OPTIONS,
+  SNAPSHOT_STATUS_OPTIONS,
+  type SnapshotDomainKey,
+  type SnapshotStatusKey,
 } from "./formatters";
 import {
   InterruptedConfigAction,
@@ -170,7 +175,14 @@ export function ChangeHistoryDialog({
   const closeRef = useRef<HTMLButtonElement>(null);
   const filterRef = useRef<HTMLInputElement>(null);
   const conflictOriginRef = useRef<HTMLElement | null>(null);
-  const [onlyUndoable, setOnlyUndoable] = useState(false);
+  const [domainFilter, setDomainFilter] = useState<"all" | SnapshotDomainKey>(
+    "all",
+  );
+  const [statusFilter, setStatusFilter] = useState<"all" | SnapshotStatusKey>(
+    "all",
+  );
+  const onlyUndoable = statusFilter === "undoable";
+  const hasActiveFilter = domainFilter !== "all" || statusFilter !== "all";
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -189,6 +201,8 @@ export function ChangeHistoryDialog({
     setWasOpen(open);
     setFeedback(null);
     if (!open) {
+      setDomainFilter("all");
+      setStatusFilter("all");
       setConflict(null);
       setConflictError(null);
     }
@@ -219,8 +233,23 @@ export function ChangeHistoryDialog({
   );
 
   const visibleItems = useMemo(
-    () => (onlyUndoable ? allItems.filter(canUndo) : allItems),
-    [allItems, onlyUndoable],
+    () =>
+      allItems.filter((item) => {
+        if (
+          domainFilter !== "all" &&
+          resolveSnapshotDomain(item.actionType) !== domainFilter
+        ) {
+          return false;
+        }
+        if (
+          statusFilter !== "all" &&
+          resolveSnapshotStatus(item).key !== statusFilter
+        ) {
+          return false;
+        }
+        return true;
+      }),
+    [allItems, domainFilter, statusFilter],
   );
 
   const patchSnapshotInCache = useCallback(
@@ -400,13 +429,53 @@ export function ChangeHistoryDialog({
                 <Checkbox
                   ref={filterRef}
                   checked={onlyUndoable}
-                  onCheckedChange={setOnlyUndoable}
+                  onCheckedChange={(checked) =>
+                    setStatusFilter(checked ? "undoable" : "all")
+                  }
                   label="仅看可撤销"
                 />
                 <span>仅看可撤销</span>
               </label>
+              {allItems.length > 0 || hasActiveFilter ? (
+                <div className="fy-change-history-filters">
+                  <select
+                    className="fy-control-select fy-change-history-select"
+                    aria-label="按领域筛选"
+                    value={domainFilter}
+                    onChange={(event) =>
+                      setDomainFilter(
+                        event.target.value as "all" | SnapshotDomainKey,
+                      )
+                    }
+                  >
+                    {SNAPSHOT_DOMAIN_OPTIONS.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    className="fy-control-select fy-change-history-select"
+                    aria-label="按状态筛选"
+                    value={statusFilter}
+                    onChange={(event) =>
+                      setStatusFilter(
+                        event.target.value as "all" | SnapshotStatusKey,
+                      )
+                    }
+                  >
+                    {SNAPSHOT_STATUS_OPTIONS.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : null}
               <span className="fy-change-history-count">
-                共 {allItems.length} 条记录 · 可撤销 {undoableCount} 条
+                {hasActiveFilter
+                  ? `显示 ${visibleItems.length} / 共 ${allItems.length} 条记录 · 可撤销 ${undoableCount} 条`
+                  : `共 ${allItems.length} 条记录 · 可撤销 ${undoableCount} 条`}
               </span>
             </div>
             <Button
@@ -446,12 +515,30 @@ export function ChangeHistoryDialog({
           ) : visibleItems.length === 0 ? (
             <EmptyState
               title={
-                allItems.length === 0 ? "暂无变更记录" : "当前没有可撤销的变更"
+                allItems.length === 0
+                  ? "暂无变更记录"
+                  : onlyUndoable && domainFilter === "all"
+                    ? "当前没有可撤销的变更"
+                    : "当前筛选条件下没有匹配记录"
               }
               description={
                 allItems.length === 0
                   ? "保存模型配置、切换模型或批量分配后，变更记录会自动出现在这里。"
-                  : "取消勾选「仅看可撤销」可查看全部记录。"
+                  : onlyUndoable && domainFilter === "all"
+                    ? "取消勾选「仅看可撤销」可查看全部记录。"
+                    : "切换领域或状态筛选，或重置筛选查看全部记录。"
+              }
+              actions={
+                allItems.length > 0 && hasActiveFilter ? (
+                  <Button
+                    onClick={() => {
+                      setDomainFilter("all");
+                      setStatusFilter("all");
+                    }}
+                  >
+                    重置筛选
+                  </Button>
+                ) : undefined
               }
             />
           ) : (
@@ -462,6 +549,7 @@ export function ChangeHistoryDialog({
             >
               {visibleItems.map((item) => {
                 const action = formatSnapshotActionLabel(item.actionType);
+                const status = resolveSnapshotStatus(item);
                 const { undoneAt } = item;
                 const isUndone = undoneAt !== null;
                 const isExpanded = expandedIds.has(item.snapshotId);
@@ -478,11 +566,13 @@ export function ChangeHistoryDialog({
                       isUndone && "fy-snapshot-entry-undone",
                     )}
                     data-testid="change-snapshot-entry"
+                    data-snapshot-status={status.key}
                   >
                     <div className="fy-snapshot-entry-main">
                       <div className="fy-snapshot-entry-info">
                         <div className="fy-snapshot-meta">
                           <Badge tone={action.tone}>{action.label}</Badge>
+                          <Badge tone={status.tone}>{status.label}</Badge>
                           {item.apps.map((app) => (
                             <Badge key={app} tone="neutral">
                               {formatSnapshotAppLabel(app)}
@@ -499,10 +589,7 @@ export function ChangeHistoryDialog({
                         <p className="fy-snapshot-summary">{item.summary}</p>
                       </div>
                       <div className="fy-snapshot-entry-action">
-                        {item.interrupted === true &&
-                        !isUndone &&
-                        !item.canUndo &&
-                        isChangeSnapshotId(item.snapshotId) ? (
+                        {status.key === "pending_review" ? (
                           <InterruptedConfigAction
                             item={item}
                             disabled={
@@ -520,13 +607,7 @@ export function ChangeHistoryDialog({
                               )
                             }
                           />
-                        ) : !canUndo(item) ? (
-                          <span className="fy-snapshot-undone-tag">
-                            {isUndone
-                              ? `已撤销 · ${formatFullTimestamp(undoneAt)}`
-                              : "无法自动撤销"}
-                          </span>
-                        ) : (
+                        ) : canUndo(item) ? (
                           <Button
                             disabled={undoingId !== null || forcePending}
                             dialogOriginRef={conflictOriginRef}
@@ -534,7 +615,11 @@ export function ChangeHistoryDialog({
                           >
                             {isBusy ? "撤销中…" : "撤销"}
                           </Button>
-                        )}
+                        ) : isUndone ? (
+                          <span className="fy-snapshot-undone-tag">
+                            撤销于 {formatFullTimestamp(undoneAt)}
+                          </span>
+                        ) : null}
                       </div>
                     </div>
                     {item.affectedPaths.length > 0 ? (

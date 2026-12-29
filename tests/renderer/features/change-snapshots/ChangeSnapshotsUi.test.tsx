@@ -20,7 +20,11 @@ import type {
   UndoChangeSnapshotResult,
 } from "@/shared/features/change-snapshots";
 import { ChangeHistoryDialog } from "@/shared/features/change-snapshots-ui/ChangeHistoryDialog";
-import { formatSnapshotActionLabel } from "@/shared/features/change-snapshots-ui/formatters";
+import {
+  formatSnapshotActionLabel,
+  resolveSnapshotDomain,
+  resolveSnapshotStatus,
+} from "@/shared/features/change-snapshots-ui/formatters";
 import { UndoToastRegion } from "@/shared/features/change-snapshots-ui/UndoToastRegion";
 import {
   notifyUndoableChange,
@@ -578,13 +582,203 @@ describe("ChangeHistoryDialog and shell integration", () => {
     );
     const old = (await screen.findByText("旧记录")).closest("article")!;
     expect(old).not.toHaveTextContent("已撤销");
-    expect(old).toHaveTextContent("无法自动撤销");
+    expect(old).toHaveTextContent("不可撤销");
     expect(within(old).queryByRole("button", { name: "撤销" })).toBeNull();
     expect(screen.getByText("共 2 条记录 · 可撤销 1 条")).toBeVisible();
     await user.click(screen.getByRole("checkbox", { name: "仅看可撤销" }));
     expect(screen.queryByText("旧记录")).toBeNull();
     expect(screen.getByText("新记录")).toBeVisible();
     expect(screen.getByRole("button", { name: "撤销" })).toBeEnabled();
+  });
+
+  it("支持按领域与状态筛选并诚实区分 7 类快照状态徽章", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const id = (suffix: string) =>
+      `cccccccc-cccc-4ccc-8ccc-${suffix.padStart(12, "0")}`;
+    const snapshots: ChangeSnapshotSummary[] = [
+      makeSnapshot({
+        snapshotId: id("1"),
+        createdAt: "2026-12-02T07:00:00.000Z",
+        actionType: "mcp.upsert",
+        summary: "添加 MCP 服务",
+        apps: ["claude"],
+        canUndo: true,
+        undoneAt: null,
+      }),
+      makeSnapshot({
+        snapshotId: id("2"),
+        createdAt: "2026-12-02T06:00:00.000Z",
+        actionType: "prompt.enable",
+        summary: "启用提示词",
+        apps: ["codex"],
+        canUndo: false,
+        undoneAt: "2026-12-02T06:10:00.000Z",
+      }),
+      makeSnapshot({
+        snapshotId: id("3"),
+        createdAt: "2026-12-02T05:00:00.000Z",
+        actionType: "prompt.upsert",
+        summary: "保存提示词中途中断",
+        apps: ["claude"],
+        interrupted: true,
+        canUndo: false,
+        undoneAt: null,
+      }),
+      makeSnapshot({
+        snapshotId: id("4"),
+        createdAt: "2026-12-02T04:00:00.000Z",
+        actionType: "mcp.delete",
+        summary: "操作中断，结果未知。已保留核对时的配置。",
+        apps: ["codex"],
+        canUndo: false,
+        undoneAt: null,
+      }),
+      makeSnapshot({
+        snapshotId: id("5"),
+        createdAt: "2026-12-02T03:00:00.000Z",
+        actionType: "skill_batch_assign",
+        summary: "操作中断，已保留恢复资料：批量分配 Skill",
+        apps: ["claude"],
+        canUndo: false,
+        undoneAt: null,
+      }),
+      makeSnapshot({
+        snapshotId: id("6"),
+        createdAt: "2026-12-02T02:00:00.000Z",
+        actionType: "model_save",
+        summary: "旧版变更已隔离，不能直接撤销",
+        apps: ["codex"],
+        affectedPaths: [],
+        canUndo: false,
+        undoneAt: null,
+      }),
+      makeSnapshot({
+        snapshotId: id("7"),
+        createdAt: "2026-12-02T01:00:00.000Z",
+        actionType: "custom_other",
+        summary: "历史配置变更",
+        apps: ["codex"],
+        canUndo: false,
+        undoneAt: null,
+      }),
+    ];
+    ports.changeSnapshots.list = vi.fn(async () => snapshots);
+
+    render(
+      <FeatureProvider ports={ports}>
+        <ChangeHistoryDialog open onClose={vi.fn()} />
+      </FeatureProvider>,
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "变更历史" });
+    const entries = await within(dialog).findAllByTestId(
+      "change-snapshot-entry",
+    );
+    expect(entries).toHaveLength(7);
+
+    // Distinct honest status badges mapped strictly from real snapshot fields
+    expect(entries[0]).toHaveAttribute("data-snapshot-status", "undoable");
+    expect(within(entries[0]).getByText("MCP 保存")).toBeVisible();
+    expect(within(entries[0]).getByText("可撤销")).toBeVisible();
+
+    expect(entries[1]).toHaveAttribute("data-snapshot-status", "undone");
+    expect(within(entries[1]).getByText("提示词启用")).toBeVisible();
+    expect(within(entries[1]).getByText("已撤销")).toBeVisible();
+
+    expect(entries[2]).toHaveAttribute(
+      "data-snapshot-status",
+      "pending_review",
+    );
+    expect(within(entries[2]).getByText("提示词保存")).toBeVisible();
+    expect(within(entries[2]).getByText("待核对")).toBeVisible();
+    expect(
+      within(entries[2]).getByRole("button", { name: "核对中断操作" }),
+    ).toBeVisible();
+
+    expect(entries[3]).toHaveAttribute("data-snapshot-status", "unknown");
+    expect(within(entries[3]).getByText("MCP 删除")).toBeVisible();
+    expect(within(entries[3]).getByText("结果未知")).toBeVisible();
+
+    expect(entries[4]).toHaveAttribute(
+      "data-snapshot-status",
+      "interrupted_unrecovered",
+    );
+    expect(within(entries[4]).getByText("中断未恢复")).toBeVisible();
+
+    expect(entries[5]).toHaveAttribute(
+      "data-snapshot-status",
+      "legacy_quarantined",
+    );
+    expect(within(entries[5]).getByText("旧版已隔离")).toBeVisible();
+
+    expect(entries[6]).toHaveAttribute("data-snapshot-status", "not_undoable");
+    expect(within(entries[6]).getByText("不可撤销")).toBeVisible();
+
+    // Domain filter: MCP -> 2 entries
+    const domainSelect = within(dialog).getByRole("combobox", {
+      name: "按领域筛选",
+    });
+    const statusSelect = within(dialog).getByRole("combobox", {
+      name: "按状态筛选",
+    });
+    const onlyUndoableCheckbox = within(dialog).getByRole("checkbox", {
+      name: "仅看可撤销",
+    });
+
+    await user.selectOptions(domainSelect, "mcp");
+    expect(within(dialog).getAllByTestId("change-snapshot-entry")).toHaveLength(
+      2,
+    );
+    expect(within(dialog).getByText("添加 MCP 服务")).toBeVisible();
+    expect(
+      within(dialog).getByText("操作中断，结果未知。已保留核对时的配置。"),
+    ).toBeVisible();
+
+    // Combine domain + status filter: MCP + 结果未知 -> 1 entry
+    await user.selectOptions(statusSelect, "unknown");
+    expect(within(dialog).getAllByTestId("change-snapshot-entry")).toHaveLength(
+      1,
+    );
+    expect(
+      within(dialog).getByText("操作中断，结果未知。已保留核对时的配置。"),
+    ).toBeVisible();
+    expect(onlyUndoableCheckbox).not.toBeChecked();
+
+    // Status filter syncs with 仅看可撤销 checkbox
+    await user.selectOptions(statusSelect, "undoable");
+    expect(onlyUndoableCheckbox).toBeChecked();
+    expect(within(dialog).getAllByTestId("change-snapshot-entry")).toHaveLength(
+      1,
+    );
+    expect(within(dialog).getByText("添加 MCP 服务")).toBeVisible();
+
+    // Empty combination shows reset filter CTA
+    await user.selectOptions(domainSelect, "prompts");
+    expect(
+      within(dialog).getByText("当前筛选条件下没有匹配记录"),
+    ).toBeVisible();
+    await user.click(within(dialog).getByRole("button", { name: "重置筛选" }));
+    expect(within(dialog).getAllByTestId("change-snapshot-entry")).toHaveLength(
+      7,
+    );
+    expect(onlyUndoableCheckbox).not.toBeChecked();
+
+    // Formatter pure mapping check
+    expect(formatSnapshotActionLabel("prompt.delete")).toEqual({
+      label: "提示词删除",
+      tone: "neutral",
+    });
+    expect(resolveSnapshotDomain("prompt.upsert")).toBe("prompts");
+    expect(resolveSnapshotDomain("mcp.delete")).toBe("mcp");
+    expect(resolveSnapshotDomain("model_switch")).toBe("models");
+    expect(resolveSnapshotDomain("skill_batch_assign")).toBe("skills");
+    expect(resolveSnapshotDomain("unknown_action")).toBe("other");
+    expect(
+      resolveSnapshotStatus(
+        makeSnapshot({ interrupted: true, canUndo: true, undoneAt: null }),
+      ).key,
+    ).toBe("unknown");
   });
 
   it("展开时只有受影响路径能显示已确认的文件变化，缺失或歧义只列路径", async () => {

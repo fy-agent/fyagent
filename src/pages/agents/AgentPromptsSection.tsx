@@ -1,5 +1,7 @@
 import { useState } from "react";
 
+import { extractConfigWriteSnapshotId } from "../../shared/features/config-write-receipt";
+import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import type { ProductDirectoryEntry } from "../../shared/features/directory";
 import { convergeSelection } from "../../shared/features/helpers";
 import { usePrompts } from "../../shared/features/queries";
@@ -44,13 +46,21 @@ function SupportedPromptProjection({
     setPendingId(promptId);
     setFeedback(null);
     try {
-      await ports.prompts.enable(appId, promptId);
+      const receipt = await ports.prompts.enable(appId, promptId);
       const readback = await query.refetch();
       const authoritative = readback.data?.find(
         (prompt) => prompt.id === promptId,
       );
       if (readback.error || !authoritative?.enabled) {
         throw new Error("prompt readback mismatch");
+      }
+      const snapshotId = extractConfigWriteSnapshotId(receipt);
+      if (snapshotId) {
+        notifyUndoableChange({
+          snapshotId,
+          summary: `启用提示词「${authoritative.name}」`,
+          apps: [appId],
+        });
       }
       setFeedback({
         promptId,
