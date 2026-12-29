@@ -52,10 +52,13 @@ struct SessionState {
     active: Option<SessionRoute>,
 }
 
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) type SharedWrapStore = std::sync::Arc<wrap::WrapKeyStore<Box<dyn SecretBackend>>>;
+
 /// These stores belong to the running installation, never the imported DB.
 pub(crate) struct CredentialStores {
     #[cfg(any(test, target_os = "macos"))]
-    pub(crate) wrapped: wrap::WrapKeyStore<Box<dyn SecretBackend>>,
+    pub(crate) wrapped: SharedWrapStore,
     session: session::SessionMemoryBackend,
     session_route: std::sync::Mutex<SessionState>,
     pub(crate) reset_scope: std::sync::Mutex<Option<Vec<(String, String)>>>,
@@ -229,18 +232,29 @@ impl CredentialStores {
         let native: Box<dyn SecretBackend> = Box::new(MemorySecretBackend::new());
         #[cfg(all(target_os = "macos", not(test)))]
         let native: Box<dyn SecretBackend> = Box::new(NativeSecretBackend::new());
+        let local = local_vault::LocalEncryptedVaultBackend::new(root.join("credential-vault"));
+        #[cfg(any(test, target_os = "macos"))]
+        let (local, wrapped) = {
+            let mut local = local;
+            let wrapped = std::sync::Arc::new(wrap::WrapKeyStore::new(
+                root.join("credential-wrap"),
+                native,
+            ));
+            // HeaderContext carries the local store. Share the installation's
+            // single wrap cache so lock/suspend also expires header access.
+            local.wrapped = Some(wrapped.clone());
+            (local, wrapped)
+        };
         Ok(Self {
             #[cfg(any(test, target_os = "macos"))]
-            wrapped: wrap::WrapKeyStore::new(root.join("credential-wrap"), native),
+            wrapped,
             session: Default::default(),
             session_route: std::sync::Mutex::new(SessionState {
                 revision: uuid::Uuid::new_v4(),
                 ..Default::default()
             }),
             reset_scope: Default::default(),
-            local: std::sync::Arc::new(local_vault::LocalEncryptedVaultBackend::new(
-                root.join("credential-vault"),
-            )),
+            local: std::sync::Arc::new(local),
             #[cfg(test)]
             _dir: dir,
         })

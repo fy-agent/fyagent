@@ -5,6 +5,8 @@ use crate::services::secret::{
     DecodeSecret, SecretAvailability, SecretBackend, SecretErrorCode, SecretHandle, SecretMaterial,
     SecretPurpose, SecretService, SecretServiceError,
 };
+#[cfg(any(test, target_os = "macos"))]
+use crate::services::secret::{wrap::WrappedBinding, SharedWrapStore};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -19,8 +21,16 @@ pub(super) struct Credentials<'a> {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "backend", rename_all = "camelCase", deny_unknown_fields)]
 enum Binding {
-    Native { handle: SecretHandle },
-    LocalVault { binding: VaultBinding },
+    Native {
+        handle: SecretHandle,
+    },
+    LocalVault {
+        binding: VaultBinding,
+    },
+    #[cfg(any(test, target_os = "macos"))]
+    Wrapped {
+        binding: WrappedBinding,
+    },
 }
 
 impl From<SecretServiceError> for HeaderError {
@@ -58,6 +68,13 @@ impl Credentials<'_> {
     fn vault(&self) -> Result<&LocalEncryptedVaultBackend, HeaderError> {
         self.vault.ok_or(HeaderCode::CredentialUnavailable.into())
     }
+    #[cfg(any(test, target_os = "macos"))]
+    fn wrapped(&self) -> Result<&SharedWrapStore, HeaderError> {
+        self.vault()?
+            .wrapped
+            .as_ref()
+            .ok_or(HeaderCode::CredentialUnavailable.into())
+    }
     fn read(&self, binding: &Binding, tag: &str) -> Result<Zeroizing<String>, HeaderError> {
         let callback = DecodeSecret::new(|bytes: &[u8]| {
             let raw = bytes
@@ -71,6 +88,10 @@ impl Credentials<'_> {
             Binding::Native { handle } => self.native.with_material(handle, PURPOSE, callback)?,
             Binding::LocalVault { binding } => {
                 self.vault()?.with_material(binding, PURPOSE, callback)?
+            }
+            #[cfg(any(test, target_os = "macos"))]
+            Binding::Wrapped { binding } => {
+                self.wrapped()?.with_material(binding, PURPOSE, callback)?
             }
         }
     }
@@ -180,6 +201,16 @@ impl Credentials<'_> {
                 Ok(self.native.probe(handle, PURPOSE)?.availability()
                     == SecretAvailability::Missing)
             }
+            #[cfg(any(test, target_os = "macos"))]
+            Binding::Wrapped { binding } => match self.wrapped()?.with_material(
+                binding,
+                PURPOSE,
+                DecodeSecret::new(|_: &[u8]| ()),
+            ) {
+                Err(VaultError::Missing) => Ok(true),
+                Ok(()) => Ok(false),
+                Err(err) => Err(err.into()),
+            },
             Binding::LocalVault { binding } => match self.vault()?.with_material(
                 binding,
                 PURPOSE,
@@ -217,6 +248,15 @@ impl Credentials<'_> {
                 match &binding {
                     Binding::Native { handle } => {
                         self.native.delete(handle)?;
+                    }
+                    #[cfg(any(test, target_os = "macos"))]
+                    Binding::Wrapped { binding } => {
+                        let wrapped = self.wrapped()?;
+                        wrapped.remove(
+                            &uuid::Uuid::new_v4().to_string(),
+                            wrapped.revision()?,
+                            binding,
+                        )?;
                     }
                     Binding::LocalVault { binding } => {
                         let vault = self.vault()?;
@@ -395,5 +435,157 @@ mod tests {
         credentials.cleanup(&ledger, a.owner).unwrap();
         assert!(ledger.orphans(a.owner).unwrap().is_empty());
         assert!(!memory.contains(handle.secret_ref()));
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    #[test]
+    fn wrapped_binding_roundtrip_absent_cleanup_and_missing_key_fail_closed() {
+        use crate::services::secret::wrap::WrapKeyStore;
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().canonicalize().unwrap().join("headers.sqlite3");
+        std::fs::File::create(&db_path).unwrap();
+        let mut ledger = Ledger::open(&db_path, true).unwrap();
+        let memory = MemorySecretBackend::new();
+        let service: Native = SecretService::new(Box::new(memory.clone()));
+        let mut local = LocalEncryptedVaultBackend::new(temp.path().join("local"));
+        let wrapped = std::sync::Arc::new(WrapKeyStore::new(
+            temp.path().join("wrap"),
+            Box::new(memory.clone()) as Box<dyn SecretBackend>,
+        ));
+        local.wrapped = Some(wrapped.clone());
+        let credentials = Credentials {
+            native: &service,
+            vault: Some(&local),
+        };
+        let a = Admission {
+            operation: "op-wrap-1",
+            stamp: "s1",
+            preview: "p1",
+            provider: "provider-w",
+            owner: "owner-w",
+            origin: "https://gateway.invalid",
+            expected: 0,
+        };
+        ledger.admit(&a).unwrap();
+        let row = sample();
+        let reference = "hc_wrapped_test";
+        let header_tag = tag(
+            a.owner,
+            a.provider,
+            &row.id,
+            row.name.as_str(),
+            a.origin,
+            reference,
+        );
+        let mut bytes = Vec::with_capacity(header_tag.len() + row.value.len());
+        bytes.extend_from_slice(header_tag.as_bytes());
+        bytes.extend_from_slice(row.value.as_bytes());
+        let secret = SecretMaterial::from_native_input(bytes, PURPOSE).unwrap();
+        let wrapped_binding = wrapped
+            .create_new(&uuid::Uuid::new_v4().to_string(), 0, secret)
+            .unwrap();
+        let binding = Binding::Wrapped {
+            binding: wrapped_binding.clone(),
+        };
+        ledger
+            .reserve(
+                &a,
+                &row.id,
+                row.name.as_str(),
+                reference,
+                &serde_json::to_string(&binding).unwrap(),
+            )
+            .unwrap();
+        ledger
+            .publishing(
+                &a,
+                &[Row {
+                    id: row.id.clone(),
+                    name: row.original_name.clone(),
+                    source: "credential".into(),
+                    argument: reference.into(),
+                    sensitive: true,
+                }],
+            )
+            .unwrap();
+        ledger.verified(&a, "proof").unwrap();
+        ledger.finish(&a, "definition", "proof").unwrap();
+        let set = ledger.get(a.provider).unwrap().unwrap();
+        assert_eq!(
+            credentials
+                .resolve(
+                    &ledger,
+                    a.provider,
+                    &set,
+                    &row.id,
+                    row.name.as_str(),
+                    reference
+                )
+                .unwrap()
+                .as_str(),
+            row.value.as_str()
+        );
+        assert!(!credentials.absent(&binding).unwrap());
+
+        // Missing wrap key must fail closed as CredentialUnavailable (not Missing).
+        assert_eq!(
+            HeaderError::from(VaultError::WrapKeyMissing).code,
+            HeaderCode::CredentialUnavailable
+        );
+
+        // Cleanup of an orphaned wrapped binding removes it and clears the ledger row.
+        let op2 = Admission {
+            operation: "op-wrap-2",
+            preview: "p2",
+            expected: 1,
+            ..a
+        };
+        ledger.admit(&op2).unwrap();
+        let orphan_ref = "hc_wrapped_orphan";
+        let orphan_tag = tag(
+            op2.owner,
+            op2.provider,
+            &row.id,
+            row.name.as_str(),
+            op2.origin,
+            orphan_ref,
+        );
+        let mut orphan_bytes = Vec::with_capacity(orphan_tag.len() + row.value.len());
+        orphan_bytes.extend_from_slice(orphan_tag.as_bytes());
+        orphan_bytes.extend_from_slice(row.value.as_bytes());
+        let orphan_secret = SecretMaterial::from_native_input(orphan_bytes, PURPOSE).unwrap();
+        let orphan_binding = Binding::Wrapped {
+            binding: wrapped
+                .create_new(&uuid::Uuid::new_v4().to_string(), 1, orphan_secret)
+                .unwrap(),
+        };
+        ledger
+            .reserve(
+                &op2,
+                &row.id,
+                row.name.as_str(),
+                orphan_ref,
+                &serde_json::to_string(&orphan_binding).unwrap(),
+            )
+            .unwrap();
+        ledger.abort(op2.operation, false).unwrap();
+        credentials.cleanup(&ledger, a.owner).unwrap();
+        assert!(ledger.orphans(a.owner).unwrap().is_empty());
+        assert!(credentials.absent(&orphan_binding).unwrap());
+        // Original published wrapped binding remains readable.
+        assert_eq!(
+            credentials
+                .resolve(
+                    &ledger,
+                    a.provider,
+                    &set,
+                    &row.id,
+                    row.name.as_str(),
+                    reference
+                )
+                .unwrap()
+                .as_str(),
+            row.value.as_str()
+        );
     }
 }
