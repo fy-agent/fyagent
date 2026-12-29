@@ -24,7 +24,6 @@ import {
 import { useFeatures } from "../../shared/features/provider";
 import { formatTransferPercent } from "../../shared/features/transfer-projection";
 import {
-  AGENT_CATALOG_IDS,
   isOfficialOnlyAgent,
   type AgentCatalogEntry,
   type AgentCatalogId,
@@ -47,6 +46,7 @@ import {
   hasPendingAgentDirectoryReorder,
 } from "./agentDirectoryOrder";
 import {
+  DEFAULT_AGENT_DIRECTORY_SCAN_IDS,
   isAgentExistenceProven,
   observeAgentDirectoryRow,
   type AgentDirectoryRowObservation,
@@ -125,6 +125,9 @@ function rowStatusBadge(observation: AgentDirectoryRowObservation): {
   if (observation.kind === "unavailable") {
     return { label: "当前不可用", status: "unknown" };
   }
+  if (observation.kind === "unsupported") {
+    return { label: "暂不支持", status: "unknown" };
+  }
   return null;
 }
 
@@ -132,6 +135,9 @@ function configurationObservationCopy(
   entryId: AgentCatalogId,
   observation: AgentDirectoryRowObservation,
 ): string | null {
+  if (observation.kind === "unsupported") {
+    return "默认扫描已跳过，暂不支持在 FyAgent 中配置模型。";
+  }
   if (entryId === "omp" && observation.kind === "not_installed") {
     return "可提前配置，安装后生效。";
   }
@@ -806,7 +812,7 @@ export function AgentDirectory({
             <span>已发现 {discoveredCount} 个</span>
           </div>
           <progress
-            max={AGENT_CATALOG_IDS.length}
+            max={DEFAULT_AGENT_DIRECTORY_SCAN_IDS.length}
             value={state.settledIds.length}
             aria-label="扫描进度"
           />

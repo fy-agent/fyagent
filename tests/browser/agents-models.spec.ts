@@ -32,7 +32,6 @@ const modelTargetOrder = [
   "Oh My Pi (omp)",
   "Grok Build",
   "QoderWork CN",
-  "TRAE Work CN",
 ] as const;
 
 const modelTargetIconSources = [
@@ -43,7 +42,6 @@ const modelTargetIconSources = [
   "inline-svg",
   "inline-svg",
   "qoderwork.png",
-  "trae-work.png",
 ] as const;
 
 function agentSelector(page: Parameters<typeof openRendererPage>[0]): Locator {
@@ -106,9 +104,9 @@ test("Agent directory keeps exact native order and accessible configuration entr
       })),
     ),
   ).toEqual(
-    agentOrder.map(() => ({
+    agentOrder.map((name) => ({
       tagName: "ARTICLE",
-      configureTabIndex: 0,
+      configureTabIndex: name === "TRAE Work CN" ? -1 : 0,
     })),
   );
 
@@ -149,9 +147,13 @@ test("Agent directory keeps exact native order and accessible configuration entr
     artworkWidth: 48,
     artworkHeight: 48,
   });
-  await agentItem(page, "TRAE Work CN")
-    .getByRole("button", { name: "进行配置" })
-    .click();
+  await expect(
+    agentItem(page, "TRAE Work CN").getByRole("button", { name: "进行配置" }),
+  ).toHaveCount(0);
+  await expect(
+    agentItem(page, "TRAE Work CN").getByText("暂不支持", { exact: true }),
+  ).toBeVisible();
+  await openRendererPage(page, "/agents?target=trae-work&section=models");
   await expect(page).toHaveURL(
     /#\/connections\/software\?target=trae-work&section=models$/,
   );
@@ -351,7 +353,7 @@ test("Agent catalog failure stays explicit and never falls back to a static supp
   await expectHealthyPage(page, health);
 });
 
-test("Models keeps eight targets and reads TRAE model IDs natively", async ({
+test("Models keeps seven default targets and reads TRAE model IDs when explicitly opened", async ({
   page,
 }) => {
   await installRichTauriFeatureFixture(page);
@@ -361,7 +363,8 @@ test("Models keeps eight targets and reads TRAE model IDs natively", async ({
   const modelPage = page.getByTestId("models-page");
   await expect(modelPage).toBeVisible();
   const targetButtons = modelPage.locator('[data-testid^="model-target-"]');
-  await expect(targetButtons).toHaveCount(8);
+  await expect(targetButtons).toHaveCount(7);
+  await expect(page.getByTestId("model-target-trae")).toHaveCount(0);
   expect(
     await targetButtons.evaluateAll((elements) =>
       elements.map(
@@ -370,7 +373,7 @@ test("Models keeps eight targets and reads TRAE model IDs natively", async ({
     ),
   ).toEqual([...modelTargetOrder]);
   const targetIcons = targetButtons.locator("img");
-  await expect(targetIcons).toHaveCount(8);
+  await expect(targetIcons).toHaveCount(7);
   const icons = await targetIcons.evaluateAll((elements) =>
     elements.map((element) => ({
       src: (element as HTMLImageElement).src,
@@ -442,7 +445,11 @@ test("Models keeps eight targets and reads TRAE model IDs natively", async ({
   await expect(page.getByRole("region", { name: "账号订阅设置" })).toHaveCount(
     0,
   );
-  await chooseTarget("trae");
+  await openRendererPage(page, "/models?target=trae");
+  await expect(page.getByTestId("model-target-trae")).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
   await expect(page.getByRole("region", { name: "账号订阅设置" })).toHaveCount(
     0,
   );

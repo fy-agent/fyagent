@@ -2,16 +2,14 @@ import { useCallback, useEffect, useReducer, useRef } from "react";
 
 import type { AgentInstallReadiness } from "../../shared/features/agent-install-readiness";
 import { useAgentInstallReadiness } from "../../shared/features/queries";
-import {
-  AGENT_CATALOG_IDS,
-  type AgentCatalogId,
-} from "../../shared/features/types";
+import type { AgentCatalogId } from "../../shared/features/types";
 
 import {
   buildCommittedAgentDirectoryLayout,
   initialCommittedAgentDirectoryLayout,
   type CommittedAgentDirectoryLayout,
 } from "./agentDirectoryOrder";
+import { DEFAULT_AGENT_DIRECTORY_SCAN_IDS } from "./agentDirectoryScanProjection";
 
 type ScanStatus = "idle" | "scanning" | "complete";
 
@@ -224,7 +222,7 @@ export function useAgentDirectoryScan(options?: UseAgentDirectoryScanOptions) {
     };
     dispatch({ type: "start", requestId, trigger });
     void Promise.all(
-      AGENT_CATALOG_IDS.map(async (agentId) => {
+      DEFAULT_AGENT_DIRECTORY_SCAN_IDS.map(async (agentId) => {
         try {
           const result = await queriesRef.current[agentId].refetch();
           if (!mountedRef.current) return;
@@ -314,6 +312,7 @@ export type AgentDirectoryScanController = ReturnType<
 >;
 
 export {
+  DEFAULT_AGENT_DIRECTORY_SCAN_IDS,
   isAgentExistenceProven,
   observeAgentDirectoryRow,
 } from "./agentDirectoryScanProjection";
