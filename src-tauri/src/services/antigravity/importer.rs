@@ -381,6 +381,11 @@ fn redact_cli_args(args: &[String]) -> Vec<String> {
             continue;
         }
 
+        if looks_like_url(arg) {
+            result.push(sanitize_url_for_preview(arg));
+            continue;
+        }
+
         if let Some((flag, _value)) = arg.split_once('=') {
             let trimmed_flag = flag.trim_start_matches('-');
             if is_sensitive_flag_name(trimmed_flag) {
@@ -402,11 +407,6 @@ fn redact_cli_args(args: &[String]) -> Vec<String> {
 
         if contains_bearer_or_secret_value(arg) {
             result.push(REDACTED_VALUE.to_string());
-            continue;
-        }
-
-        if looks_like_url(arg) {
-            result.push(sanitize_url_for_preview(arg));
             continue;
         }
 
@@ -450,7 +450,10 @@ fn contains_bearer_or_secret_value(text: &str) -> bool {
 }
 
 fn looks_like_url(text: &str) -> bool {
-    text.starts_with("http://") || text.starts_with("https://")
+    let trimmed = text.trim_start();
+    trimmed.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
 }
 
 pub(crate) fn preview_skills(

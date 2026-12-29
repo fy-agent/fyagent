@@ -197,7 +197,7 @@ fn importer_redacts_mcp_secrets_completely() {
             "mcpServers": {{
                 "local-stdio": {{
                     "command": "node",
-                    "args": ["server.js", "--api-key={secret_arg}", "--token", "ANOTHER_SECRET_222", "--port", "3000"],
+                    "args": ["server.js", "--api-key={secret_arg}", "--token", "ANOTHER_SECRET_222", "--port", "3000", "HTTPS://user:pass@example.com/cli?api_key={secret_query}#frag", "--endpoint=HtTp://user:pass@example.com/alt?token={secret_arg}#frag"],
                     "env": {{
                         "GEMINI_API_KEY": "{secret_env}",
                         "SAFE_FLAG": "NORMAL_NON_SECRET_VALUE"
@@ -251,6 +251,8 @@ fn importer_redacts_mcp_secrets_completely() {
     assert_eq!(stdio.args_redacted[3], REDACTED_VALUE);
     assert_eq!(stdio.args_redacted[4], "--port");
     assert_eq!(stdio.args_redacted[5], "3000");
+    assert_eq!(stdio.args_redacted[6], "https://example.com/cli");
+    assert_eq!(stdio.args_redacted[7], "--endpoint=http://example.com/alt");
     assert_eq!(stdio.env_keys.len(), 2);
     assert_eq!(stdio.env_keys[0].name, "GEMINI_API_KEY");
     assert!(stdio.env_keys[0].sensitive);
