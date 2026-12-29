@@ -12,6 +12,8 @@ pub(crate) mod legacy;
 mod recovery;
 mod trusted_path;
 pub(crate) use recovery::try_replace_rotating_auth;
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use trusted_path::set_fixture_owner;
 pub(crate) use trusted_path::{resolved_parent, Identity, Parent};
 
 pub(crate) use recovery::{

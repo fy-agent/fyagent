@@ -171,7 +171,7 @@
     ],
     [
       "src-tauri/src/config.rs",
-      "2348fa3a0231c900781e309f3c1714438bc049280f781a7e145fc30cf1f3349e"
+      "7746cc7725b237a48ec23ca8fa4eee5d4d0a8b7db83433673889d49e90d6e077"
     ],
     [
       "src-tauri/src/config/legacy.rs",
@@ -183,7 +183,7 @@
     ],
     [
       "src-tauri/src/config/trusted_path.rs",
-      "2762dffea5be511fba1fe88099dde9a15bb941ad3a429625027204cf650834b9"
+      "9a4afbac1ad37222325633e34c55ae64c60d045bd34fbb5dc55c79bac4bec6be"
     ],
     [
       "src-tauri/src/database/backup.rs",
@@ -403,7 +403,7 @@
     ],
     [
       "src-tauri/src/services/provider/mod.rs",
-      "ed08dceb27077e3f9727c4737d018bb2551972e78b36a786f43223ac2a71bcf9"
+      "db8a3a434add57f3aa8882631614880e0ecd34dbaaf08b7e973689d28841f13a"
     ],
     [
       "src-tauri/src/services/provider/opencode_tests.rs",
@@ -603,7 +603,7 @@
     ],
     [
       "src-tauri/src/settings.rs",
-      "f84bfd6af98244f73781772eb2e042c37a4cc4724517a05e799397a5d13c1577"
+      "a1398614bd90d539ef1c9af0cebc73fd5d169e6318e8bcb0648f185cd1dbb6f0"
     ],
     [
       "src-tauri/src/tray.rs",
@@ -611,11 +611,11 @@
     ],
     [
       "src-tauri/src/updater/cache.rs",
-      "8f09ef3a891c23c3545e6e8ddd8ea6dfed2451028c553fad40b4e284a89740b4"
+      "6d563b1e5cf89c746946b51aa151466cc6a65924845907e210f52ed7cf2da017"
     ],
     [
       "src-tauri/src/updater/cache/tests.rs",
-      "6c730ae1d13526632d1fd6339867f56a7c83f622ff1ee0ec268b916a7bebdef5"
+      "5bf3f5f3f611faf3c5df7b36cfd056aaaf5285cf84750dc37b3cf613a655bda1"
     ],
     [
       "src-tauri/src/updater/handoff.rs",
