@@ -95,6 +95,8 @@ pub(crate) trait MigrationTarget {
 }
 
 pub(super) mod storage;
+pub(crate) const MAX_IDLE_SECONDS: u64 = storage::MAX_IDLE_SECONDS;
+pub(crate) const MIN_IDLE_SECONDS: u64 = storage::MIN_IDLE_SECONDS;
 
 pub(super) fn validate_operation(operation: &str) -> Result<uuid::Uuid, VaultError> {
     let id = uuid::Uuid::parse_str(operation).map_err(|_| VaultError::InvalidInput)?;
@@ -221,6 +223,8 @@ fn wall_clock() -> u64 {
 
 pub(crate) struct LocalEncryptedVaultBackend {
     root: PathBuf,
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) wrapped: Option<super::SharedWrapStore>,
     state: Mutex<State>,
     clock: fn() -> u64,
 }
@@ -229,9 +233,11 @@ impl LocalEncryptedVaultBackend {
     pub(crate) fn new(root: PathBuf) -> Self {
         Self {
             root,
+            #[cfg(any(test, target_os = "macos"))]
+            wrapped: None,
             state: Mutex::new(State {
                 open: None,
-                idle: Duration::from_secs(900),
+                idle: Duration::from_secs(storage::DEFAULT_IDLE_SECONDS),
                 confirmation: None,
             }),
             clock: wall_clock,
@@ -247,6 +253,7 @@ impl LocalEncryptedVaultBackend {
     }
     fn transaction(&self, s: &mut State) -> Result<Transaction, VaultError> {
         let txn = Transaction::open(&self.root).inspect_err(|_| s.open = None)?;
+        s.idle = Duration::from_secs(txn.idle_seconds());
         s.validate(&txn, (self.clock)())?;
         Ok(txn)
     }
@@ -268,11 +275,12 @@ impl LocalEncryptedVaultBackend {
         }
     }
     pub(crate) fn set_idle_seconds(&self, seconds: u64) -> Result<(), VaultError> {
-        if seconds == 0 {
+        if !(MIN_IDLE_SECONDS..=MAX_IDLE_SECONDS).contains(&seconds) {
             return Err(VaultError::InvalidInput);
         }
         let mut s = self.state();
-        s.expire((self.clock)());
+        let mut txn = self.transaction(&mut s)?;
+        txn.set_idle_seconds(seconds)?;
         s.idle = Duration::from_secs(seconds);
         s.expire((self.clock)());
         Ok(())

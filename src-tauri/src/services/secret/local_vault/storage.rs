@@ -16,7 +16,14 @@ use std::path::{Path, PathBuf};
 const GUARD: &str = "security.json";
 const DATA: &str = "vault.json";
 const LIMIT: u64 = 16 * 1024 * 1024;
+pub(super) const DEFAULT_IDLE_SECONDS: u64 = 900;
+pub(super) const MIN_IDLE_SECONDS: u64 = 60;
+pub(super) const MAX_IDLE_SECONDS: u64 = 3600;
 type Hash = [u8; 32];
+
+fn default_idle_seconds() -> u64 {
+    DEFAULT_IDLE_SECONDS
+}
 
 pub(in crate::services::secret) struct PrivateFiles {
     path: PathBuf,
@@ -177,6 +184,8 @@ struct Guard {
     pending: Option<Generation>,
     failures: u32,
     retry_at: u64,
+    #[serde(default = "default_idle_seconds")]
+    idle_seconds: u64,
 }
 impl Default for Guard {
     fn default() -> Self {
@@ -190,6 +199,7 @@ impl Default for Guard {
             pending: None,
             failures: 0,
             retry_at: 0,
+            idle_seconds: DEFAULT_IDLE_SECONDS,
         }
     }
 }
@@ -238,8 +248,20 @@ impl Transaction {
         }
         Ok(())
     }
-    fn save_guard(&self) -> Result<(), VaultError> {
+    pub(super) fn save_guard(&self) -> Result<(), VaultError> {
         self.files.set(GUARD, &json(&self.guard)?)
+    }
+    pub(super) fn idle_seconds(&self) -> u64 {
+        self.guard
+            .idle_seconds
+            .clamp(MIN_IDLE_SECONDS, MAX_IDLE_SECONDS)
+    }
+    pub(super) fn set_idle_seconds(&mut self, seconds: u64) -> Result<(), VaultError> {
+        if !(MIN_IDLE_SECONDS..=MAX_IDLE_SECONDS).contains(&seconds) {
+            return Err(VaultError::InvalidInput);
+        }
+        self.guard.idle_seconds = seconds;
+        self.save_guard()
     }
     pub(super) fn remaining(&self, now: u64) -> u64 {
         self.guard.retry_at.saturating_sub(now)
@@ -430,5 +452,39 @@ mod tests {
         let txn = Transaction::open(&path).unwrap();
         assert_eq!(txn.revision(), 0);
         assert!(txn.document.is_none() && txn.guard.pending.is_none());
+    }
+    #[test]
+    fn idle_seconds_persists_across_reopen_and_clamps_corrupt_values() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("vault");
+        let mut txn = Transaction::open(&path).unwrap();
+        assert_eq!(txn.idle_seconds(), DEFAULT_IDLE_SECONDS);
+        assert_eq!(txn.set_idle_seconds(0), Err(VaultError::InvalidInput));
+        assert_eq!(txn.set_idle_seconds(59), Err(VaultError::InvalidInput));
+        assert_eq!(txn.set_idle_seconds(3601), Err(VaultError::InvalidInput));
+        txn.set_idle_seconds(300).unwrap();
+        drop(txn);
+
+        let reopened = Transaction::open(&path).unwrap();
+        assert_eq!(reopened.idle_seconds(), 300);
+        let guard_path = path.join(GUARD);
+        let raw = std::fs::read(&guard_path).unwrap();
+        let mut parsed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        drop(reopened);
+
+        // Legacy guard without idleSeconds falls back to default (900).
+        parsed.as_object_mut().unwrap().remove("idleSeconds");
+        std::fs::write(&guard_path, serde_json::to_vec(&parsed).unwrap()).unwrap();
+        assert_eq!(
+            Transaction::open(&path).unwrap().idle_seconds(),
+            DEFAULT_IDLE_SECONDS
+        );
+
+        // Corrupt out-of-range values clamp safely to [MIN, MAX].
+        for (input, expected) in [(0u64, MIN_IDLE_SECONDS), (99_999u64, MAX_IDLE_SECONDS)] {
+            parsed["idleSeconds"] = serde_json::json!(input);
+            std::fs::write(&guard_path, serde_json::to_vec(&parsed).unwrap()).unwrap();
+            assert_eq!(Transaction::open(&path).unwrap().idle_seconds(), expected);
+        }
     }
 }
