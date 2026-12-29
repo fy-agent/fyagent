@@ -56,6 +56,7 @@ describe("MCP curated catalog", () => {
       "aimlapi",
       "martllm",
       "health-vietnam",
+      "battle-training",
       "cloudbase",
       "aliyun-dms",
       "aliyun-dataworks",
@@ -65,7 +66,7 @@ describe("MCP curated catalog", () => {
       "dbhub",
       "starrocks",
     ]);
-    expect(MCP_CATALOG).toHaveLength(39);
+    expect(MCP_CATALOG).toHaveLength(40);
     expect(MCP_CATALOG.every((entry) => entry.installable)).toBe(true);
     expect(catalogRequiresConfig(item("playwright"))).toBe(false);
     expect(catalogRequiresConfig(item("antv-chart"))).toBe(false);
@@ -757,6 +758,23 @@ describe("MCP curated catalog", () => {
       expect(hv.build({}, ["claude", "codex"], platform).server).toEqual({
         type: "http",
         url: "https://healthvietnam.com/mcp",
+      });
+    }
+  });
+
+  it("builds battle.training remote HTTP MCP preset with write privilege", () => {
+    const bt = item("battle-training");
+    expect(bt.categories).toEqual(["devtools"]);
+    expect(bt.providerGroup).toBe("general");
+    expect(bt.provenance).toBe("official");
+    expect(bt.privilege).toBe("write");
+    expect(bt.fields).toEqual([]);
+    expect(catalogRequiresConfig(bt)).toBe(false);
+    expect(() => bt.build({}, [], "macos")).toThrow(UserFacingError);
+    for (const platform of ["macos", "windows"] as const) {
+      expect(bt.build({}, ["claude", "codex"], platform).server).toEqual({
+        type: "http",
+        url: "https://api.battle.training/mcp",
       });
     }
   });
