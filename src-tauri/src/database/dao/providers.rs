@@ -183,12 +183,34 @@ impl Database {
         provider: &Provider,
     ) -> Result<(), AppError> {
         let mut conn = lock_conn!(self.conn);
-        let tx = conn
-            .transaction()
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let tx = conn.transaction()?;
+        Self::write_provider_record(&tx, app_type, provider, false)?;
+        tx.commit()?;
+        Ok(())
+    }
 
+    pub(crate) fn save_verified_credential_record(
+        &self,
+        app_type: &str,
+        provider: &Provider,
+    ) -> Result<(), AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        Self::write_provider_record(&tx, app_type, provider, true)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_provider_record(
+        tx: &rusqlite::Transaction<'_>,
+        app_type: &str,
+        provider: &Provider,
+        verify_credentials: bool,
+    ) -> Result<(), AppError> {
         let mut meta_clone = provider.meta.clone().unwrap_or_default();
         let endpoints = std::mem::take(&mut meta_clone.custom_endpoints);
+        let config = crate::database::to_json_string(&provider.settings_config)?;
+        let meta = crate::database::to_json_string(&meta_clone)?;
 
         let existing: Option<(bool, bool)> = tx
             .query_row(
@@ -196,7 +218,7 @@ impl Database {
                 params![provider.id, app_type],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .ok();
+            .optional()?;
 
         let is_update = existing.is_some();
         let (is_current, in_failover_queue) =
@@ -220,9 +242,7 @@ impl Database {
                 WHERE id = ?13 AND app_type = ?14",
                 params![
                     provider.name,
-                    serde_json::to_string(&provider.settings_config).map_err(|e| {
-                        AppError::Database(format!("Failed to serialize settings_config: {e}"))
-                    })?,
+                    config,
                     provider.website_url,
                     provider.category,
                     provider.created_at,
@@ -230,9 +250,7 @@ impl Database {
                     provider.notes,
                     provider.icon,
                     provider.icon_color,
-                    serde_json::to_string(&meta_clone).map_err(|e| AppError::Database(format!(
-                        "Failed to serialize meta: {e}"
-                    )))?,
+                    meta,
                     is_current,
                     in_failover_queue,
                     provider.id,
@@ -250,8 +268,7 @@ impl Database {
                     provider.id,
                     app_type,
                     provider.name,
-                    serde_json::to_string(&provider.settings_config)
-                        .map_err(|e| AppError::Database(format!("Failed to serialize settings_config: {e}")))?,
+                    config,
                     provider.website_url,
                     provider.category,
                     provider.created_at,
@@ -259,8 +276,7 @@ impl Database {
                     provider.notes,
                     provider.icon,
                     provider.icon_color,
-                    serde_json::to_string(&meta_clone)
-                        .map_err(|e| AppError::Database(format!("Failed to serialize meta: {e}")))?,
+                    meta,
                     is_current,
                     in_failover_queue,
                 ],
@@ -277,7 +293,82 @@ impl Database {
             }
         }
 
-        tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
+        if verify_credentials && !tx.query_row(
+            "SELECT settings_config = ?3 AND meta = ?4 FROM providers WHERE id = ?1 AND app_type = ?2",
+            params![provider.id, app_type, config, meta],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(AppError::Conflict("供应商凭据".into()));
+        }
+        Ok(())
+    }
+
+    /// Compare the actual stored columns, not a decoded Provider: decoding can
+    /// drop unknown metadata or turn malformed JSON into a default value.
+    pub(crate) fn restore_provider_if_owned(
+        &self,
+        app: &str,
+        written: &Provider,
+        previous: Option<&Provider>,
+        was_current: bool,
+    ) -> Result<(), AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        let mut meta = written.meta.clone().unwrap_or_default();
+        let endpoints = std::mem::take(&mut meta.custom_endpoints);
+        let owned = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM providers WHERE id=?1 AND app_type=?2
+             AND name=?3 AND settings_config=?4 AND website_url IS ?5 AND category IS ?6
+             AND created_at IS ?7 AND sort_index IS ?8 AND notes IS ?9 AND icon IS ?10
+             AND icon_color IS ?11 AND meta=?12 AND in_failover_queue=?13 AND is_current=?14)",
+            params![
+                written.id,
+                app,
+                written.name,
+                crate::database::to_json_string(&written.settings_config)?,
+                written.website_url,
+                written.category,
+                written.created_at,
+                written.sort_index,
+                written.notes,
+                written.icon,
+                written.icon_color,
+                crate::database::to_json_string(&meta)?,
+                written.in_failover_queue,
+                was_current
+            ],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !owned {
+            return Err(AppError::Conflict("供应商配置".into()));
+        }
+        if let Some(previous) = previous {
+            Self::write_provider_record(&tx, app, previous, false)?;
+        } else {
+            // Deleting a new row also cascades to its dependents. A later
+            // endpoint or health write is not part of this activation.
+            let mut stmt = tx.prepare(
+                "SELECT url, added_at FROM provider_endpoints WHERE provider_id=?1 AND app_type=?2",
+            )?;
+            let mut rows = stmt.query(params![written.id, app])?;
+            let mut remaining = endpoints;
+            while let Some(row) = rows.next()? {
+                let url: String = row.get(0)?;
+                if remaining.remove(&url).map(|e| e.added_at) != Some(row.get(1)?) {
+                    return Err(AppError::Conflict("供应商关联记录".into()));
+                }
+            }
+            if !remaining.is_empty()
+                || tx.execute(
+                    "DELETE FROM providers WHERE id=?1 AND app_type=?2 AND NOT EXISTS
+                 (SELECT 1 FROM provider_health WHERE provider_id=?1 AND app_type=?2)",
+                    params![written.id, app],
+                )? != 1
+            {
+                return Err(AppError::Conflict("供应商关联记录".into()));
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -387,6 +478,59 @@ impl Database {
             params![id, app_type],
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub(crate) fn activation_current_provider(
+        &self,
+        app: &str,
+    ) -> Result<Option<String>, AppError> {
+        let conn = lock_conn!(self.conn);
+        Self::unique_current(&conn, app)
+    }
+
+    fn unique_current(conn: &rusqlite::Connection, app: &str) -> Result<Option<String>, AppError> {
+        let mut stmt = conn.prepare(
+            "SELECT id, is_current FROM providers WHERE app_type=?1 AND is_current<>0 LIMIT 2",
+        )?;
+        let mut rows = stmt.query([app])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let id = row.get(0)?;
+        if row.get::<_, i64>(1)? != 1 || rows.next()?.is_some() {
+            return Err(AppError::Conflict("当前供应商".into()));
+        }
+        Ok(Some(id))
+    }
+
+    pub(crate) fn compare_exchange_current_provider(
+        &self,
+        app: &str,
+        expected: Option<&str>,
+        next: Option<&str>,
+    ) -> Result<(), AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        if Self::unique_current(&tx, app)?.as_deref() != expected {
+            return Err(AppError::Conflict("当前供应商".into()));
+        }
+        if expected != next {
+            tx.execute(
+                "UPDATE providers SET is_current=0 WHERE app_type=?1 AND id=?2",
+                params![app, expected],
+            )?;
+            if let Some(id) = next {
+                if tx.execute(
+                    "UPDATE providers SET is_current=1 WHERE app_type=?1 AND id=?2",
+                    params![app, id],
+                )? != 1
+                {
+                    return Err(AppError::Conflict("当前供应商".into()));
+                }
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 

@@ -86,13 +86,34 @@ pub(super) enum StartupCleanup {
 #[derive(Clone, Debug)]
 pub(super) struct Cache {
     app_cache_dir: PathBuf,
+    #[cfg(target_os = "windows")]
+    resolved_root: std::sync::Arc<std::sync::OnceLock<PathBuf>>,
 }
 
 impl Cache {
     pub(super) fn new(app_cache_dir: PathBuf) -> Self {
-        Self { app_cache_dir }
+        Self {
+            app_cache_dir,
+            #[cfg(target_os = "windows")]
+            resolved_root: Default::default(),
+        }
     }
 
+    #[cfg(target_os = "windows")]
+    fn windows_root(&self) -> Result<&Path, String> {
+        // Revalidate aliases, but never let a retarget switch roots between
+        // pinning the installer, verifying it and launching the handoff.
+        let mut root = crate::config::resolved_parent(&self.app_cache_dir)
+            .map_err(|_| describe("invalid cache directory"))?;
+        root.push("updater");
+        let bound = self.resolved_root.get_or_init(|| root.clone());
+        if *bound != root {
+            return Err(describe("cache directory changed"));
+        }
+        Ok(bound)
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
     fn root(&self) -> PathBuf {
         self.app_cache_dir.join("updater")
     }
@@ -106,7 +127,7 @@ impl Cache {
             base.ensure_child("updater".as_ref()).map_err(describe)
         }
         #[cfg(target_os = "windows")]
-        Directory::at(&self.root()).map_err(describe)
+        Directory::at(self.windows_root()?).map_err(describe)
     }
     fn downloads(&self) -> Result<Directory, String> {
         #[cfg(target_os = "macos")]
@@ -116,7 +137,7 @@ impl Cache {
                 .map_err(describe)
         }
         #[cfg(target_os = "windows")]
-        Directory::at(&self.root().join("downloads")).map_err(describe)
+        Directory::at(&self.windows_root()?.join("downloads")).map_err(describe)
     }
 
     pub(super) fn open_download(&self, name: &str) -> Result<File, String> {
@@ -142,8 +163,13 @@ impl Cache {
     }
 
     pub(super) fn download_path(&self, name: &str) -> Result<PathBuf, String> {
-        self.open_download(name)?;
-        Ok(self.root().join("downloads").join(name))
+        let dir = self.downloads()?;
+        dir.file(basename(name)?, Access::Read).map_err(describe)?;
+        #[cfg(target_os = "windows")]
+        let path = dir.path.join(name);
+        #[cfg(target_os = "macos")]
+        let path = self.root().join("downloads").join(name);
+        Ok(path)
     }
 
     pub(super) fn remove_download(&self, name: &str) -> Result<(), String> {
@@ -197,7 +223,10 @@ impl Cache {
     }
 
     fn replace(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
-        let dir = self.directory()?;
+        Self::replace_in(&self.directory()?, name, bytes)
+    }
+
+    fn replace_in(dir: &Directory, name: &str, bytes: &[u8]) -> Result<(), String> {
         let temporary = format!("stage-{}.tmp", uuid::Uuid::new_v4().simple());
         let mut file = dir
             .file(temporary.as_ref(), Access::New)
@@ -245,8 +274,9 @@ impl Cache {
     }
     #[cfg(target_os = "windows")]
     pub(super) fn write_handoff(&self, script: &str) -> Result<PathBuf, String> {
-        self.replace(HANDOFF, script.as_bytes())?;
-        Ok(self.root().join(HANDOFF))
+        let dir = self.directory()?;
+        Self::replace_in(&dir, HANDOFF, script.as_bytes())?;
+        Ok(dir.path.join(HANDOFF))
     }
     #[cfg(target_os = "windows")]
     pub(super) fn open_log(&self) -> Result<File, String> {

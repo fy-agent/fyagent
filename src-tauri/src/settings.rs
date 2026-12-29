@@ -996,7 +996,7 @@ pub fn get_current_provider(app_type: &AppType) -> Option<String> {
     }
 }
 
-/// Snapshot undo edits a single pointer in the latest on-disk document. Keep
+/// Activation and undo edit a single pointer in the latest on-disk document. Keep
 /// unrelated changes made by an external settings editor, including new keys.
 fn snapshot_pointer_key(app: &AppType) -> Result<&'static str, AppError> {
     match app {
@@ -1049,6 +1049,11 @@ pub(crate) fn restore_current_provider(
         _ => return Err(AppError::Conflict(crate::config::display_user_path(&path))),
     };
     if observed != expected {
+        // Do not leave our stale selection in memory after an external edit.
+        if let Ok(settings) = serde_json::from_value::<AppSettings>(document) {
+            *guard = settings;
+            guard.normalize_paths();
+        }
         return Err(AppError::Conflict(crate::config::display_user_path(&path)));
     }
     if let Some(id) = id {

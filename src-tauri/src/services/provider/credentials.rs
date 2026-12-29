@@ -1,6 +1,7 @@
 //! One native owner for Codex API-key persistence. The public Database save
 //! method is a compatibility facade; its SQL implementation stays in the DAO.
 //! No SQLite lock is held while calling the credential backend.
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use serde_json::{json, Value};
@@ -339,7 +340,7 @@ impl Database {
     /// Compatibility facade for all Provider writers, including backfill and
     /// metadata updates. The raw DAO only persists the prepared reference row.
     pub fn save_provider(&self, app: &str, provider: &Provider) -> Result<(), AppError> {
-        ProviderCredentials::save(self, app, provider)
+        ProviderCredentials::save(self, app, provider).map(drop)
     }
 
     /// Backfill/recovery callers share the same credential owner as form saves.
@@ -463,48 +464,16 @@ impl ProviderCredentials {
         Ok(normalized)
     }
 
-    fn persist(
+    fn persist<'a>(
         db: &Database,
         app: &str,
-        stored: &Provider,
-        previous: Option<&Provider>,
-    ) -> Result<(), AppError> {
-        let result = db.save_provider_record(app, stored).and_then(|()| {
-            let actual = db
-                .get_provider_by_id(&stored.id, app)?
-                .ok_or_else(invalid)?;
-            if !Self::stored_contents_match(&actual, stored)? {
-                return Err(invalid());
-            }
-            Ok(())
-        });
-        if result.is_err() {
-            let restored = match previous {
-                Some(previous) => db.save_provider_record(app, previous),
-                None => db.delete_provider(app, &stored.id),
-            }
-            .and_then(|()| {
-                let actual = db.get_provider_by_id(&stored.id, app)?;
-                match (actual.as_ref(), previous) {
-                    (Some(actual), Some(previous))
-                        if Self::stored_contents_match(actual, previous)? =>
-                    {
-                        Ok(())
-                    }
-                    (None, None) => Ok(()),
-                    _ => Err(invalid()),
-                }
-            });
-            return Err(AppError::Message(
-                if restored.is_ok() {
-                    "provider_secret_persistence_failed"
-                } else {
-                    "provider_secret_recovery_required"
-                }
-                .into(),
-            ));
-        }
-        Ok(())
+        stored: Provider,
+    ) -> Result<Cow<'a, Provider>, AppError> {
+        // Check credential cutover before commit. A second, unconditional save
+        // on a failed readback could overwrite the next writer's binding.
+        db.save_verified_credential_record(app, &stored)
+            .map_err(|_| AppError::Message("provider_secret_persistence_failed".into()))?;
+        Ok(Cow::Owned(stored))
     }
 
     fn stored_contents_match(actual: &Provider, expected: &Provider) -> Result<bool, AppError> {
@@ -827,21 +796,28 @@ impl ProviderCredentials {
             revision,
             plaintext_confirmed: false,
         });
-        Self::save_to(db, "codex", &provider, SaveTarget::InactiveCopy)
+        Self::save_to(db, "codex", &provider, SaveTarget::InactiveCopy).map(drop)
     }
 
-    fn save(db: &Database, app: &str, provider: &Provider) -> Result<(), AppError> {
+    // Return the exact row submitted to SQLite, including the newly assigned
+    // credential reference. A later read cannot prove what this save owned.
+    pub(super) fn save<'a>(
+        db: &Database,
+        app: &str,
+        provider: &'a Provider,
+    ) -> Result<Cow<'a, Provider>, AppError> {
         Self::save_to(db, app, provider, SaveTarget::Provider)
     }
 
-    fn save_to(
+    fn save_to<'a>(
         db: &Database,
         app: &str,
-        provider: &Provider,
+        provider: &'a Provider,
         target: SaveTarget,
-    ) -> Result<(), AppError> {
+    ) -> Result<Cow<'a, Provider>, AppError> {
         if !is_api_provider(provider, app) {
-            return db.save_provider_record(app, provider);
+            db.save_provider_record(app, provider)?;
+            return Ok(Cow::Borrowed(provider));
         }
         let _guard = db.provider_secret_guard.lock().map_err(|_| invalid())?;
         let existing = db.get_provider_by_id(&provider.id, app)?;
@@ -862,7 +838,7 @@ impl ProviderCredentials {
                 {
                     return Err(invalid());
                 }
-                return Ok(());
+                return Ok(Cow::Borrowed(provider));
             }
             if let Some(quick) = db.get_provider_by_id("fyagent-v2-quick-setup-codex", app)? {
                 if key(&quick).is_some()
@@ -890,7 +866,7 @@ impl ProviderCredentials {
                 .as_object_mut()
                 .ok_or_else(invalid)?
                 .remove(REF_KEY);
-            return Self::persist(db, app, &stored, existing.as_ref());
+            return Self::persist(db, app, stored);
         }
         if let Some(existing) = existing.as_ref().filter(|p| binding(p).is_some()) {
             let record = Self::record(db, existing)?;
@@ -901,7 +877,7 @@ impl ProviderCredentials {
             };
             if same {
                 stored.settings_config[REF_KEY] = Value::String(record.id);
-                return Self::persist(db, app, &stored, Some(existing));
+                return Self::persist(db, app, stored);
             }
         }
 
@@ -922,7 +898,7 @@ impl ProviderCredentials {
                 Ok(true) => {
                     db.set_provider_credential_status(&pending.id, "ready")?;
                     stored.settings_config[REF_KEY] = Value::String(pending.id);
-                    return Self::persist(db, app, &stored, existing.as_ref());
+                    return Self::persist(db, app, stored);
                 }
                 Ok(false) => {}
                 Err(AppError::Message(code)) if code == "provider_secret_missing" => {
@@ -939,7 +915,7 @@ impl ProviderCredentials {
         }
         db.set_provider_credential_status(&record.id, "ready")?;
         stored.settings_config[REF_KEY] = Value::String(record.id);
-        Self::persist(db, app, &stored, existing.as_ref())
+        Self::persist(db, app, stored)
     }
 
     /// Best-effort startup migration: one failed/locked row cannot erase its
@@ -952,7 +928,7 @@ impl ProviderCredentials {
                 && key(provider).is_some()
             {
                 match Self::save(db, "codex", provider) {
-                    Ok(()) => migrated += 1,
+                    Ok(_) => migrated += 1,
                     Err(_) => log::warn!(
                         "Codex credential migration deferred; existing configuration retained"
                     ),
