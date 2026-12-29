@@ -3,23 +3,66 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { classNames } from "../../design-system/classNames";
 import {
+  EXPERIMENTAL_CAPABILITY_PROVIDER_LABELS,
+  EXPERIMENTAL_CONFLICT_REASON_LABELS,
   EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
   EXPERIMENTAL_SUBSCRIPTION_TARGETS,
+  EXPERIMENTAL_TARGET_CONFIG_HINTS,
   EXPERIMENTAL_TARGET_LABELS,
   isExperimentalSubscriptionTarget,
+  type ExperimentalSubscriptionCapability,
+  type ExperimentalSubscriptionDisconnectConflict,
   type ExperimentalSubscriptionTarget,
   experimentalSubscriptionsQueryOptions,
 } from "../experimental-subscriptions";
 import { useFeatures } from "../provider";
 import { featureKeys } from "../queries";
+import { CopyablePath } from "./CopyablePath";
 import {
   ExperimentalSubscriptionBindings,
   bindingKeys,
 } from "./ExperimentalSubscriptionBindings";
+import { ExternalLinkButton } from "./ExternalLinkButton";
 import { Dialog } from "../../ui/Dialog";
 import { Button } from "../../ui/Button";
 import { usePersistentVisibility } from "../../ui/PersistentSurface";
 import { InlineNotice, Spinner, Switch } from "../../ui/primitives";
+
+function DisconnectConflictDetails({
+  conflict,
+}: {
+  conflict: ExperimentalSubscriptionDisconnectConflict;
+}) {
+  return (
+    <div>
+      <p>{EXPERIMENTAL_CONFLICT_REASON_LABELS[conflict.reasonCode]}</p>
+      <p className="fy-models-muted">{conflict.guidance}</p>
+      {conflict.affectedPaths.map((path) => (
+        <CopyablePath key={path} label="受影响配置" value={path} />
+      ))}
+    </div>
+  );
+}
+
+function summarizePolicyBlocks(
+  capabilities: ExperimentalSubscriptionCapability[],
+) {
+  const blocked = new Map<string, string | undefined>();
+  const paused = new Set<string>();
+  for (const item of capabilities) {
+    if (item.policy === "hard_blocked") {
+      const label = EXPERIMENTAL_CAPABILITY_PROVIDER_LABELS[item.provider];
+      if (!blocked.has(label) || item.termsUrl) {
+        blocked.set(label, item.termsUrl);
+      }
+    } else if (item.policy === "paused_by_maintainer") {
+      paused.add(
+        `${EXPERIMENTAL_CAPABILITY_PROVIDER_LABELS[item.provider]} → ${EXPERIMENTAL_TARGET_LABELS[item.target]}`,
+      );
+    }
+  }
+  return { blocked: [...blocked.entries()], paused: [...paused] };
+}
 
 export interface ExperimentalSubscriptionSettingsProps {
   active?: boolean;
@@ -43,6 +86,7 @@ export function ExperimentalSubscriptionSettings({
   const [feedback, setFeedback] = useState<{
     tone: "error" | "warning" | "info";
     message: string;
+    conflict?: ExperimentalSubscriptionDisconnectConflict;
   } | null>(null);
   const lock = useRef(false);
   const mounted = useRef(true);
@@ -150,8 +194,43 @@ export function ExperimentalSubscriptionSettings({
         </InlineNotice>
       ) : null}
 
+      {policyQuery.isSuccess
+        ? (() => {
+            const { blocked, paused } = summarizePolicyBlocks(
+              policyQuery.data.capabilities,
+            );
+            if (!blocked.length && !paused.length) return null;
+            return (
+              <InlineNotice tone="info">
+                {blocked.length > 0 && (
+                  <p>
+                    {`已禁止本机转发：${blocked.map(([label]) => label).join("、")}。请改用官方原生登录或 API Key，正式连接不受影响。`}
+                  </p>
+                )}
+                {blocked.map(([label, url]) =>
+                  url ? (
+                    <ExternalLinkButton key={label} url={url}>
+                      {`${label} 服务条款 ↗`}
+                    </ExternalLinkButton>
+                  ) : null,
+                )}
+                {paused.length > 0 && (
+                  <p>
+                    {`维护者已暂停：${paused.join("、")}。可改用官方原生登录或 API Key，或直接退出恢复原配置。`}
+                  </p>
+                )}
+              </InlineNotice>
+            );
+          })()
+        : null}
+
       {feedback ? (
-        <InlineNotice tone={feedback.tone}>{feedback.message}</InlineNotice>
+        <InlineNotice tone={feedback.tone}>
+          <p>{feedback.message}</p>
+          {feedback.conflict ? (
+            <DisconnectConflictDetails conflict={feedback.conflict} />
+          ) : null}
+        </InlineNotice>
       ) : null}
       <ExperimentalSubscriptionBindings
         disabled={!active || !surfaceVisible}
@@ -196,7 +275,11 @@ function affectedQueries(target: ExperimentalSubscriptionTarget) {
   ];
 }
 
-type ExitNotice = { tone: "warning" | "info"; message: string } | null;
+type ExitNotice = {
+  tone: "warning" | "info";
+  message: string;
+  conflict?: ExperimentalSubscriptionDisconnectConflict;
+} | null;
 
 export function ExperimentalSubscriptionExit({
   target,
@@ -223,6 +306,7 @@ export function ExperimentalSubscriptionExit({
   const lock = useRef(false);
   const [choice, setChoice] = useState<ExperimentalSubscriptionTarget>();
   const [pending, setPending] = useState<ExperimentalSubscriptionTarget>();
+  const [previewOpen, setPreviewOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setLocalNotice] = useState<ExitNotice>(null);
   // A binding can disappear as soon as the list is refreshed after disconnect.
@@ -231,10 +315,15 @@ export function ExperimentalSubscriptionExit({
   const label = current && EXPERIMENTAL_TARGET_LABELS[current];
   const blocked = disabled || !surfaceVisible || busy;
 
+  const closeDialog = () => {
+    setPending(undefined);
+    setPreviewOpen(false);
+  };
+
   const disconnect = async () => {
     if (!pending || pending !== current || blocked || lock.current) return;
     if (onBeginWrite && !onBeginWrite()) {
-      setPending(undefined);
+      closeDialog();
       setNotice({
         tone: "warning",
         message: `${label} 还有配置待确认。请先核对后再重试。`,
@@ -258,6 +347,7 @@ export function ExperimentalSubscriptionExit({
         setNotice({
           tone: "warning",
           message: `已停止 ${label} 的实验性订阅转发，原配置未恢复。请保留当前修改，在模型管理中核对配置。`,
+          ...(result.conflict ? { conflict: result.conflict } : {}),
         });
         onUnconfirmed?.();
       } else {
@@ -296,7 +386,7 @@ export function ExperimentalSubscriptionExit({
         }
       }
       lock.current = false;
-      setPending(undefined);
+      closeDialog();
       setBusy(false);
       onEndWrite?.();
     }
@@ -317,6 +407,7 @@ export function ExperimentalSubscriptionExit({
               setChoice(
                 isExperimentalSubscriptionTarget(value) ? value : undefined,
               );
+              setPreviewOpen(false);
               setNotice(null);
             }}
           >
@@ -333,12 +424,20 @@ export function ExperimentalSubscriptionExit({
         ref={origin}
         aria-haspopup="dialog"
         disabled={blocked || !current}
-        onClick={() => setPending(current)}
+        onClick={() => {
+          setPreviewOpen(false);
+          setPending(current);
+        }}
       >
         {target ? `退出 ${label} 实验性订阅` : "退出并恢复原配置"}
       </Button>
       {notice && (
-        <InlineNotice tone={notice.tone}>{notice.message}</InlineNotice>
+        <InlineNotice tone={notice.tone}>
+          <p>{notice.message}</p>
+          {notice.conflict ? (
+            <DisconnectConflictDetails conflict={notice.conflict} />
+          ) : null}
+        </InlineNotice>
       )}
       <Dialog
         open={Boolean(pending) && pending === current}
@@ -347,15 +446,11 @@ export function ExperimentalSubscriptionExit({
         title={`退出 ${label} 实验性订阅`}
         dismissible={!busy}
         onOpenChange={(open) => {
-          if (!open && !lock.current) setPending(undefined);
+          if (!open && !lock.current) closeDialog();
         }}
         actions={
           <>
-            <Button
-              ref={cancel}
-              disabled={busy}
-              onClick={() => setPending(undefined)}
-            >
+            <Button ref={cancel} disabled={busy} onClick={closeDialog}>
               取消
             </Button>
             <Button disabled={blocked} onClick={() => void disconnect()}>
@@ -368,7 +463,22 @@ export function ExperimentalSubscriptionExit({
           仅停止 {label}{" "}
           的实验性订阅转发，并尝试恢复接入前的配置。保留后来添加的普通模型，不影响其他软件。
         </p>
-        {children}
+        <Button
+          aria-expanded={previewOpen}
+          disabled={busy}
+          onClick={() => setPreviewOpen((open) => !open)}
+        >
+          查看受影响配置
+        </Button>
+        {previewOpen && current && (
+          <InlineNotice tone="info">
+            <p>{`目标软件：${EXPERIMENTAL_TARGET_LABELS[current]}`}</p>
+            <p className="fy-models-muted">
+              {EXPERIMENTAL_TARGET_CONFIG_HINTS[current]}
+            </p>
+            {children}
+          </InlineNotice>
+        )}
         <p>退出仅解除本机转发与配置，不等于在服务商侧撤销账号授权。</p>
       </Dialog>
     </>

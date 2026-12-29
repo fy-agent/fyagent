@@ -29,6 +29,28 @@ export const EXPERIMENTAL_PROVIDER_LABELS: Record<
   xai: "xAI 设备码",
 };
 
+export const EXPERIMENTAL_CAPABILITY_PROVIDER_LABELS: Record<
+  ExperimentalSubscriptionCapabilityProvider,
+  string
+> = {
+  openai: "ChatGPT",
+  xai: "xAI 设备码",
+  claude: "Claude 订阅",
+  gemini: "Gemini 订阅",
+};
+
+export const EXPERIMENTAL_TARGET_CONFIG_HINTS: Record<
+  ExperimentalSubscriptionTarget,
+  string
+> = {
+  claude: "~/.claude/settings.json（恢复接管前配置，保留后续普通模型）",
+  codex: "~/.codex/config.toml 与模型目录（恢复接管前配置，保留后续普通模型）",
+  grokbuild: "~/.grok/config.toml（恢复接管前配置，保留后续普通模型）",
+  opencode:
+    "~/.config/opencode/opencode.json（恢复默认模型，保留后续第三方模型）",
+  workbuddy: "~/.workbuddy/models.json（移除订阅模型，保留后续自定义模型）",
+};
+
 const PROVIDER_CATALOG_ID: Record<
   ExperimentalSubscriptionProvider,
   AgentCatalogId
@@ -53,6 +75,52 @@ export const EXPERIMENTAL_SUBSCRIPTION_ADAPTER = "managed_proxy" as const;
 export const EXPERIMENTAL_SUBSCRIPTION_PROVIDERS = ["openai", "xai"] as const;
 export type ExperimentalSubscriptionProvider =
   (typeof EXPERIMENTAL_SUBSCRIPTION_PROVIDERS)[number];
+
+export const EXPERIMENTAL_SUBSCRIPTION_BLOCKED_PROVIDERS = [
+  "claude",
+  "gemini",
+] as const;
+export type ExperimentalSubscriptionBlockedProvider =
+  (typeof EXPERIMENTAL_SUBSCRIPTION_BLOCKED_PROVIDERS)[number];
+
+export const EXPERIMENTAL_SUBSCRIPTION_CAPABILITY_PROVIDERS = [
+  ...EXPERIMENTAL_SUBSCRIPTION_PROVIDERS,
+  ...EXPERIMENTAL_SUBSCRIPTION_BLOCKED_PROVIDERS,
+] as const;
+export type ExperimentalSubscriptionCapabilityProvider =
+  (typeof EXPERIMENTAL_SUBSCRIPTION_CAPABILITY_PROVIDERS)[number];
+
+export const EXPERIMENTAL_SUBSCRIPTION_REASON_CODES = [
+  "paused_by_maintainer",
+  "vendor_subscription_proxy_blocked",
+] as const;
+export type ExperimentalSubscriptionReasonCode =
+  (typeof EXPERIMENTAL_SUBSCRIPTION_REASON_CODES)[number];
+
+export const EXPERIMENTAL_SUBSCRIPTION_ALTERNATIVES = [
+  "official_login_or_api_key",
+] as const;
+export type ExperimentalSubscriptionAlternative =
+  (typeof EXPERIMENTAL_SUBSCRIPTION_ALTERNATIVES)[number];
+
+export const EXPERIMENTAL_SUBSCRIPTION_CONFLICT_REASON_CODES = [
+  "external_drift_conflict",
+  "restore_proof_unavailable",
+  "config_unreadable",
+  "restore_state_incomplete",
+] as const;
+export type ExperimentalSubscriptionConflictReasonCode =
+  (typeof EXPERIMENTAL_SUBSCRIPTION_CONFLICT_REASON_CODES)[number];
+
+export const EXPERIMENTAL_CONFLICT_REASON_LABELS: Record<
+  ExperimentalSubscriptionConflictReasonCode,
+  string
+> = {
+  external_drift_conflict: "检测到外部配置修改冲突",
+  restore_proof_unavailable: "缺少完整恢复依据",
+  config_unreadable: "目标配置或恢复记录无法读取",
+  restore_state_incomplete: "本地恢复状态尚未确认完成",
+};
 
 export const EXPERIMENTAL_SUBSCRIPTION_TARGETS = [
   "codex",
@@ -82,9 +150,13 @@ export type ExperimentalSubscriptionErrorCode =
   (typeof EXPERIMENTAL_SUBSCRIPTION_ERROR_CODES)[number];
 
 export interface ExperimentalSubscriptionCapability {
-  provider: ExperimentalSubscriptionProvider;
+  provider: ExperimentalSubscriptionCapabilityProvider;
   target: ExperimentalSubscriptionTarget;
   policy: ExperimentalSubscriptionPolicy;
+  adapter?: typeof EXPERIMENTAL_SUBSCRIPTION_ADAPTER;
+  reasonCode?: ExperimentalSubscriptionReasonCode;
+  recommendedAlternative?: ExperimentalSubscriptionAlternative;
+  termsUrl?: string;
 }
 
 export interface ExperimentalSubscriptionsSnapshot {
@@ -110,9 +182,16 @@ export interface XaiManagedModelsScope {
   consentId: string;
 }
 
+export interface ExperimentalSubscriptionDisconnectConflict {
+  reasonCode: ExperimentalSubscriptionConflictReasonCode;
+  affectedPaths: string[];
+  guidance: string;
+}
+
 export interface ExperimentalSubscriptionDisconnectResult {
   disconnected: boolean;
   restored: boolean;
+  conflict?: ExperimentalSubscriptionDisconnectConflict;
 }
 
 export interface ExperimentalSubscriptionBinding {
@@ -159,7 +238,7 @@ const OPAQUE_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/u;
 const MANAGED_ACCOUNT_ID_PATTERN = /^ma1:[0-9a-f]{32}$/u;
 
 const MAX_CAPABILITIES =
-  EXPERIMENTAL_SUBSCRIPTION_PROVIDERS.length *
+  EXPERIMENTAL_SUBSCRIPTION_CAPABILITY_PROVIDERS.length *
   EXPERIMENTAL_SUBSCRIPTION_TARGETS.length;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -176,6 +255,40 @@ function hasExactKeys(
     actual.length === expected.length &&
     actual.every((key, index) => key === expected[index])
   );
+}
+
+function hasRequiredAndOptionalKeys(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+): boolean {
+  const allowed = new Set([...required, ...optional]);
+  return (
+    required.every((key) => key in value) &&
+    Object.keys(value).every((key) => allowed.has(key))
+  );
+}
+
+function isSafeHttpsTermsUrl(value: unknown): value is string {
+  if (
+    typeof value !== "string" ||
+    !value ||
+    value.length > 256 ||
+    /[\s\r\n\0]/u.test(value)
+  ) {
+    return false;
+  }
+  try {
+    const parsed = new URL(value);
+    return (
+      parsed.protocol === "https:" &&
+      !parsed.username &&
+      !parsed.password &&
+      Boolean(parsed.hostname)
+    );
+  } catch {
+    return false;
+  }
 }
 
 function isOneOf<T extends string>(
@@ -220,6 +333,18 @@ export function isExperimentalSubscriptionPolicy(
   return isOneOf(value, EXPERIMENTAL_SUBSCRIPTION_POLICIES);
 }
 
+export function isExperimentalSubscriptionCapabilityProvider(
+  value: unknown,
+): value is ExperimentalSubscriptionCapabilityProvider {
+  return isOneOf(value, EXPERIMENTAL_SUBSCRIPTION_CAPABILITY_PROVIDERS);
+}
+
+export function isExperimentalSubscriptionConflictReasonCode(
+  value: unknown,
+): value is ExperimentalSubscriptionConflictReasonCode {
+  return isOneOf(value, EXPERIMENTAL_SUBSCRIPTION_CONFLICT_REASON_CODES);
+}
+
 export function experimentalSubscriptionErrorCode(
   value: unknown,
 ): ExperimentalSubscriptionErrorCode | null {
@@ -250,14 +375,28 @@ export function parseExperimentalSubscriptionsSnapshot(
     value.capabilities.map((entry) => {
       if (
         !isRecord(entry) ||
-        !hasExactKeys(entry, ["provider", "target", "policy"]) ||
-        !isExperimentalSubscriptionProvider(entry.provider) ||
+        !hasRequiredAndOptionalKeys(
+          entry,
+          ["provider", "target", "policy"],
+          ["adapter", "reasonCode", "recommendedAlternative", "termsUrl"],
+        ) ||
+        !isExperimentalSubscriptionCapabilityProvider(entry.provider) ||
         !isExperimentalSubscriptionTarget(entry.target) ||
-        !isExperimentalSubscriptionPolicy(entry.policy)
+        !isExperimentalSubscriptionPolicy(entry.policy) ||
+        (entry.adapter !== undefined &&
+          entry.adapter !== EXPERIMENTAL_SUBSCRIPTION_ADAPTER) ||
+        (entry.reasonCode !== undefined &&
+          !isOneOf(entry.reasonCode, EXPERIMENTAL_SUBSCRIPTION_REASON_CODES)) ||
+        (entry.recommendedAlternative !== undefined &&
+          !isOneOf(
+            entry.recommendedAlternative,
+            EXPERIMENTAL_SUBSCRIPTION_ALTERNATIVES,
+          )) ||
+        (entry.termsUrl !== undefined && !isSafeHttpsTermsUrl(entry.termsUrl))
       ) {
         throw new Error("Experimental subscriptions policy is unavailable");
       }
-      const key = `${entry.provider}:${entry.target}`;
+      const key = `${entry.provider}:${entry.adapter ?? EXPERIMENTAL_SUBSCRIPTION_ADAPTER}:${entry.target}`;
       if (seen.has(key)) {
         throw new Error("Experimental subscriptions policy is unavailable");
       }
@@ -266,6 +405,14 @@ export function parseExperimentalSubscriptionsSnapshot(
         provider: entry.provider,
         target: entry.target,
         policy: entry.policy,
+        ...(entry.adapter !== undefined ? { adapter: entry.adapter } : {}),
+        ...(entry.reasonCode !== undefined
+          ? { reasonCode: entry.reasonCode }
+          : {}),
+        ...(entry.recommendedAlternative !== undefined
+          ? { recommendedAlternative: entry.recommendedAlternative }
+          : {}),
+        ...(entry.termsUrl !== undefined ? { termsUrl: entry.termsUrl } : {}),
       };
     });
   return {
