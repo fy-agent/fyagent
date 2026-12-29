@@ -17,6 +17,7 @@ vi.mock("@/shared/features/queries", () => ({
 }));
 
 import {
+  DEFAULT_AGENT_DIRECTORY_SCAN_IDS,
   observeAgentDirectoryRow,
   scanReducer,
   useAgentDirectoryScan,
@@ -369,12 +370,22 @@ describe("useAgentDirectoryScan", () => {
     const { result } = renderHook(() => useAgentDirectoryScan());
 
     expect(result.current.state.status).toBe("idle");
-    for (const agentId of AGENT_CATALOG_IDS) {
+    for (const agentId of DEFAULT_AGENT_DIRECTORY_SCAN_IDS) {
       expect(refetchById[agentId]).not.toHaveBeenCalled();
       expect(observeAgentDirectoryRow(agentId, result.current.state).kind).toBe(
         "pending",
       );
     }
+    expect(refetchById["trae-work"]).not.toHaveBeenCalled();
+    expect(
+      observeAgentDirectoryRow("trae-work", result.current.state),
+    ).toMatchObject({
+      kind: "unsupported",
+      scanning: false,
+      refreshing: false,
+      configurable: false,
+      readFailed: false,
+    });
   });
 
   it.each(["resolve", "reject"] as const)(
@@ -450,11 +461,12 @@ describe("useAgentDirectoryScan", () => {
     rerender({ active: true });
     expect(result.current.state.status).toBe("complete");
     expect(result.current.state.currentFailureIds).toEqual([
-      ...AGENT_CATALOG_IDS,
+      ...DEFAULT_AGENT_DIRECTORY_SCAN_IDS,
     ]);
-    for (const agentId of AGENT_CATALOG_IDS) {
+    for (const agentId of DEFAULT_AGENT_DIRECTORY_SCAN_IDS) {
       expect(refetchById[agentId]).toHaveBeenCalledTimes(1);
     }
+    expect(refetchById["trae-work"]).not.toHaveBeenCalled();
   });
 
   it("auto-starts once and ignores start() while scanning", async () => {
@@ -658,9 +670,9 @@ describe("useAgentDirectoryScan", () => {
 
     expect(result.current.state.currentSuccessIds).toEqual([]);
     expect(result.current.state.currentFailureIds).toEqual([
-      ...AGENT_CATALOG_IDS,
+      ...DEFAULT_AGENT_DIRECTORY_SCAN_IDS,
     ]);
-    for (const agentId of AGENT_CATALOG_IDS) {
+    for (const agentId of DEFAULT_AGENT_DIRECTORY_SCAN_IDS) {
       const row = observeAgentDirectoryRow(agentId, result.current.state);
       expect(row.kind).toBe("installed");
       expect(row.kind).not.toBe("not_installed");
@@ -668,6 +680,14 @@ describe("useAgentDirectoryScan", () => {
       expect(row.readFailed).toBe(true);
       expect(row.readiness?.installState).toBe("installed");
     }
+    expect(refetchById["trae-work"]).not.toHaveBeenCalled();
+    expect(
+      observeAgentDirectoryRow("trae-work", result.current.state),
+    ).toMatchObject({
+      kind: "unsupported",
+      configurable: false,
+      readFailed: false,
+    });
   });
 
   it("keeps a retained installed result visible during rescan", async () => {

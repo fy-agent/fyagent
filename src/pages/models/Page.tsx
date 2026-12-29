@@ -101,6 +101,10 @@ const CredentialVaultDialog = lazy(() =>
   })),
 );
 
+const DEFAULT_MODEL_TARGETS: readonly ModelTarget[] = MODEL_TARGETS.filter(
+  (candidate) => candidate !== "trae",
+);
+
 const TARGET_LABELS: Record<ModelTarget, string> = {
   qoderwork: "QoderWork CN",
   trae: "TRAE Work CN",
@@ -323,7 +327,13 @@ export function ModelsPage() {
     parseExplicitModelTarget(rawTarget),
     "claude",
   );
-  const targets = useMemo(() => MODEL_TARGETS, []);
+  const targets = useMemo(
+    () =>
+      DEFAULT_MODEL_TARGETS.includes(target)
+        ? DEFAULT_MODEL_TARGETS
+        : [...DEFAULT_MODEL_TARGETS, target],
+    [target],
+  );
 
   const blockTargets = useCallback((records: readonly BlockedWriteRecord[]) => {
     if (!pageMountedRef.current || records.length === 0) return;

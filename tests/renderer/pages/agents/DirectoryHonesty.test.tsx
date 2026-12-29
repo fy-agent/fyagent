@@ -730,7 +730,10 @@ describe("AgentDirectory stable 3-group layout, in-place updates, and confirmed 
     expect(
       await screen.findByRole("button", { name: "重新扫描" }),
     ).toBeEnabled();
-    expect(ports.agentInstallReadiness.get).toHaveBeenCalledTimes(8);
+    expect(ports.agentInstallReadiness.get).toHaveBeenCalledTimes(7);
+    expect(ports.agentInstallReadiness.get).not.toHaveBeenCalledWith(
+      "trae-work",
+    );
 
     // Auto-scan completed: badges updated in place, omp shows pre-config note, ZERO jump!
     expect(groupArticleNames("已安装")).toEqual([]);
@@ -745,7 +748,7 @@ describe("AgentDirectory stable 3-group layout, in-place updates, and confirmed 
       ),
     ).toBeVisible();
     expect(
-      within(directoryCard("TRAE Work CN")).getByText("状态未知"),
+      within(directoryCard("TRAE Work CN")).getByText("暂不支持"),
     ).toBeVisible();
 
     // User clicks manual refresh: still no mid-scan jump while refreshing.

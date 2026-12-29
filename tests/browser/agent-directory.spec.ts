@@ -210,7 +210,14 @@ test("Agent directory shows the full catalog, auto-scans, and reuses existing Sk
           (call) => call.command === "get_agent_install_readiness",
         ).length,
     )
-    .toBeGreaterThanOrEqual(8);
+    .toBeGreaterThanOrEqual(7);
+  expect(
+    (await featureFixtureCalls(page)).filter(
+      (call) =>
+        call.command === "get_agent_install_readiness" &&
+        call.payload.agentId === "trae-work",
+    ),
+  ).toEqual([]);
   await expect(
     directory.getByRole("button", { name: "重新扫描" }),
   ).toBeEnabled();

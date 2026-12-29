@@ -1038,9 +1038,16 @@ describe("V3 Agent directory and configuration shell", () => {
     for (const name of CATALOG_NAMES) {
       expect(queryConfigureButton(name)).not.toBeInTheDocument();
       expect(
-        within(directoryArticle(name)).getByText("正在扫描"),
+        within(directoryArticle(name)).getByText(
+          name === "TRAE Work CN" ? "暂不支持" : "正在扫描",
+        ),
       ).toBeVisible();
     }
+    expect(
+      within(directoryArticle("TRAE Work CN")).getByText(
+        "默认扫描已跳过，暂不支持在 FyAgent 中配置模型。",
+      ),
+    ).toBeVisible();
 
     reads.qoderwork.resolve(readiness("qoderwork", "installed"));
     await waitFor(() => expect(screen.getByText("已发现 1 个")).toBeVisible());
@@ -1075,7 +1082,7 @@ describe("V3 Agent directory and configuration shell", () => {
     expect(queryConfigureButton("OpenCode")).not.toBeInTheDocument();
     expect(queryConfigureButton("Oh My Pi (omp)")).not.toBeInTheDocument();
     expect(
-      within(directoryArticle("TRAE Work CN")).getByText("状态未知"),
+      within(directoryArticle("TRAE Work CN")).getByText("暂不支持"),
     ).toBeVisible();
     expect(within(directoryArticle("Codex")).getByText("未安装")).toBeVisible();
     expect(
@@ -1089,7 +1096,10 @@ describe("V3 Agent directory and configuration shell", () => {
     ).not.toBeInTheDocument();
     expect(screen.queryByText(/上次扫描：/)).not.toBeInTheDocument();
     expect(screen.queryByText("查看完整介绍")).not.toBeInTheDocument();
-    expect(ports.agentInstallReadiness.get).toHaveBeenCalledTimes(8);
+    expect(ports.agentInstallReadiness.get).toHaveBeenCalledTimes(7);
+    expect(ports.agentInstallReadiness.get).not.toHaveBeenCalledWith(
+      "trae-work",
+    );
   });
 
   it("keeps all rows after a complete not-installed scan and retains results when a rescan fails", async () => {
@@ -1867,7 +1877,10 @@ describe("V3 Agent directory and configuration shell", () => {
       }),
     ).not.toBeInTheDocument();
     expect(configureButton("WorkBuddy")).toBeEnabled();
-    expect(configureButton("TRAE Work CN")).toBeEnabled();
+    expect(queryConfigureButton("TRAE Work CN")).not.toBeInTheDocument();
+    expect(
+      within(directoryArticle("TRAE Work CN")).getByText("暂不支持"),
+    ).toBeVisible();
     expect(configureButton("QoderWork CN")).toBeEnabled();
   });
 
