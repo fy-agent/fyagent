@@ -118,6 +118,10 @@ filesystem/database result into success.
 - SQLite stores Skill identity, repository metadata, content hash/timestamps,
   and all nine assignment flags. `path` is current observation data and is not
   written to the row.
+- `SkillApps` uses the same [assignment map rules](./mcp-management.md#validation-and-canonical-data)
+  as `McpApps`, using the native Skill target IDs. Missing flags default to
+  false. Reject unsupported assignments before accepting an import selection,
+  workspace pack, or restored Skill record. This leaves the source untouched.
 - `get_installed_skills` merges durable records with observed target
   directories. Observation may surface an unmanaged/adoptable Skill, but the
   read path does not silently write a new database row.
@@ -221,7 +225,12 @@ filesystem/database result into success.
   back.
 - QoderWork, TRAE Work, and WorkBuddy require direct copies to their native
   Skill roots. Other targets use the platform/service-selected safe projection
-  method. Pages do not select copy versus symlink or construct target paths.
+  method. Default Auto creates a normal copy so users can disable a new
+  assignment directly. Explicit Symlink remains available for compatible
+  targets. Existing links stay read-only even after a preference change.
+  Each batch captures one method for both projection and recovery. Only
+  an explicit link request for a missing, link-capable destination can
+  register a new link in the recovery plan. Pages never construct paths.
 - Bulk target synchronization is best-effort per Skill: one malformed/stale
   row is logged and skipped rather than preventing every other Skill from
   reconciling. The aggregate operation still must not report a skipped row as
@@ -322,6 +331,9 @@ filesystem/database result into success.
 Run the focused backend/renderer gates named by the repository task runner. Required
 assertion owners include:
 
+- `src-tauri/src/app_config/assignment_tests.rs`: each native flag round-trips,
+  legacy false markers remain inert, and unsupported scoped choices cannot be
+  imported as an unassigned Skill.
 - `src-tauri/src/services/skill.rs`: repository-coordinate and archive-URL
   validation, entry/size/traversal budgets, temporary cleanup, observed Skill
   merging, every renderer target toggle, direct-copy targets, uninstall/restore path

@@ -186,6 +186,160 @@ describe("<WorkbenchMemory />", () => {
     ).not.toBeInTheDocument();
   });
 
+  it.each([
+    ["lead", "以后这样写", "开头先给出是否建议合作的判断。"],
+    ["check", "以后这样检查", "单列没有官方依据的优惠。"],
+  ] as const)(
+    "adopts only the proposed %s with the displayed source and no rule sync",
+    async (proposal, label, text) => {
+      const user = userEvent.setup();
+      const capture = makeCapture({ proposal, proposalSource: "source-A" });
+      const initial = makeSnapshot(SCOPE_A, {
+        revision: REV_1,
+        captures: [capture],
+      });
+      const { port, read, update } = createMockPort(initial);
+      const result = createDeferred<WorkbenchMemorySnapshot>();
+      update.mockReturnValueOnce(result.promise);
+      render(
+        <WorkbenchMemory
+          port={port}
+          scope={SCOPE_A}
+          active
+          rules={{ preview: vi.fn(), confirm: vi.fn() }}
+        />,
+      );
+      const button = await screen.findByRole("button", { name: label });
+      expect(button).toHaveAccessibleDescription(expect.stringContaining(text));
+      expect(screen.getByRole("button", { name: "审核并确认" })).toBeEnabled();
+      expect(screen.queryByText(/source-A/)).not.toBeInTheDocument();
+      await user.dblClick(button);
+      expect(button).toBeDisabled();
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(update).toHaveBeenCalledWith(SCOPE_A, {
+        expectedRevision: REV_1,
+        change: {
+          kind: "adoptProposal",
+          id: CAPTURE_1,
+          version: 1,
+          proposal,
+          proposalSource: "source-A",
+        },
+      });
+      result.resolve(
+        makeSnapshot(SCOPE_A, {
+          revision: REV_2,
+          items: [
+            makeItem({
+              id: CAPTURE_1,
+              proposal,
+              text,
+              ruleKey: null,
+              allowedAgents: ["codex"],
+            }),
+          ],
+        }),
+      );
+      expect(await screen.findByText(text)).toBeInTheDocument();
+      expect(screen.getByText(/限采用时的 Codex 来源/)).toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: /预览同步/ }),
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "暂停使用" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "撤回" })).toBeEnabled();
+      expect(read).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("only allows scoped adoption or dismissal of confirmed Codex speech", async () => {
+    const source = {
+      origin: "conversation",
+      locator: "Codex 本人发言",
+      proposal: "check",
+    } as const;
+    const capture = makeCapture({
+      ...source,
+      proposalSource: "source-C",
+      text: "以后把没有官方依据的优惠单列出来。",
+    });
+    const { port, update } = createMockPort(
+      makeSnapshot(SCOPE_A, {
+        revision: REV_1,
+        captures: [capture],
+      }),
+    );
+    update.mockResolvedValueOnce(
+      makeSnapshot(SCOPE_A, {
+        revision: REV_2,
+        items: [
+          makeItem({
+            ...source,
+            id: capture.id,
+            text: "单列没有官方依据的优惠。",
+            ruleKey: null,
+            allowedAgents: ["codex"],
+          }),
+        ],
+      }),
+    );
+    render(<WorkbenchMemory port={port} scope={SCOPE_A} active />);
+    await screen.findByRole("button", { name: "以后这样检查" });
+    const inbox = within(screen.getByRole("region", { name: "待审收件箱" }));
+    expect(inbox.getByText(source.locator)).toBeVisible();
+    expect(inbox.getAllByRole("button").map((b) => b.textContent)).toEqual([
+      "以后这样检查",
+      "丢弃",
+    ]);
+    await userEvent
+      .setup()
+      .click(inbox.getByRole("button", { name: "以后这样检查" }));
+    expect(update).toHaveBeenCalledWith(SCOPE_A, {
+      expectedRevision: REV_1,
+      change: {
+        kind: "adoptProposal",
+        id: CAPTURE_1,
+        version: 1,
+        proposal: "check",
+        proposalSource: "source-C",
+      },
+    });
+    const confirmed = within(
+      screen.getByRole("region", { name: "已确认记忆" }),
+    );
+    expect(await confirmed.findByText(source.locator)).toBeVisible();
+    expect(confirmed.queryByText("个人通用")).not.toBeInTheDocument();
+  });
+
+  it("never infers proposals from text and locks uncertain adoption until refresh", async () => {
+    const user = userEvent.setup();
+    const capture = makeCapture({
+      text: "以后写招商方案，开头先告诉我建不建议合作。",
+    });
+    const { port, update } = createMockPort(
+      makeSnapshot(SCOPE_A, {
+        revision: REV_1,
+        captures: [
+          capture,
+          {
+            ...capture,
+            id: ITEM_2,
+            proposal: "lead",
+            proposalSource: "source-A",
+          },
+        ],
+      }),
+    );
+    render(<WorkbenchMemory port={port} scope={SCOPE_A} active />);
+    const button = await screen.findByRole("button", { name: "以后这样写" });
+    await user.click(button);
+    expect(
+      await screen.findByRole("button", { name: "重新读取核对" }),
+    ).toBeEnabled();
+    expect(button).toBeDisabled();
+    expect(screen.queryByText(/已保存这条要求/)).not.toBeInTheDocument();
+    expect(update).toHaveBeenCalledTimes(1);
+  });
+
   it("dismisses a pending capture with expected revision and capture version", async () => {
     const user = userEvent.setup();
     const initial = makeSnapshot(SCOPE_A, {

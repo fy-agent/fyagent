@@ -1,3 +1,9 @@
+pub(crate) mod experience;
+mod experience_cursor;
+mod experience_hook;
+mod experience_scope;
+mod experience_source;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;

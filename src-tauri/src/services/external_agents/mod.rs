@@ -6,6 +6,12 @@
 //! application identity; product names and configuration directories are not
 //! sufficient evidence for detection or launch.
 
+pub(crate) mod assignment;
+mod capability;
+mod instance;
+mod retry;
+mod scope;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]

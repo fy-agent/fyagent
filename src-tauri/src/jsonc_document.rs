@@ -303,7 +303,22 @@ fn remove_object_pair_at(
         }
     } else {
         let previous = ensure_kvp_context(&mut pairs[index - 1]);
-        let separator = previous.wsc.3.take().unwrap_or_default();
+        let mut separator = previous.wsc.3.take().unwrap_or_default();
+        // append_object_pair moves the closing whitespace onto the new tail.
+        // Drop only the extra line of indentation, never comments or blank lines.
+        let closing = removed_context
+            .wsc
+            .3
+            .as_deref()
+            .unwrap_or(&removed_context.wsc.2);
+        if closing.starts_with(['\n', '\r'])
+            && separator
+                .strip_prefix("\r\n")
+                .or_else(|| separator.strip_prefix('\n'))
+                .is_some_and(|indent| indent.bytes().all(|b| matches!(b, b' ' | b'\t')))
+        {
+            separator.clear();
+        }
         if let Some(after_comma) = removed_context.wsc.3 {
             previous.wsc.3 = Some(format!("{separator}{after_comma}"));
         } else {
@@ -715,6 +730,34 @@ mod tests {
             doc.validated_source().unwrap(),
             "{\n\t/*keep*/ \"items\": [1,2,],\n\t\"new\": true,\n}\n"
         );
+    }
+
+    #[test]
+    fn toggling_the_last_mcp_server_preserves_the_original_document() {
+        for newline in ["\n", "\r\n"] {
+            for comma in ["", ","] {
+                let original = format!(
+                    "{{\n  // keep\n  \"mcp\": {{\n    \"local-original\": {{\"enabled\":false}}{comma}\n  }}\n}}\n"
+                )
+                .replace('\n', newline);
+                let mut doc = JsoncDocument::parse(&original).unwrap();
+                let baseline = doc.value().clone();
+                let mut enabled = baseline.clone();
+                enabled["mcp"]["fy-lab"] = json!({"type":"local","command":["example"]});
+                doc.apply(&enabled).unwrap();
+                let mut reopened = JsoncDocument::parse(&doc.validated_source().unwrap()).unwrap();
+                reopened.apply(&baseline).unwrap();
+                assert_eq!(reopened.validated_source().unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn removing_the_last_property_preserves_comments_before_it() {
+        let mut doc =
+            JsoncDocument::parse("{\n  \"keep\":1,\n  // keep this\n  \"drop\":2\n}").unwrap();
+        doc.apply(&json!({"keep":1})).unwrap();
+        assert!(doc.validated_source().unwrap().contains("// keep this"));
     }
 
     #[test]

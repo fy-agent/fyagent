@@ -6,6 +6,7 @@ export type FeatureSettings = Record<string, unknown> & {
   updateSourceMode?: UpdateSourceMode;
   customUpdateMirrorUrl?: string;
   startupCheckUpdate?: boolean;
+  codexExperienceEnabled?: boolean;
   skippedVersion?: string;
   skillSyncMethod?: "auto" | "symlink" | "copy";
   skillStorageLocation?: "fyagent" | "unified";

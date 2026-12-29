@@ -943,15 +943,62 @@ fn review_499_storage_migration_preserves_absent_gemini_and_existing_claude() {
     );
 }
 
+#[test]
+#[serial_test::serial]
+fn review_499_auto_workbuddy_to_opencode_copy_can_be_toggled_twice() {
+    use SkillTargetId::{OpenCode, WorkBuddy};
+    let f = Fixture::new();
+    settings::replace_settings_in_memory_for_test(settings::AppSettings::default());
+    assert_eq!(
+        settings::get_skill_sync_method(),
+        super::super::SyncMethod::Auto
+    );
+
+    let directory = "auto-roundtrip";
+    let id = "local:auto-roundtrip";
+    let source = Resource::resolve(directory, Some(WorkBuddy)).unwrap();
+    let dest = Resource::resolve(directory, Some(OpenCode)).unwrap();
+    let managed = Resource::resolve(directory, None).unwrap();
+    write_skill(&source, "Auto Roundtrip");
+    fs::write(source.join("prompt.md"), "WorkBuddy original").unwrap();
+    let original = SkillService::scan_vendor_tree(&source).unwrap();
+    assert!(f.db.get_installed_skill(id).unwrap().is_none());
+
+    for enabled in [true, false, true, false] {
+        let ops = [operation(id, OpenCode, enabled)];
+        let before = observe(&f.db, &ops, false).unwrap();
+        assert_eq!(before.changes, [true]);
+        assert_eq!(before.drift, [false]);
+        SkillService::toggle_target(&f.db, id, &OpenCode, enabled).unwrap();
+        let after = observe_after(&f.db, &ops, false, &before).unwrap();
+        assert_eq!(after.changes, [false]);
+        assert_eq!(after.drift, [false]);
+        let apps = f.apps(id);
+        assert!(apps.workbuddy);
+        assert_eq!(apps.opencode, enabled);
+        assert_eq!(SkillService::scan_vendor_tree(&source).unwrap(), original);
+        assert!(original.has_same_content(&SkillService::scan_vendor_tree(&managed).unwrap()));
+        if enabled {
+            assert!(fs::symlink_metadata(&dest).unwrap().is_dir());
+            assert!(!SkillService::observed_read_only_targets(directory)
+                .contains(&OpenCode.as_str().to_owned()));
+            assert!(original.has_same_content(&SkillService::scan_vendor_tree(&dest).unwrap()));
+        } else {
+            assert_eq!(
+                fs::symlink_metadata(&dest).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[serial_test::serial]
-fn review_499_auto_link_confirms_creation_without_losing_future_read_only_protection() {
+fn review_499_auto_preserves_explicit_symlink_and_its_read_only_protection() {
     let f = Fixture::new();
+    enable_symlink_sync_for_test();
     let id = f.install("auto-link");
-    let mut settings = settings::get_settings();
-    settings.skill_sync_method = super::super::SyncMethod::Auto;
-    settings::replace_settings_in_memory_for_test(settings);
     let target = SkillTargetId::Codex;
     let ops = [operation(&id, target, true)];
     let before = observe(&f.db, &ops, false).unwrap();
@@ -960,12 +1007,16 @@ fn review_499_auto_link_confirms_creation_without_losing_future_read_only_protec
     assert_eq!(after.changes, [false]);
     assert_eq!(after.drift, [false]);
     let dest = Resource::resolve("auto-link", Some(target)).unwrap();
-    assert_eq!(
-        fs::read_link(&dest).unwrap(),
-        Resource::resolve("auto-link", None).unwrap()
-    );
+    let source = Resource::resolve("auto-link", None).unwrap();
+    assert_eq!(fs::read_link(&dest).unwrap(), source);
+    let mut settings = settings::get_settings();
+    settings.skill_sync_method = super::super::SyncMethod::Auto;
+    settings::replace_settings_in_memory_for_test(settings);
+    SkillService::sync_to_target(&f.db, &target).unwrap();
     assert!(SkillService::observed_read_only_targets("auto-link").contains(&"codex".to_owned()));
     assert!(SkillService::toggle_target(&f.db, &id, &target, false).is_err());
+    assert_eq!(fs::read_link(&dest).unwrap(), source);
+    assert!(f.apps(&id).codex);
     assert_eq!(
         undo(&snapshot, false, None, &SkillAssignmentDomain(&f.db))
             .unwrap()

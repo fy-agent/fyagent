@@ -35,6 +35,7 @@ pub(super) fn toggle_unlocked_with_readback(
     app: &SkillTargetId,
     enabled: bool,
     cache_repos: bool,
+    sync_method: super::SyncMethod,
     readback: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     // Reject before adoption can create SSOT/SQLite state.
@@ -62,7 +63,13 @@ pub(super) fn toggle_unlocked_with_readback(
     let previous = skill.apps.is_enabled_for_target(app);
 
     if enabled {
-        SkillService::sync_skill_projection(&skill.directory, app, previously_enabled)?;
+        SkillService::sync_skill_projection_inner(
+            &skill.directory,
+            app,
+            previously_enabled,
+            !app.requires_copy(),
+            sync_method,
+        )?;
     } else {
         SkillService::remove_from_target(&skill.directory, app)?;
     }

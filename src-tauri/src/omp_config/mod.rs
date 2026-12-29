@@ -26,7 +26,9 @@ use std::time::Instant;
 use url::Url;
 use uuid::Uuid;
 
+pub(crate) mod assignment;
 mod headers;
+pub(crate) mod profile;
 pub(crate) use headers::observe_header_names;
 mod yaml_patch;
 use yaml_patch::{parse_yaml_strict, patch_default_model_in_yaml, patch_provider_in_yaml};
@@ -350,18 +352,15 @@ fn validate_root_name(value: &str) -> Result<(), AppError> {
     validate_bounded_component("PI_CONFIG_DIR", value, 64)
 }
 
+// Match OMP 19.8 normalizeProfileName (packages/utils/src/dirs.ts).
+// Even on macOS a reserved device basename cannot identify an OMP profile.
 fn validate_profile_name(value: &str) -> Result<(), AppError> {
-    if value == "."
-        || value == ".."
-        || value.contains('/')
-        || value.contains('\\')
-        || value.contains(':')
-    {
-        return Err(AppError::InvalidInput(format!(
-            "invalid omp profile name '{value}'"
-        )));
+    if !profile::is_valid_profile(value) {
+        return Err(AppError::InvalidInput(
+            "OMP 无法使用这个环境名。请先在 OMP 中选择有效的环境，再重试。".into(),
+        ));
     }
-    validate_bounded_component("omp profile", value, 64)
+    Ok(())
 }
 
 fn validate_bounded_component(label: &str, value: &str, max: usize) -> Result<(), AppError> {

@@ -368,6 +368,11 @@ describe("WorkbenchMethods 本机资料重绑 (AC-P1)", () => {
         pastTimestampItem,
         nonCodexItem,
         nilIdItem,
+        makeMemoryItem(19, {
+          proposal: "check",
+          text: "单列没有官方依据的优惠。",
+          ruleKey: null,
+        }),
       ],
       memoryCaptures: [unconfirmedCapture],
     });
@@ -421,6 +426,7 @@ describe("WorkbenchMethods 本机资料重绑 (AC-P1)", () => {
     expect(within(dialog).queryByText(/仅限其他软件资料不应出现/)).toBeNull();
     expect(within(dialog).queryByText(/空标识资料不应出现/)).toBeNull();
     expect(within(dialog).queryByText(/未确认待整理捕获不应出现/)).toBeNull();
+    expect(within(dialog).queryByText("单列没有官方依据的优惠。")).toBeNull();
 
     // Zero leakage of locators or internal UUIDs anywhere in dialog HTML
     const html = dialog.innerHTML;

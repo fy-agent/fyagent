@@ -206,6 +206,7 @@ export function isItemEligibleForRulesFilename(
 ): boolean {
   if (
     item.confidence !== "user_confirmed" ||
+    item.proposal !== undefined ||
     item.paused ||
     item.expired ||
     item.expiresAtMs !== null ||

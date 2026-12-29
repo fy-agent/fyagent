@@ -1305,10 +1305,15 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn renders_all_seven_app_prompts_including_hermes_soul_openclaw_and_grokbuild() {
         use crate::{app_config::AppType, database::Database, prompt::Prompt};
         use std::sync::Arc;
 
+        // Projection prefers live prompts over saved ones. Keep the seven
+        // fixtures independent of both local files and concurrent test homes.
+        let home = tempfile::tempdir().expect("prompt test home");
+        let _home = crate::config::TestHomeGuard::set(home.path());
         let state = AppState::new(Arc::new(Database::memory().expect("memory db")));
         let cases = [
             (

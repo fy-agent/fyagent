@@ -117,6 +117,21 @@ the unified commands.
 
 ### Validation and canonical data
 
+- `McpApps` accepts a map of native target IDs to booleans. Missing flags
+  default to false. The compatibility keys `claude-desktop` (including
+  `claudeDesktop` and `claude_desktop`) and `openclaw` may only be false.
+  Reject unknown targets, duplicate native keys and scoped values at decode
+  time, before a full replacement can remove existing assignments. Keep the
+  executable `server` object independent of these rules. During legacy JSON
+  migration, a nonempty `environments` map or list blocks publication and
+  archival for every client. The same rule applies to nonempty `servers` for
+  unknown clients. Check assignment keys in the original JSON, including
+  client names, server IDs, legacy `enabled` and unified `apps`, before
+  accepting a last-value-wins representation. Require named objects for
+  `mcp`, supported client records and unified server records. Positional
+  arrays can bypass key validation. Empty sections, count metadata
+  and the unified `mcp.servers` map remain valid. Aliases accepted by
+  `AppType::from_str` do not enable new assignment keys.
 - The unified Tauri DTO deserializes `McpServer.server` as
   `serde_json::Value`. `McpService::upsert_server` runs the shared
   `validate_server_spec` before taking the write lock, removing assignments,
@@ -291,6 +306,11 @@ the unified commands.
 Run the focused backend/renderer gates named by the repository task runner. Required
 assertion owners include:
 
+- `src-tauri/src/app_config/assignment_tests.rs`: an unsupported workspace-pack
+  assignment leaves both the same-ID row and its live file intact. Unsupported
+  scopes and repeated legacy assignments leave the original JSON available
+  for retry. Unrelated snippets and opaque server parameters retain their
+  previous parsing behavior.
 - `src-tauri/src/mcp/validation.rs` and adapter tests: closed type set, required
   command/URL, representation-only equivalence, explicit-false source
   enablement, and validation before each live target parse/write;
