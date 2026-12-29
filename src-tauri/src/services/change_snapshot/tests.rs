@@ -264,6 +264,35 @@ fn timeline_limits_retention_and_skips_noops() {
     assert_eq!(fs::read(p).unwrap(), [31]);
 }
 
+#[test]
+#[serial_test::parallel]
+fn unrestorable_file_ends_review_without_writing_even_when_forced() {
+    let (_temp, root, history) = fixture();
+    let path = root.join("model");
+    let snapshot = save(&history, &[(path.clone(), b"saved")]);
+    let id = &snapshot.snapshot_id;
+    fs::write(&path, b"external").unwrap();
+    let review = undo::undo_at(&history, id, false, None, &NoDomain).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    for force in [false, true] {
+        assert!(matches!(
+            undo::undo_at(&history, id, force, Some(&review.conflict_paths), &NoDomain),
+            Err(AppError::Config(code)) if code == "snapshot_unrestorable"
+        ));
+        assert!(path.is_dir());
+    }
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, b"external").unwrap();
+    assert_eq!(
+        undo::undo_at(&history, id, true, None, &NoDomain)
+            .unwrap()
+            .status,
+        "conflict"
+    );
+    assert_eq!(fs::read(path).unwrap(), b"external");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[serial_test::parallel]
@@ -276,18 +305,12 @@ fn linked_source_and_linked_store_are_rejected_even_when_forced() {
     fs::write(&other, b"external").unwrap();
     fs::remove_file(&p).unwrap();
     symlink(&other, &p).unwrap();
-    assert_eq!(
-        undo::undo_at(&history, &snap.snapshot_id, false, None, &NoDomain)
-            .unwrap()
-            .conflict_paths,
-        vec![config::display_user_path(&p)]
-    );
-    assert_eq!(
-        undo::undo_at(&history, &snap.snapshot_id, true, None, &NoDomain)
-            .unwrap()
-            .status,
-        "conflict"
-    );
+    for force in [false, true] {
+        assert!(matches!(
+            undo::undo_at(&history, &snap.snapshot_id, force, None, &NoDomain),
+            Err(AppError::Config(code)) if code == "snapshot_unrestorable"
+        ));
+    }
     assert!(SnapshotDraft::capture_at(history.clone(), "save", "s", vec![], vec![p]).is_err());
     assert_eq!(fs::read(&other).unwrap(), b"external");
     fs::remove_file(history.join("history.sqlite3")).unwrap();

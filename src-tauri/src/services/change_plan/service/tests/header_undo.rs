@@ -181,12 +181,12 @@ fn headers_502_user_confirmation_cannot_overwrite_external_or_reactivate_secrets
         }
         let file = std::fs::read(&path).unwrap();
         let owner = crate::services::provider::snapshot::ProviderDomain(&state);
-        let denied = crate::services::change_snapshot::undo(&id, false, None, &owner).unwrap();
-        assert_eq!(denied.status, "conflict");
-        for confirmed in [Some(denied.conflict_paths.as_slice()), None] {
-            let blocked =
-                crate::services::change_snapshot::undo(&id, true, confirmed, &owner).unwrap();
-            assert_eq!(blocked.status, "conflict");
+        let paths = [crate::config::display_user_path(&path)];
+        for force in [false, true] {
+            assert!(matches!(
+                crate::services::change_snapshot::undo(&id, force, Some(&paths), &owner),
+                Err(crate::error::AppError::Config(code)) if code == "snapshot_unrestorable"
+            ));
             assert!(std::fs::read(&path).unwrap() == file);
         }
         assert_eq!(summary(&state)["rules"][0]["source"]["value"], "team-b");
@@ -220,10 +220,12 @@ fn headers_502_legacy_snapshot_cannot_force_away_a_later_header() {
     save_team_header(&state, 0, "team-a");
     let owner = crate::services::provider::snapshot::ProviderDomain(&state);
     let before = std::fs::read(&path).unwrap();
-    let refused = crate::services::change_snapshot::undo(&old_id, false, None, &owner).unwrap();
-    assert_eq!(refused.status, "conflict");
-    let forced = crate::services::change_snapshot::undo(&old_id, true, None, &owner).unwrap();
-    assert_eq!(forced.status, "conflict");
+    for force in [false, true] {
+        assert!(matches!(
+            crate::services::change_snapshot::undo(&old_id, force, None, &owner),
+            Err(crate::error::AppError::Config(code)) if code == "snapshot_unrestorable"
+        ));
+    }
     assert!(std::fs::read(&path).unwrap() == before);
 }
 
@@ -281,8 +283,10 @@ fn headers_502_undo_stays_bound_to_the_reviewed_codex_directory() {
     assert_ne!(crate::codex_config::get_codex_config_path(), original);
     let owner = crate::services::provider::snapshot::ProviderDomain(&state);
     for force in [false, true] {
-        let result = crate::services::change_snapshot::undo(&id, force, None, &owner).unwrap();
-        assert_eq!(result.status, "conflict");
+        assert!(matches!(
+            crate::services::change_snapshot::undo(&id, force, None, &owner),
+            Err(crate::error::AppError::Config(code)) if code == "snapshot_unrestorable"
+        ));
     }
     assert!(std::fs::read(&original).unwrap() == bytes);
     assert_eq!(summary(&state)["rules"][0]["source"]["value"], "team-b");

@@ -674,6 +674,37 @@ fn crash_after_symlink_creation_before_publish_remains_undoable_on_restart() {
 
 #[test]
 #[serial_test::serial]
+fn batch_toggle_skill_ipc_rejects_stale_per_id_identity() {
+    use tauri::{
+        test::{mock_builder, mock_context, noop_assets},
+        Manager,
+    };
+    let fixture = Fixture::new();
+    let id = fixture.install("ipc-identity");
+    let app = mock_builder()
+        .manage(crate::store::AppState::new(fixture.db.clone()))
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let invoke = |identities| {
+        tauri::async_runtime::block_on(crate::commands::batch_toggle_skill_app(
+            app.state(),
+            Some(vec![id.clone()]),
+            Some("workbuddy".into()),
+            Some(true),
+            None,
+            identities,
+        ))
+    };
+    let stale = BTreeMap::from([(id.clone(), json!({"name":"stale"}))]);
+    assert!(invoke(Some(stale)).unwrap_err().contains(&id));
+    assert!(!fixture.apps(&id).workbuddy);
+    assert!(fixture.new_history().is_empty());
+    assert!(invoke(None).unwrap()["snapshotId"].is_string());
+    assert!(fixture.apps(&id).workbuddy);
+}
+
+#[test]
+#[serial_test::serial]
 fn expected_identity_rejects_drifted_skill_before_writing_and_accepts_current_view() {
     use SkillTargetId::{QoderWork, WorkBuddy};
 
@@ -804,14 +835,12 @@ fn review_499_disable_undo_rejects_new_source_and_never_restores_stale_copy() {
     assert!(!dest.exists());
     fs::write(source.join("readme"), "v2").unwrap();
     let domain = SkillAssignmentDomain(&f.db);
-    let receipt = undo(&snapshot, false, None, &domain).unwrap();
-    assert_eq!(receipt.status, "conflict");
-    assert_eq!(
-        receipt.conflict_paths,
-        [crate::config::display_user_path(&source)]
-    );
-    let forced = undo(&snapshot, true, Some(&receipt.conflict_paths), &domain);
-    assert!(!forced.is_ok_and(|result| result.status == "undone"));
+    for force in [false, true] {
+        assert!(matches!(
+            undo(&snapshot, force, Some(&[crate::config::display_user_path(&source)]), &domain),
+            Err(AppError::Config(code)) if code == "snapshot_unrestorable"
+        ));
+    }
     assert!(!dest.exists());
     assert!(!f.apps(&id).claude);
     assert_eq!(fs::read_to_string(source.join("readme")).unwrap(), "v2");
@@ -1044,13 +1073,12 @@ fn review_499_skill_copy_force_rejects_a_second_edit_at_the_same_path() {
     let first = undo(&snapshot, false, None, &domain).unwrap();
     assert_eq!(first.status, "conflict");
     fs::write(&path, "second edit").unwrap();
-    let second = undo(&snapshot, true, Some(&first.conflict_paths), &domain).unwrap();
-    assert_eq!(second.status, "conflict");
-    assert_eq!(fs::read_to_string(&path).unwrap(), "second edit");
-    // The replacement prompt was lost. The original authorization cannot
-    // silently adopt the newer edit when the user retries.
-    let replay = undo(&snapshot, true, Some(&first.conflict_paths), &domain).unwrap();
-    assert_eq!(replay.status, "conflict");
+    for _ in 0..2 {
+        assert!(matches!(
+            undo(&snapshot, true, Some(&first.conflict_paths), &domain),
+            Err(AppError::Config(code)) if code == "snapshot_unrestorable"
+        ));
+    }
     assert_eq!(fs::read_to_string(&path).unwrap(), "second edit");
     assert!(f.apps(&id).claude);
 }
@@ -1075,14 +1103,12 @@ fn review_499_skill_copy_undo_rejects_identical_newer_owner() {
     change(false);
     change(true);
     let domain = SkillAssignmentDomain(&f.db);
-    let conflict = undo(&first, false, None, &domain).unwrap();
-    assert_eq!(conflict.status, "conflict");
-    assert_eq!(
-        undo(&first, true, Some(&conflict.conflict_paths), &domain)
-            .unwrap()
-            .status,
-        "conflict"
-    );
+    for force in [false, true] {
+        assert!(matches!(
+            undo(&first, force, None, &domain),
+            Err(AppError::Config(code)) if code == "snapshot_unrestorable"
+        ));
+    }
     assert_eq!(fs::read(&path).unwrap(), original);
     assert!(f.apps(&id).claude);
 }
@@ -1115,17 +1141,14 @@ fn review_499_skill_copy_requires_the_latest_reopened_prompt() {
             Some(token),
             &domain,
         )
-        .unwrap()
     };
     let old = first.conflict_review_id.as_deref().unwrap();
     fs::write(&path, "second").unwrap();
-    let blocked = click(old);
-    assert_eq!(blocked.status, "conflict");
-    assert_ne!(blocked.conflict_review_id, first.conflict_review_id);
-    assert_eq!(click(old).status, "conflict");
+    assert!(matches!(click(old), Err(AppError::Config(code)) if code == "snapshot_unrestorable"));
+    assert_eq!(click(old).unwrap().status, "conflict");
     assert_eq!(fs::read_to_string(&path).unwrap(), "second");
     let reopened = undo(&snapshot, false, None, &domain).unwrap();
-    let approved = click(reopened.conflict_review_id.as_deref().unwrap());
+    let approved = click(reopened.conflict_review_id.as_deref().unwrap()).unwrap();
     assert_eq!(approved.status, "undone");
     assert!(approved.conflict_review_id.is_none());
     assert!(!path.exists());

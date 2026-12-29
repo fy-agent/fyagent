@@ -578,16 +578,17 @@ impl McpAssignmentDomain<'_> {
                 .iter()
                 .zip(observed)
                 .any(|(item, (_, digests))| {
-                    item.spec_digests
-                        .iter()
-                        .any(|(id, expected)| digests.get(id) != Some(expected))
+                    if item.spec_digests.is_empty() {
+                        // Legacy evidence can revoke an assignment, never authorize a server.
+                        item.before.values().any(|enabled| *enabled)
+                    } else {
+                        item.spec_digests != *digests
+                    }
                 })
     }
 
     fn spec_drift_error() -> AppError {
-        AppError::Conflict(
-            "MCP 服务器配置在快照后已修改，无法直接撤销此快照，请重新检查配置后再分配".into(),
-        )
+        AppError::Conflict("无法确认 MCP 服务器配置与快照一致，请重新检查配置后再分配".into())
     }
 }
 

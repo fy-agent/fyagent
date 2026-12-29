@@ -164,6 +164,9 @@ pub(crate) async fn undo_change_snapshot(
             {
                 "找不到这条变更记录，请刷新历史列表".to_owned()
             }
+            AppError::Config(code) if code == "snapshot_unrestorable" => {
+                "当前配置无法安全恢复，不能强制撤销。请检查受影响的文件和后续变更。".to_owned()
+            }
             AppError::Config(code) if code == "snapshot_compensation_incomplete" => {
                 "撤销中断，请检查受影响的文件和当前配置".to_owned()
             }
