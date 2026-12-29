@@ -647,7 +647,7 @@ pub(crate) fn disconnect(state: &crate::store::AppState, target: &str) -> Result
             Ok(None) => Ok(Disconnect::ABSENT),
             Ok(Some(_)) => Ok(Disconnect::RESTORED),
             Err(error) if error.code() == WorkBuddySubscriptionErrorCode::RecoveryRequired => Ok(
-                Disconnect::stopped(classify_disconnect_conflict(target, None, false)),
+                Disconnect::stopped(classify_disconnect_conflict(target, None, true)),
             ),
             Err(_) => Err(BLOCKED),
         };
