@@ -248,7 +248,11 @@ fn build_pack_payload(state: &AppState, options: &WorkspacePackExportOptions) ->
 
     if options.include_models {
         let collected = collect_model_projections(state, options.include_api_keys);
-        payload.models = collected.models;
+        payload.models = collected
+            .models
+            .into_iter()
+            .map(|model| projection::pack_model(state, model, &mut warnings))
+            .collect();
         secrets.models = collected
             .secrets
             .into_iter()
@@ -648,6 +652,9 @@ pub fn inspect_workspace_pack(
         warnings.push("输入口令可还原加密凭据。跳过口令时，缺少 API Key 的模型将保存为模板，含脱敏参数或 URL 的 MCP 将跳过导入。".to_string());
     }
 
+    for model in &decoded.payload.models {
+        projection::header_guidance(model, &mut warnings);
+    }
     let model_targets = decoded.payload.models.iter().map(|m| m.target).collect();
     let strict_session_count = decoded
         .payload
@@ -865,6 +872,7 @@ pub fn apply_workspace_pack_import(
     let mut templates_imported = 0usize;
     if request.import_models {
         for model in &decoded.payload.models {
+            projection::header_guidance(model, &mut warnings);
             let Some(api_key) = secret_map.get(&model.target) else {
                 models_skipped += 1;
                 // Preserve keyless model endpoints as reusable custom gateway templates so
@@ -1132,6 +1140,97 @@ mod tests {
         );
         assert!(selected_destination(&selected, &target).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"existing");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn model_headers_are_public_metadata_and_both_import_paths_explain_rebinding() {
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let _home = crate::config::TestHomeGuard::set(&root.path().canonicalize().unwrap());
+        let state = AppState::new(std::sync::Arc::new(
+            crate::database::Database::memory().unwrap(),
+        ));
+        let config = r#"model_provider = "custom"
+model = "fixture-model"
+[model_providers.custom]
+base_url = "https://gateway.invalid/v1"
+http_headers = { X-Team-Id = "team-a", X-Gateway-Auth = "private-canary" }
+env_http_headers = { X-Signature = "FYAGENT_502_MISSING_9F2153" }
+"#;
+        let provider = crate::provider::Provider::with_id(
+            "fixture".into(),
+            "Gateway".into(),
+            json!({"config": config}),
+            None,
+        );
+        state.db.save_provider_record("codex", &provider).unwrap();
+        state
+            .db
+            .set_current_provider("codex", &provider.id)
+            .unwrap();
+        let path = root
+            .path()
+            .join("headers.fyagent-pack")
+            .to_string_lossy()
+            .into_owned();
+        let options = serde_json::from_value(json!({
+            "includeCustomTemplates": false, "includeMcp": false, "includePrompts": false,
+            "includeSkills": false, "includeSessions": false
+        }))
+        .unwrap();
+        export_workspace_pack(
+            &state,
+            WorkspacePackExportRequest {
+                target_path: path.clone(),
+                options,
+                passphrase: None,
+            },
+        )
+        .unwrap();
+        let decoded = decode_pack_container(&fs::read(&path).unwrap()).unwrap();
+        let mut wire = serde_json::to_value(&decoded.payload).unwrap();
+        assert!(!wire.to_string().contains("private-canary"));
+        assert!(decoded.secrets.is_none());
+        let model = &mut wire["models"][0];
+        let rows = model
+            .as_object_mut()
+            .unwrap()
+            .remove("customHeaders")
+            .unwrap();
+        let rows = rows.as_array().unwrap();
+        assert!(rows.contains(&json!({"kind":"literal","name":"X-Team-Id","value":"team-a"})));
+        assert!(rows.contains(&json!({"kind":"credential","name":"X-Gateway-Auth"})));
+        assert!(rows.contains(
+            &json!({"kind":"env","name":"X-Signature","variable":"FYAGENT_502_MISSING_9F2153"})
+        ));
+        let legacy: WorkspacePackPayload = serde_json::from_value(wire).unwrap();
+        assert!(legacy.models[0].custom_headers.is_empty());
+        let preview = inspect_workspace_pack(WorkspacePackInspectRequest {
+            path: path.clone(),
+            passphrase: None,
+        })
+        .unwrap();
+        let outcome = apply_workspace_pack_import(
+            &state,
+            WorkspacePackImportRequest {
+                path,
+                passphrase: None,
+                import_models: true,
+                import_custom_templates: false,
+                import_mcp: false,
+                import_prompts: false,
+                import_skills: false,
+                import_sessions: false,
+            },
+        )
+        .unwrap();
+        for warnings in [preview.warnings, outcome.warnings] {
+            let text = warnings.join("\n");
+            assert!(text.contains("X-Gateway-Auth") && text.contains("重新绑定凭据"));
+            assert!(text.contains("缺少环境变量 FYAGENT_502_MISSING_9F2153"));
+            assert!(!text.contains("private-canary"));
+        }
     }
 
     #[test]

@@ -20,7 +20,10 @@ use crate::{
     app_config::{InstalledSkill, McpServer},
     prompt::Prompt,
     services::{
-        provider::{batch_setup::BatchSetupTargetId, custom_templates::CustomGatewayTemplate},
+        provider::{
+            batch_setup::BatchSetupTargetId, custom_templates::CustomGatewayTemplate,
+            headers::PortableHeader,
+        },
         provider_api::ApiProtocol,
     },
     session_manager::migrate::model::MigratableSession,
@@ -102,6 +105,31 @@ pub struct ProjectedModelConfig {
     pub has_secret_in_pack: bool,
 }
 
+/// Extend the model on the pack wire only. SSH rendering consumes the base
+/// projection and must not inherit permission to forward these headers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackedModelConfig {
+    #[serde(flatten)]
+    pub config: ProjectedModelConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) custom_headers: Vec<PortableHeader>,
+}
+
+impl std::ops::Deref for PackedModelConfig {
+    type Target = ProjectedModelConfig;
+
+    fn deref(&self) -> &Self::Target {
+        &self.config
+    }
+}
+
+impl std::ops::DerefMut for PackedModelConfig {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.config
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectedPromptEntry {
@@ -174,7 +202,7 @@ pub struct ProjectedSessionEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspacePackPayload {
-    pub models: Vec<ProjectedModelConfig>,
+    pub models: Vec<PackedModelConfig>,
     pub custom_templates: Vec<CustomGatewayTemplate>,
     pub mcp_servers: Vec<McpServer>,
     /// Only field names are public. An empty index means no maps were stripped;
@@ -420,6 +448,10 @@ pub fn decode_pack_container(bytes: &[u8]) -> Result<DecodedPackContainer, Strin
 
     let payload: WorkspacePackPayload =
         serde_json::from_slice(&payload_json).map_err(|e| format!("解析迁移包内容失败: {e}"))?;
+    for model in &payload.models {
+        crate::services::provider::headers::validate_portable_headers(&model.custom_headers)
+            .map_err(|_| "迁移包的自定义请求头信息无效，请重新导出。")?;
+    }
     if manifest.counts != payload.section_counts(manifest.counts.sessions_excluded) {
         return Err("迁移包完整性校验失败（清单分类数量与内容不匹配）".to_string());
     }

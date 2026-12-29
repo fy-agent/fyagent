@@ -38,18 +38,28 @@ pub(super) fn parse(raw: &str) -> Result<DocumentMut, HeaderError> {
         .map_err(|_| HeaderCode::ExternalConflict.into())
 }
 
-pub(super) fn endpoint(text: &str) -> Result<(String, String), HeaderError> {
-    let doc = parse(text)?;
+pub(super) fn selected_provider(
+    doc: &DocumentMut,
+) -> Result<(&str, &dyn TableLike, &str), HeaderError> {
     let id = doc
         .get("model_provider")
         .and_then(Item::as_str)
         .ok_or(HeaderCode::InvalidInput)?;
-    let url = doc
+    let table = doc
         .get("model_providers")
         .and_then(|p| p.get(id))
-        .and_then(|p| p.get("base_url"))
+        .and_then(Item::as_table_like)
+        .ok_or(HeaderCode::InvalidOrigin)?;
+    let url = table
+        .get("base_url")
         .and_then(Item::as_str)
         .ok_or(HeaderCode::InvalidOrigin)?;
+    Ok((id, table, url))
+}
+
+pub(super) fn endpoint(text: &str) -> Result<(String, String), HeaderError> {
+    let doc = parse(text)?;
+    let (id, _, url) = selected_provider(&doc)?;
     origin(url)?;
     Ok((id.to_owned(), url.to_owned()))
 }
@@ -185,6 +195,18 @@ pub(super) fn projected(
             changes.added.push(desired.original_name.clone());
         }
     }
+    // Wait until replacements are inserted so retained tables keep their
+    // original inline/section form, comments and position.
+    for kind in [DIRECT, ENV] {
+        if old.iter().any(|row| row.table() == kind)
+            && target
+                .get(kind)
+                .and_then(Item::as_table_like)
+                .is_some_and(|table| table.is_empty())
+        {
+            target.remove(kind);
+        }
+    }
     Ok((Zeroizing::new(document.to_string()), changes))
 }
 
@@ -256,6 +278,44 @@ Other = "OTHER_VAR"
 [unrelated]
 opaque = true
 "#;
+    #[test]
+    fn removing_last_owned_keys_prunes_inline_and_section_tables() {
+        let live = r#"model_provider = "main"
+[model_providers.main]
+base_url = "https://gateway.invalid/v1"
+http_headers = { X-Old = "old" }
+[model_providers.main.env_http_headers]
+X-Env = "OLD_VAR"
+[model_providers.other.http_headers]
+X-Other = "keep"
+"#;
+        let old = [
+            Managed {
+                name: "X-Old".into(),
+                env: false,
+                value: Zeroizing::new("old".into()),
+            },
+            Managed {
+                name: "X-Env".into(),
+                env: true,
+                value: Zeroizing::new("OLD_VAR".into()),
+            },
+        ];
+        let desired = ResolvedHeaders {
+            origin: "https://gateway.invalid".into(),
+            rows: vec![],
+        };
+        let (text, changes) = projected(live, live, &old, &desired).unwrap();
+        assert_eq!(changes.removed, ["X-Old", "X-Env"]);
+        let doc = parse(&text).unwrap();
+        let main = &doc["model_providers"]["main"];
+        assert!(main.get(DIRECT).is_none() && main.get(ENV).is_none());
+        assert_eq!(
+            doc["model_providers"]["other"][DIRECT]["X-Other"].as_str(),
+            Some("keep")
+        );
+    }
+
     #[test]
     fn three_way_merge_preserves_unknown_and_legacy_keys() {
         let old = [Managed {
