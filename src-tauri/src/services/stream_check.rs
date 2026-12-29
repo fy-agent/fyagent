@@ -25,6 +25,7 @@ use crate::app_config::AppType;
 use crate::error::AppError;
 use crate::provider::Provider;
 use crate::proxy::providers::{get_adapter, ClaudeAdapter, ProviderAdapter};
+use crate::services::provider::headers::{self, ResolvedHeaders};
 
 /// 健康状态枚举
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -144,7 +145,8 @@ impl StreamCheckService {
             let start = Instant::now();
             let client = crate::proxy::http_client::get();
             let timeout = std::time::Duration::from_secs(config.timeout_secs);
-            let result = Self::probe_reachability(&client, base_url.trim(), timeout, None).await;
+            let result =
+                Self::probe_reachability(&client, base_url.trim(), timeout, None, None).await;
             let wrapped = Self::build_result(
                 result,
                 start.elapsed().as_millis() as u64,
@@ -211,11 +213,24 @@ impl StreamCheckService {
             None => Self::resolve_base_url(app_type, provider)?,
         };
 
-        let client = crate::proxy::http_client::get();
+        let resolved = if matches!(app_type, AppType::Codex) {
+            headers::resolve_reachability(provider, &base_url)
+                .map_err(|e| AppError::Message(e.safe_code()))?
+        } else {
+            None
+        };
+        let client = if resolved.is_some() {
+            // Any status proves reachability. Never replay managed headers at a redirect.
+            crate::proxy::http_client::forwarding_client_for(&base_url)
+                .map_err(|_| AppError::Message("无法初始化连通性检查客户端".into()))?
+        } else {
+            crate::proxy::http_client::get()
+        };
         let timeout = std::time::Duration::from_secs(config.timeout_secs);
         let ua = Self::custom_user_agent(provider);
 
-        let result = Self::probe_reachability(&client, &base_url, timeout, ua).await;
+        let result =
+            Self::probe_reachability(&client, &base_url, timeout, ua, resolved.as_ref()).await;
         let response_time = start.elapsed().as_millis() as u64;
         Ok(Self::build_result(
             result,
@@ -269,11 +284,12 @@ impl StreamCheckService {
     /// - `send()` 在收到响应头时即返回，故计时天然是 TTFB；不读 body。
     /// - reqwest 对任何 HTTP 状态码都返回 `Ok`，只有网络级错误进 `Err`——
     ///   这正是"任何响应都算可达、只有连不上才算失败"的语义。
-    pub async fn probe_reachability(
+    async fn probe_reachability(
         client: &Client,
         base_url: &str,
         timeout: std::time::Duration,
         custom_ua: Option<HeaderValue>,
+        resolved: Option<&ResolvedHeaders>,
     ) -> Result<u16, AppError> {
         let url = base_url.trim();
         if url.is_empty() {
@@ -290,7 +306,15 @@ impl StreamCheckService {
             req = req.header("user-agent", ua);
         }
 
-        match req.send().await {
+        let mut request = req
+            .build()
+            .map_err(|_| AppError::Message("服务地址或请求头无效".into()))?;
+        if let Some(headers) = resolved {
+            headers
+                .attach(url, request.headers_mut())
+                .map_err(|e| AppError::Message(e.safe_code()))?;
+        }
+        match client.execute(request).await {
             Ok(resp) => Ok(resp.status().as_u16()),
             Err(e) => Err(Self::map_request_error(e)),
         }
@@ -346,9 +370,16 @@ impl StreamCheckService {
         if e.is_timeout() {
             AppError::Message("Request timeout".to_string())
         } else if e.is_connect() {
-            AppError::Message(format!("Connection failed: {e}"))
+            AppError::Message("Connection failed".into())
+        } else if e
+            .without_url()
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("abort")
+        {
+            AppError::Message("Request aborted".into())
         } else {
-            AppError::Message(e.to_string())
+            AppError::Message("网络请求失败，请检查服务地址与代理配置".into())
         }
     }
 

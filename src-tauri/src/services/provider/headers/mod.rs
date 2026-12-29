@@ -4,6 +4,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::{Mutex, Weak};
 use zeroize::Zeroizing;
 
 const MAX_ROWS: usize = 64;
@@ -163,6 +164,24 @@ pub(crate) fn require_origin(from: &str, to: &str) -> Result<(), HeaderError> {
         return Err(HeaderCode::CrossOrigin.into());
     }
     Ok(())
+}
+
+/// A stopped redirect is a normal response in reqwest. Resolve relative
+/// locations against the last safe hop; never return either URL to callers.
+pub(crate) fn redirect_blocker(response: &reqwest::Response) -> Option<HeaderCode> {
+    let from = response.url();
+    let target = response
+        .headers()
+        .get(http::header::LOCATION)?
+        .to_str()
+        .ok()
+        .and_then(|location| from.join(location).ok());
+    match target {
+        Some(to) => require_origin(from.as_str(), to.as_str())
+            .err()
+            .map(|e| e.code),
+        None => Some(HeaderCode::InvalidOrigin),
+    }
 }
 
 pub(crate) fn same_origin_redirects() -> reqwest::redirect::Policy {
@@ -472,7 +491,37 @@ impl From<rusqlite::Error> for HeaderError {
 }
 pub(crate) mod history;
 mod recovery;
-pub(crate) use recovery::reconcile;
+
+// The reachability command supplies a saved provider but not AppState. Reuse
+// the installation's actual vault and ownership verifier, never reopen the DB.
+static PROBE_DB: Mutex<Weak<crate::database::Database>> = Mutex::new(Weak::new());
+
+pub(crate) fn reconcile(
+    state: &crate::store::AppState,
+    context: &HeaderContext,
+    provider_id: &str,
+) -> Result<(), HeaderError> {
+    recovery::reconcile(state, context, provider_id)?;
+    *PROBE_DB.lock().map_err(|_| HeaderCode::Storage)? = std::sync::Arc::downgrade(&state.db);
+    Ok(())
+}
+
+pub(crate) fn resolve_reachability(
+    provider: &crate::provider::Provider,
+    destination: &str,
+) -> Result<Option<ResolvedHeaders>, HeaderError> {
+    let db = PROBE_DB.lock().map_err(|_| HeaderCode::Storage)?.upgrade();
+    let Some(db) = db else {
+        guard_direct(provider)?;
+        return Ok(None);
+    };
+    resolve_saved(
+        &db,
+        &HeaderContext::for_database(&db),
+        provider,
+        destination,
+    )
+}
 mod store;
 pub(crate) use store::{
     resolve_draft, resolve_saved, strip_inbound_managed, summary, HeaderContext, HeaderSummary,
@@ -480,6 +529,226 @@ pub(crate) use store::{
 mod plan;
 pub(crate) use plan::{guard_direct, HeaderApply, HeaderCommit};
 pub use plan::{HeaderPlan, HeaderPreview, Projection};
+
+/// Portable evidence only. A credential's header name identifies the binding
+/// to recreate; neither its local handle nor its material is portable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) enum PortableHeader {
+    Literal { name: String, value: String },
+    Env { name: String, variable: String },
+    Credential { name: String },
+}
+
+impl PortableHeader {
+    fn validate(&self) -> Result<(), HeaderError> {
+        let name = match self {
+            Self::Literal { name, value } => {
+                validate_value(value)?;
+                if !public_literal(&name.to_ascii_lowercase(), value) {
+                    return Err(HeaderCode::InvalidValue.into());
+                }
+                name
+            }
+            Self::Env { name, variable } => {
+                if !valid_variable(variable) {
+                    return Err(HeaderCode::InvalidEnvironment.into());
+                }
+                name
+            }
+            Self::Credential { name } => name,
+        };
+        parse_name(name)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn portable_headers(
+    db: &crate::database::Database,
+    provider_id: &str,
+    base_url: &str,
+) -> Result<Vec<PortableHeader>, HeaderError> {
+    let provider = db
+        .get_provider_by_id(provider_id, "codex")
+        .map_err(|_| HeaderCode::Storage)?
+        .ok_or(HeaderCode::Stale)?;
+    let doc = codex::parse(store::text(&provider)?)?;
+    let (_, table, endpoint) = codex::selected_provider(&doc)?;
+    require_origin(base_url, endpoint)?;
+    let mut external = codex::values(table)?;
+    external.remove(crate::codex_config::CODEX_IMAGE_EXTENSION_HEADER);
+    let mut result = Vec::new();
+    if let Some(store) = store::Store::observe()? {
+        let context = HeaderContext::for_database(db);
+        let owner = context.owner(db, provider_id)?;
+        if let Some(set) = store::check_set(db, Some(&store.ledger), provider_id, &owner)? {
+            require_origin(&set.origin, base_url)?;
+            for row in set.rows {
+                let source = store::source(&row)?;
+                let name = row.name;
+                external.remove(&name.to_ascii_lowercase());
+                result.push(match source {
+                    HeaderSourceInput::Literal { value } => PortableHeader::Literal {
+                        name,
+                        value: value.to_string(),
+                    },
+                    HeaderSourceInput::Env { variable } => PortableHeader::Env { name, variable },
+                    HeaderSourceInput::Credential { .. } => PortableHeader::Credential { name },
+                });
+            }
+        }
+        if context.owner(db, provider_id)? != owner {
+            return Err(HeaderCode::Stale.into());
+        }
+    }
+    // Legacy Codex tables have no sensitivity flag. Only the native public
+    // literal allowlist may cross the boundary, even with encrypted export.
+    for (key, row) in external {
+        let name = row.name;
+        result.push(if row.env && valid_variable(&row.value) {
+            PortableHeader::Env {
+                name,
+                variable: row.value.to_string(),
+            }
+        } else if !row.env && public_literal(&key, &row.value) && !row.value.is_empty() {
+            PortableHeader::Literal {
+                name,
+                value: row.value.to_string(),
+            }
+        } else {
+            PortableHeader::Credential { name }
+        });
+    }
+    validate_portable_headers(&result)?;
+    Ok(result)
+}
+
+pub(crate) fn validate_portable_headers(rows: &[PortableHeader]) -> Result<(), HeaderError> {
+    if rows.len() > MAX_ROWS {
+        return Err(HeaderCode::TooManyHeaders.into());
+    }
+    rows.iter().try_for_each(PortableHeader::validate)
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[serial_test::serial]
+async fn stream_check_sends_only_origin_bound_saved_headers_and_stops_at_redirect() {
+    use crate::{
+        app_config::AppType,
+        database::{
+            dao::provider_headers::{Admission, Row},
+            Database,
+        },
+        provider::Provider,
+        services::stream_check::{StreamCheckConfig, StreamCheckService},
+        store::AppState,
+    };
+    use axum::{routing::get, Router};
+    use tokio::net::TcpListener;
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::config::TestHomeGuard::set(&home.path().canonicalize().unwrap());
+    std::fs::create_dir_all(crate::config::get_app_config_dir()).unwrap();
+    let state = AppState::new(std::sync::Arc::new(Database::memory().unwrap()));
+    state.db.ensure_route_incarnation().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = format!("http://{}/?key=query-canary", other.local_addr().unwrap());
+    let config =
+        format!("model_provider = 'main'\n[model_providers.main]\nbase_url = '{origin}'\n");
+    let provider = Provider::with_id(
+        "fixture".into(),
+        "Gateway".into(),
+        serde_json::json!({"config": config}),
+        None,
+    );
+    let db = &state.db;
+    db.save_provider_record("codex", &provider).unwrap();
+    let context = HeaderContext::for_database(db);
+    reconcile(&state, &context, &provider.id).unwrap();
+    let owner = context.owner(db, &provider.id).unwrap();
+    let admission = Admission {
+        provider: &provider.id,
+        owner: &owner,
+        origin: &origin,
+        operation: "probe-op",
+        stamp: "probe-stamp",
+        preview: "probe-preview",
+        expected: 0,
+    };
+    let row = ResolvedRow {
+        id: "gateway".into(),
+        original_name: "X-Gateway-Auth".into(),
+        name: HeaderName::from_static("x-gateway-auth"),
+        value: Zeroizing::new("private-canary".into()),
+        sensitive: true,
+        variable: None,
+    };
+    let mut store = store::Store::open(true).unwrap().unwrap();
+    let ledger = &mut store.ledger;
+    ledger.admit(&admission).unwrap();
+    let reference = context
+        .credentials(db)
+        .create(ledger, &admission, &row, HeaderStoreKind::Native)
+        .unwrap();
+    ledger
+        .publishing(
+            &admission,
+            &[Row {
+                id: row.id,
+                name: row.original_name,
+                source: "credential".into(),
+                argument: reference,
+                sensitive: true,
+            }],
+        )
+        .unwrap();
+    ledger.verified(&admission, "proof").unwrap();
+    ledger
+        .finish(&admission, &store::definition(&provider).unwrap(), "proof")
+        .unwrap();
+    drop(store);
+    let metadata = portable_headers(db, &provider.id, &origin).unwrap();
+    assert_eq!(
+        serde_json::to_value(metadata).unwrap(),
+        serde_json::json!([
+            {"kind":"credential","name":"X-Gateway-Auth"}
+        ])
+    );
+    let route = Router::new().route(
+        "/",
+        get(move |headers: HeaderMap| async move {
+            assert!(headers["x-gateway-auth"] == "private-canary");
+            assert!(!headers.contains_key(http::header::AUTHORIZATION));
+            axum::response::Redirect::temporary(&destination)
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+    let config = StreamCheckConfig {
+        timeout_secs: 2,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let result = StreamCheckService::check_with_retry(&AppType::Codex, &provider, &config, None)
+        .await
+        .unwrap();
+    assert_eq!(result.http_status, Some(307));
+    assert!(!serde_json::to_string(&result).unwrap().contains("canary"));
+    let foreign = format!("http://{}", other.local_addr().unwrap());
+    let err =
+        StreamCheckService::check_with_retry(&AppType::Codex, &provider, &config, Some(foreign))
+            .await
+            .unwrap_err();
+    assert!(err.to_string().contains("cross_origin"));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), other.accept())
+            .await
+            .is_err()
+    );
+    task.abort();
+}
 
 pub(super) fn public_provider_headers(value: &serde_json::Value) -> bool {
     let Some(values) = value.as_object() else {
