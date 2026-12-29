@@ -909,6 +909,11 @@ mod tests {
         let _header_lease = crate::services::change_snapshot::private_lease(&headers_dir).unwrap();
         let header_path = headers_dir.join("headers.sqlite3");
         std::fs::File::create(&header_path).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&header_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let mut ledger = Ledger::open(&header_path, true).unwrap();
         drop(_header_lease);
 

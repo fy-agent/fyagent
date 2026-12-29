@@ -163,7 +163,7 @@
     ],
     [
       "src-tauri/src/commands/credential_vault.rs",
-      "89659ea135410bd6b5f38c13f5032cca77694ab92544ca01eb3c7e5d926778c9"
+      "027d8eebba1acc13a631621308c2e5222008b6c6c90559f9a8d75dc2100be25f"
     ],
     [
       "src-tauri/src/commands/provider/live_summary/tests.rs",
