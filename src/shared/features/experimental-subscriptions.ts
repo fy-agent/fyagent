@@ -119,7 +119,7 @@ export const EXPERIMENTAL_CONFLICT_REASON_LABELS: Record<
   external_drift_conflict: "检测到外部配置修改冲突",
   restore_proof_unavailable: "缺少完整恢复依据",
   config_unreadable: "目标配置或恢复记录无法读取",
-  restore_state_incomplete: "本地恢复状态尚未确认完成",
+  restore_state_incomplete: "本地恢复状态待核实",
 };
 
 export const EXPERIMENTAL_SUBSCRIPTION_TARGETS = [
