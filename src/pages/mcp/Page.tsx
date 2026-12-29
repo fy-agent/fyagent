@@ -87,9 +87,11 @@ import {
   releaseBulkAssignmentPendingLocks,
 } from "../../shared/features/bulk-assignment";
 import {
+  extractConfigWriteSnapshotId,
   isChangeSnapshotId,
   type BatchToggleAssignmentResult,
 } from "../../shared/features/change-snapshots";
+import type { ConfigWriteReceipt } from "../../shared/features/ports";
 import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import { FeatureList, FeatureListItem } from "../../shared/ui/FeatureList";
 import { FeatureSearch } from "../../shared/ui/FeatureSearch";
@@ -122,6 +124,12 @@ const SINGLE_DETAIL_PANE_SIZING = {
   flexiblePane: 0,
 } as const;
 const MAX_MCP_MATRIX_BATCH_OPERATIONS = 512;
+
+function enabledMcpApps(server: McpServer): string[] {
+  return Object.entries(server.apps)
+    .filter(([, enabled]) => Boolean(enabled))
+    .map(([id]) => id);
+}
 
 export function McpPage({
   creationTarget,
@@ -302,7 +310,9 @@ export function McpPage({
   });
   // Recheck only changed cells, after duplicate/identity checks and immediately
   // before each write. An existing association is not a new activation.
-  const editorWriter = (persist: (server: McpServer) => Promise<void>) => {
+  const editorWriter = (
+    persist: (server: McpServer) => Promise<ConfigWriteReceipt | void>,
+  ) => {
     const unavailableTargets: McpTargetId[] = [];
     const previous = editing && editing !== "new" ? editing.apps : undefined;
     const save = async (server: McpServer) => {
@@ -326,7 +336,7 @@ export function McpPage({
       );
       if (unavailableTargets.length)
         throw new UserFacingError("无法确认所选软件已安装。");
-      await persist(server);
+      return persist(server);
     };
     return { save, unavailableTargets };
   };
@@ -992,6 +1002,8 @@ export function McpPage({
                 let resolvedTitle = "MCP 已保存";
                 let resolvedDescription: string | undefined;
                 let workbuddyEnabled = false;
+                let isUpdate = false;
+                let writeReceipt: ConfigWriteReceipt | void = undefined;
                 return write(
                   "MCP 安装",
                   async () => {
@@ -1002,11 +1014,15 @@ export function McpPage({
                     if (initial) {
                       if (!sameSavedServer(initial, current))
                         throw new Error("配置已改变，请重新确认");
-                      await ports.mcp.upsert(server, editorBaseline(initial));
+                      isUpdate = true;
+                      writeReceipt = await ports.mcp.upsert(
+                        server,
+                        editorBaseline(initial),
+                      );
                     } else {
                       if (current)
                         throw new Error("已有同名服务，请核对后再添加");
-                      await ports.mcp.create(server);
+                      writeReceipt = await ports.mcp.create(server);
                     }
                     const observed = (await ports.mcp.getAll())[server.id];
                     if (!sameSavedServer(server, observed))
@@ -1069,6 +1085,17 @@ export function McpPage({
                         ? { description: resolvedDescription }
                         : {}),
                     });
+                    const snapshotId =
+                      extractConfigWriteSnapshotId(writeReceipt);
+                    if (snapshotId) {
+                      notifyUndoableChange({
+                        snapshotId,
+                        summary: isUpdate
+                          ? `更新 MCP「${server.name}」`
+                          : `添加 MCP「${server.name}」`,
+                        apps: enabledMcpApps(server),
+                      });
+                    }
                     if (workbuddyEnabled) noteWorkBuddyTrust([server.id]);
                   },
                   false,
@@ -1390,8 +1417,19 @@ export function McpPage({
             existingNames={new Set(servers.map((server) => server.name))}
             onSaveMany={async (batch) => {
               const confirmedIds: string[] = [];
-              const { save, unavailableTargets } = editorWriter((server) =>
-                ports.mcp.create(server),
+              const createdSnapshots = new Map<
+                string,
+                { server: McpServer; snapshotId: string }
+              >();
+              const { save, unavailableTargets } = editorWriter(
+                async (server) => {
+                  const receipt = await ports.mcp.create(server);
+                  const snapshotId = extractConfigWriteSnapshotId(receipt);
+                  if (snapshotId) {
+                    createdSnapshots.set(server.id, { server, snapshotId });
+                  }
+                  return receipt;
+                },
               );
               const ok = await write(
                 "MCP 已添加",
@@ -1412,6 +1450,16 @@ export function McpPage({
                   /* The editor preserves unconfirmed entries and owns inline feedback. */
                 },
               );
+              for (const confirmedId of confirmedIds) {
+                const entry = createdSnapshots.get(confirmedId);
+                if (entry) {
+                  notifyUndoableChange({
+                    snapshotId: entry.snapshotId,
+                    summary: `添加 MCP「${entry.server.name}」`,
+                    apps: enabledMcpApps(entry.server),
+                  });
+                }
+              }
               return { confirmedIds, failed: !ok, unavailableTargets };
             }}
             busy={busy}
@@ -1419,6 +1467,7 @@ export function McpPage({
             onSave={async (server) => {
               const wasAssigned =
                 editing !== "new" && Boolean(editing.apps.workbuddy);
+              let writeReceipt: ConfigWriteReceipt | void = undefined;
               const { save, unavailableTargets } = editorWriter(
                 async (value) => {
                   if (
@@ -1429,7 +1478,11 @@ export function McpPage({
                     )
                   )
                     throw new Error("配置已改变，请重新确认");
-                  await ports.mcp.upsert(value, editorBaseline(editing));
+                  writeReceipt = await ports.mcp.upsert(
+                    value,
+                    editorBaseline(editing),
+                  );
+                  return writeReceipt;
                 },
               );
               let failure =
@@ -1455,6 +1508,14 @@ export function McpPage({
                     throw new Error("无法核对保存结果，请检查管理列表");
                 },
                 () => {
+                  const snapshotId = extractConfigWriteSnapshotId(writeReceipt);
+                  if (snapshotId) {
+                    notifyUndoableChange({
+                      snapshotId,
+                      summary: `更新 MCP「${server.name}」`,
+                      apps: enabledMcpApps(server),
+                    });
+                  }
                   if (server.apps.workbuddy && !wasAssigned)
                     noteWorkBuddyTrust([server.id]);
                 },
@@ -1487,11 +1548,21 @@ export function McpPage({
         onConfirm={async () => {
           const target = deleteTarget;
           if (!target) return;
+          let writeReceipt: ConfigWriteReceipt | boolean | void = undefined;
           const removed = await write("MCP 已删除", async () => {
-            await ports.mcp.delete(target.id);
+            writeReceipt = await ports.mcp.delete(target.id);
           });
-          if (removed) setDeleteTarget(null);
-          else
+          if (removed) {
+            const snapshotId = extractConfigWriteSnapshotId(writeReceipt);
+            if (snapshotId) {
+              notifyUndoableChange({
+                snapshotId,
+                summary: `删除 MCP「${target.name}」`,
+                apps: enabledMcpApps(target),
+              });
+            }
+            setDeleteTarget(null);
+          } else
             setDeleteError(
               "无法确认是否已删除，部分目标可能已更改。请先核对管理列表和目标配置，再决定是否重试或取消。",
             );

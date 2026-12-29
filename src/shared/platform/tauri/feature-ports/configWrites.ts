@@ -185,11 +185,16 @@ export async function submitRecorded(
   return result;
 }
 
+export interface ConfigWriteOutcome {
+  changed: boolean;
+  snapshotId: string | null;
+}
+
 export async function writeConfig(
   targetId: ConfigTarget,
   fields: Record<string, unknown>,
   send: (write: WriteRequest) => Promise<unknown>,
-) {
+): Promise<ConfigWriteOutcome> {
   const write = parseWritePreview(
     await invoke<unknown>("preview_user_config_write", {
       request: { ...fields, targetId },
@@ -199,9 +204,9 @@ export async function writeConfig(
   const result = await submitRecorded(write, 1, () => send(write));
   switch (result.state) {
     case "confirmed":
-      return true;
+      return { changed: true, snapshotId: result.snapshotId ?? null };
     case "unchanged":
-      return false;
+      return { changed: false, snapshotId: null };
     case "conflict":
       throw new Error("配置已改变，请刷新后重新确认");
     case "failed":

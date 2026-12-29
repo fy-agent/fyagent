@@ -304,7 +304,7 @@ export function createContentFeaturePorts(): Pick<
           id: safePrompt.id,
           prompt: safePrompt,
         };
-        await writeConfig("prompt.upsert", fields, (write) =>
+        return writeConfig("prompt.upsert", fields, (write) =>
           invoke<unknown>("upsert_prompt", { ...fields, write }),
         );
       },
@@ -313,7 +313,7 @@ export function createContentFeaturePorts(): Pick<
           app: assertPromptAppId(app),
           id: assertPromptId(id),
         };
-        await writeConfig("prompt.delete", fields, (write) =>
+        return writeConfig("prompt.delete", fields, (write) =>
           invoke<unknown>("delete_prompt", { ...fields, write }),
         );
       },
@@ -322,7 +322,7 @@ export function createContentFeaturePorts(): Pick<
           app: assertPromptAppId(app),
           id: assertPromptId(id),
         };
-        await writeConfig("prompt.enable", fields, (write) =>
+        return writeConfig("prompt.enable", fields, (write) =>
           invoke<unknown>("enable_prompt", { ...fields, write }),
         );
       },

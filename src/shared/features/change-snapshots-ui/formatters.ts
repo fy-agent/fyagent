@@ -1,3 +1,8 @@
+import {
+  isChangeSnapshotId,
+  type ChangeSnapshotSummary,
+} from "../change-snapshots";
+
 const APP_LABELS: Readonly<Record<string, string>> = {
   codex: "Codex",
   claude: "Claude Code",
@@ -25,7 +30,118 @@ const ACTION_META: Readonly<Record<string, SnapshotActionMeta>> = {
   skill_batch_assign: { label: "Skills 批量分配", tone: "neutral" },
   skills_batch_assign: { label: "Skills 批量分配", tone: "neutral" },
   mcp_batch_assign: { label: "MCP 批量分配", tone: "neutral" },
+  "mcp.upsert": { label: "MCP 保存", tone: "neutral" },
+  "mcp.delete": { label: "MCP 删除", tone: "neutral" },
+  "prompt.upsert": { label: "提示词保存", tone: "neutral" },
+  "prompt.delete": { label: "提示词删除", tone: "neutral" },
+  "prompt.enable": { label: "提示词启用", tone: "accent" },
 };
+
+export type SnapshotDomainKey =
+  | "models"
+  | "mcp"
+  | "skills"
+  | "prompts"
+  | "other";
+
+export const SNAPSHOT_DOMAIN_OPTIONS: ReadonlyArray<{
+  readonly value: "all" | SnapshotDomainKey;
+  readonly label: string;
+}> = [
+  { value: "all", label: "全部领域" },
+  { value: "models", label: "模型配置" },
+  { value: "mcp", label: "MCP" },
+  { value: "skills", label: "Skills" },
+  { value: "prompts", label: "提示词" },
+  { value: "other", label: "其他变更" },
+];
+
+export function resolveSnapshotDomain(actionType: string): SnapshotDomainKey {
+  const normalized = actionType.trim().toLowerCase();
+  if (
+    normalized === "model_switch" ||
+    normalized === "model_save" ||
+    normalized.startsWith("model_") ||
+    normalized.startsWith("model.") ||
+    normalized.startsWith("provider")
+  ) {
+    return "models";
+  }
+  if (normalized.startsWith("mcp.") || normalized.startsWith("mcp_")) {
+    return "mcp";
+  }
+  if (
+    normalized.startsWith("skill.") ||
+    normalized.startsWith("skill_") ||
+    normalized.startsWith("skills_")
+  ) {
+    return "skills";
+  }
+  if (normalized.startsWith("prompt.") || normalized.startsWith("prompt_")) {
+    return "prompts";
+  }
+  return "other";
+}
+
+export type SnapshotStatusKey =
+  | "undoable"
+  | "undone"
+  | "pending_review"
+  | "unknown"
+  | "interrupted_unrecovered"
+  | "legacy_quarantined"
+  | "not_undoable";
+
+export interface SnapshotStatusMeta {
+  readonly key: SnapshotStatusKey;
+  readonly label: string;
+  readonly tone: "neutral" | "accent" | "warning" | "ok" | "danger";
+}
+
+export const SNAPSHOT_STATUS_OPTIONS: ReadonlyArray<{
+  readonly value: "all" | SnapshotStatusKey;
+  readonly label: string;
+}> = [
+  { value: "all", label: "全部状态" },
+  { value: "undoable", label: "可撤销" },
+  { value: "undone", label: "已撤销" },
+  { value: "pending_review", label: "待核对" },
+  { value: "unknown", label: "结果未知" },
+  { value: "interrupted_unrecovered", label: "中断未恢复" },
+  { value: "legacy_quarantined", label: "旧版已隔离" },
+  { value: "not_undoable", label: "不可撤销" },
+];
+
+export function resolveSnapshotStatus(
+  item: ChangeSnapshotSummary,
+): SnapshotStatusMeta {
+  if (item.undoneAt !== null) {
+    return { key: "undone", label: "已撤销", tone: "neutral" };
+  }
+  if (item.interrupted === true) {
+    if (!item.canUndo && isChangeSnapshotId(item.snapshotId)) {
+      return { key: "pending_review", label: "待核对", tone: "warning" };
+    }
+    return { key: "unknown", label: "结果未知", tone: "danger" };
+  }
+  if (item.canUndo) {
+    return { key: "undoable", label: "可撤销", tone: "ok" };
+  }
+  if (item.summary.startsWith("操作中断，结果未知")) {
+    return { key: "unknown", label: "结果未知", tone: "warning" };
+  }
+  if (item.summary.startsWith("操作中断，已保留恢复资料")) {
+    return {
+      key: "interrupted_unrecovered",
+      label: "中断未恢复",
+      tone: "danger",
+    };
+  }
+  if (item.summary === "旧版变更已隔离，不能直接撤销") {
+    return { key: "legacy_quarantined", label: "旧版已隔离", tone: "neutral" };
+  }
+  return { key: "not_undoable", label: "不可撤销", tone: "neutral" };
+}
 
 export function formatSnapshotAppLabel(app: string): string {
   const key = app.trim().toLowerCase();

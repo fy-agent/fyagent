@@ -381,15 +381,20 @@ export interface SkillsPort {
   ): Promise<InstalledSkill[]>;
 }
 
+export interface ConfigWriteReceipt {
+  readonly changed?: boolean;
+  readonly snapshotId?: string | null;
+}
+
 export interface McpPort {
   probeRuntimes(): Promise<{ node: boolean; npx: boolean }>;
-  create(server: McpServer): Promise<void>;
+  create(server: McpServer): Promise<ConfigWriteReceipt | void>;
   getAll(): Promise<McpServersMap>;
   upsert(
     server: McpServer,
     expected: { original: McpServer; retainOnly: McpTargetId[] },
-  ): Promise<void>;
-  delete(id: string): Promise<boolean>;
+  ): Promise<ConfigWriteReceipt | void>;
+  delete(id: string): Promise<ConfigWriteReceipt | boolean>;
   toggleApp(
     serverId: string,
     app: McpTargetId,
@@ -411,9 +416,12 @@ export interface SettingsPort {
 export interface PromptsPort {
   getAll(app: PromptAppId): Promise<ManagedPrompt[]>;
   getCurrentFileContent(app: PromptAppId): Promise<string | null>;
-  upsert(app: PromptAppId, prompt: ManagedPrompt): Promise<void>;
-  delete(app: PromptAppId, id: string): Promise<void>;
-  enable(app: PromptAppId, id: string): Promise<void>;
+  upsert(
+    app: PromptAppId,
+    prompt: ManagedPrompt,
+  ): Promise<ConfigWriteReceipt | void>;
+  delete(app: PromptAppId, id: string): Promise<ConfigWriteReceipt | void>;
+  enable(app: PromptAppId, id: string): Promise<ConfigWriteReceipt | void>;
   importFromFile(app: PromptAppId): Promise<string>;
 }
 
