@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-import { extractConfigWriteSnapshotId } from "../../shared/features/change-snapshots";
+import { extractConfigWriteSnapshotId } from "../../shared/features/config-write-receipt";
 import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import type { ProductDirectoryEntry } from "../../shared/features/directory";
 import { convergeSelection } from "../../shared/features/helpers";

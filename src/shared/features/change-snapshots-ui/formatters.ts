@@ -57,29 +57,11 @@ export const SNAPSHOT_DOMAIN_OPTIONS: ReadonlyArray<{
 ];
 
 export function resolveSnapshotDomain(actionType: string): SnapshotDomainKey {
-  const normalized = actionType.trim().toLowerCase();
-  if (
-    normalized === "model_switch" ||
-    normalized === "model_save" ||
-    normalized.startsWith("model_") ||
-    normalized.startsWith("model.") ||
-    normalized.startsWith("provider")
-  ) {
-    return "models";
-  }
-  if (normalized.startsWith("mcp.") || normalized.startsWith("mcp_")) {
-    return "mcp";
-  }
-  if (
-    normalized.startsWith("skill.") ||
-    normalized.startsWith("skill_") ||
-    normalized.startsWith("skills_")
-  ) {
-    return "skills";
-  }
-  if (normalized.startsWith("prompt.") || normalized.startsWith("prompt_")) {
-    return "prompts";
-  }
+  const n = actionType.trim().toLowerCase();
+  if (/^(model[_.]|provider)/.test(n)) return "models";
+  if (/^mcp[_.]/.test(n)) return "mcp";
+  if (/^skills?[_.]/.test(n)) return "skills";
+  if (/^prompt[_.]/.test(n)) return "prompts";
   return "other";
 }
 
@@ -98,49 +80,51 @@ export interface SnapshotStatusMeta {
   readonly tone: "neutral" | "accent" | "warning" | "ok" | "danger";
 }
 
+const STATUS_META: Readonly<Record<SnapshotStatusKey, SnapshotStatusMeta>> = {
+  undoable: { key: "undoable", label: "可撤销", tone: "ok" },
+  undone: { key: "undone", label: "已撤销", tone: "neutral" },
+  pending_review: { key: "pending_review", label: "待核对", tone: "warning" },
+  unknown: { key: "unknown", label: "结果未知", tone: "warning" },
+  interrupted_unrecovered: {
+    key: "interrupted_unrecovered",
+    label: "中断未恢复",
+    tone: "danger",
+  },
+  legacy_quarantined: {
+    key: "legacy_quarantined",
+    label: "旧版已隔离",
+    tone: "neutral",
+  },
+  not_undoable: { key: "not_undoable", label: "不可撤销", tone: "neutral" },
+};
+
 export const SNAPSHOT_STATUS_OPTIONS: ReadonlyArray<{
   readonly value: "all" | SnapshotStatusKey;
   readonly label: string;
 }> = [
   { value: "all", label: "全部状态" },
-  { value: "undoable", label: "可撤销" },
-  { value: "undone", label: "已撤销" },
-  { value: "pending_review", label: "待核对" },
-  { value: "unknown", label: "结果未知" },
-  { value: "interrupted_unrecovered", label: "中断未恢复" },
-  { value: "legacy_quarantined", label: "旧版已隔离" },
-  { value: "not_undoable", label: "不可撤销" },
+  ...Object.values(STATUS_META).map(({ key, label }) => ({
+    value: key,
+    label,
+  })),
 ];
 
 export function resolveSnapshotStatus(
   item: ChangeSnapshotSummary,
 ): SnapshotStatusMeta {
-  if (item.undoneAt !== null) {
-    return { key: "undone", label: "已撤销", tone: "neutral" };
-  }
+  if (item.undoneAt !== null) return STATUS_META.undone;
   if (item.interrupted === true) {
-    if (!item.canUndo && isChangeSnapshotId(item.snapshotId)) {
-      return { key: "pending_review", label: "待核对", tone: "warning" };
-    }
-    return { key: "unknown", label: "结果未知", tone: "danger" };
+    return !item.canUndo && isChangeSnapshotId(item.snapshotId)
+      ? STATUS_META.pending_review
+      : { ...STATUS_META.unknown, tone: "danger" };
   }
-  if (item.canUndo) {
-    return { key: "undoable", label: "可撤销", tone: "ok" };
-  }
-  if (item.summary.startsWith("操作中断，结果未知")) {
-    return { key: "unknown", label: "结果未知", tone: "warning" };
-  }
-  if (item.summary.startsWith("操作中断，已保留恢复资料")) {
-    return {
-      key: "interrupted_unrecovered",
-      label: "中断未恢复",
-      tone: "danger",
-    };
-  }
-  if (item.summary === "旧版变更已隔离，不能直接撤销") {
-    return { key: "legacy_quarantined", label: "旧版已隔离", tone: "neutral" };
-  }
-  return { key: "not_undoable", label: "不可撤销", tone: "neutral" };
+  if (item.canUndo) return STATUS_META.undoable;
+  if (item.summary.startsWith("操作中断，结果未知")) return STATUS_META.unknown;
+  if (item.summary.startsWith("操作中断，已保留恢复资料"))
+    return STATUS_META.interrupted_unrecovered;
+  if (item.summary === "旧版变更已隔离，不能直接撤销")
+    return STATUS_META.legacy_quarantined;
+  return STATUS_META.not_undoable;
 }
 
 export function formatSnapshotAppLabel(app: string): string {

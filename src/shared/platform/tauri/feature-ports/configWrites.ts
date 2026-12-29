@@ -147,6 +147,9 @@ export async function recoverAssignment(operationId: string) {
   return parsed.data;
 }
 
+const UNVERIFIED_WRITE_ERROR =
+  "暂时无法核对更改结果，请先检查当前配置，避免重复提交";
+
 export async function lookupRecorded(
   write: WriteRequest,
   count: number,
@@ -155,8 +158,7 @@ export async function lookupRecorded(
     operationId: write.operationId,
   });
   const result = verifiedReceipt(raw, write, count);
-  if (!result)
-    throw new Error("暂时无法核对更改结果，请先检查当前配置，避免重复提交");
+  if (!result) throw new Error(UNVERIFIED_WRITE_ERROR);
   return result;
 }
 
@@ -180,8 +182,7 @@ export async function submitRecorded(
       /* keep only the verified partial outcome */
     }
   }
-  if (!result)
-    throw new Error("暂时无法核对更改结果，请先检查当前配置，避免重复提交");
+  if (!result) throw new Error(UNVERIFIED_WRITE_ERROR);
   return result;
 }
 
@@ -202,16 +203,19 @@ export async function writeConfig(
     targetId,
   );
   const result = await submitRecorded(write, 1, () => send(write));
-  switch (result.state) {
-    case "confirmed":
-      return { changed: true, snapshotId: result.snapshotId ?? null };
-    case "unchanged":
-      return { changed: false, snapshotId: null };
-    case "conflict":
-      throw new Error("配置已改变，请刷新后重新确认");
-    case "failed":
-      throw new Error("未能保存，请检查当前配置后重试");
-    case "pending_verification":
-      throw new Error("结果待核对，请先检查当前配置，避免重复提交");
+  const state = result.state;
+  if (state === "confirmed" || state === "unchanged") {
+    const changed = state === "confirmed";
+    return {
+      changed,
+      snapshotId: changed ? (result.snapshotId ?? null) : null,
+    };
   }
+  throw new Error(
+    state === "conflict"
+      ? "配置已改变，请刷新后重新确认"
+      : state === "failed"
+        ? "未能保存，请检查当前配置后重试"
+        : "结果待核对，请先检查当前配置，避免重复提交",
+  );
 }

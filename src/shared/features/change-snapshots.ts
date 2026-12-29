@@ -166,19 +166,6 @@ export function isChangeSnapshotId(value: unknown): value is string {
   );
 }
 
-export function extractConfigWriteSnapshotId(
-  receipt: { readonly snapshotId?: string | null } | boolean | void,
-): string | null {
-  if (
-    receipt &&
-    typeof receipt === "object" &&
-    isChangeSnapshotId(receipt.snapshotId)
-  ) {
-    return receipt.snapshotId;
-  }
-  return null;
-}
-
 const MAX_PENDING_ASSIGNMENT_OPERATIONS = 512;
 const PENDING_ASSIGNMENT_STATES = new Set<string>([
   "pending_verification",

@@ -86,8 +86,8 @@ import {
   upsertBulkAssignmentPendingLocks,
   releaseBulkAssignmentPendingLocks,
 } from "../../shared/features/bulk-assignment";
+import { extractConfigWriteSnapshotId } from "../../shared/features/config-write-receipt";
 import {
-  extractConfigWriteSnapshotId,
   isChangeSnapshotId,
   type BatchToggleAssignmentResult,
 } from "../../shared/features/change-snapshots";

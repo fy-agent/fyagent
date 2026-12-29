@@ -3,7 +3,7 @@ import { useCallback, useMemo, useRef, useState, type MouseEvent } from "react";
 import { type BlockerFunction } from "react-router-dom";
 
 import { getPromptAppBrand } from "../../shared/assets/apps";
-import { extractConfigWriteSnapshotId } from "../../shared/features/change-snapshots";
+import { extractConfigWriteSnapshotId } from "../../shared/features/config-write-receipt";
 import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import {
   errorMessage,
