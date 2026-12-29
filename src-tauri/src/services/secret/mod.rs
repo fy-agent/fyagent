@@ -1,6 +1,7 @@
 mod backend;
 mod error;
 mod grant;
+pub(crate) mod header_migration;
 pub(crate) mod lifecycle;
 pub(crate) use grant::MAX_GRANT_BYTES;
 pub(crate) mod local_vault;
