@@ -203,3 +203,112 @@ fn degraded_and_paste_only_targets() {
     scenarios::paste_only(Simulated);
     scenarios::unreceipted(Simulated);
 }
+
+#[derive(Clone)]
+struct ReadbackBridge(Control);
+
+impl external::ReadbackTransport for ReadbackBridge {
+    fn probe(
+        &self,
+        target: &external::ExternalTarget,
+    ) -> Result<external::TargetObservation, DeliveryError> {
+        let s = self.0.lock().unwrap();
+        if !s.online {
+            return Err(DeliveryError::Unavailable);
+        }
+        let mut binding = target.clone();
+        binding.project_id = s.current.project_id;
+        binding.instance_id = s.current.target_lock.instance_id;
+        binding.target_lock = s.current.target_lock.clone();
+        Ok(external::TargetObservation {
+            binding,
+            current: s.current.clone(),
+            capabilities: s.capabilities.clone(),
+        })
+    }
+
+    fn dispatch_atomic(
+        &mut self,
+        _target: &external::ExternalTarget,
+        action: &Action,
+        _payload: Option<&external::ExternalPayload>,
+        deadline: Instant,
+    ) -> Evidence {
+        Simulated(self.0.clone()).deliver(action, deadline)
+    }
+
+    fn read_receipt(
+        &self,
+        _target: &external::ExternalTarget,
+        action: &Action,
+    ) -> Option<Evidence> {
+        Simulated(self.0.clone()).query_receipt(action)
+    }
+}
+
+#[derive(Clone)]
+struct FocusBridge(Control);
+
+impl external::FocusTransport for FocusBridge {
+    fn probe(
+        &self,
+        target: &external::ExternalTarget,
+    ) -> Result<external::TargetObservation, DeliveryError> {
+        external::ReadbackTransport::probe(&ReadbackBridge(self.0.clone()), target)
+    }
+
+    fn focus_window(&self, _target: &external::ExternalTarget) -> external::FocusOutcome {
+        if self.0.lock().unwrap().online {
+            external::FocusOutcome::Focused
+        } else {
+            external::FocusOutcome::TargetUnavailable
+        }
+    }
+
+    fn focus_and_dispatch(
+        &mut self,
+        _target: &external::ExternalTarget,
+        action: &Action,
+        _payload: Option<&external::ExternalPayload>,
+        deadline: Instant,
+    ) -> external::FocusDispatchResult {
+        let evidence = Simulated(self.0.clone()).deliver(action, deadline);
+        match evidence.proof {
+            Proof::TargetAccepted => external::FocusDispatchResult::Accepted,
+            Proof::Rejected => external::FocusDispatchResult::Rejected,
+            _ => external::FocusDispatchResult::Ambiguous,
+        }
+    }
+}
+
+fn binding_for(control: &Control) -> external::ExternalTarget {
+    let current = control.lock().unwrap().current.clone();
+    external::ExternalTarget {
+        project_id: current.project_id,
+        workspace_id: current.project_id,
+        app_id: external::ExternalAppId::Codex,
+        instance_id: current.target_lock.instance_id,
+        session_id: current.target_lock.instance_id,
+        target_lock: current.target_lock,
+    }
+}
+
+fn mount_readback(control: Control) -> external::ReadbackExternalAdapter<ReadbackBridge> {
+    let binding = binding_for(&control);
+    external::ReadbackExternalAdapter::new(binding, ReadbackBridge(control), None).unwrap()
+}
+
+fn mount_focus(control: Control) -> external::FocusOnlyExternalAdapter<FocusBridge> {
+    let binding = binding_for(&control);
+    external::FocusOnlyExternalAdapter::new(binding, FocusBridge(control), None).unwrap()
+}
+
+#[test]
+fn external_adapters_pass_conformance() {
+    scenarios::receipt_order(mount_readback);
+    scenarios::configuration(mount_readback);
+    scenarios::interrupted(mount_readback);
+    scenarios::binding(mount_readback);
+    scenarios::paste_only(mount_focus);
+    scenarios::unreceipted(mount_focus);
+}
