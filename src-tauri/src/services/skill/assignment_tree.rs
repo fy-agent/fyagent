@@ -264,7 +264,7 @@ impl Tree {
                 if !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
                     || fs::rename(&old, path).is_err()
                 {
-                    scratch.keep();
+                    let _ = scratch.keep();
                     return Err(anyhow!("{error}，原目录保存在 {}", old.display()));
                 }
             }

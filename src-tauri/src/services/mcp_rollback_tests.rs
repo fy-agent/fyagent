@@ -827,7 +827,12 @@ fn legacy_mcp_undo_cannot_reenable_without_spec_evidence() {
         drop(draft);
         for force in [false, true] {
             assert!(matches!(
-                undo(&entry.snapshot_id, force, Some(&[database.clone()]), &domain),
+                undo(
+                    &entry.snapshot_id,
+                    force,
+                    Some(std::slice::from_ref(&database)),
+                    &domain,
+                ),
                 Err(crate::error::AppError::Conflict(message)) if message.contains("MCP")
             ));
         }
