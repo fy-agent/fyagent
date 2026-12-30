@@ -306,6 +306,14 @@
       "8f86acb6f015fb4c6dac543b022831b0910c6561182beb809bca1b17e053f15e"
     ],
     [
+      "src-tauri/src/services/antigravity/importer.rs",
+      "87a31408d0a321d20a76efc4fd0362e986d404af84514967ab9eb80c8f03a5db"
+    ],
+    [
+      "src-tauri/src/services/antigravity/probe.rs",
+      "0a74de149b486d49f3a8320a0d03a147d91a983a5cb1c409788fb5336235b4d0"
+    ],
+    [
       "src-tauri/src/services/auth_fence.rs",
       "1a78127a599a8a2c7261eb0fcd6d37f9e52e645b09dca2b612a48fa126348f9a"
     ],
