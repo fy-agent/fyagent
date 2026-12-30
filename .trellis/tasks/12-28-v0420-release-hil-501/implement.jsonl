@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/backend/github-release-workflow.md", "reason": "v0.4.20 切版、签名与离线准入流程"}
+{"file": ".trellis/spec/backend/fyagent-version-contract.md", "reason": "版本号递增与发行元数据一致性"}
+{"file": ".trellis/spec/backend/app-updater.md", "reason": "#457 Windows 自升级 HIL 与 #539 写入错误阶段契约"}
+{"file": ".trellis/spec/backend/windows-installer.md", "reason": "NSIS /P /UPDATE /R 覆盖安装与进程退出合约"}
+{"file": ".trellis/spec/frontend/surfaces-responsive.md", "reason": "#498/#501 实底弹窗、对比度与 900x600 窄窗验收"}
+{"file": ".trellis/spec/frontend/dialog-lifecycle.md", "reason": "WorkspaceTransferDialog / DatabaseRecoveryDialog / AboutDialog 生命周期"}
+{"file": ".trellis/spec/frontend/user-facing-copy.md", "reason": "InspectorDialog 文案与自然中文规范"}

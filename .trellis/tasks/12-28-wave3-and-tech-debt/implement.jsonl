@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/backend/codex-desktop-installer.md", "reason": "#510 并入 #377 评论 8：Codex Windows MSIX 0x80073D28 与 HRESULT 透传边界"}
+{"file": ".trellis/spec/backend/windows-installer.md", "reason": "#510 第三方安装器退役与 #457 自身更新器边界"}
+{"file": ".trellis/spec/backend/modular-boundaries.md", "reason": "#439 Rust 巨石拆解与 #504 服务边界"}
+{"file": ".trellis/spec/frontend/modular-boundaries.md", "reason": "#440 前端模块边界收敛"}
+{"file": ".trellis/spec/frontend/visual-language.md", "reason": "#509 暖纸白/深石墨/深矿蓝视觉系统规范"}
+{"file": ".trellis/spec/frontend/agent-models.md", "reason": "#512 统一来源与模型管理约束"}

@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/github-release-workflow.md", "reason": "v0.4.19 产物核验与 v0.4.20 正式发版流程约束"}
+{"file": ".trellis/spec/backend/github-merge-governance.md", "reason": "PR 合入与分支保护治理"}
+{"file": ".trellis/spec/backend/trellis-prearchive-gate.md", "reason": "任务归档前检查门禁"}
+{"file": ".trellis/spec/backend/fyagent-version-contract.md", "reason": "版本号与发行元数据一致性契约"}

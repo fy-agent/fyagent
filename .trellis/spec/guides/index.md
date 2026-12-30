@@ -8,6 +8,7 @@ DTOs, paths, error codes, current versions, or feature behavior.
 | --- | --- |
 | [Code Reuse Thinking Guide](./code-reuse-thinking-guide.md) | Creating a component, helper, service, dependency, adapter, or repeated implementation. |
 | [Cross-Layer Thinking Guide](./cross-layer-thinking-guide.md) | Changing data that crosses storage, Rust, Tauri IPC/events, renderer ports, state, or UI. |
+| [Multi-Agent Sprint & Worktree Thinking Guide](./multi-agent-sprint-thinking-guide.md) | Running parallel Git worktrees, heterogeneous subagents, blind red-team passes, Merge Queue monitoring, or worktree teardown. |
 
 When a decision changes a signature, serialized shape, authority boundary,
 failure matrix, platform behavior, or required tests, update the owning
