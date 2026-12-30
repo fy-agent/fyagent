@@ -79,11 +79,17 @@ pub(super) fn recover_orphans(db: &Connection) -> Result<(), AppError> {
         let kind = domain.get("kind").and_then(Value::as_str);
         let recoverable = match kind {
             Some("mcpAssignment") => {
-                domain["assignment"]["after"] = domain["assignment"]["before"].clone();
-                paths.push(config::display_user_path(
-                    &config::get_app_config_dir().join("fyagent.db"),
-                ));
-                true
+                if let Some(database) = domain["database_path"]
+                    .as_str()
+                    .map(Path::new)
+                    .filter(|p| p.is_absolute())
+                {
+                    paths.push(config::display_user_path(database));
+                    domain["assignment"]["after"] = domain["assignment"]["before"].clone();
+                    true
+                } else {
+                    false
+                }
             }
             None if domain.is_null() => true,
             _ => false,
@@ -133,6 +139,32 @@ mod tests {
 
     #[test]
     #[serial_test::parallel]
+    fn orphan_mcp_stage_without_database_identity_is_evidence_only() {
+        let (_temp, _, ledger) = super::super::tests::fixture();
+        let mut draft = SnapshotDraft::capture_at(
+            ledger.clone(),
+            "mcp_batch_assign",
+            "分配 MCP",
+            vec!["codex".into()],
+            vec![],
+        )
+        .unwrap();
+        draft
+            .stage_domain(&serde_json::json!({"kind":"mcpAssignment","assignment":{
+                "target":"codex","before":{"a":false},"after":{"a":true}
+            }}))
+            .unwrap();
+        let id = draft.staged_id();
+        draft.preserve_staged();
+        drop(draft);
+        let entry = list_at(&ledger, None).unwrap().pop().unwrap();
+        assert_eq!(entry.snapshot_id, id);
+        assert!(!entry.can_undo);
+        assert!(entry.affected_paths.is_empty());
+    }
+
+    #[test]
+    #[serial_test::parallel]
     fn legacy_mcp_stage_recovers_against_baseline_after_an_uncheckpointed_write() {
         let (_temp, root, ledger) = super::super::tests::fixture();
         let path = root.join("servers.json");
@@ -145,10 +177,13 @@ mod tests {
             vec![path.clone()],
         )
         .unwrap();
+        let database = root.join("recorded.db");
         draft
-            .stage_domain(&serde_json::json!({"kind":"mcpAssignment","assignment":{
-                "target":"codex","before":{"a":false,"b":false},"after":{"a":true,"b":true}
-            }}))
+            .stage_domain(
+                &serde_json::json!({"kind":"mcpAssignment","database_path":database,"assignment":{
+                    "target":"codex","before":{"a":false,"b":false},"after":{"a":true,"b":true}
+                }}),
+            )
             .unwrap();
         let id = draft.info.snapshot_id.clone();
         std::fs::write(&path, b"first server only").unwrap();
@@ -161,6 +196,9 @@ mod tests {
         let entry = list_at(&ledger, None).unwrap().pop().unwrap();
         assert_eq!(entry.snapshot_id, id);
         assert!(entry.can_undo);
+        assert!(entry
+            .affected_paths
+            .contains(&config::display_user_path(&database)));
         assert!(entry
             .affected_paths
             .contains(&config::display_user_path(&path)));

@@ -15,6 +15,7 @@ use crate::services::skill::{
     SkillUpdateInfo, SkillsShSearchResult,
 };
 use crate::store::AppState;
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use tauri::State;
@@ -163,10 +164,16 @@ pub async fn batch_toggle_skill_app(
     target: Option<String>,
     enabled: Option<bool>,
     operations: Option<Vec<BatchToggleOperation>>,
+    expected_identities: Option<BTreeMap<String, serde_json::Value>>,
 ) -> Result<serde_json::Value, String> {
-    let operations = batch_toggle::normalize(operations, ids, target, enabled, None, |target| {
-        SkillTargetId::from_str(target).map(SkillTargetId::as_str)
-    })
+    let operations = batch_toggle::normalize(
+        operations,
+        ids,
+        target,
+        enabled,
+        expected_identities,
+        |target| SkillTargetId::from_str(target).map(SkillTargetId::as_str),
+    )
     .map_err(|e| e.to_string())?;
     let db = Arc::clone(&app_state.db);
     tauri::async_runtime::spawn_blocking(move || {

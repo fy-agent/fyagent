@@ -36,10 +36,10 @@ fn prefs499_mcp_reusing_id_does_not_inherit_or_replay_a_preference() {
     state.db.save_mcp_server(&server("second", &[])).unwrap();
     assert!(selected().is_empty());
     let domain = ManagedSnapshotDomain(&state);
-    assert_eq!(
-        undo(&old_disable, false, None, &domain).unwrap().status,
-        "conflict"
-    );
+    assert!(matches!(
+        undo(&old_disable, false, None, &domain),
+        Err(crate::error::AppError::Config(code)) if code == "snapshot_unrestorable"
+    ));
     assert!(selected().is_empty());
     assert!(!crate::codex_config::get_codex_config_dir().exists());
 }
@@ -56,10 +56,10 @@ fn prefs499_mcp_legacy_delete_invalidates_disabled_marker() {
     state.db.delete_mcp_server("managed").unwrap();
     state.db.save_mcp_server(&server("second", &[])).unwrap();
     let domain = ManagedSnapshotDomain(&state);
-    assert_eq!(
-        undo(&old_disable, false, None, &domain).unwrap().status,
-        "conflict"
-    );
+    assert!(matches!(
+        undo(&old_disable, false, None, &domain),
+        Err(crate::error::AppError::Config(code)) if code == "snapshot_unrestorable"
+    ));
     assert!(McpService::get_server_views(&state).unwrap()["managed"]
         .preconfigured_targets
         .is_empty());

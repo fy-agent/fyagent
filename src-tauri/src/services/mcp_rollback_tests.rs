@@ -797,9 +797,62 @@ fn bulk_assignment_undo_detects_server_spec_edit_while_disabled() {
 
 #[test]
 #[serial_test::serial]
+fn legacy_mcp_undo_cannot_reenable_without_spec_evidence() {
+    use crate::services::change_snapshot::{business_database_identity, undo, SnapshotDraft};
+    use crate::services::snapshot_domains::ManagedSnapshotDomain;
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    state.db.save_mcp_server(&server("changed", &[])).unwrap();
+    let database = business_database_identity(&state.db).unwrap();
+    let domain = ManagedSnapshotDomain(&state);
+    for empty in [false, true] {
+        let mut assignment = json!({
+            "target":"codex", "before":{"managed":true}, "after":{"managed":false}
+        });
+        if empty {
+            assignment["spec_digests"] = json!({});
+        }
+        let mut draft =
+            SnapshotDraft::capture("mcp_batch_assign", "停用 MCP", vec!["codex".into()], vec![])
+                .unwrap();
+        let entry = draft
+            .publish(json!({
+                "kind":"mcpAssignment", "database_path":database, "assignment":assignment
+            }))
+            .unwrap()
+            .unwrap();
+        drop(draft);
+        for force in [false, true] {
+            assert!(matches!(
+                undo(
+                    &entry.snapshot_id,
+                    force,
+                    Some(std::slice::from_ref(&database)),
+                    &domain,
+                ),
+                Err(crate::error::AppError::Conflict(message)) if message.contains("MCP")
+            ));
+        }
+        assert!(
+            !state
+                .db
+                .get_mcp_server("managed")
+                .unwrap()
+                .unwrap()
+                .apps
+                .codex
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
 fn legacy_mcp_snapshot_without_database_path_requires_matching_affected_db_path() {
-    use super::bulk_assignment::McpAssignmentDomain;
     use crate::services::change_snapshot::{undo, SnapshotDraft};
+    use crate::services::snapshot_domains::ManagedSnapshotDomain;
     use serde_json::json;
 
     let home = tempfile::tempdir().unwrap();
@@ -826,11 +879,13 @@ fn legacy_mcp_snapshot_without_database_path_requires_matching_affected_db_path(
     let snapshot = draft.publish(legacy_domain).unwrap().unwrap();
     drop(draft);
 
-    let domain = McpAssignmentDomain(&state);
-    assert!(matches!(
-        undo(&snapshot.snapshot_id, false, None, &domain),
-        Err(crate::error::AppError::Conflict(_))
-    ));
+    let domain = ManagedSnapshotDomain(&state);
+    for force in [false, true] {
+        assert!(matches!(
+            undo(&snapshot.snapshot_id, force, None, &domain),
+            Err(crate::error::AppError::Conflict(message)) if message.contains("数据库标识")
+        ));
+    }
     assert!(
         state
             .db
@@ -1084,12 +1139,10 @@ fn assignment_undo_rejects_another_external_edit_on_a_confirmed_path() {
     assert_eq!(conflict.status, "conflict");
     let second = format!("{written}\n# first change\n# second change\n");
     seed(&path, &second);
-    assert_eq!(
-        undo(&id, true, Some(&conflict.conflict_paths), &domain)
-            .unwrap()
-            .status,
-        "conflict"
-    );
+    assert!(matches!(
+        undo(&id, true, Some(&conflict.conflict_paths), &domain),
+        Err(crate::error::AppError::Config(code)) if code == "snapshot_unrestorable"
+    ));
     assert_eq!(fs::read_to_string(path).unwrap(), second);
     assert!(
         state
@@ -1119,12 +1172,12 @@ fn assignment_undo_never_erases_a_newer_toggle_with_identical_bytes() {
     McpService::toggle_target(&state, "managed", Codex, false).unwrap();
     McpService::toggle_target(&state, "managed", Codex, true).unwrap();
     assert_eq!(written, fs::read(&path).unwrap());
-    assert_eq!(
-        undo(&id, false, None, &McpAssignmentDomain(&state))
-            .unwrap()
-            .status,
-        "conflict"
-    );
+    for force in [false, true] {
+        assert!(matches!(
+            undo(&id, force, None, &McpAssignmentDomain(&state)),
+            Err(crate::error::AppError::Config(code)) if code == "snapshot_unrestorable"
+        ));
+    }
     assert_eq!(fs::read(path).unwrap(), written);
     assert!(
         state

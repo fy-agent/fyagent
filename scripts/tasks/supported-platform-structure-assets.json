@@ -331,11 +331,11 @@
     ],
     [
       "src-tauri/src/services/change_snapshot/tests.rs",
-      "427a8570e3c0a10e9a165238d48dd3fc0a94dc9b281e63ade086dc161b81c5ab"
+      "4e2f1d540c4d8832c9300d167321ab0ef82c57170f57b7b5923c33de4f174ff7"
     ],
     [
       "src-tauri/src/services/change_snapshot/undo.rs",
-      "6fe74e76baeb4190989df6b56c0bdaca070a6eedb713d900babd1c678a5939c9"
+      "8c8d63150ecccf5ce9e147c9f6e0ffa234bc29b9af6f17eba4fc5f69d5c08228"
     ],
     [
       "src-tauri/src/services/config_pack/files.rs",
@@ -415,7 +415,7 @@
     ],
     [
       "src-tauri/src/services/provider/snapshot_tests.rs",
-      "cc50bbd7bf26f3fd13696ae048fe73a603ac36e8d43b78d91d144a0fb7d3839c"
+      "04cdd00e084868d8761b39292dd038ab6b66e42dd5fe8e019958063f2017bfdb"
     ],
     [
       "src-tauri/src/services/proxy.rs",
@@ -463,11 +463,11 @@
     ],
     [
       "src-tauri/src/services/skill.rs",
-      "e05ed1ba35550d80627537e1c2fc17dc0e687dfc1f901b4d6aeb608843139348"
+      "1e3652d89682a90a90ad25ac257998ab61387c68126f719dda92f602e7ca7b1a"
     ],
     [
       "src-tauri/src/services/skill/assignment_tree.rs",
-      "6432e7af4cee79cafd2e2ad378677b34912b113f8859f3e107d589dac26cabf3"
+      "a15a12f4e118747bce092d95aab6b1a11d168a8a9607dd95d6fc1b881ffa69e7"
     ],
     [
       "src-tauri/src/services/skill/assignment.rs",
@@ -475,7 +475,7 @@
     ],
     [
       "src-tauri/src/services/skill/bulk_assignment/tests.rs",
-      "d1448a0b75a3fa9562af83e3ec052b17e68ff0d7b07c3f5c7e5d1f3167ffa30f"
+      "3bf9325173d12a096811a363937f14ff93de6e32ca8a5cd8fb04a19402e24fe0"
     ],
     [
       "src-tauri/src/services/skill/linked_paths_tests.rs",

@@ -146,19 +146,19 @@ fn crud508_snapshot_rejects_forced_file_and_database_drift() {
     let mut p = prompt("owned", true);
     let id = changed(&state, upsert(p.clone()));
     fs::write(&path, "outside").unwrap();
-    let conflict = undo(&id, false, None, &domain).unwrap();
-    assert_eq!(conflict.status, "conflict");
-    assert_eq!(
-        undo(&id, true, Some(&conflict.conflict_paths), &domain)
-            .unwrap()
-            .status,
-        "conflict"
-    );
+    for force in [false, true] {
+        assert!(matches!(
+            undo(&id, force, Some(&[config::display_user_path(&path)]), &domain),
+            Err(AppError::Config(code)) if code == "snapshot_unrestorable"
+        ));
+    }
     assert_eq!(fs::read_to_string(&path).unwrap(), "outside");
     fs::write(&path, &p.content).unwrap();
     p.name = "external title".into();
     state.db.save_prompt("claude", &p).unwrap();
-    assert_eq!(undo(&id, true, None, &domain).unwrap().status, "conflict");
+    assert!(
+        matches!(undo(&id, true, None, &domain), Err(AppError::Config(code)) if code == "snapshot_unrestorable")
+    );
     assert_eq!(fs::read_to_string(&path).unwrap(), p.content);
     assert_eq!(state.db.get_prompts("claude").unwrap()[&p.id].name, p.name);
 }
@@ -293,12 +293,7 @@ fn crud508_mcp_delete_undo_preserves_import_sources_and_live_config() {
     restore(&state, &deletion);
     assert_eq!(json!(state.db.mcp_image("managed").unwrap()), json!(old));
     assert_eq!(fs::read(&path).unwrap(), raw);
-    assert_eq!(
-        undo(&insert, false, None, &ManagedSnapshotDomain(&state))
-            .unwrap()
-            .status,
-        "conflict"
-    );
+    assert_older_undo_blocked(&state, &insert);
 }
 
 #[test]
@@ -979,10 +974,11 @@ fn library_mcp_round_trip(state: &AppState) -> [String; 3] {
 
 fn assert_older_undo_blocked(state: &AppState, id: &str) {
     let domain = ManagedSnapshotDomain(state);
-    let conflict = undo(id, false, None, &domain).unwrap();
-    assert_eq!(conflict.status, "conflict");
-    let forced = undo(id, true, Some(&conflict.conflict_paths), &domain).unwrap();
-    assert_eq!(forced.status, "conflict");
+    for force in [false, true] {
+        assert!(
+            matches!(undo(id, force, None, &domain), Err(AppError::Config(code)) if code == "snapshot_unrestorable")
+        );
+    }
     let history = list(None).unwrap();
     assert!(history
         .iter()
@@ -1422,12 +1418,7 @@ fn crud508_boundary_kept_same_draft_still_blocks_undo() {
     edited.content = "next".into();
     let later = stop_config_write(&state, upsert(edited));
     accept_stopped(&state, &later);
-    assert_eq!(
-        undo(&earlier, true, None, &ManagedSnapshotDomain(&state))
-            .unwrap()
-            .status,
-        "conflict"
-    );
+    assert_older_undo_blocked(&state, &earlier);
 }
 
 #[test]

@@ -220,7 +220,6 @@ impl Tree {
             .prefix(".fyagent-undo-")
             .tempdir_in(parent)?;
         let new = scratch.path().join("new");
-        let old = scratch.path().join("old");
         self.materialize(&new, source)?;
         ensure!(
             Self::capture(&new, source)? == *self,
@@ -234,27 +233,85 @@ impl Tree {
             vendor_open_directory(parent)?.1.same_object(parent_id),
             "Skill 目标父目录已变更"
         );
+        self.install_staged(path, source, expected, scratch, &new)
+    }
+
+    fn install_staged(
+        &self,
+        path: &Path,
+        source: &Path,
+        expected: &Tree,
+        scratch: tempfile::TempDir,
+        new: &Path,
+    ) -> Result<()> {
+        let old = scratch.path().join("old");
         if *expected != Self::Missing {
             fs::rename(path, &old)?;
         }
-        if *self != Self::Missing {
-            if let Err(error) = fs::rename(&new, path) {
-                if *expected != Self::Missing {
-                    if let Err(restore) = fs::rename(&old, path) {
-                        let retained = scratch.keep();
-                        return Err(anyhow!(
-                            "{error}，原目录保存在 {}：{restore}",
-                            retained.display()
-                        ));
-                    }
-                }
-                return Err(error.into());
+        let installed = (|| -> Result<()> {
+            if *self != Self::Missing {
+                fs::rename(new, path)?;
             }
+            ensure!(
+                Self::capture(path, source)? == *self,
+                "Skill 目录恢复后已变更"
+            );
+            Ok(())
+        })();
+        if let Err(error) = installed {
+            if *expected != Self::Missing {
+                // A failed readback may be an external edit. Never displace it.
+                if !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
+                    || fs::rename(&old, path).is_err()
+                {
+                    let _ = scratch.keep();
+                    return Err(anyhow!("{error}，原目录保存在 {}", old.display()));
+                }
+            }
+            return Err(error);
         }
-        ensure!(
-            Self::capture(path, source)? == *self,
-            "Skill 目录恢复后已变更"
-        );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::parallel]
+    fn failed_skill_install_readback_preserves_original_and_external_edit() {
+        for unreadable in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let source = root.join("source");
+            let path = root.join("projection");
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("SKILL.md"), b"original").unwrap();
+            let original = Tree::capture(&path, &source).unwrap();
+            let scratch = tempfile::tempdir_in(&root).unwrap();
+            let new = scratch.path().join("new");
+            let old = scratch.path().join("old");
+            original.materialize(&new, &source).unwrap();
+            let desired = Tree::capture(&new, &source).unwrap();
+            // Change the staged entry after validation, before the final rename.
+            if unreadable {
+                fs::remove_dir_all(&new).unwrap();
+                fs::write(&new, b"external").unwrap();
+            } else {
+                fs::write(new.join("SKILL.md"), b"external").unwrap();
+            }
+            let error = desired
+                .install_staged(&path, &source, &original, scratch, &new)
+                .unwrap_err();
+            assert!(error.to_string().contains(&old.display().to_string()));
+            assert_eq!(fs::read(old.join("SKILL.md")).unwrap(), b"original");
+            let edited = if unreadable {
+                path
+            } else {
+                path.join("SKILL.md")
+            };
+            assert_eq!(fs::read(edited).unwrap(), b"external");
+        }
     }
 }
