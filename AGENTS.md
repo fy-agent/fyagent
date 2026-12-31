@@ -23,6 +23,7 @@ Managed by Trellis. Edits outside this block are preserved; edits inside may be 
 ## Repository Guardrails & Verification
 
 - **Authority & Boundaries**: Rust (`src-tauri/src/`) owns filesystem transactions (`config::atomic_write`), SQLite (`database/dao/**`), secrets, network, and processes; the single React renderer (`src/`) submits closed semantic IDs via `src/shared/platform/**` ports and verifies authoritative readback where contracts require it.
+- **Rust File Size Gate**: Follow `.trellis/spec/backend/rust-file-size.md` and `tests/architecture/rustFileSizeGuardrail.test.ts`: every new `.rs` file MUST stay `<= 1,000` physical lines (aim for 300–600 lines per production submodule), legacy `> 1,000`-line files are strictly frozen by downward ratchet (never raise `maxLines` or dump new code/tests into bloated monoliths; split via private sibling submodules + `tests/` and tighten/remove ratchet entries).
 - **UI & Copy**: Product UI is Simplified Chinese written from the user's task (outcome, uncertainty, next step). `UserFacingError` is reserved for locally validated static/safe display text—never constructed in `src/shared/platform/**` or wrapped around raw `error.message`.
 - **Verification**:
   - Fast frontend check: `mise run typecheck && mise run lint && mise run test:unit`

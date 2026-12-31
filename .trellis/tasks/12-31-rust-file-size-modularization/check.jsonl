@@ -1,0 +1,3 @@
+{"file": ".trellis/spec/backend/modular-boundaries.md", "reason": "Verify visibility and facade ownership invariants after splitting"}
+{"file": ".trellis/spec/backend/rust-file-size.md", "reason": "Verify new Rust file size ceiling and ratchet rules"}
+{"file": ".trellis/tasks/12-31-rust-file-size-modularization/prd.md", "reason": "Verify acceptance criteria"}

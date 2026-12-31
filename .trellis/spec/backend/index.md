@@ -32,6 +32,7 @@ secret handling, native source checks, and residual-risk reporting.
 | Contract                                                                     | Owns                                                                                                                            |
 | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | [Rust Host Modular Boundaries](./modular-boundaries.md)                      | Module responsibilities, dependency direction, command/service/platform separation, and top-level composition.                  |
+| [Rust File Size Budget](./rust-file-size.md)                                 | 1,000-line ceiling for new .rs files, downward ratchet for legacy monoliths, facade splitting pattern, and visibility rules.  |
 | [Backend Reuse](./reuse.md)                                                  | Existing-owner, adopted-dependency, open-source, adapter, and bespoke implementation order.                                     |
 | [Development Environment](./development-environment.md)                      | Toolchain authority, bootstrap, host support, locks, optional macOS Windows-MSVC diagnostics, and environment verification.     |
 | [Optional Codex Development Hooks](./development-hooks.md)                   | Optional Codex hook files, timeout/failure behavior, and Trellis-version ownership.                                             |
