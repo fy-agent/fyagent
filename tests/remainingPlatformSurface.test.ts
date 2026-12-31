@@ -624,6 +624,15 @@ describe("durable supported-platform surface contract", () => {
     const entries = [
       ...macosPosixEntries(),
       {
+        path: "src-tauri/src/opencode_config/tests.rs",
+        source: fs
+          .readFileSync(
+            path.join(ROOT, "src-tauri/src/opencode_config/tests.rs"),
+            "utf8",
+          )
+          .replace(/\r\n/gu, "\n"),
+      },
+      {
         path: "tests/codexWindowsUserScopeContract.test.ts",
         source: fs.readFileSync(
           path.join(ROOT, "tests/codexWindowsUserScopeContract.test.ts"),
@@ -658,7 +667,7 @@ describe("durable supported-platform surface contract", () => {
         (item) => item.id === id,
       )!;
       const replacement = id.endsWith("native-test-module")
-        ? contract.snippet.replace("#[cfg(test)]\n", "")
+        ? contract.snippet.replace("#![cfg(test)]\n", "")
         : id.endsWith("native-guard")
           ? contract.snippet.replace(".starts_with(&root)", ".is_absolute()")
           : id.endsWith("isolation")

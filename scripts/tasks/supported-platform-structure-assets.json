@@ -31,7 +31,7 @@
     ],
     [
       "scripts/tasks/supported-platform-check.mjs",
-      "5735ef538ee3fb7f4647c22ac5c3aa9c9a2b42073a576cc6fb685812a813395b"
+      "a56918bce5be356073b403c6f5a744a86a3973b8b645b620cfdb62e816f1a3e2"
     ],
     [
       "scripts/tasks/system-check.mjs",
@@ -899,7 +899,7 @@
     ],
     [
       "tests/remainingPlatformSurface.test.ts",
-      "7491a4de23a0274252ecc7725ea83c310847471bd4a15ab397d7d34beec0b57e"
+      "8bd21338497892bfc9d96c15f3cff99ca57d3e45c0c97d34248ef0cceeddb6d1"
     ],
     [
       "tests/singleInstanceActivationContract.test.ts",
