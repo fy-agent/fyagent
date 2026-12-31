@@ -78,6 +78,12 @@ export async function restoreSubscriptionProxy(
   }
 }
 
+function bindingStatusText(status: ExperimentalSubscriptionBinding["status"]) {
+  if (status === "active") return "运行中";
+  if (status === "paused") return "已暂停";
+  return "待核对";
+}
+
 function describeBinding({
   target,
   provider,
@@ -93,10 +99,12 @@ function describeBinding({
 export function ExperimentalSubscriptionBindings({
   target,
   disabled,
+  defaultExpanded = false,
   renderExit,
 }: {
   target?: ExperimentalSubscriptionTarget;
   disabled: boolean;
+  defaultExpanded?: boolean;
   renderExit?: (
     target: ExperimentalSubscriptionTarget | undefined,
     disabled: boolean,
@@ -105,11 +113,17 @@ export function ExperimentalSubscriptionBindings({
   const { ports } = useFeatures();
   const queries = useQueryClient();
   const surfaceVisible = usePersistentVisibility();
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(defaultExpanded);
   const [busy, setBusy] = useState(false);
   const [warning, setWarning] = useState<string>();
   const lock = useRef(false);
   const enabled = expanded && surfaceVisible && !disabled;
+  const cached = useQuery({
+    queryKey: bindingKeys.list,
+    queryFn: skipToken,
+    select: (data: ExperimentalSubscriptionBinding[]) =>
+      data.filter((item) => !target || item.target === target),
+  });
   const bindings = useQuery({
     queryKey: bindingKeys.list,
     queryFn: ports.experimentalSubscriptions.listBindings,
@@ -123,6 +137,7 @@ export function ExperimentalSubscriptionBindings({
   const entries = bindings.isSuccess
     ? bindings.data.filter((item) => !target || item.target === target)
     : [];
+  const summaryEntries = entries.length > 0 ? entries : (cached.data ?? []);
   const blocked = disabled || !surfaceVisible || busy;
   const pause = async (entry: ExperimentalSubscriptionBinding) => {
     if (
@@ -174,6 +189,16 @@ export function ExperimentalSubscriptionBindings({
 
   return (
     <>
+      {!expanded && summaryEntries.length > 0 && (
+        <p className="fy-models-muted" role="status">
+          {`当前已发现 ${summaryEntries.length} 项实验性订阅：${summaryEntries
+            .map(
+              (item) =>
+                `${EXPERIMENTAL_TARGET_LABELS[item.target]} · ${EXPERIMENTAL_PROVIDER_LABELS[item.provider]}（${bindingStatusText(item.status)}）`,
+            )
+            .join("、")}`}
+        </p>
+      )}
       <Button
         aria-expanded={expanded}
         disabled={blocked}

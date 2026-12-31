@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/backend/managed-auth.md", "reason": "#503/#507 多账号 OAuth 契约与所有权边界"}
+{"file": ".trellis/spec/backend/managed-auth-login.md", "reason": "#503 登录与刷新状态机边界"}
+{"file": ".trellis/spec/backend/provider-credentials.md", "reason": "#502/#506 凭据引用与本地加密容灾仓边界"}
+{"file": ".trellis/spec/backend/database-persistence.md", "reason": "#490/#500 SQLite 热日志与恢复代次契约"}
+{"file": ".trellis/spec/backend/reversible-user-config.md", "reason": "#508 全写入路径快照与撤销防复活契约"}
+{"file": ".trellis/spec/backend/security-review.md", "reason": "秘密隔离、软链信任根与防泄露审查"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "前后端 IPC 与回读一致性检查"}

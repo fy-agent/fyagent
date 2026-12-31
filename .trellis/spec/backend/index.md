@@ -41,6 +41,7 @@ secret handling, native source checks, and residual-risk reporting.
 | [Trellis Direct-Session Prearchive Gate](./trellis-prearchive-gate.md)       | Exact active-task/session proof and private one-task exclusion before archive.                                                  |
 | [Supported-Platform Governance](./supported-platform-governance.md)          | Platform-sensitive source/raster identities, one-snapshot repository scans, and fail-closed review seals.                       |
 | [Repository Root and Tool Configuration](./repository-layout.md)             | Root discovery exceptions, explicit config locations, cwd/alias invariants and placement verification.                          |
+| [Multi-Agent Sprint and Worktree Governance](./multi-agent-worktree-governance.md) | Orthogonal worktree isolation, `.venv` junction-safe teardown, two-tier Rust checks, 3-pass red-team circuit breaker, and async CI timer rules. |
 | [Database Persistence](./database-persistence.md)                            | SQLite path, schema version, startup lifecycle, migrations, import/backup/restore, DAO placement, and transactional boundaries. |
 | [Retired Legacy Cloud Sync](./auto-sync.md)                                  | Retirement boundary, opaque legacy configuration preservation, and absence of cloud commands/workers.                           |
 | [Application Identity](./application-identity.md)                            | Product names, identifiers, license/provenance identity, and migration boundaries.                                              |
