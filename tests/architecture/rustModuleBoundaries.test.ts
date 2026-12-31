@@ -79,7 +79,8 @@ describe("Rust modular architecture boundaries", () => {
     });
     expect(references(/\brestore_file_preimage_if_owned\b/gu)).toEqual({
       "config.rs": 1, // re-export
-      "config/recovery.rs": 3, // definition and two regression cases
+      "config/recovery.rs": 1, // definition
+      "config/recovery/tests.rs": 2, // two regression cases
       "omp_config/mod.rs": 3,
       "services/change_snapshot/undo.rs": 1,
       "services/managed_auth/codex_handoff_target.rs": 1,

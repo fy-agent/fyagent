@@ -52,9 +52,28 @@ describe("native security source-order regressions", () => {
       expect(source).not.toContain(`log::warn!("[${prefix}-SYNC] {msg}")`);
       expect(source).toContain("详细信息仅返回当前同步结果");
     }
-    const grok = production("services/session_usage_grokbuild.rs");
-    expect(grok).not.toContain("request_id={request_id}");
-    expect(grok).not.toContain("插入失败 ({request_id})");
+    const grokSources = [
+      "services/session_usage_grokbuild.rs",
+      ...fs
+        .readdirSync("src-tauri/src/services/session_usage_grokbuild", {
+          recursive: true,
+          encoding: "utf8",
+        })
+        .filter(
+          (entry) =>
+            entry.endsWith(".rs") &&
+            !entry.split(/[\\/]/u).includes("tests"),
+        )
+        .map(
+          (entry) =>
+            `services/session_usage_grokbuild/${entry.split("\\").join("/")}`,
+        ),
+    ];
+    for (const file of grokSources) {
+      const grok = production(file);
+      expect(grok, file).not.toContain("request_id={request_id}");
+      expect(grok, file).not.toContain("插入失败 ({request_id})");
+    }
   });
 
   it("keeps the Windows package bridge handle-pinned and non-reparsing across full production source", () => {

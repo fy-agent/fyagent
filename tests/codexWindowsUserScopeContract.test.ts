@@ -46,7 +46,10 @@ const commandHost = read("src-tauri/src/services/tooling.rs");
 const commandDiscovery = read("src-tauri/src/services/tooling/discovery.rs");
 const claudeMcp = read("src-tauri/src/claude_mcp.rs");
 const databaseBackup = read("src-tauri/src/database/backup.rs");
-const skillService = read("src-tauri/src/services/skill.rs");
+const skillService = [
+  read("src-tauri/src/services/skill.rs"),
+  read("src-tauri/src/services/skill/repo_download.rs"),
+].join("\n");
 const domainTest = read("src-tauri/tests/codex_desktop_domain.rs");
 const ci = read(".github/workflows/ci.yml");
 const releaseCheck = read("scripts/tasks/release-check.mjs");
