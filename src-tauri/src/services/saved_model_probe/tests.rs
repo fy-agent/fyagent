@@ -178,6 +178,34 @@ fn classifies_wrapped_errors_without_exposing_gateway_text() {
 }
 
 #[tokio::test]
+async fn redirect_diagnostics_never_include_the_location_or_echoed_secrets() {
+    use reqwest::ResponseBuilderExt;
+    for (location, reason) in [
+        ("http://api.invalid/next", "downgrade_blocked"),
+        ("//other.invalid/next", "cross_origin"),
+        ("https://api.invalid:444/next", "cross_origin"),
+        ("/next", "未跟随重定向"),
+    ] {
+        let response = http::Response::builder()
+            .url(
+                "https://api.invalid/v1?key=original-secret"
+                    .parse()
+                    .unwrap(),
+            )
+            .status(307)
+            .header(header::LOCATION, format!("{location}?key=query-secret"))
+            .body("echoed-header-secret")
+            .unwrap();
+        let verdict = classify_response(ApiProtocol::Responses, response.into()).await;
+        let result = finish_probe(verdict, Some(307), 1);
+        assert!(!result.ok);
+        assert!(result.message.contains(reason));
+        let wire = serde_json::to_string(&result).unwrap();
+        assert!(!wire.contains("secret") && !wire.contains(".invalid"));
+    }
+}
+
+#[tokio::test]
 async fn requires_a_json_media_type_even_with_http_200() {
     for content_type in [
         None,

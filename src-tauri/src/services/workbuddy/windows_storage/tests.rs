@@ -300,10 +300,10 @@ fn backup_leaf_reparse_fails_before_primary_commit() {
 
     let storage = WindowsWorkBuddyStorage::open(&home, false).unwrap();
     let mut snapshot = storage.snapshot_models().unwrap();
-    assert_eq!(
+    assert!(matches!(
         storage.commit(&mut snapshot, b"replacement"),
-        Err(WindowsCommitError::Backup)
-    );
+        Err(WindowsCommitError::Backup(_))
+    ));
     assert_eq!(fs::read(workbuddy.join("models.json")).unwrap(), b"primary");
     assert_eq!(
         fs::read(backup_target.join("sentinel")).unwrap(),

@@ -127,7 +127,9 @@ fn bulk_assignment_undo_preserves_drift_then_restores_adopted_and_existing_skill
         let saved = temp.path().join("saved-copy");
         fs::rename(&dest, &saved).unwrap();
         std::os::unix::fs::symlink(&managed, &dest).unwrap();
-        assert_eq!(undo(&id, true, None, &domain).unwrap().status, "conflict");
+        assert!(
+            matches!(undo(&id, true, None, &domain), Err(crate::error::AppError::Config(code)) if code == "snapshot_unrestorable")
+        );
         assert_eq!(fs::read_link(&dest).unwrap(), managed);
         fs::remove_file(&dest).unwrap();
         fs::rename(&saved, &dest).unwrap();
@@ -211,7 +213,7 @@ fn bulk_assignment_undo_removes_only_the_new_projection_link() {
     );
     let prior = first.conflict_review_id.as_deref().unwrap();
     let confirm_old =
-        || undo_reviewed(&id, true, Some(&first.conflict_paths), Some(prior), &domain).unwrap();
+        || undo_reviewed(&id, true, Some(&first.conflict_paths), Some(prior), &domain);
 
     // A replacement link never grants ownership over another directory, even on force.
     let outside = temp.path().join("separate");
@@ -219,10 +221,10 @@ fn bulk_assignment_undo_removes_only_the_new_projection_link() {
     let untouched = fs::read(outside.join("SKILL.md")).unwrap();
     fs::rename(&dest, &saved).unwrap();
     std::os::unix::fs::symlink(&outside, &dest).unwrap();
-    for blocked in [undo(&id, true, None, &domain).unwrap(), confirm_old()] {
-        assert_eq!(blocked.status, "conflict");
-        assert_eq!(blocked.conflict_paths, first.conflict_paths);
-        assert!(blocked.conflict_review_id.is_none());
+    for blocked in [undo(&id, true, None, &domain), confirm_old()] {
+        assert!(
+            matches!(blocked, Err(crate::error::AppError::Config(code)) if code == "snapshot_unrestorable")
+        );
     }
     assert!(!assignment_current(&id, &domain).unwrap());
     assert!(
@@ -238,7 +240,7 @@ fn bulk_assignment_undo_removes_only_the_new_projection_link() {
     // Returning the exact reviewed bytes does not revive the invalidated approval.
     fs::remove_file(&dest).unwrap();
     fs::rename(&saved, &dest).unwrap();
-    let again = confirm_old();
+    let again = confirm_old().unwrap();
     assert_eq!(again.status, "conflict");
     assert_ne!(again.conflict_review_id, first.conflict_review_id);
     assert!(again.conflict_review_id.is_some());

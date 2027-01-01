@@ -230,6 +230,14 @@ async fn execute_model_fetch(
             return Ok(models);
         }
 
+        if status.is_redirection() {
+            // The renderer accepts these closed string codes for discovery errors.
+            return Err(match managed::redirect_blocker(&response) {
+                Some(managed::HeaderCode::CrossOrigin) => "cross_origin_redirect_blocked".into(),
+                Some(managed::HeaderCode::DowngradeBlocked) => "https_downgrade_blocked".into(),
+                _ => "未跟随重定向，请核对模型列表地址".into(),
+            });
+        }
         if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
             last_err = Some(format!("HTTP {status}"));
             continue;
@@ -893,7 +901,7 @@ mod review_502 {
         let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", first.local_addr().unwrap());
-        let response=format!("HTTP/1.1 302 Found\r\nLocation: http://{}/v1/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",second.local_addr().unwrap());
+        let response=format!("HTTP/1.1 302 Found\r\nLocation: http://{}/v1/models?token=private-query\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",second.local_addr().unwrap());
         let sender = tokio::spawn(async move {
             // Same-origin first hop must still be followed. A second 302
             // changing only the port must stop before contacting the peer.
@@ -929,7 +937,7 @@ mod review_502 {
             n > 0
         });
         let map = BTreeMap::from([("X-Gateway-Auth".to_owned(), "synthetic-inert".to_owned())]);
-        let _ = fetch_models(
+        let error = fetch_models(
             &origin,
             "synthetic-inert",
             false,
@@ -938,7 +946,9 @@ mod review_502 {
             None,
             Some(&map),
         )
-        .await;
+        .await
+        .unwrap_err();
+        assert_eq!(error, "cross_origin_redirect_blocked");
         sender.await.unwrap();
         assert!(
             !recipient.await.unwrap(),

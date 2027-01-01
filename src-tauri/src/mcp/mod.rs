@@ -13,11 +13,16 @@
 
 mod claude;
 mod codex;
+pub(crate) mod deepseek_assignment;
+pub(crate) mod deepseek_edit;
+pub(crate) mod deepseek_harness;
 mod gemini;
 mod grokbuild;
 mod hermes;
 mod import_result;
 mod json_document;
+pub(crate) mod omp;
+pub(crate) mod omp_edit;
 mod opencode;
 mod qoderwork;
 mod traework;

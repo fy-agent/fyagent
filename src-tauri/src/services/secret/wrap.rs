@@ -489,4 +489,29 @@ mod tests {
         );
         assert_eq!(fs::read(root.join(DATA)).unwrap(), original);
     }
+    #[test]
+    fn interrupted_enroll_never_silently_recreates_wrap_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("wrap");
+        let native = MemorySecretBackend::new();
+        let backend = WrapKeyStore::new(root.clone(), native.clone());
+        native.set_mode(crate::services::secret::MemoryFailureMode::Unavailable);
+        let first_op = operation();
+        assert_eq!(
+            backend.create_new(&first_op, 0, material(SecretPurpose::CodexApiKey)),
+            Err(VaultError::NativeUnavailable)
+        );
+        let meta_before = fs::read(root.join(META)).unwrap();
+        assert!(!root.join(DATA).exists());
+        assert_eq!(backend.revision(), Ok(0));
+
+        // Even after native recovers, missing key must surface WrapKeyMissing
+        // and never overwrite the recorded wrap metadata or create a new key.
+        native.set_mode(crate::services::secret::MemoryFailureMode::Healthy);
+        let retry = backend.create_new(&first_op, 0, material(SecretPurpose::CodexApiKey));
+        assert_eq!(retry, Err(VaultError::WrapKeyMissing));
+        assert_eq!(fs::read(root.join(META)).unwrap(), meta_before);
+        let meta: WrapKeyMeta = serde_json::from_slice(&meta_before).unwrap();
+        assert!(!native.contains(meta.key.secret_ref()));
+    }
 }

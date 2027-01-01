@@ -4,6 +4,35 @@ use crate::services::workbuddy::types::{SaveWorkBuddyModelsOutcome, WorkBuddyCon
 use sha2::Digest;
 
 #[test]
+fn backup_and_history_failures_keep_their_stage_without_exposing_native_details() {
+    let backup = backup_failure(io::Error::new(io::ErrorKind::StorageFull, "private detail"));
+    let snapshot = history_failure(
+        crate::error::AppError::Database("private detail".into()),
+        Stage::Snapshot,
+        Outcome::Unknown,
+    );
+    assert_eq!(backup.to_dto(), snapshot.to_dto());
+    assert_eq!(
+        backup.into_save_receipt(),
+        TargetReceipt::failure(
+            "workbuddy",
+            Stage::Backup,
+            "storage_full",
+            Outcome::NotWritten
+        )
+    );
+    assert_eq!(
+        snapshot.into_save_receipt(),
+        TargetReceipt::failure(
+            "workbuddy",
+            Stage::Snapshot,
+            "snapshot_failed",
+            Outcome::Unknown
+        )
+    );
+}
+
+#[test]
 fn overwrite_capabilities_exceed_the_required_random_entropy_floor() {
     let first = new_opaque_capability_token();
     let second = new_opaque_capability_token();
@@ -35,7 +64,11 @@ fn failed_first_publication_recovers_absence_instead_of_an_old_backup() {
     fs::create_dir_all(&paths.directory).unwrap();
     fs::write(&paths.backup, b"unrelated old backup").unwrap();
     PRIMARY_WRITE_FAULT.with(|slot| *slot.borrow_mut() = Some(PrimaryWriteFault::AfterPublish));
-    assert!(write_primary_with_recovery(&paths, None, b"new publication").is_err());
+    let receipt = write_primary_with_recovery(&paths, None, b"new publication")
+        .unwrap_err()
+        .into_save_receipt();
+    assert_eq!(receipt.stage, Stage::Write);
+    assert_eq!(receipt.outcome, Outcome::RollbackVerified);
     assert!(!paths.models.exists());
     assert_eq!(fs::read(&paths.backup).unwrap(), b"unrelated old backup");
 }
@@ -51,7 +84,11 @@ fn failed_publication_preserves_external_edits_before_recovery() {
     PRIMARY_WRITE_FAULT.with(|slot| {
         *slot.borrow_mut() = Some(PrimaryWriteFault::ExternalEdit(external.to_vec()));
     });
-    assert!(write_primary_with_recovery(&paths, Some(original), b"new publication").is_err());
+    let receipt = write_primary_with_recovery(&paths, Some(original), b"new publication")
+        .unwrap_err()
+        .into_save_receipt();
+    assert_eq!(receipt.stage, Stage::Rollback);
+    assert_eq!(receipt.outcome, Outcome::RollbackFailed);
     assert_eq!(fs::read(&paths.models).unwrap(), external);
 }
 

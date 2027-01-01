@@ -11,9 +11,21 @@ pub(crate) const BLOCKED: &str = "experimental_subscription_policy_blocked";
 const KEY: &str = "experimental_subscription_ledger_v1";
 const RISK: &str = "2026-12-13.2";
 const SCOPE: &str = "managed_proxy/v1:catalog,configure,local_forward";
+const ADAPTER_MANAGED_PROXY: &str = "managed_proxy";
 const TARGETS: [&str; 5] = ["codex", "claude", "grokbuild", "opencode", "workbuddy"];
+const BLOCKED_PROVIDERS: [&str; 2] = ["claude", "gemini"];
+const OPENAI_TERMS_URL: &str = "https://openai.com/policies/terms-of-use/";
+const CLAUDE_TERMS_URL: &str = "https://www.anthropic.com/legal/consumer-terms";
+const REASON_PAUSED: &str = "paused_by_maintainer";
+const REASON_VENDOR_BLOCKED: &str = "vendor_subscription_proxy_blocked";
+const ALT_OFFICIAL_OR_API_KEY: &str = "official_login_or_api_key";
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+const CONFLICT_EXTERNAL_DRIFT: &str = "external_drift_conflict";
+const CONFLICT_PROOF_UNAVAILABLE: &str = "restore_proof_unavailable";
+const CONFLICT_CONFIG_UNREADABLE: &str = "config_unreadable";
+const CONFLICT_STATE_INCOMPLETE: &str = "restore_state_incomplete";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Policy {
     OptInWithConsent,
@@ -36,10 +48,43 @@ fn policy(db: &Database, provider: &str, target: &str) -> Policy {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Capability {
     provider: &'static str,
     target: &'static str,
     policy: Policy,
+    adapter: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recommended_alternative: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terms_url: Option<&'static str>,
+}
+
+fn provider_terms_url(provider: &str) -> Option<&'static str> {
+    match provider {
+        "openai" => Some(OPENAI_TERMS_URL),
+        "claude" => Some(CLAUDE_TERMS_URL),
+        _ => None,
+    }
+}
+
+fn capability_entry(provider: &'static str, target: &'static str, policy: Policy) -> Capability {
+    let (reason_code, recommended_alternative) = match policy {
+        Policy::OptInWithConsent => (None, None),
+        Policy::PausedByMaintainer => (Some(REASON_PAUSED), Some(ALT_OFFICIAL_OR_API_KEY)),
+        Policy::HardBlocked => (Some(REASON_VENDOR_BLOCKED), Some(ALT_OFFICIAL_OR_API_KEY)),
+    };
+    Capability {
+        provider,
+        target,
+        policy,
+        adapter: ADAPTER_MANAGED_PROXY,
+        reason_code,
+        recommended_alternative,
+        terms_url: provider_terms_url(provider),
+    }
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,11 +161,16 @@ pub(crate) fn snapshot(db: &Database) -> Result<Snapshot> {
     let mut capabilities = vec![];
     for provider in ["openai", "xai"] {
         for target in TARGETS {
-            capabilities.push(Capability {
+            capabilities.push(capability_entry(
                 provider,
                 target,
-                policy: policy(db, provider, target),
-            });
+                policy(db, provider, target),
+            ));
+        }
+    }
+    for provider in BLOCKED_PROVIDERS {
+        for target in TARGETS {
+            capabilities.push(capability_entry(provider, target, Policy::HardBlocked));
         }
     }
     Ok(Snapshot {
@@ -322,25 +372,109 @@ pub(crate) fn workbuddy_allowed(db: &Database, account: &str, provider: &str) ->
     .is_ok()
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DisconnectConflict {
+    pub(crate) reason_code: &'static str,
+    pub(crate) affected_paths: Vec<String>,
+    pub(crate) guidance: &'static str,
+}
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Disconnect {
     pub(crate) disconnected: bool,
     pub(crate) restored: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) conflict: Option<DisconnectConflict>,
 }
 
 impl Disconnect {
     const ABSENT: Self = Self {
         disconnected: false,
         restored: false,
-    };
-    const STOPPED: Self = Self {
-        disconnected: true,
-        restored: false,
+        conflict: None,
     };
     const RESTORED: Self = Self {
         disconnected: true,
         restored: true,
+        conflict: None,
     };
+    fn stopped(conflict: DisconnectConflict) -> Self {
+        Self {
+            disconnected: true,
+            restored: false,
+            conflict: Some(conflict),
+        }
+    }
+}
+
+fn affected_paths(target: &str) -> Vec<String> {
+    let paths: Vec<std::path::PathBuf> = match target {
+        "claude" => vec![crate::config::get_claude_settings_path()],
+        "codex" => vec![
+            crate::codex_config::get_codex_config_path(),
+            crate::codex_config::get_codex_model_catalog_path(),
+        ],
+        "grokbuild" => vec![crate::grok_config::get_grok_config_path()],
+        "opencode" => crate::opencode_config::get_opencode_config_path()
+            .into_iter()
+            .collect(),
+        "workbuddy" => vec![super::workbuddy::config::current_paths().models],
+        _ => Vec::new(),
+    };
+    paths
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn classify_disconnect_conflict(
+    target: &str,
+    restore_err: Option<&str>,
+    db_finalize_failed: bool,
+) -> DisconnectConflict {
+    let (reason_code, guidance) = if db_finalize_failed {
+        (
+            CONFLICT_STATE_INCOMPLETE,
+            "配置文件可能已写入，但本地恢复状态尚未完成确认。请先退出目标软件，在模型管理中核对配置后重新检查恢复状态。",
+        )
+    } else if let Some(message) = restore_err {
+        if message.contains("proof is missing")
+            || message.contains("Managed restore proof")
+            || message.contains("backup missing")
+            || message.contains("归属")
+        {
+            (
+                CONFLICT_PROOF_UNAVAILABLE,
+                "缺少接管前的完整恢复依据，为避免覆盖外部改动已保留当前文件。请先退出目标软件，对照备份手动核对并保留后续修改。",
+            )
+        } else if message.contains("unavailable")
+            || message.contains("无法读取")
+            || message.contains("读取")
+            || message.contains("解析")
+        {
+            (
+                CONFLICT_CONFIG_UNREADABLE,
+                "无法读取目标配置或恢复记录，已停止自动写入。请确认目标软件未占用文件并检查文件权限与格式后再试。",
+            )
+        } else {
+            (
+                CONFLICT_EXTERNAL_DRIFT,
+                "目标配置存在外部修改或与接管记录冲突，已保留当前文件。请先退出目标软件，在模型管理中核对受影响文件并保留后续改动。",
+            )
+        }
+    } else {
+        (
+            CONFLICT_EXTERNAL_DRIFT,
+            "目标配置存在外部修改或与接管记录冲突，已保留当前文件。请先退出目标软件，在模型管理中核对受影响文件并保留后续改动。",
+        )
+    };
+    DisconnectConflict {
+        reason_code,
+        affected_paths: affected_paths(target),
+        guidance,
+    }
 }
 
 fn selected_subscription(
@@ -512,9 +646,9 @@ pub(crate) fn disconnect(state: &crate::store::AppState, target: &str) -> Result
         ) {
             Ok(None) => Ok(Disconnect::ABSENT),
             Ok(Some(_)) => Ok(Disconnect::RESTORED),
-            Err(error) if error.code() == WorkBuddySubscriptionErrorCode::RecoveryRequired => {
-                Ok(Disconnect::STOPPED)
-            }
+            Err(error) if error.code() == WorkBuddySubscriptionErrorCode::RecoveryRequired => Ok(
+                Disconnect::stopped(classify_disconnect_conflict(target, None, true)),
+            ),
             Err(_) => Err(BLOCKED),
         };
     };
@@ -527,15 +661,21 @@ pub(crate) fn disconnect(state: &crate::store::AppState, target: &str) -> Result
     }
     // Consent could have changed while a different activation was committing.
     revoke_target(&state.db, target)?;
-    if futures::executor::block_on(
+    if let Err(err) = futures::executor::block_on(
         state
             .proxy_service
             .restore_live_config_for_app_with_fallback_inner(&app),
-    )
-    .is_err()
-        || state.db.complete_app_restore(target).is_err()
-    {
-        return Ok(Disconnect::STOPPED);
+    ) {
+        return Ok(Disconnect::stopped(classify_disconnect_conflict(
+            target,
+            Some(&err),
+            false,
+        )));
+    }
+    if state.db.complete_app_restore(target).is_err() {
+        return Ok(Disconnect::stopped(classify_disconnect_conflict(
+            target, None, true,
+        )));
     }
     Ok(Disconnect::RESTORED)
 }
@@ -630,5 +770,97 @@ mod tests {
         let active = grant_for_test(db, account, "codex");
         revoke_target(db, "codex").unwrap();
         assert!(require(db, account, "codex", Some(&active)).is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn gate507_snapshot_exposes_adapter_and_hard_blocked_vendor_metadata() {
+        let f = Fixture::new();
+        let db = &f.state.db;
+        db.set_setting("experimental_subscription_pause_v1:xai:claude", "paused")
+            .unwrap();
+        let snap = snapshot(db).unwrap();
+        assert_eq!(snap.capabilities.len(), 20);
+        for cap in &snap.capabilities {
+            assert_eq!(cap.adapter, ADAPTER_MANAGED_PROXY);
+        }
+        let openai_codex = snap
+            .capabilities
+            .iter()
+            .find(|c| c.provider == "openai" && c.target == "codex")
+            .unwrap();
+        assert_eq!(openai_codex.policy, Policy::OptInWithConsent);
+        assert_eq!(openai_codex.reason_code, None);
+        assert_eq!(openai_codex.recommended_alternative, None);
+        assert_eq!(openai_codex.terms_url, Some(OPENAI_TERMS_URL));
+
+        let xai_paused = snap
+            .capabilities
+            .iter()
+            .find(|c| c.provider == "xai" && c.target == "claude")
+            .unwrap();
+        assert_eq!(xai_paused.policy, Policy::PausedByMaintainer);
+        assert_eq!(xai_paused.reason_code, Some(REASON_PAUSED));
+        assert_eq!(
+            xai_paused.recommended_alternative,
+            Some(ALT_OFFICIAL_OR_API_KEY)
+        );
+        assert_eq!(xai_paused.terms_url, None);
+
+        for blocked_provider in BLOCKED_PROVIDERS {
+            let cap = snap
+                .capabilities
+                .iter()
+                .find(|c| c.provider == blocked_provider && c.target == "codex")
+                .unwrap();
+            assert_eq!(cap.policy, Policy::HardBlocked);
+            assert_eq!(cap.reason_code, Some(REASON_VENDOR_BLOCKED));
+            assert_eq!(cap.recommended_alternative, Some(ALT_OFFICIAL_OR_API_KEY));
+            if blocked_provider == "claude" {
+                assert_eq!(cap.terms_url, Some(CLAUDE_TERMS_URL));
+            } else {
+                assert_eq!(cap.terms_url, None);
+            }
+            assert_eq!(policy(db, blocked_provider, "codex"), Policy::HardBlocked);
+        }
+    }
+
+    #[test]
+    fn gate507_disconnect_conflict_classifies_safe_reason_without_raw_message() {
+        let secret = "sk-fixture-secret-token-value";
+        let drift = classify_disconnect_conflict("codex", Some(secret), false);
+        assert_eq!(drift.reason_code, CONFLICT_EXTERNAL_DRIFT);
+        assert!(!drift.affected_paths.is_empty());
+        assert!(!drift.guidance.contains(secret));
+        assert!(drift
+            .affected_paths
+            .iter()
+            .all(|path| !path.contains(secret)));
+
+        let proof = classify_disconnect_conflict(
+            "claude",
+            Some("Managed subscription recovery proof is missing; recovery requires review"),
+            false,
+        );
+        assert_eq!(proof.reason_code, CONFLICT_PROOF_UNAVAILABLE);
+
+        let unreadable = classify_disconnect_conflict(
+            "opencode",
+            Some("无法读取 OpenCode 配置，请检查文件内容"),
+            false,
+        );
+        assert_eq!(unreadable.reason_code, CONFLICT_CONFIG_UNREADABLE);
+
+        let incomplete = classify_disconnect_conflict("grokbuild", None, true);
+        assert_eq!(incomplete.reason_code, CONFLICT_STATE_INCOMPLETE);
+
+        let serialized = serde_json::to_value(Disconnect::stopped(drift)).unwrap();
+        assert_eq!(serialized["disconnected"], true);
+        assert_eq!(serialized["restored"], false);
+        assert_eq!(
+            serialized["conflict"]["reasonCode"],
+            CONFLICT_EXTERNAL_DRIFT
+        );
+        assert!(!serialized.to_string().contains(secret));
     }
 }

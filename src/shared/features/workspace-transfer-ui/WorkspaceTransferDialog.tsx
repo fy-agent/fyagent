@@ -3,6 +3,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { useFeatures } from "../provider";
 import { featureKeys } from "../queries";
+import { detectRuntime } from "../../platform/runtime";
 import { PROMPT_APP_IDS } from "../types";
 import {
   classifyWorkspacePackExportError,
@@ -52,11 +53,7 @@ type ExportRunState =
   | { kind: "idle" }
   | { kind: "picking" }
   | { kind: "exporting" }
-  | {
-      kind: "confirm_overwrite";
-      displayFileName: string;
-      suggestedFileName: string;
-    }
+  | { kind: "confirm_overwrite"; suggestedFileName: string }
   | { kind: "succeeded"; outcome: WorkspacePackExportOutcome }
   | { kind: "cancelled" }
   | { kind: "failed"; message: string }
@@ -393,6 +390,14 @@ export function WorkspaceTransferDialog({
   const queryClient = useQueryClient();
   const tabsId = useId();
   const [tab, setTab] = useState<TransferTab>("export");
+  const [prevOpen, setPrevOpen] = useState(open);
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (open) {
+      setTab("export");
+    }
+  }
+  const runtime = detectRuntime();
 
   // ── Export state ──
   const [exportOptions, setExportOptions] =
@@ -510,6 +515,7 @@ export function WorkspaceTransferDialog({
   });
   const [sshTestResult, setSshTestResult] =
     useState<SshConnectionTestResult | null>(null);
+  const [sshHostKeyConfirmed, setSshHostKeyConfirmed] = useState(false);
   const [sshOutcome, setSshOutcome] = useState<RemotePushApplyResult | null>(
     null,
   );
@@ -523,7 +529,7 @@ export function WorkspaceTransferDialog({
   const wslDistrosQuery = useQuery({
     queryKey: featureKeys.wslDistros,
     queryFn: () => ports.workspaceTransfer.listWslDistros(),
-    enabled: open && tab === "wsl",
+    enabled: open && (tab === "wsl" || runtime.platform !== "windows"),
   });
   const [wslDistroInput, setWslDistroInput] = useState("");
   const [wslPathMapping, setWslPathMapping] =
@@ -542,6 +548,15 @@ export function WorkspaceTransferDialog({
   const wslApplyLockRef = useRef(false);
 
   const wslStatus = wslDistrosQuery.data;
+  const wslSupported =
+    wslStatus !== undefined
+      ? wslStatus.supported
+      : !(runtime.isNative && runtime.platform !== "windows");
+  const visibleTabs = wslSupported
+    ? TRANSFER_TABS
+    : TRANSFER_TABS.filter((item) => item.id !== "wsl");
+  const effectiveTab: TransferTab =
+    !wslSupported && tab === "wsl" ? "export" : tab;
   const effectiveWslDistro =
     wslDistroInput.trim() ||
     wslStatus?.distros.find((d) => d.isDefault)?.name ||
@@ -552,6 +567,14 @@ export function WorkspaceTransferDialog({
   const sshError = sshActionError ?? sshPlan.error;
   const sshPreview = sshPlan.accepted?.result;
   const sshBusy = sshActionBusy || sshPlan.pending;
+  const sshHostKey = sshPreview?.hostKey;
+  const sshHostKeyUnknown = sshHostKey?.status === "unknown_first_time";
+  const sshHostKeyProbeFailed = sshHostKey?.status === "probe_failed";
+  const sshHostKeyFingerprints = sshHostKey?.fingerprints ?? [];
+  const sshPushBlockedByHostKey =
+    sshHostKeyProbeFailed ||
+    (sshHostKeyUnknown &&
+      (sshHostKeyFingerprints.length === 0 || !sshHostKeyConfirmed));
 
   const wslPlan = useTransferPreview<WslSyncRequest>(
     open ? effectiveWslDistro : null,
@@ -571,7 +594,7 @@ export function WorkspaceTransferDialog({
   const isExportRunning = exportInFlight;
 
   const exportPreviewKey =
-    open && tab === "export" && hasAnyExportSelection
+    open && effectiveTab === "export" && hasAnyExportSelection
       ? JSON.stringify([exportOptions, exportPreviewTick])
       : null;
 
@@ -748,16 +771,11 @@ export function WorkspaceTransferDialog({
       if (
         classified.code === "workspace_pack_overwrite_confirmation_required"
       ) {
-        // Never expose raw filesystem paths or bypass native save dialog confirmation.
-        // Compute a safe .fyagent-pack filename suggestion so the user re-confirms in native picker.
-        const rawName = extractFileName(targetPath);
-        const displayFileName = ensureWorkspacePackExtension(rawName);
-        const suggestedFileName =
-          normalizeWorkspacePackDefaultName(displayFileName);
         setExportRun({
           kind: "confirm_overwrite",
-          displayFileName,
-          suggestedFileName,
+          suggestedFileName: normalizeWorkspacePackDefaultName(
+            extractFileName(ensureWorkspacePackExtension(targetPath)),
+          ),
         });
         return;
       }
@@ -791,11 +809,10 @@ export function WorkspaceTransferDialog({
     exportInFlightRef.current = true;
     setExportInFlight(true);
     setExportRun({ kind: "picking" });
+    const defaultFileName =
+      suggestedName ??
+      `fyagent-${new Date().toISOString().slice(0, 10)}.fyagent-pack`;
     try {
-      const today = new Date().toISOString().slice(0, 10);
-      const defaultFileName = normalizeWorkspacePackDefaultName(
-        suggestedName ?? `fyagent-${today}.fyagent-pack`,
-      );
       const targetPath =
         await ports.workspaceTransfer.pickExportPath(defaultFileName);
       if (!mountedRef.current || runId !== exportRunIdRef.current) return;
@@ -827,8 +844,18 @@ export function WorkspaceTransferDialog({
         exportOptions.includeApiKeys ? exportPassphrase.trim() : null,
         runId,
       );
-    } catch {
+    } catch (err) {
       if (!mountedRef.current || runId !== exportRunIdRef.current) return;
+      const classified = classifyWorkspacePackExportError(err);
+      if (
+        classified.code === "workspace_pack_overwrite_confirmation_required"
+      ) {
+        setExportRun({
+          kind: "confirm_overwrite",
+          suggestedFileName: classified.suggestedFileName ?? defaultFileName,
+        });
+        return;
+      }
       setExportRun({
         kind: "failed",
         message: "无法打开保存位置窗口，请重试。",
@@ -1019,6 +1046,7 @@ export function WorkspaceTransferDialog({
     : 0;
   const canApplyImport =
     !importBusy &&
+    !importError &&
     importPreview !== null &&
     importPath !== null &&
     (importPreview.path ? importPath === importPreview.path : true) &&
@@ -1142,6 +1170,7 @@ export function WorkspaceTransferDialog({
 
   const resetSshTransientState = () => {
     setSshTestResult(null);
+    setSshHostKeyConfirmed(false);
     sshPlan.invalidate();
     setSshOutcome(null);
     setSshError(null);
@@ -1277,6 +1306,7 @@ export function WorkspaceTransferDialog({
     }
     setSshError(null);
     setSshOutcome(null);
+    setSshHostKeyConfirmed(false);
     const pathMapping = toOptionalPathMapping(sshPathMapping);
     await sshPlan.preview(
       {
@@ -1294,17 +1324,29 @@ export function WorkspaceTransferDialog({
       sshApplyLockRef.current ||
       sshTestLockRef.current ||
       sshBusy ||
-      !sshPlan.accepted
+      !sshPlan.accepted ||
+      sshPushBlockedByHostKey
     )
       return;
     sshApplyLockRef.current = true;
     setSshBusy(true);
     setSshError(null);
     try {
-      const outcome = await ports.workspaceTransfer.applySshPush(
-        sshPlan.accepted.request,
-      );
+      const request: RemotePushRequest =
+        sshHostKeyUnknown && sshHostKeyFingerprints.length > 0
+          ? {
+              ...sshPlan.accepted.request,
+              hostKeyConfirmation: {
+                confirmed: true,
+                expectedFingerprints: sshHostKeyFingerprints.map(
+                  (fp) => fp.fingerprintSha256,
+                ),
+              },
+            }
+          : sshPlan.accepted.request;
+      const outcome = await ports.workspaceTransfer.applySshPush(request);
       setSshOutcome(outcome);
+      setSshHostKeyConfirmed(false);
     } catch (err) {
       setSshError(err instanceof Error ? err.message : "远程配置推送失败。");
     } finally {
@@ -1400,7 +1442,7 @@ export function WorkspaceTransferDialog({
       size="wide"
       originRef={originRef}
       initialFocusRef={
-        tab === "import" && effectiveSecretsLocked && !importBusy
+        effectiveTab === "import" && effectiveSecretsLocked && !importBusy
           ? importPassphraseInputRef
           : undefined
       }
@@ -1415,11 +1457,15 @@ export function WorkspaceTransferDialog({
         onOpenChange(next);
       }}
       title="环境迁移与远程推送"
-      description="打包换机迁移包带到新电脑，或直接将配置同步到 SSH 远程主机与 Windows WSL。"
+      description={
+        wslSupported
+          ? "打包换机迁移包带到新电脑，或直接将配置同步到 SSH 远程主机与 Windows WSL。"
+          : "打包换机迁移包带到新电脑，或直接将配置同步到 SSH 远程主机。"
+      }
       actions={
         <>
           <Button onClick={handleClose}>关闭</Button>
-          {tab === "export" ? (
+          {effectiveTab === "export" ? (
             <Button
               className="fy-control-button-primary"
               disabled={
@@ -1436,21 +1482,24 @@ export function WorkspaceTransferDialog({
                   ? "请先核对导出结果"
                   : "生成换机迁移包"}
             </Button>
-          ) : tab === "import" ? (
-            <Button
-              className="fy-control-button-primary"
-              disabled={!canApplyImport}
-              onClick={() => void handleApplyImport()}
-            >
-              {importBusy === "applying" ? "正在导入…" : "确认导入所选内容"}
-            </Button>
-          ) : tab === "ssh" ? (
+          ) : effectiveTab === "import" ? (
+            importError ? null : (
+              <Button
+                className="fy-control-button-primary"
+                disabled={!canApplyImport}
+                onClick={() => void handleApplyImport()}
+              >
+                {importBusy === "applying" ? "正在导入…" : "确认导入所选内容"}
+              </Button>
+            )
+          ) : effectiveTab === "ssh" ? (
             sshPreview && !sshOutcome ? (
               <>
                 <Button
                   disabled={sshBusy}
                   onClick={() => {
                     sshPlan.invalidate();
+                    setSshHostKeyConfirmed(false);
                     setSshOutcome(null);
                   }}
                 >
@@ -1458,7 +1507,11 @@ export function WorkspaceTransferDialog({
                 </Button>
                 <Button
                   className="fy-control-button-primary"
-                  disabled={sshBusy || sshPreview.files.length === 0}
+                  disabled={
+                    sshBusy ||
+                    sshPreview.files.length === 0 ||
+                    sshPushBlockedByHostKey
+                  }
                   onClick={() => void handleApplySsh()}
                 >
                   {sshBusy ? "正在推送…" : "确认推送配置文件"}
@@ -1512,15 +1565,15 @@ export function WorkspaceTransferDialog({
         <FeatureTabs
           id={tabsId}
           label="迁移与推送模式"
-          options={TRANSFER_TABS}
-          value={tab}
+          options={visibleTabs}
+          value={effectiveTab}
           onChange={setTab}
         />
 
         <FeatureTabPanel
           tabsId={tabsId}
           value="export"
-          active={tab === "export"}
+          active={effectiveTab === "export"}
           layout="flow"
         >
           <div className="fy-transfer-body">
@@ -1556,13 +1609,13 @@ export function WorkspaceTransferDialog({
                     <div className="fy-transfer-receipt-title">
                       <Badge tone="warning">需重新确认保存位置</Badge>
                       <code className="fy-transfer-receipt-filename">
-                        {exportRun.displayFileName}
+                        {exportRun.suggestedFileName}
                       </code>
                     </div>
                   </div>
                   <p className="fy-transfer-receipt-summary">
                     目标位置存在同名迁移包，或打包期间文件状态已变化。请重新在保存面板中确认最终文件名{" "}
-                    <code>{exportRun.displayFileName}</code>{" "}
+                    <code>{exportRun.suggestedFileName}</code>{" "}
                     后再导出，未确认前不会覆盖现有文件。
                   </p>
                   <div className="fy-transfer-chip-row">
@@ -1861,6 +1914,14 @@ export function WorkspaceTransferDialog({
                   包含 API Key（使用个人口令加密，登录态账号不会导出）
                 </strong>
               </label>
+              <p
+                className="fy-transfer-receipt-summary"
+                data-testid="export-encryption-boundary"
+              >
+                加密口令仅保护 API Key
+                及敏感连接凭据；模型配置、提示词、Skills、MCP
+                清单与历史会话将以未加密压缩方式保存在迁移包内，请勿公开发布或随意分享迁移包文件。
+              </p>
               {exportOptions.includeApiKeys ? (
                 <label className="fy-transfer-field">
                   <span>设置加密口令（至少 6 位，导入新电脑时需输入）</span>
@@ -1974,7 +2035,7 @@ export function WorkspaceTransferDialog({
         <FeatureTabPanel
           tabsId={tabsId}
           value="import"
-          active={tab === "import"}
+          active={effectiveTab === "import"}
           layout="flow"
         >
           <div className="fy-transfer-body">
@@ -2178,7 +2239,7 @@ export function WorkspaceTransferDialog({
         <FeatureTabPanel
           tabsId={tabsId}
           value="ssh"
-          active={tab === "ssh"}
+          active={effectiveTab === "ssh"}
           layout="flow"
         >
           <div className="fy-transfer-body">
@@ -2312,6 +2373,33 @@ export function WorkspaceTransferDialog({
                   </Badge>
                 ) : null}
               </div>
+              {sshTestResult?.hostKey?.status === "unknown_first_time" &&
+              (sshTestResult.hostKey.fingerprints?.length ?? 0) > 0 ? (
+                <div
+                  className="fy-transfer-hostkey-box"
+                  role="region"
+                  aria-label="首次连接主机 SHA-256 指纹"
+                >
+                  <strong>
+                    首次连接，请核对主机 SHA-256 指纹（
+                    {sshTestResult.hostKey.lookupHost}）
+                  </strong>
+                  <ul className="fy-transfer-fingerprint-list">
+                    {sshTestResult.hostKey.fingerprints!.map((fp) => (
+                      <li
+                        key={`${fp.algorithm}-${fp.fingerprintSha256}`}
+                        className="fy-transfer-fingerprint-row"
+                      >
+                        <Badge tone="neutral">{fp.algorithm}</Badge>
+                        <code>{fp.fingerprintSha256}</code>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="fy-transfer-hostkey-desc">
+                    点击「预览远端推送清单」后勾选确认指纹，即可继续推送配置。
+                  </p>
+                </div>
+              ) : null}
               {saveProfileOpen ? (
                 <div className="fy-transfer-field-row">
                   <label className="fy-transfer-field">
@@ -2361,6 +2449,7 @@ export function WorkspaceTransferDialog({
                           [key]: Boolean(v),
                         }));
                         sshPlan.invalidate();
+                        setSshHostKeyConfirmed(false);
                         setSshOutcome(null);
                       }}
                       label={label}
@@ -2392,9 +2481,63 @@ export function WorkspaceTransferDialog({
                     个文件（{formatBytes(sshPreview.totalBytes)}）
                   </strong>
                   <Badge tone={sshPreview.reachable ? "accent" : "warning"}>
-                    {sshPreview.reachable ? "已探测远端状态" : "未连通预览"}
+                    {sshPreview.reachable
+                      ? "已探测远端状态"
+                      : sshHostKeyUnknown
+                        ? "待确认主机指纹"
+                        : sshHostKeyProbeFailed
+                          ? "无法核对主机指纹"
+                          : "未连通预览"}
                   </Badge>
                 </div>
+                {sshHostKeyUnknown ? (
+                  <div
+                    className="fy-transfer-hostkey-box"
+                    role="region"
+                    aria-label="首次连接主机指纹确认"
+                    data-testid="ssh-hostkey-confirmation"
+                  >
+                    <strong>
+                      首次连接，请核对主机 SHA-256 指纹（
+                      {sshHostKey?.lookupHost}）
+                    </strong>
+                    <p className="fy-transfer-hostkey-desc">
+                      此主机尚未保存在本机 known_hosts
+                      中。请向主机管理员核对下方指纹一致后再继续推送。
+                    </p>
+                    {sshHostKeyFingerprints.length > 0 ? (
+                      <>
+                        <ul className="fy-transfer-fingerprint-list">
+                          {sshHostKeyFingerprints.map((fp) => (
+                            <li
+                              key={`${fp.algorithm}-${fp.fingerprintSha256}`}
+                              className="fy-transfer-fingerprint-row"
+                            >
+                              <Badge tone="neutral">{fp.algorithm}</Badge>
+                              <code>{fp.fingerprintSha256}</code>
+                            </li>
+                          ))}
+                        </ul>
+                        <label className="fy-transfer-check-row">
+                          <Checkbox
+                            checked={sshHostKeyConfirmed}
+                            onCheckedChange={(checked) =>
+                              setSshHostKeyConfirmed(Boolean(checked))
+                            }
+                            label="我已核对并确认以上主机 SHA-256 指纹，继续推送配置"
+                          />
+                          <span>
+                            我已核对并确认以上主机 SHA-256 指纹，继续推送配置
+                          </span>
+                        </label>
+                      </>
+                    ) : (
+                      <InlineNotice tone="error">
+                        未能获取可用的主机 SHA-256 指纹，请返回修改后重新预览。
+                      </InlineNotice>
+                    )}
+                  </div>
+                ) : null}
                 <ul className="fy-transfer-file-list">
                   {sshPreview.files.map((file) => (
                     <li key={file.remotePath} className="fy-transfer-file-row">
@@ -2459,231 +2602,239 @@ export function WorkspaceTransferDialog({
           </div>
         </FeatureTabPanel>
 
-        <FeatureTabPanel
-          tabsId={tabsId}
-          value="wsl"
-          active={tab === "wsl"}
-          layout="flow"
-        >
-          <div className="fy-transfer-body">
-            {wslStatus?.supported === false ? (
-              <InlineNotice tone="info">
-                {wslStatus.message ||
-                  "WSL 同步仅在 Windows 电脑可用；在 macOS 上请使用「导出迁移包」或「推送到 SSH 远端」。"}
-              </InlineNotice>
-            ) : (
-              <>
+        {wslSupported ? (
+          <FeatureTabPanel
+            tabsId={tabsId}
+            value="wsl"
+            active={effectiveTab === "wsl"}
+            layout="flow"
+          >
+            <div className="fy-transfer-body">
+              {wslStatus?.supported === false ? (
                 <InlineNotice tone="info">
-                  手动同步模式：将本机已接管的 CLI 模型、MCP、提示词与 Skills
-                  安全同步至所选 WSL 发行版，覆盖前自动备份至{" "}
-                  <code>~/.fyagent-wsl-backups/</code>
-                  ；未接管软件（如 TRAE/QoderWork）及官方 OAuth 登录不会同步。
+                  {wslStatus.message ||
+                    "WSL 同步仅在 Windows 电脑可用；在 macOS 上请使用「导出迁移包」或「推送到 SSH 远端」。"}
                 </InlineNotice>
+              ) : (
+                <>
+                  <InlineNotice tone="info">
+                    手动同步模式：将本机已接管的 CLI 模型、MCP、提示词与 Skills
+                    安全同步至所选 WSL 发行版，覆盖前自动备份至{" "}
+                    <code>~/.fyagent-wsl-backups/</code>
+                    ；未接管软件（如 TRAE/QoderWork）及官方 OAuth 登录不会同步。
+                  </InlineNotice>
 
-                <div className="fy-transfer-card">
-                  <strong>1. 选择目标 WSL 发行版</strong>
-                  {wslDistrosQuery.isLoading ? (
-                    <div className="fy-transfer-loading">
-                      <Spinner label="正在检测 WSL 发行版" />
-                      <span>正在检测本机 WSL 发行版…</span>
-                    </div>
-                  ) : wslStatus?.distros && wslStatus.distros.length > 0 ? (
-                    <div className="fy-transfer-chip-row">
-                      <span>已安装发行版：</span>
-                      {wslStatus.distros.map((distro) => (
-                        <Button
-                          key={distro.name}
-                          className={
-                            effectiveWslDistro === distro.name
-                              ? "fy-control-button-primary"
-                              : undefined
-                          }
-                          onClick={() => {
-                            setWslDistroInput(distro.name);
+                  <div className="fy-transfer-card">
+                    <strong>1. 选择目标 WSL 发行版</strong>
+                    {wslDistrosQuery.isLoading ? (
+                      <div className="fy-transfer-loading">
+                        <Spinner label="正在检测 WSL 发行版" />
+                        <span>正在检测本机 WSL 发行版…</span>
+                      </div>
+                    ) : wslStatus?.distros && wslStatus.distros.length > 0 ? (
+                      <div className="fy-transfer-chip-row">
+                        <span>已安装发行版：</span>
+                        {wslStatus.distros.map((distro) => (
+                          <Button
+                            key={distro.name}
+                            className={
+                              effectiveWslDistro === distro.name
+                                ? "fy-control-button-primary"
+                                : undefined
+                            }
+                            onClick={() => {
+                              setWslDistroInput(distro.name);
+                              resetWslTransientState();
+                            }}
+                          >
+                            {distro.name} ({distro.state} · WSL {distro.version}
+                            {distro.isDefault ? " · 默认" : ""})
+                          </Button>
+                        ))}
+                      </div>
+                    ) : wslStatus?.message ? (
+                      <InlineNotice tone="warning">
+                        {wslStatus.message}
+                      </InlineNotice>
+                    ) : null}
+
+                    <div className="fy-transfer-field-row">
+                      <label className="fy-transfer-field">
+                        <span>发行版名称</span>
+                        <Input
+                          value={wslDistroInput}
+                          onChange={(e) => {
+                            setWslDistroInput(e.target.value);
                             resetWslTransientState();
                           }}
-                        >
-                          {distro.name} ({distro.state} · WSL {distro.version}
-                          {distro.isDefault ? " · 默认" : ""})
-                        </Button>
+                          placeholder={
+                            effectiveWslDistro || "输入已安装的发行版名称"
+                          }
+                        />
+                      </label>
+                      <Button
+                        disabled={wslDistrosQuery.isFetching || wslBusy}
+                        onClick={() => void wslDistrosQuery.refetch()}
+                      >
+                        刷新发行版列表
+                      </Button>
+                    </div>
+
+                    <PathMappingFields
+                      idPrefix="wsl-map"
+                      value={wslPathMapping}
+                      onChange={(next) => {
+                        setWslPathMapping(next);
+                        resetWslTransientState();
+                      }}
+                    />
+                  </div>
+
+                  <div className="fy-transfer-card">
+                    <strong>2. 勾选要同步到 WSL 的配置文件</strong>
+                    <div className="fy-transfer-checks">
+                      {(
+                        [
+                          [
+                            "includeModels",
+                            "CLI 模型配置 (Claude / Codex / OpenCode / omp)",
+                          ],
+                          ["includeMcp", "MCP 清单（自动适配 POSIX 命令）"],
+                          [
+                            "includePrompts",
+                            "全局提示词与人格文件 (CLAUDE.md / AGENTS.md / GEMINI.md / SOUL.md)",
+                          ],
+                          ["includeSkills", "Skills 纯文本目录"],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <label key={key} className="fy-transfer-check-row">
+                          <Checkbox
+                            checked={wslSelection[key]}
+                            onCheckedChange={(v) => {
+                              setWslSelection((prev) => ({
+                                ...prev,
+                                [key]: Boolean(v),
+                              }));
+                              resetWslTransientState();
+                            }}
+                            label={label}
+                          />
+                          <span>{label}</span>
+                        </label>
                       ))}
                     </div>
-                  ) : wslStatus?.message ? (
-                    <InlineNotice tone="warning">
-                      {wslStatus.message}
-                    </InlineNotice>
+                  </div>
+
+                  {wslBusy ? (
+                    <div className="fy-transfer-loading">
+                      <Spinner label="正在与 WSL 通信" />
+                      <span>正在探测或同步 WSL 配置文件…</span>
+                    </div>
+                  ) : null}
+                  {wslError ? (
+                    <InlineNotice tone="error">{wslError}</InlineNotice>
                   ) : null}
 
-                  <div className="fy-transfer-field-row">
-                    <label className="fy-transfer-field">
-                      <span>发行版名称</span>
-                      <Input
-                        value={wslDistroInput}
-                        onChange={(e) => {
-                          setWslDistroInput(e.target.value);
-                          resetWslTransientState();
-                        }}
-                        placeholder={
-                          effectiveWslDistro || "输入已安装的发行版名称"
-                        }
-                      />
-                    </label>
-                    <Button
-                      disabled={wslDistrosQuery.isFetching || wslBusy}
-                      onClick={() => void wslDistrosQuery.refetch()}
+                  {wslPreview && !wslOutcome ? (
+                    <section
+                      className="fy-transfer-card"
+                      aria-label="WSL 待同步文件预览"
                     >
-                      刷新发行版列表
-                    </Button>
-                  </div>
-
-                  <PathMappingFields
-                    idPrefix="wsl-map"
-                    value={wslPathMapping}
-                    onChange={(next) => {
-                      setWslPathMapping(next);
-                      resetWslTransientState();
-                    }}
-                  />
-                </div>
-
-                <div className="fy-transfer-card">
-                  <strong>2. 勾选要同步到 WSL 的配置文件</strong>
-                  <div className="fy-transfer-checks">
-                    {(
-                      [
-                        [
-                          "includeModels",
-                          "CLI 模型配置 (Claude / Codex / OpenCode / omp)",
-                        ],
-                        ["includeMcp", "MCP 清单（自动适配 POSIX 命令）"],
-                        [
-                          "includePrompts",
-                          "全局提示词与人格文件 (CLAUDE.md / AGENTS.md / GEMINI.md / SOUL.md)",
-                        ],
-                        ["includeSkills", "Skills 纯文本目录"],
-                      ] as const
-                    ).map(([key, label]) => (
-                      <label key={key} className="fy-transfer-check-row">
-                        <Checkbox
-                          checked={wslSelection[key]}
-                          onCheckedChange={(v) => {
-                            setWslSelection((prev) => ({
-                              ...prev,
-                              [key]: Boolean(v),
-                            }));
-                            resetWslTransientState();
-                          }}
-                          label={label}
-                        />
-                        <span>{label}</span>
-                      </label>
-                    ))}
-                  </div>
-                </div>
-
-                {wslBusy ? (
-                  <div className="fy-transfer-loading">
-                    <Spinner label="正在与 WSL 通信" />
-                    <span>正在探测或同步 WSL 配置文件…</span>
-                  </div>
-                ) : null}
-                {wslError ? (
-                  <InlineNotice tone="error">{wslError}</InlineNotice>
-                ) : null}
-
-                {wslPreview && !wslOutcome ? (
-                  <section
-                    className="fy-transfer-card"
-                    aria-label="WSL 待同步文件预览"
-                  >
-                    <div className="fy-transfer-budget-header">
-                      <strong>
-                        目标 {wslPreview.destination} · 共{" "}
-                        {wslPreview.files.length} 个文件（
-                        {formatBytes(wslPreview.totalBytes)}）
-                      </strong>
-                      <Badge tone={wslPreview.reachable ? "accent" : "warning"}>
-                        {wslPreview.reachable ? "已探测 WSL 状态" : "离线预览"}
-                      </Badge>
-                    </div>
-                    <ul className="fy-transfer-file-list">
-                      {wslPreview.files.map((file) => (
-                        <li
-                          key={file.remotePath}
-                          className="fy-transfer-file-row"
+                      <div className="fy-transfer-budget-header">
+                        <strong>
+                          目标 {wslPreview.destination} · 共{" "}
+                          {wslPreview.files.length} 个文件（
+                          {formatBytes(wslPreview.totalBytes)}）
+                        </strong>
+                        <Badge
+                          tone={wslPreview.reachable ? "accent" : "warning"}
                         >
-                          <span className="fy-transfer-file-path">
-                            <code>{file.remotePath}</code>
-                            <Badge
-                              tone={
-                                file.action === "update" ? "warning" : "accent"
-                              }
-                            >
-                              {file.action === "update"
-                                ? "备份后更新"
-                                : file.action === "create"
-                                  ? "新建"
-                                  : "待写入"}
-                            </Badge>
-                            {file.containsSecret ? (
-                              <Badge tone="neutral">chmod {file.mode}</Badge>
-                            ) : null}
-                            {file.summary ? (
-                              <span className="fy-transfer-file-summary">
-                                {file.summary}
-                              </span>
-                            ) : null}
-                          </span>
-                          <span>{formatBytes(file.bytes)}</span>
-                        </li>
+                          {wslPreview.reachable
+                            ? "已探测 WSL 状态"
+                            : "离线预览"}
+                        </Badge>
+                      </div>
+                      <ul className="fy-transfer-file-list">
+                        {wslPreview.files.map((file) => (
+                          <li
+                            key={file.remotePath}
+                            className="fy-transfer-file-row"
+                          >
+                            <span className="fy-transfer-file-path">
+                              <code>{file.remotePath}</code>
+                              <Badge
+                                tone={
+                                  file.action === "update"
+                                    ? "warning"
+                                    : "accent"
+                                }
+                              >
+                                {file.action === "update"
+                                  ? "备份后更新"
+                                  : file.action === "create"
+                                    ? "新建"
+                                    : "待写入"}
+                              </Badge>
+                              {file.containsSecret ? (
+                                <Badge tone="neutral">chmod {file.mode}</Badge>
+                              ) : null}
+                              {file.summary ? (
+                                <span className="fy-transfer-file-summary">
+                                  {file.summary}
+                                </span>
+                              ) : null}
+                            </span>
+                            <span>{formatBytes(file.bytes)}</span>
+                          </li>
+                        ))}
+                      </ul>
+                      {wslPreview.warnings.map((w, idx) => (
+                        <InlineNotice key={idx} tone="warning">
+                          {w}
+                        </InlineNotice>
                       ))}
-                    </ul>
-                    {wslPreview.warnings.map((w, idx) => (
-                      <InlineNotice key={idx} tone="warning">
-                        {w}
-                      </InlineNotice>
-                    ))}
-                  </section>
-                ) : null}
+                    </section>
+                  ) : null}
 
-                {wslOutcome ? (
-                  <section
-                    className="fy-transfer-card"
-                    aria-label="WSL 同步结果"
-                  >
-                    <InlineNotice tone={wslOutcome.ok ? "info" : "warning"}>
-                      {wslOutcome.ok
-                        ? "WSL 同步已完成"
-                        : "部分文件同步失败（已自动回滚）"}{" "}
-                      · 备份目录：<code>{wslOutcome.backupDir}</code>
-                    </InlineNotice>
-                    <ul className="fy-transfer-file-list">
-                      {wslOutcome.outcomes.map((item) => (
-                        <li
-                          key={item.remotePath}
-                          className="fy-transfer-file-row"
-                        >
-                          <span className="fy-transfer-file-path">
-                            <Badge tone={item.ok ? "accent" : "warning"}>
-                              {item.ok ? "已生效" : "失败"}
-                            </Badge>
-                            <code>{item.remotePath}</code>
-                          </span>
-                          <span>{item.message}</span>
-                        </li>
-                      ))}
-                    </ul>
-                    {wslOutcome.warnings.map((w, idx) => (
-                      <InlineNotice key={`wsl-w-${idx}`} tone="warning">
-                        {w}
+                  {wslOutcome ? (
+                    <section
+                      className="fy-transfer-card"
+                      aria-label="WSL 同步结果"
+                    >
+                      <InlineNotice tone={wslOutcome.ok ? "info" : "warning"}>
+                        {wslOutcome.ok
+                          ? "WSL 同步已完成"
+                          : "部分文件同步失败（已自动回滚）"}{" "}
+                        · 备份目录：<code>{wslOutcome.backupDir}</code>
                       </InlineNotice>
-                    ))}
-                  </section>
-                ) : null}
-              </>
-            )}
-          </div>
-        </FeatureTabPanel>
+                      <ul className="fy-transfer-file-list">
+                        {wslOutcome.outcomes.map((item) => (
+                          <li
+                            key={item.remotePath}
+                            className="fy-transfer-file-row"
+                          >
+                            <span className="fy-transfer-file-path">
+                              <Badge tone={item.ok ? "accent" : "warning"}>
+                                {item.ok ? "已生效" : "失败"}
+                              </Badge>
+                              <code>{item.remotePath}</code>
+                            </span>
+                            <span>{item.message}</span>
+                          </li>
+                        ))}
+                      </ul>
+                      {wslOutcome.warnings.map((w, idx) => (
+                        <InlineNotice key={`wsl-w-${idx}`} tone="warning">
+                          {w}
+                        </InlineNotice>
+                      ))}
+                    </section>
+                  ) : null}
+                </>
+              )}
+            </div>
+          </FeatureTabPanel>
+        ) : null}
       </div>
     </Dialog>
   );

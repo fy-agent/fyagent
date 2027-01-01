@@ -206,7 +206,10 @@ fn callback_rejects_wrong_method_path_host_state_and_size() {
     );
 }
 
+// Browser login checks the registered ports even when its test callback
+// binds an ephemeral port. Keep that probe out of the fallback assertion.
 #[tokio::test]
+#[serial_test::serial(managed_auth_loopback)]
 async fn occupying_preferred_port_falls_back_then_reports_busy() {
     let _preferred =
         std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], LOOPBACK_PREFERRED_PORT)));

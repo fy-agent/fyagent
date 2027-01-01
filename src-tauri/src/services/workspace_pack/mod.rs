@@ -248,7 +248,11 @@ fn build_pack_payload(state: &AppState, options: &WorkspacePackExportOptions) ->
 
     if options.include_models {
         let collected = collect_model_projections(state, options.include_api_keys);
-        payload.models = collected.models;
+        payload.models = collected
+            .models
+            .into_iter()
+            .map(|model| projection::pack_model(state, model, &mut warnings))
+            .collect();
         secrets.models = collected
             .secrets
             .into_iter()
@@ -463,11 +467,45 @@ fn export_error(error: ExportFailure) -> String {
     .into()
 }
 
+pub(crate) fn valid_export_name(name: &str) -> bool {
+    name.len() <= 200
+        && name.ends_with(".fyagent-pack")
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ExportPickerError {
+    Confirmation {
+        code: String,
+        #[serde(rename = "suggestedFileName")]
+        suggested_file_name: String,
+    },
+    Message(String),
+}
+
+impl From<&str> for ExportPickerError {
+    fn from(message: &str) -> Self {
+        Self::Message(message.to_owned())
+    }
+}
+
 /// Only a native dialog selection may confirm replacement of an existing file.
-pub(crate) fn remember_export_selection(selected: PathBuf) -> Result<String, String> {
+pub(crate) fn remember_export_selection(selected: PathBuf) -> Result<String, ExportPickerError> {
     let target = final_export_path(&selected);
-    let destination =
-        ExportDestination::capture(&target, selected == target).map_err(export_error)?;
+    let destination = ExportDestination::capture(&target, selected == target).map_err(|error| {
+        let name = target.file_name().and_then(|s| s.to_str());
+        match (&error, name) {
+            (ExportFailure::ConfirmationRequired, Some(name)) if valid_export_name(name) => {
+                ExportPickerError::Confirmation {
+                    code: export_error(error),
+                    suggested_file_name: name.to_owned(),
+                }
+            }
+            _ => ExportPickerError::Message(export_error(error)),
+        }
+    })?;
     let result = selected
         .to_str()
         .ok_or("workspace_pack_export_failed")?
@@ -614,6 +652,9 @@ pub fn inspect_workspace_pack(
         warnings.push("输入口令可还原加密凭据。跳过口令时，缺少 API Key 的模型将保存为模板，含脱敏参数或 URL 的 MCP 将跳过导入。".to_string());
     }
 
+    for model in &decoded.payload.models {
+        projection::header_guidance(model, &mut warnings);
+    }
     let model_targets = decoded.payload.models.iter().map(|m| m.target).collect();
     let strict_session_count = decoded
         .payload
@@ -831,6 +872,7 @@ pub fn apply_workspace_pack_import(
     let mut templates_imported = 0usize;
     if request.import_models {
         for model in &decoded.payload.models {
+            projection::header_guidance(model, &mut warnings);
             let Some(api_key) = secret_map.get(&model.target) else {
                 models_skipped += 1;
                 // Preserve keyless model endpoints as reusable custom gateway templates so

@@ -203,7 +203,7 @@
     ],
     [
       "src-tauri/src/commands/credential_vault.rs",
-      "1cd53c05d816c6c3a0f70990509f58fbe2d7aba3028f57ad7e3c89a1f856e649"
+      "027d8eebba1acc13a631621308c2e5222008b6c6c90559f9a8d75dc2100be25f"
     ],
     [
       "src-tauri/src/commands/provider/live_summary/tests.rs",
@@ -211,7 +211,7 @@
     ],
     [
       "src-tauri/src/config.rs",
-      "03bea4904ac193a3d6c9caf66b37f3e4c9767d1ae7a2a78669ac896bd14149f7"
+      "7746cc7725b237a48ec23ca8fa4eee5d4d0a8b7db83433673889d49e90d6e077"
     ],
     [
       "src-tauri/src/config/legacy.rs",
@@ -227,7 +227,7 @@
     ],
     [
       "src-tauri/src/config/trusted_path.rs",
-      "2762dffea5be511fba1fe88099dde9a15bb941ad3a429625027204cf650834b9"
+      "9a4afbac1ad37222325633e34c55ae64c60d045bd34fbb5dc55c79bac4bec6be"
     ],
     [
       "src-tauri/src/database/backup.rs",
@@ -275,7 +275,7 @@
     ],
     [
       "src-tauri/src/lib.rs",
-      "a14a3b07a7ae41ce978c14b4f3d4be4e7d5749b9f209252f8a6dc18f082f126e"
+      "162ef41037e1957d73611cc6aa39886ebcbc9fdd0f00f8b0ceac36fc6695e89c"
     ],
     [
       "src-tauri/src/lightweight.rs",
@@ -331,7 +331,7 @@
     ],
     [
       "src-tauri/src/omp_config/mod.rs",
-      "428ffdb7136ed53e9533ce61ac7251c9d53f74b486ce8d7f792bea08d42cdc36"
+      "c7b8771cfe666fe13f8efa21d1c720fb5fbccbc704f20ac569353140f06d374b"
     ],
     [
       "src-tauri/src/opencode_config.rs",
@@ -386,6 +386,14 @@
       "83a38579d544091c3772cf1532963809375ab529b8e6fedda7b0ce41c3d13a04"
     ],
     [
+      "src-tauri/src/services/antigravity/importer.rs",
+      "87a31408d0a321d20a76efc4fd0362e986d404af84514967ab9eb80c8f03a5db"
+    ],
+    [
+      "src-tauri/src/services/antigravity/probe.rs",
+      "0a74de149b486d49f3a8320a0d03a147d91a983a5cb1c409788fb5336235b4d0"
+    ],
+    [
       "src-tauri/src/services/auth_fence.rs",
       "1a78127a599a8a2c7261eb0fcd6d37f9e52e645b09dca2b612a48fa126348f9a"
     ],
@@ -402,16 +410,20 @@
       "ac87cea6f83a162dfc90094a45c9d34f45f6e0f03884a44455ab7c9a082579d0"
     ],
     [
+      "src-tauri/src/services/change_snapshot/receipts.rs",
+      "69edbaf6bfe3b4734915340ef7294248c49dff895c72575ff39c2936a6805f50"
+    ],
+    [
       "src-tauri/src/services/change_snapshot/storage.rs",
-      "290c08605a3ea54eec5967226b33bf15d876e4c9f5f849e798fe70be51d8e220"
+      "2864747805978a148dadda7c128867ee2be716e4ac63abe669fcc0d266d63568"
     ],
     [
       "src-tauri/src/services/change_snapshot/tests.rs",
-      "427a8570e3c0a10e9a165238d48dd3fc0a94dc9b281e63ade086dc161b81c5ab"
+      "4e2f1d540c4d8832c9300d167321ab0ef82c57170f57b7b5923c33de4f174ff7"
     ],
     [
       "src-tauri/src/services/change_snapshot/undo.rs",
-      "6fe74e76baeb4190989df6b56c0bdaca070a6eedb713d900babd1c678a5939c9"
+      "8c8d63150ecccf5ce9e147c9f6e0ffa234bc29b9af6f17eba4fc5f69d5c08228"
     ],
     [
       "src-tauri/src/services/config_pack/files.rs",
@@ -478,12 +490,16 @@
       "75e5dc191ee88a259341d24a75bc72761c7b104f6975ea3f2fd75c05986e2fce"
     ],
     [
+      "src-tauri/src/services/provider/headers/material.rs",
+      "591f654115be44ed089231385299aa2f7c653081c9d7f8f9c33a50ad31473155"
+    ],
+    [
       "src-tauri/src/services/provider/opencode_tests.rs",
       "9bc46abd09c5824fef9a66d90df6f0ce44b27736cebf0fb366adf6af98d51238"
     ],
     [
       "src-tauri/src/services/provider/snapshot_tests.rs",
-      "cc50bbd7bf26f3fd13696ae048fe73a603ac36e8d43b78d91d144a0fb7d3839c"
+      "04cdd00e084868d8761b39292dd038ab6b66e42dd5fe8e019958063f2017bfdb"
     ],
     [
       "src-tauri/src/services/provider/tests/mod.rs",
@@ -511,11 +527,15 @@
     ],
     [
       "src-tauri/src/services/remote_push/subsystem.rs",
-      "757882109980a3914f7c6bf0b2e5890f077e21b8a7e6fab2c8b1a2c284b1c685"
+      "518ebc549520847c4d8d8eaa59ac084a0ba02708e88496c58aaeb5b8a06e9082"
     ],
     [
       "src-tauri/src/services/remote_push/transport.rs",
-      "f3a32c17e705ef8ac57d12707d5307d63b121a0bc65baaa61e9e0932059e58c4"
+      "e881b935c58064ebe29ab2cff9b1f3a78c414d12f219de5161799fd85f646a49"
+    ],
+    [
+      "src-tauri/src/services/secret/header_migration.rs",
+      "f023b75752f71a4033e682ed5252490961f70e8db65bf4ceef7f60f4f552179d"
     ],
     [
       "src-tauri/src/services/secret/lifecycle.rs",
@@ -523,11 +543,11 @@
     ],
     [
       "src-tauri/src/services/secret/local_vault/mod.rs",
-      "9730f5e7feb861e6265ffb04050b56f3d25f7436850e70f361b397b29332cb0a"
+      "74febbf9c8e5eec0358b43a4d257f1c855af23bbe2a50e029163ccb529a82703"
     ],
     [
       "src-tauri/src/services/secret/mod.rs",
-      "b00b578b97cf8b5058c22602480578c96ad6698178e2b50fb958efd5f871f628"
+      "cfbc75cb26dd0fb9d5bca64360577167c16a4703a265d181893dfe2838b8f24e"
     ],
     [
       "src-tauri/src/services/secret/platform/mod.rs",
@@ -555,19 +575,19 @@
     ],
     [
       "src-tauri/src/services/skill.rs",
-      "d699325c9897f6782423c83423e24e465e4f4df746cde9771c819ee453b1e99b"
+      "e19571a636e1ced8e9d5d9cc59c1647be8be00c6d11fc03cdc703ff8286a15a3"
     ],
     [
       "src-tauri/src/services/skill/assignment_tree.rs",
-      "6432e7af4cee79cafd2e2ad378677b34912b113f8859f3e107d589dac26cabf3"
+      "a15a12f4e118747bce092d95aab6b1a11d168a8a9607dd95d6fc1b881ffa69e7"
     ],
     [
       "src-tauri/src/services/skill/assignment.rs",
-      "85f86b358d9e5ffe27848dd84efaf5723f545ce5fe9c450bbb7111a457ffb119"
+      "a5674e1b8bf3dcb27b25fde3b4b9410110871fd2cb02bef86dcd17980fe3cf21"
     ],
     [
       "src-tauri/src/services/skill/bulk_assignment/tests.rs",
-      "a9ff1ae7c5a101ef4c68589212cd0d0d345d05964e2138a0ca726c56ad18ce8d"
+      "3bf9325173d12a096811a363937f14ff93de6e32ca8a5cd8fb04a19402e24fe0"
     ],
     [
       "src-tauri/src/services/skill/linked_paths_tests.rs",
@@ -575,15 +595,15 @@
     ],
     [
       "src-tauri/src/services/skill/pack_import.rs",
-      "e1acd17a7bdd9bf3cf499c2c43c7decc1b0fec9a1966dd41e2f49873aeafb42b"
+      "b4f06a5d215095d264fe6f08c4306904dfc1d3c814da090d547f628cb3ff1ff2"
     ],
     [
       "src-tauri/src/services/skill/projection.rs",
-      "0bee95586865a1e32a83649fb908ae9626b5e2cfd7b1662215373e070ab308a1"
+      "f1b1ffb2d59fb44551382fbd3870de20868a63d342bc15e40d197290e269c18a"
     ],
     [
       "src-tauri/src/services/skill/tests/assignment_undo.rs",
-      "91fe0af3395bddee9e981b4f522ce7c77591f5c9d9ccef7274cbd8e7843160c8"
+      "37e29768c20d1571b9b693008165f2a33e522d4ea141dca0e9e583a17ea2ad8e"
     ],
     [
       "src-tauri/src/services/skill/tests/mod.rs",
@@ -595,7 +615,7 @@
     ],
     [
       "src-tauri/src/services/skill/tests/target_sync.rs",
-      "dfb7c758807217cb3af5263e03ac561f5872a4a46f4ac9c342d00b9fabfe5e4c"
+      "2bb2a1c25f9b8e8fae22e3d2c4b12b10f896b2a69af32dc50d0c47344c8b6343"
     ],
     [
       "src-tauri/src/services/skill/tests/update_sources.rs",
@@ -671,7 +691,7 @@
     ],
     [
       "src-tauri/src/services/workbench.rs",
-      "2de4ed3c7afdbee06a0a2f8bfb478c0e941cd6b7bd9f462af08516f5e097c00e"
+      "70429b2a08b0645f0a7f93d3b03a7352e2d8745c047866058d43ad71c28d4512"
     ],
     [
       "src-tauri/src/services/workbench/memory/rules/tests.rs",
@@ -679,11 +699,11 @@
     ],
     [
       "src-tauri/src/services/workbuddy/config.rs",
-      "3f581f1ae65a339a9fd5d9df4a23cfb602ce6c60a245ee2b0667c618e81dcc09"
+      "583ef727c1032f657bb06f8bd75353f0a1426060b683b1ea08ed28c71b976bc9"
     ],
     [
       "src-tauri/src/services/workbuddy/config/tests.rs",
-      "d404d453e7cdc1edecfdd64301c6b985538ce3274caee533e94a2f6c8a0bee77"
+      "c586f21eb8f83478cfed7d774b4d21019b12489ca383d1343af18ca6ccafaab9"
     ],
     [
       "src-tauri/src/services/workbuddy/mod.rs",
@@ -751,7 +771,7 @@
     ],
     [
       "src-tauri/src/settings.rs",
-      "0ac1d3a97359e3198207408c466dbda3f41b96ae787cadf8172948eed59ecbb2"
+      "ac0282b45e3866ce2ff1c8db7f7b66c6be9d96df3f6c012d04de04b5ff2efa36"
     ],
     [
       "src-tauri/src/settings/tests.rs",
@@ -763,11 +783,11 @@
     ],
     [
       "src-tauri/src/updater/cache.rs",
-      "8f09ef3a891c23c3545e6e8ddd8ea6dfed2451028c553fad40b4e284a89740b4"
+      "6d563b1e5cf89c746946b51aa151466cc6a65924845907e210f52ed7cf2da017"
     ],
     [
       "src-tauri/src/updater/cache/tests.rs",
-      "6c730ae1d13526632d1fd6339867f56a7c83f622ff1ee0ec268b916a7bebdef5"
+      "5bf3f5f3f611faf3c5df7b36cfd056aaaf5285cf84750dc37b3cf613a655bda1"
     ],
     [
       "src-tauri/src/updater/handoff.rs",
@@ -874,6 +894,26 @@
       "db936818fd317eba4c13cb0ef82d8ee5bc2da54b29c58b7775bf2268176ac63a"
     ],
     [
+      "src-tauri/windows/codex-probe/build.rs",
+      "d39c07cb69690fb33ef4421b525f09021ded96e0cd9bea57a05e366c7515c8da"
+    ],
+    [
+      "src-tauri/windows/codex-probe/Cargo.toml",
+      "7047857f0e651563b6369a8829de9c6772e2695d6b12b51ed1645497c51c9cee"
+    ],
+    [
+      "src-tauri/windows/codex-probe/src/event.rs",
+      "152436513cdfed0c14c58acba52aebada01c135d179714f3d8d3aefa4ba71af1"
+    ],
+    [
+      "src-tauri/windows/codex-probe/src/main.rs",
+      "5996d247ffdab48e6315220d8b8a59aeea956198e6576a827ba8d8ae4a194200"
+    ],
+    [
+      "src-tauri/windows/codex-probe/tests/protocol.rs",
+      "40f2225e16446dcc0ca54f23277d53a9d5cd062113c04cda88020e2f65f30e2c"
+    ],
+    [
       "tests/architecture/rustModuleBoundaries.test.ts",
       "7231f2dca2df1753f1dc2c25360d848ee8a97de1e874dea189ac234476fc3b15"
     ],
@@ -895,7 +935,7 @@
     ],
     [
       "tests/releaseWorkflow.test.ts",
-      "663d3f2e6e8484d195ba260133a5968833b17f7abbe5e771be7eddb8eebfe46a"
+      "56bf7f386067c0804d61d101c8dc8cf2e6c493038afd5f2f097e03aab984183f"
     ],
     [
       "tests/remainingPlatformSurface.test.ts",
@@ -912,6 +952,10 @@
     [
       "tests/taskAtomicWriter.test.ts",
       "805bbcc0a269f88662d77061e9777cb4334433a2b494f7761056bee6cb73a9d2"
+    ],
+    [
+      "tests/windowsFormalOfflineAdmission.test.ts",
+      "c765c8fd331b162f5efdfe70fef7f04a69bf8beffe068a39363fe79613e9a4f0"
     ],
     [
       "tests/windowsMsvcCross.test.ts",

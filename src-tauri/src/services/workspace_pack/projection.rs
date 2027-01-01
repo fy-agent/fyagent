@@ -13,9 +13,10 @@ use zeroize::Zeroizing;
 
 use super::mcp_secret_scan;
 use super::schema::{
-    sha256_hex, McpSecretEntry, ProjectedDialogueTurn, ProjectedModelConfig, ProjectedPromptEntry,
-    ProjectedSessionEntry, ProjectedSessionKind, ProjectedSkillEntry, ProjectedSkillFile,
-    SessionProjectionMode, MAX_SKILL_FILE_BYTES, SKILLS_UNCOMPRESSED_BUDGET_BYTES,
+    sha256_hex, McpSecretEntry, PackedModelConfig, ProjectedDialogueTurn, ProjectedModelConfig,
+    ProjectedPromptEntry, ProjectedSessionEntry, ProjectedSessionKind, ProjectedSkillEntry,
+    ProjectedSkillFile, SessionProjectionMode, MAX_SKILL_FILE_BYTES,
+    SKILLS_UNCOMPRESSED_BUDGET_BYTES,
 };
 use crate::{
     app_config::{AppType, McpServer},
@@ -25,6 +26,7 @@ use crate::{
         provider::{
             batch_setup::BatchSetupTargetId,
             custom_templates::{list_custom_gateway_templates, CustomGatewayTemplate},
+            headers::{self, PortableHeader},
             model_overview::{inspect_target, ModelCredentialSource, ALL_CONFIGURABLE_TARGETS},
         },
         skill::SkillService,
@@ -165,6 +167,56 @@ pub fn collect_model_projections(state: &AppState, include_api_keys: bool) -> Co
         models,
         secrets,
         warnings,
+    }
+}
+
+pub(super) fn pack_model(
+    state: &AppState,
+    config: ProjectedModelConfig,
+    warnings: &mut Vec<String>,
+) -> PackedModelConfig {
+    let custom_headers = if config.target == BatchSetupTargetId::Codex {
+        headers::portable_headers(&state.db, &config.provider_id, &config.base_url).unwrap_or_else(
+            |_| {
+                warnings
+                    .push("无法核对 Codex 自定义请求头，未导出请求头，请在新设备手动配置。".into());
+                Vec::new()
+            },
+        )
+    } else {
+        Vec::new()
+    };
+    PackedModelConfig {
+        config,
+        custom_headers,
+    }
+}
+
+pub(super) fn header_guidance(model: &PackedModelConfig, warnings: &mut Vec<String>) {
+    if model.custom_headers.is_empty() {
+        return;
+    }
+    let target = target_display_name(model.target);
+    warnings.push(format!(
+        "{target} 自定义请求头不会自动写入，请在模型设置中核对服务地址并确认保存。"
+    ));
+    for header in &model.custom_headers {
+        match header {
+            PortableHeader::Credential { name } => warnings.push(format!(
+                "{target} 请求头 {name} 的凭据未随包迁移，请在本机重新绑定凭据。"
+            )),
+            PortableHeader::Env { name, variable } => {
+                if !std::env::var(variable)
+                    .map(Zeroizing::new)
+                    .is_ok_and(|value| !value.trim().is_empty())
+                {
+                    warnings.push(format!(
+                        "{target} 请求头 {name} 缺少环境变量 {variable}，请在本机设置后重新绑定。"
+                    ));
+                }
+            }
+            PortableHeader::Literal { .. } => {}
+        }
     }
 }
 

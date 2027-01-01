@@ -27,13 +27,8 @@ use crate::{
 pub(crate) async fn pick_workspace_pack_export_path(
     app: tauri::AppHandle,
     default_name: String,
-) -> Result<Option<String>, String> {
-    let name = if !default_name.is_empty()
-        && default_name.len() <= 200
-        && default_name.ends_with(".fyagent-pack")
-        && !default_name.contains(['/', '\\', ':'])
-        && !default_name.chars().any(char::is_control)
-    {
+) -> Result<Option<String>, workspace_pack::ExportPickerError> {
+    let name = if workspace_pack::valid_export_name(&default_name) {
         default_name
     } else {
         "fyagent-workspace.fyagent-pack".to_string()
@@ -46,11 +41,10 @@ pub(crate) async fn pick_workspace_pack_export_path(
             .blocking_save_file()
     })
     .await
-    .map_err(|_| "无法打开保存位置窗口".to_string())?;
+    .map_err(|_| "无法打开保存位置窗口")?;
     file.map(|f| {
-        f.into_path()
-            .map_err(|_| "请选择本机上的保存位置".to_string())
-            .and_then(workspace_pack::remember_export_selection)
+        let path = f.into_path().map_err(|_| "请选择本机上的保存位置")?;
+        workspace_pack::remember_export_selection(path)
     })
     .transpose()
 }

@@ -346,6 +346,7 @@ pub fn preview_wsl_config_sync(
         files,
         total_bytes,
         warnings,
+        host_key: None,
     })
 }
 

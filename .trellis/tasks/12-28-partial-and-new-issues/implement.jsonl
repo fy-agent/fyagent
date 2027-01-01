@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/mcp-management.md", "reason": "#546 MCP 目录新增与安全契约"}
+{"file": ".trellis/spec/frontend/mcp-fde-catalog.md", "reason": "#546 目录展示与配置模板规范"}
+{"file": ".trellis/spec/backend/external-agent-configuration.md", "reason": "#381/#523 目标软件配置面与探测契约"}
+{"file": ".trellis/spec/backend/codex-session-usage.md", "reason": "#536 会话导入用量账本与起源主键规则"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "#481-#483 前后端回执与草稿绑定一致性"}

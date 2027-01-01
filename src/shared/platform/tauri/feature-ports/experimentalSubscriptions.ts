@@ -12,11 +12,13 @@ import {
   experimentalSubscriptionErrorCode,
   isConsentId,
   isExperimentalManagedAccountId,
+  isExperimentalSubscriptionConflictReasonCode,
   isExperimentalSubscriptionProvider,
   isExperimentalSubscriptionTarget,
   parseExperimentalSubscriptionConsent,
   parseExperimentalSubscriptionsSnapshot,
   type ExperimentalSubscriptionBinding,
+  type ExperimentalSubscriptionDisconnectConflict,
   type ExperimentalSubscriptionsPort,
   type XaiManagedModelsScope,
 } from "../../../features/experimental-subscriptions";
@@ -338,14 +340,58 @@ export function createExperimentalSubscriptionsPort(): ExperimentalSubscriptions
       }
       if (
         !isRecord(result) ||
-        !hasExactKeys(result, ["disconnected", "restored"]) ||
+        !hasRequiredAndOptionalKeys(
+          result,
+          ["disconnected", "restored"],
+          ["conflict"],
+        ) ||
         typeof result.disconnected !== "boolean" ||
         typeof result.restored !== "boolean" ||
         (result.restored && !result.disconnected)
       ) {
         throw new Error("Invalid experimental subscription exit receipt");
       }
-      return { disconnected: result.disconnected, restored: result.restored };
+      let conflict: ExperimentalSubscriptionDisconnectConflict | undefined;
+      if (result.conflict !== undefined) {
+        if (
+          !result.disconnected ||
+          result.restored ||
+          !isRecord(result.conflict) ||
+          !hasExactKeys(result.conflict, [
+            "reasonCode",
+            "affectedPaths",
+            "guidance",
+          ]) ||
+          !isExperimentalSubscriptionConflictReasonCode(
+            result.conflict.reasonCode,
+          ) ||
+          !Array.isArray(result.conflict.affectedPaths) ||
+          result.conflict.affectedPaths.length > 8 ||
+          !result.conflict.affectedPaths.every(
+            (entry) =>
+              typeof entry === "string" &&
+              entry.length > 0 &&
+              entry.length <= 512 &&
+              !/[\r\n\0]/u.test(entry),
+          ) ||
+          typeof result.conflict.guidance !== "string" ||
+          !result.conflict.guidance.trim() ||
+          result.conflict.guidance.length > 240 ||
+          /[\r\n\0]/u.test(result.conflict.guidance)
+        ) {
+          throw new Error("Invalid experimental subscription exit receipt");
+        }
+        conflict = {
+          reasonCode: result.conflict.reasonCode,
+          affectedPaths: [...result.conflict.affectedPaths],
+          guidance: result.conflict.guidance,
+        };
+      }
+      return {
+        disconnected: result.disconnected,
+        restored: result.restored,
+        ...(conflict ? { conflict } : {}),
+      };
     },
     get: async () =>
       parseExperimentalSubscriptionsSnapshot(

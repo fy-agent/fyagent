@@ -48,6 +48,15 @@ impl SnapshotDomain for ManagedSnapshotDomain<'_> {
         self.owner(record)?.lock_for_undo(record)
     }
 
+    fn verify_database_binding(
+        &self,
+        record: &Value,
+        affected_paths: &[String],
+    ) -> Result<(), AppError> {
+        self.owner(record)?
+            .verify_database_binding(record, affected_paths)
+    }
+
     fn conflict_paths(&self, record: &Value) -> Result<Vec<String>, AppError> {
         self.owner(record)?.conflict_paths(record)
     }

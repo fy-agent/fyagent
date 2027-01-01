@@ -486,4 +486,101 @@ describe("本机现有实验性订阅", () => {
     ).toBeVisible();
     expect(screen.getByText(/Grok Build.*xAI.*已被暂停/)).toBeVisible();
   });
+
+  it("展示服务端下发的硬禁止与暂停引导，以及退出前受影响配置预览和结构化冲突详情", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.experimentalSubscriptions.get = vi.fn<
+      typeof ports.experimentalSubscriptions.get
+    >(async () => ({
+      visible: false,
+      riskVersion: "2026-12-13.2",
+      capabilities: [
+        {
+          provider: "openai",
+          target: "codex",
+          policy: "opt_in_with_consent",
+          adapter: "managed_proxy",
+          termsUrl: "https://openai.com/policies/terms-of-use/",
+        },
+        {
+          provider: "xai",
+          target: "claude",
+          policy: "paused_by_maintainer",
+          adapter: "managed_proxy",
+          reasonCode: "paused_by_maintainer",
+          recommendedAlternative: "official_login_or_api_key",
+        },
+        {
+          provider: "claude",
+          target: "codex",
+          policy: "hard_blocked",
+          adapter: "managed_proxy",
+          reasonCode: "vendor_subscription_proxy_blocked",
+          recommendedAlternative: "official_login_or_api_key",
+          termsUrl: "https://www.anthropic.com/legal/consumer-terms",
+        },
+        {
+          provider: "gemini",
+          target: "codex",
+          policy: "hard_blocked",
+          adapter: "managed_proxy",
+          reasonCode: "vendor_subscription_proxy_blocked",
+          recommendedAlternative: "official_login_or_api_key",
+        },
+      ],
+    }));
+    ports.experimentalSubscriptions.listBindings = vi.fn<
+      typeof ports.experimentalSubscriptions.listBindings
+    >(async () => [
+      { target: "codex", provider: "openai", status: "active" },
+    ]);
+    ports.experimentalSubscriptions.disconnect = vi.fn(async () => ({
+      disconnected: true,
+      restored: false,
+      conflict: {
+        reasonCode: "external_drift_conflict" as const,
+        affectedPaths: ["~/.codex/config.toml"],
+        guidance: "请先退出目标软件并保留外部修改，在模型管理中核对受影响文件。",
+      },
+    }));
+    renderSettings(ports);
+
+    expect(
+      await screen.findByText(/已禁止本机转发：Claude 订阅、Gemini 订阅/),
+    ).toBeVisible();
+    expect(screen.getByText(/维护者已暂停：xAI 设备码 → Claude Code/)).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Claude 订阅 服务条款 ↗" }),
+    ).toBeVisible();
+
+    const manageButton = screen.getByRole("button", { name: "管理已有订阅" });
+    await user.click(manageButton);
+    expect(await screen.findByText(/Codex.*已允许本机转发/)).toBeVisible();
+    // Collapse after loading: summary must remain visible!
+    await user.click(manageButton);
+    expect(
+      await screen.findByText(/当前已发现 1 项实验性订阅：Codex · ChatGPT（运行中）/),
+    ).toBeVisible();
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "要退出的软件" }),
+      "codex",
+    );
+    await user.click(screen.getByRole("button", { name: "退出并恢复原配置" }));
+    const previewToggle = await screen.findByRole("button", {
+      name: "查看受影响配置",
+    });
+    expect(previewToggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(previewToggle);
+    expect(previewToggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText(/~\/\.codex\/config\.toml 与模型目录/)).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "确认退出并恢复" }));
+    expect(await screen.findByText("检测到外部配置修改冲突")).toBeVisible();
+    expect(
+      screen.getByText(/请先退出目标软件并保留外部修改/),
+    ).toBeVisible();
+    expect(screen.getByText("~/.codex/config.toml")).toBeVisible();
+  });
 });

@@ -1,0 +1,31 @@
+{
+  "id": "v0419-closeout-plan",
+  "name": "v0419-closeout-plan",
+  "title": "FyAgent v0.4.19 老单核销归档与下一版发版关闭总计划",
+  "description": "记录 v0.4.19 核销结果（已关闭 #68/#497/#498/#457/#377/#446，#377 评论 8 并入 #510），统筹剩余 36 张 OPEN Issue 与 upstream/main（+63 commits / 18 PRs）分批关闭计划。",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "omp",
+  "assignee": "omp",
+  "createdAt": "2026-12-28",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-28-v0420-release-hil-501",
+    "12-28-wave12-security-gaps",
+    "12-28-partial-and-new-issues",
+    "12-28-wave3-and-tech-debt"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

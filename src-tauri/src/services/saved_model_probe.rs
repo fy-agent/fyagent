@@ -810,6 +810,18 @@ fn validate_probe_response_body(protocol: ApiProtocol, bytes: &[u8]) -> ProbeVer
 }
 
 async fn classify_response(protocol: ApiProtocol, mut resp: reqwest::Response) -> ProbeVerdict {
+    if resp.status().is_redirection() {
+        let detail = match headers::redirect_blocker(&resp) {
+            Some(headers::HeaderCode::DowngradeBlocked) => {
+                "已阻止从 HTTPS 降级到 HTTP，请使用 HTTPS 接口地址（downgrade_blocked）"
+            }
+            Some(headers::HeaderCode::CrossOrigin) => {
+                "已阻止跨源重定向，请核对接口地址（cross_origin）"
+            }
+            _ => "未跟随重定向，请填写最终接口地址",
+        };
+        return (SavedModelProbeCategory::EndpointOrModelMismatch, detail);
+    }
     if !resp.status().is_success() {
         return classify_http_failure(resp.status().as_u16());
     }

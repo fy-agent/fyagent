@@ -71,20 +71,54 @@ impl SkillService {
         has_component.then_some(normalized)
     }
 
+    fn is_windows_reserved_device_name(name: &str) -> bool {
+        let stem = name.split('.').next().unwrap_or(name).trim_end();
+        matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
+    }
+
     /// 校验并规范化安装目录名（最终落盘目录名，仅单段）
     pub(super) fn sanitize_install_name(raw: &str) -> Option<String> {
+        if raw.is_empty()
+            || raw.ends_with('.')
+            || raw.chars().last().is_some_and(char::is_whitespace)
+            || raw.contains(['/', '\\', ':'])
+            || raw.chars().any(preview::is_hidden_control)
+        {
+            return None;
+        }
+
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;
         }
 
-        // 显式拒绝两种分隔符，不能依赖 components() 的平台语义：
+        // 显式拒绝分隔符与 NTFS ADS/盘符冒号，不能依赖 components() 的平台语义：
         // `\` 在 macOS 上不是分隔符，会被当成合法单段名放行，
         // 但同一个值同步/还原到 Windows 上就变成了嵌套路径。
-        if trimmed.contains('/') || trimmed.contains('\\') {
-            return None;
-        }
-
         let path = Path::new(trimmed);
         let mut components = path.components();
         match (components.next(), components.next()) {
@@ -94,6 +128,10 @@ impl SkillService {
                     || normalized == "."
                     || normalized == ".."
                     || normalized.starts_with('.')
+                    || normalized.ends_with('.')
+                    || normalized.contains(['/', '\\', ':'])
+                    || normalized.chars().any(preview::is_hidden_control)
+                    || Self::is_windows_reserved_device_name(&normalized)
                 {
                     None
                 } else {
@@ -126,9 +164,19 @@ impl SkillService {
     /// 在目录树中查找名称匹配且包含 SKILL.md 的子目录
     ///
     /// 用于 skills.sh 安装回退：API 只返回 skillId（如 "find-skills"），
-    /// 但实际文件可能在仓库子目录中（如 "skills/find-skills"）。
-    fn find_skill_dir_by_name(root: &Path, target_name: &str) -> Option<PathBuf> {
-        fn walk(dir: &Path, target: &str, depth: usize) -> Option<PathBuf> {
+    /// 但实际文件可能在仓库子目录中（如 "skills/find-skills" 或 "skills/.curated/find-skills"）。
+    fn find_skill_dir_by_name(
+        root: &Path,
+        target_name: &str,
+        allow_dot_dirs: bool,
+    ) -> Option<PathBuf> {
+        fn walk(
+            dir: &Path,
+            target: &str,
+            depth: usize,
+            allow_dot_dirs: bool,
+            saw_dot_dir: bool,
+        ) -> Option<PathBuf> {
             if depth >= SkillService::MAX_SKILL_DIRECTORY_COMPONENTS {
                 return None;
             }
@@ -140,19 +188,35 @@ impl SkillService {
                 }
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if name_str.starts_with('.') {
+                let is_dot = name_str.starts_with('.');
+                if is_dot
+                    && (!allow_dot_dirs || !preview_repository::is_allowed_skill_dot_dir(&name_str))
+                {
                     continue;
                 }
-                if name_str.eq_ignore_ascii_case(target) && path.join("SKILL.md").exists() {
+                let branch_saw_dot = saw_dot_dir || is_dot;
+                if !is_dot
+                    && (!allow_dot_dirs || branch_saw_dot)
+                    && name_str.eq_ignore_ascii_case(target)
+                    && path.join("SKILL.md").exists()
+                {
                     return Some(path);
                 }
-                if let Some(found) = walk(&path, target, depth + 1) {
+                if let Some(found) = walk(&path, target, depth + 1, allow_dot_dirs, branch_saw_dot)
+                {
                     return Some(found);
                 }
             }
             None
         }
-        walk(root, target_name, 0)
+        walk(root, target_name, 0, allow_dot_dirs, false)
+    }
+
+    fn has_dot_segment_relative(root: &Path, candidate: &Path) -> bool {
+        candidate.strip_prefix(root).ok().is_some_and(|rel| {
+            rel.components()
+                .any(|component| component.as_os_str().to_string_lossy().starts_with('.'))
+        })
     }
 
     /// 在仓库扫描结果中定位已安装的技能：已保存的源路径优先，其次目录名，
@@ -214,8 +278,8 @@ impl SkillService {
             return Some(direct);
         }
 
-        // 2. 按名字递归查找（find_skill_dir_by_name 已校验 SKILL.md）
-        if let Some(found) = Self::find_skill_dir_by_name(root, &install_name) {
+        // 2. 按名字递归查找（优先可见目录，与 preview_repository 保持一致）
+        if let Some(found) = Self::find_skill_dir_by_name(root, &install_name, false) {
             log::info!(
                 "Skill directory '{}' not found at direct path, using fallback: {}",
                 install_name,
@@ -225,13 +289,15 @@ impl SkillService {
         }
 
         // 3. skills.sh 的 skillId 可能与目录名不同；仅接受唯一 metadata 匹配，
-        //    避免同名 skill 因文件系统遍历顺序不同而随机安装。
-        if let Ok(skill_dirs) = Self::scan_skills_in_dir(root) {
-            let mut metadata_matches = skill_dirs.into_iter().filter(|path| {
-                Self::parse_skill_metadata_static(&path.join("SKILL.md"))
-                    .ok()
-                    .and_then(|metadata| metadata.name)
-                    .is_some_and(|name| name.trim().eq_ignore_ascii_case(install_name.as_str()))
+        //    避免同名 skill 因文件系统遍历顺序不同而随机安装。先查可见目录。
+        let scanned_dirs = Self::scan_skills_in_dir(root).ok();
+        if let Some(skill_dirs) = &scanned_dirs {
+            let mut metadata_matches = skill_dirs.iter().filter(|path| {
+                !Self::has_dot_segment_relative(root, path)
+                    && Self::parse_skill_metadata_static(&path.join("SKILL.md"))
+                        .ok()
+                        .and_then(|metadata| metadata.name)
+                        .is_some_and(|name| name.trim().eq_ignore_ascii_case(install_name.as_str()))
             });
             if let Some(found) = metadata_matches.next() {
                 if metadata_matches.next().is_some() {
@@ -246,7 +312,7 @@ impl SkillService {
                     install_name,
                     found.display()
                 );
-                return Some(found);
+                return Some(found.clone());
             }
         }
 
@@ -257,6 +323,42 @@ impl SkillService {
                 install_name,
             );
             return Some(root.to_path_buf());
+        }
+
+        // 5. 受控 dot 容器目录回退（.curated/.claude/.agents/.codex/.opencode/.cursor），
+        //    与 preview_repository::skills_sh_document 保持严格一致。
+        if let Some(found) = Self::find_skill_dir_by_name(root, &install_name, true) {
+            log::info!(
+                "Skill directory '{}' resolved inside allowed dot container: {}",
+                install_name,
+                found.display()
+            );
+            return Some(found);
+        }
+
+        if let Some(skill_dirs) = &scanned_dirs {
+            let mut metadata_matches = skill_dirs.iter().filter(|path| {
+                Self::has_dot_segment_relative(root, path)
+                    && Self::parse_skill_metadata_static(&path.join("SKILL.md"))
+                        .ok()
+                        .and_then(|metadata| metadata.name)
+                        .is_some_and(|name| name.trim().eq_ignore_ascii_case(install_name.as_str()))
+            });
+            if let Some(found) = metadata_matches.next() {
+                if metadata_matches.next().is_some() {
+                    log::warn!(
+                        "Multiple dot-container skill directories declare metadata name '{}'; refusing ambiguous install",
+                        install_name
+                    );
+                    return None;
+                }
+                log::info!(
+                    "Skill directory '{}' resolved from dot-container SKILL.md metadata: {}",
+                    install_name,
+                    found.display()
+                );
+                return Some(found.clone());
+            }
         }
 
         None

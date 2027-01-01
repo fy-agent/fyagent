@@ -108,6 +108,61 @@ fn snapshot_limits_children_to_target_and_preflights_later_dependencies() {
 
 #[test]
 #[serial_test::serial]
+fn workbuddy_snapshot_undo_never_accesses_proxy_rows_even_for_legacy_runtime() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    with_test_home(|state, _home| {
+        let codex = device(state, "codex", false, true, false).unwrap();
+        let mut legacy = Payload {
+            app: "workbuddy".into(),
+            rows: RowChanges::between(Image::new(), Image::new()),
+            before: codex.clone(),
+            after: codex,
+            pointer_changed: false,
+            database_path: Some(
+                crate::services::change_snapshot::business_database_identity(&state.db).unwrap(),
+            ),
+            headers: None,
+        };
+        legacy.before.runtime["app"]["enabled"] = json!(true);
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Read {
+                    table_name: "proxy_config",
+                    ..
+                }
+                | AuthAction::Update {
+                    table_name: "proxy_config",
+                    ..
+                }
+                | AuthAction::Insert {
+                    table_name: "proxy_config",
+                }
+                | AuthAction::Delete {
+                    table_name: "proxy_config",
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+        let binding = "workbuddy_subscription_binding_v1";
+        let capture =
+            Capture::start(state, "workbuddy", "model_save", true, None, &[], false).unwrap();
+        state.db.set_setting(binding, "new").unwrap();
+        let id = capture.finish(state).unwrap().unwrap();
+        let owner = ProviderDomain(state);
+        assert_eq!(undo(&id, false, None, &owner).unwrap().status, "undone");
+        assert!(state.db.get_setting(binding).unwrap().is_none());
+        let record = domain_document(&legacy);
+        let current = owner.preflight(&record, &[]).unwrap();
+        owner.restore(&record, &current).unwrap();
+        owner.compensate(&record, &current).unwrap();
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn snapshot_conflict_on_missing_runtime_row_is_read_only() {
     with_test_home(|state, _home| {
         let capture =
@@ -136,16 +191,16 @@ fn snapshot_conflict_on_missing_runtime_row_is_read_only() {
                 .unwrap()
         };
         let before = changes();
-        let refused = undo(&id, false, None, &ProviderDomain(state)).unwrap();
+        assert!(
+            matches!(undo(&id, false, None, &ProviderDomain(state)), Err(AppError::Config(code)) if code == "snapshot_unrestorable")
+        );
         assert_eq!(changes(), before);
-        assert_eq!(refused.status, "conflict");
-        assert_eq!(refused.conflict_paths, vec![db_path()]);
         assert!(state.db.read_global_proxy_config().unwrap().is_none());
         std::fs::write(&settings, b"malformed").unwrap();
-        let mut expected = vec![db_path(), crate::config::display_user_path(&settings)];
-        expected.sort();
-        let refused = undo(&id, false, None, &ProviderDomain(state)).unwrap();
-        assert_eq!(refused.conflict_paths, expected);
+        let expected = [db_path(), crate::config::display_user_path(&settings)];
+        assert!(
+            matches!(undo(&id, true, Some(&expected), &ProviderDomain(state)), Err(AppError::Config(code)) if code == "snapshot_unrestorable")
+        );
         assert_eq!(changes(), before);
         assert_eq!(std::fs::read(settings).unwrap(), b"malformed");
     });
@@ -186,7 +241,9 @@ fn snapshot_failed_device_read_publishes_undo_for_written_rows_and_files() {
         assert_eq!(std::fs::read(&live).unwrap(), b"written");
         assert_eq!(std::fs::read(&settings).unwrap(), b"malformed");
         let owner = ProviderDomain(state);
-        assert_eq!(undo(&id, false, None, &owner).unwrap().status, "conflict");
+        assert!(
+            matches!(undo(&id, false, None, &owner), Err(AppError::Config(code)) if code == "snapshot_unrestorable")
+        );
         std::fs::write(settings, b"{}").unwrap();
         state
             .db

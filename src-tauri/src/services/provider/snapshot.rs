@@ -84,17 +84,17 @@ fn device(
     } else {
         None
     };
-    let runtime = if track_runtime {
+    // WorkBuddy owns its binding, not the shared listener or any app's proxy row.
+    let runtime = if track_runtime && app != "workbuddy" {
         let global = state
             .db
             .read_global_proxy_config()?
             .ok_or_else(|| AppError::Conflict(db_path()))?;
         // OpenCode materializes its per-app defaults in the activation writer.
-        // WorkBuddy uses the shared listener and has no per-app proxy row.
-        let proxy_app = kind.as_ref().unwrap_or(&AppType::Codex).as_str();
+        let proxy_app = kind.as_ref().ok_or_else(invalid)?.as_str();
         let app = match state.db.read_proxy_config_for_app(proxy_app)? {
             Some(config) => config,
-            None if capture_baseline || app == "workbuddy" => {
+            None if capture_baseline => {
                 crate::database::Database::uninitialized_app_proxy_config(proxy_app)
             }
             None => return Err(AppError::Conflict(db_path())),
@@ -622,8 +622,15 @@ fn domain_document(payload: &Payload) -> Value {
 }
 
 fn payload(domain: &Value) -> Result<Payload, AppError> {
-    serde_json::from_value(domain.get("payload").cloned().ok_or_else(invalid)?)
-        .map_err(|_| invalid())
+    let mut payload: Payload =
+        serde_json::from_value(domain.get("payload").cloned().ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+    if payload.app == "workbuddy" {
+        // Older captures incorrectly embedded Codex runtime on both sides.
+        payload.before.runtime = Value::Null;
+        payload.after.runtime = Value::Null;
+    }
+    Ok(payload)
 }
 impl SnapshotDomain for ProviderDomain<'_> {
     fn lock_for_undo(&self, domain: &Value) -> Result<Box<dyn std::any::Any>, AppError> {

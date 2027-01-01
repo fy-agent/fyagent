@@ -1,6 +1,10 @@
 //! The encrypted profile owns accepted text, review drafts, revocation floors
 //! and cleanup receipts. A business database restore cannot replace them.
+mod corrections;
+pub mod notice;
+mod proposals;
 pub(crate) mod rules;
+use super::experience::Proposal;
 use super::*;
 use crate::services::{external_agents::AgentCatalogId, memory_policy as policy};
 use policy::{Capture, Confidence, Expiry, ForgetJob, MemoryItem, Origin, Scope, UserScope};
@@ -26,6 +30,10 @@ pub(super) struct Library {
     nonce: Uuid,
     route: Uuid,
     drafts: Vec<Draft>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    proposals: Vec<proposals::Accepted>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    corrections: Vec<corrections::Correction>,
     pub(super) items: Vec<MemoryItem>,
     pub(super) floors: policy::Floors,
     jobs: Vec<Cleanup>,
@@ -53,6 +61,12 @@ pub(crate) struct EditMemory {
 enum Change {
     Capture {
         text: String,
+    },
+    AdoptProposal {
+        id: Uuid,
+        version: u64,
+        proposal: Proposal,
+        proposal_source: String,
     },
     Confirm {
         id: Uuid,
@@ -209,6 +223,15 @@ impl Library {
                 capture.validate(t, &self.floors).map_err(|_| Storage)?;
                 self.drafts.push(Draft { project, capture });
             }
+            Change::AdoptProposal {
+                id,
+                version,
+                proposal,
+                proposal_source,
+            } => {
+                let draft = self.draft(project, id, version)?;
+                self.adopt(project, draft, proposal, proposal_source)?;
+            }
             Change::Confirm {
                 id,
                 version,
@@ -219,6 +242,10 @@ impl Library {
                 rule_key,
             } => {
                 let draft = self.draft(project, id, version)?;
+                if draft.source.origin == Origin::Conversation {
+                    // Limited suggestions cannot be promoted to generic memory.
+                    return Err(UnsafeInput);
+                }
                 let allowed_agents = catalog(&allowed_agents)?;
                 let scope = match scope {
                     Audience::Personal => UserScope::Personal { allowed_agents },
@@ -254,7 +281,9 @@ impl Library {
                 self.draft(project, id, version)?;
             }
             Change::Withdraw { id, version } => {
-                self.revoke(project, id, version, policy::Action::Withdraw)?
+                if !self.update_proposal(project, id, version, None)? {
+                    self.revoke(project, id, version, policy::Action::Withdraw)?;
+                }
             }
             Change::Narrow {
                 id,
@@ -271,6 +300,9 @@ impl Library {
                 version,
                 paused,
             } => {
+                if self.update_proposal(project, id, version, Some(paused))? {
+                    return Ok(());
+                }
                 let index = self.locate(project, id, version)?;
                 let item = &mut self.items[index];
                 if item.paused == paused {
@@ -354,6 +386,7 @@ impl Workspace {
         fn origin(value: Origin) -> Result<&'static str> {
             match value {
                 Origin::Manual => Ok("manual"),
+                Origin::Conversation => Ok("conversation"),
                 Origin::Repository => Ok("repository"),
                 _ => Err(Storage),
             }
@@ -361,16 +394,39 @@ impl Workspace {
         let library = &doc.library;
         let t = timestamp();
         let mut captures = Vec::new();
+        let source = std::cell::OnceCell::new();
         for d in &library.drafts {
             if d.project != self.id {
                 continue;
             }
             let c = &d.capture;
             c.validate(t, &library.floors).map_err(|_| Storage)?;
-            captures.push(json!({"id":c.id,"version":c.revision,"text":c.text,"origin":origin(c.source.origin)?,"locator":c.source.locator,"capturedAtMs":c.source.captured_at*1000,"confidence":"unknown","reviewDue":c.review_due(t)}));
+            let mut entry = json!({"id":c.id,"version":c.revision,"text":c.text,"origin":origin(c.source.origin)?,"locator":c.source.locator,"capturedAtMs":c.source.captured_at*1000,"confidence":"unknown","reviewDue":c.review_due(t)});
+            if crate::settings::codex_experience_enabled()
+                && (matches!(c.source.origin, Origin::Conversation)
+                    || Proposal::suggest(c).is_some())
+            {
+                if let Some(binding) = source.get_or_init(|| self.active_proposal_binding()) {
+                    if let Some(rule) = library.suggestion(c, binding) {
+                        if library.available(self.id, binding, rule) {
+                            entry["proposal"] = json!(rule);
+                            entry["proposalSource"] = json!(binding);
+                        }
+                    }
+                }
+            }
+            if c.source.origin == Origin::Conversation && entry.get("proposal").is_none() {
+                continue;
+            }
+            captures.push(entry);
         }
         let mut items = Vec::new();
-        for item in &library.items {
+        let ordinary = library.items.iter().map(|item| (item, None));
+        let limited = library
+            .proposals
+            .iter()
+            .map(|p| (&p.item, Some(p.proposal)));
+        for (item, proposal) in ordinary.chain(limited) {
             let Some((scope, agents)) = access(item, self.id) else {
                 continue;
             };
@@ -381,7 +437,11 @@ impl Workspace {
                 Expiry::Manual => None,
                 Expiry::Until(v) => Some(v),
             };
-            items.push(json!({"id":item.id,"version":item.revision,"text":item.text,"origin":origin(item.source.origin)?,"locator":item.source.locator,"capturedAtMs":item.source.captured_at*1000,"confidence":"user_confirmed","scope":scope,"allowedAgents":agents,"expiresAtMs":expiry.map(|v|v*1000),"ruleKey":item.rule_key,"paused":item.paused,"expired":expiry.is_some_and(|v|v<=t)}));
+            let mut entry = json!({"id":item.id,"version":item.revision,"text":item.text,"origin":origin(item.source.origin)?,"locator":item.source.locator,"capturedAtMs":item.source.captured_at*1000,"confidence":"user_confirmed","scope":scope,"allowedAgents":agents,"expiresAtMs":expiry.map(|v|v*1000),"ruleKey":item.rule_key,"paused":item.paused,"expired":expiry.is_some_and(|v|v<=t)});
+            if let Some(rule) = proposal {
+                entry["proposal"] = json!(rule);
+            }
+            items.push(entry);
         }
         let pending = library
             .jobs
@@ -490,6 +550,16 @@ impl Workspace {
         } else {
             doc.library.jobs.len()
         };
+        if let Change::AdoptProposal {
+            proposal_source, ..
+        } = &request.change
+        {
+            if !crate::settings::codex_experience_enabled()
+                || self.active_proposal_binding().as_ref() != Some(proposal_source)
+            {
+                return Err(Stale);
+            }
+        }
         doc.library.apply(self.id, request.change)?;
         let mut saved = self.write_memory(&mut doc)?;
         // Revocation is already durable. A crash between these two commits
@@ -558,7 +628,7 @@ pub(super) mod tests {
     use super::super::tests::workspace;
     use super::*;
     use crate::config::TestHomeGuard;
-    fn apply(w: &Workspace, change: Value) -> Value {
+    pub(super) fn apply(w: &Workspace, change: Value) -> Value {
         let before = w.memory().unwrap();
         let req =
             serde_json::from_value(json!({"expectedRevision":before["revision"],"change":change}))
@@ -746,3 +816,6 @@ mod outbound {
         assert!(seen.try_recv().is_err());
     }
 }
+
+#[cfg(test)]
+mod proposal_tests;

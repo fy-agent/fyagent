@@ -6,7 +6,6 @@
 use once_cell::sync::OnceCell;
 use reqwest::Client;
 use std::env;
-use std::net::IpAddr;
 use std::sync::RwLock;
 use std::time::Duration;
 
@@ -407,13 +406,14 @@ fn system_proxy_points_to_loopback() -> bool {
 }
 
 fn proxy_points_to_loopback(value: &str) -> bool {
-    fn host_is_loopback(host: &str) -> bool {
-        if host.eq_ignore_ascii_case("localhost") {
-            return true;
+    fn host_is_loopback(host: &url::Host<&str>) -> bool {
+        match host {
+            url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+            url::Host::Ipv4(ip) => ip.is_loopback(),
+            url::Host::Ipv6(ip) => {
+                ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
         }
-        host.parse::<IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
     }
 
     // 检查是否指向 FyAgent 自己的代理端口
@@ -423,18 +423,16 @@ fn proxy_points_to_loopback(value: &str) -> bool {
         port == Some(fyagent_port)
     }
 
-    if let Ok(parsed) = url::Url::parse(value) {
-        if let Some(host) = parsed.host_str() {
-            // 只有当主机是 loopback 且端口是 FyAgent 的端口时才返回 true
-            return host_is_loopback(host) && is_fyagent_proxy_port(parsed.port());
-        }
-        return false;
-    }
+    let parsed = if value.contains("://") {
+        url::Url::parse(value)
+    } else {
+        url::Url::parse(&format!("http://{value}"))
+    };
 
-    let with_scheme = format!("http://{value}");
-    if let Ok(parsed) = url::Url::parse(&with_scheme) {
-        if let Some(host) = parsed.host_str() {
-            return host_is_loopback(host) && is_fyagent_proxy_port(parsed.port());
+    if let Ok(parsed) = parsed {
+        if let Some(host) = parsed.host() {
+            // 只有当主机是 loopback 且端口是 FyAgent 的端口时才返回 true
+            return host_is_loopback(&host) && is_fyagent_proxy_port(parsed.port());
         }
     }
 
@@ -567,9 +565,16 @@ mod tests {
         assert!(proxy_points_to_loopback("http://127.0.0.1:15721"));
         assert!(proxy_points_to_loopback("socks5://localhost:15721"));
         assert!(proxy_points_to_loopback("127.0.0.1:15721"));
+        assert!(proxy_points_to_loopback("localhost:15721"));
+        assert!(proxy_points_to_loopback("http://[::1]:15721"));
+        assert!(proxy_points_to_loopback("socks5h://[::1]:15721"));
+        assert!(proxy_points_to_loopback("[::1]:15721"));
+        assert!(proxy_points_to_loopback("http://[::ffff:127.0.0.1]:15721"));
 
         // 其他 loopback 端口不应该被跳过（允许使用其他本地代理工具）
         assert!(!proxy_points_to_loopback("http://127.0.0.1:7890"));
+        assert!(!proxy_points_to_loopback("http://[::1]:7890"));
+        assert!(!proxy_points_to_loopback("[::1]:7890"));
         assert!(!proxy_points_to_loopback("socks5://localhost:1080"));
 
         // 非 loopback 地址不应该被跳过
@@ -602,8 +607,18 @@ mod tests {
         std::env::set_var("HTTP_PROXY", "http://127.0.0.1:15721");
         assert!(system_proxy_points_to_loopback());
 
+        // IPv6 loopback 指向 FyAgent 端口也应该被跳过
+        std::env::set_var("HTTP_PROXY", "http://[::1]:15721");
+        assert!(system_proxy_points_to_loopback());
+
+        std::env::set_var("HTTP_PROXY", "[::1]:15721");
+        assert!(system_proxy_points_to_loopback());
+
         // 指向其他端口的本地代理不应该被跳过
         std::env::set_var("HTTP_PROXY", "http://127.0.0.1:7890");
+        assert!(!system_proxy_points_to_loopback());
+
+        std::env::set_var("HTTP_PROXY", "http://[::1]:7890");
         assert!(!system_proxy_points_to_loopback());
 
         // 非 loopback 地址不应该被跳过

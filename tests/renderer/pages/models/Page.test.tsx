@@ -627,16 +627,12 @@ describe("Models page", () => {
       "Oh My Pi (omp)",
       "Grok Build",
       "QoderWork CN仅支持官方模型",
-      "TRAE Work CN仅支持官方模型",
     ]);
     expect(screen.getByTestId("model-target-qoderwork")).toHaveAttribute(
       "data-muted",
       "true",
     );
-    expect(screen.getByTestId("model-target-trae")).toHaveAttribute(
-      "data-muted",
-      "true",
-    );
+    expect(screen.queryByTestId("model-target-trae")).not.toBeInTheDocument();
 
     const expectedIcons = [
       getAgentIcon("workbuddy"),
@@ -646,7 +642,6 @@ describe("Models page", () => {
       getAgentIcon("omp"),
       getAgentIcon("grokbuild"),
       getAgentIcon("qoderwork"),
-      getAgentIcon("trae-work"),
     ];
     buttons.forEach((button, index) => {
       const icon = button.querySelector("img");
@@ -1803,10 +1798,7 @@ describe("Models page", () => {
     expect(
       screen.queryByRole("button", { name: "应用更改" }),
     ).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("model-target-trae"));
-    expect(
-      screen.queryByRole("region", { name: "账号订阅设置" }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId("model-target-trae")).not.toBeInTheDocument();
     expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
     expect(ports.workbuddy.saveModels).not.toHaveBeenCalled();
   });
@@ -3002,10 +2994,16 @@ describe("Models page", () => {
     ).toBeVisible();
     expect(screen.queryByLabelText("API Key")).not.toBeInTheDocument();
 
+    expect(screen.getByTestId("model-target-trae")).toHaveAttribute(
+      "data-muted",
+      "true",
+    );
     await user.click(screen.getByTestId("model-target-qoderwork"));
     expect(screen.queryByLabelText("API Key")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("model-target-trae")).not.toBeInTheDocument();
+    view.unmount();
 
-    await user.click(screen.getByTestId("model-target-trae"));
+    const reopened = renderPage(ports, "trae");
     expect(
       await screen.findByRole("region", { name: "TRAE Work CN 模型设置" }),
     ).toBeVisible();
@@ -3017,7 +3015,7 @@ describe("Models page", () => {
     expect(screen.queryByLabelText("服务地址")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("API Key")).not.toBeInTheDocument();
     expect(ports.traeWork.getModelIds).toHaveBeenCalled();
-    view.unmount();
+    reopened.unmount();
   });
 
   it("warns only when Claude pathname has an explicit v1 segment", async () => {

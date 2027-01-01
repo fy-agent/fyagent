@@ -1,6 +1,7 @@
 //! Shared in-process delivery boundary. Only native adapters hold payloads,
 //! runtime handles and authority. A renderer never submits evidence.
 mod deadline;
+pub mod external;
 pub mod graph;
 
 use crate::database::dao::delivery::Journal;
@@ -320,5 +321,7 @@ impl DeliveryService {
 
 #[cfg(test)]
 mod conformance;
+#[cfg(test)]
+mod external_tests;
 #[cfg(test)]
 mod tests;

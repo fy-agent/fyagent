@@ -12,6 +12,8 @@ pub(crate) mod legacy;
 mod recovery;
 mod trusted_path;
 pub(crate) use recovery::try_replace_rotating_auth;
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use trusted_path::set_fixture_owner;
 pub(crate) use trusted_path::{resolved_parent, Identity, Parent};
 
 pub(crate) use recovery::{
@@ -649,6 +651,23 @@ impl ExportDestination {
             return Err(ExportFailure::ConfirmationRequired);
         }
         Ok(destination)
+    }
+
+    /// Remove only a previously captured single file, e.g. when an
+    /// authorized rollback must restore the absence of a configuration.
+    pub(crate) fn remove_captured(self) -> Result<(), AppError> {
+        let identity = self.original.ok_or_else(invalid_path)?;
+        let parent = self.path.parent().ok_or_else(invalid_path)?;
+        self.parent.verify(parent)?;
+        let live = recovery::read_at(&self.parent, &self.path, 1024 * 1024)?;
+        if !self.allows_rule_write()
+            || live.is_none()
+            || self.hash != recovery::digest(live.as_deref())
+            || self.rule_permissions != Some(RulePermissions::read(&self.parent, &self.path)?)
+        {
+            return Err(invalid_path());
+        }
+        self.parent.remove_checked(&self.path, identity)
     }
 
     pub(crate) fn file_identity(&self) -> Option<Identity> {

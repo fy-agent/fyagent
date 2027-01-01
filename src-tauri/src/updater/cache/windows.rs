@@ -13,7 +13,7 @@ use windows::Win32::Storage::FileSystem::{
 use super::{invalid, Access};
 
 pub(super) struct Directory {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     // Prevent renaming/replacing ancestors or modifying reparse data while using a child path.
     _ancestors: Vec<File>,
 }

@@ -132,7 +132,7 @@ fn quick_setup_reports_unknown_when_a_trigger_tampers_with_apply_and_rollback() 
 
 #[test]
 #[serial]
-fn quick_setup_rereads_provider_after_current_trigger_and_rolls_back() {
+fn quick_setup_preserves_provider_edited_after_current_write() {
     with_test_home(|state, _| {
         let original_live = b"model = \"original\"\n";
         write_test_codex_live_config(original_live);
@@ -146,11 +146,6 @@ fn quick_setup_rereads_provider_after_current_trigger_and_rolls_back() {
         );
         original.name = "Original quick setup provider".to_string();
         state.db.save_provider("codex", &original).unwrap();
-        let original = state
-            .db
-            .get_provider_by_id(&original.id, "codex")
-            .unwrap()
-            .unwrap();
         state
             .db
             .conn
@@ -185,17 +180,139 @@ fn quick_setup_rereads_provider_after_current_trigger_and_rolls_back() {
 
         assert_eq!(
             error.code,
-            QuickSetupApplyFailureCode::ApplyFailedRolledBack
+            QuickSetupApplyFailureCode::RollbackPartialStateUnknown
         );
-        let restored = state
+        let edited = state
             .db
             .get_provider_by_id(QUICK_SETUP_CODEX_PROVIDER_ID, "codex")
             .unwrap()
-            .expect("previous provider restored");
-        assert_eq!(restored.name, original.name);
-        assert_eq!(restored.settings_config, original.settings_config);
+            .unwrap();
+        assert_eq!(edited.name, "tampered-after-current");
         assert_eq!(state.db.get_current_provider("codex").unwrap(), None);
         assert_eq!(fs::read(get_codex_config_path()).unwrap(), original_live);
+    });
+}
+
+#[test]
+#[serial]
+fn quick_setup_compensation_preserves_external_settings_and_pointer_edits() {
+    for change_pointer in [false, true] {
+        with_test_home(|state, home| {
+            let _restore = AppSettingsRestore::replace_with(Default::default());
+            let path = home.join(".fyagent/settings.json");
+            fs::write(&path, br#"{"currentProviderCodex":"before","unknown":42}"#).unwrap();
+            let settings = path.clone();
+            // The current-marker write runs after the device pointer was published.
+            state.db.conn.lock().unwrap().update_hook(Some(
+                move |action: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                    if table == "providers" && action == rusqlite::hooks::Action::SQLITE_UPDATE {
+                        let mut doc: Value =
+                            serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+                        doc["language"] = json!("ja");
+                        if change_pointer {
+                            doc["currentProviderCodex"] = json!("external");
+                        }
+                        fs::write(&settings, doc.to_string()).unwrap();
+                    }
+                },
+            ));
+            state
+                .db
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER reject_current AFTER UPDATE OF is_current ON providers
+                     WHEN NEW.is_current=1 BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+                )
+                .unwrap();
+            let provider = codex_provider_with_usage(
+                QUICK_SETUP_CODEX_PROVIDER_ID,
+                "https://quick.example.test/v1",
+                "safe-test-key",
+                None,
+                None,
+                None,
+            );
+            let error = ProviderService::apply_quick_setup(state, AppType::Codex, provider)
+                .expect_err("current marker rejected");
+            let doc: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(doc["unknown"], 42);
+            assert_eq!(doc["language"], "ja");
+            let expected = if change_pointer { "external" } else { "before" };
+            assert_eq!(doc["currentProviderCodex"], expected);
+            assert_eq!(
+                crate::settings::get_current_provider(&AppType::Codex).as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                error.code,
+                if change_pointer {
+                    QuickSetupApplyFailureCode::RollbackPartialStateUnknown
+                } else {
+                    QuickSetupApplyFailureCode::ApplyFailedRolledBack
+                }
+            );
+            assert!(state
+                .db
+                .get_provider_by_id(QUICK_SETUP_CODEX_PROVIDER_ID, "codex")
+                .unwrap()
+                .is_none());
+        });
+    }
+}
+
+#[test]
+#[serial]
+fn quick_setup_compensation_preserves_changed_database_pointer_and_inserted_row() {
+    with_test_home(|state, _| {
+        let _restore = AppSettingsRestore::replace_with(Default::default());
+        state
+            .db
+            .save_provider("codex", &managed_codex_provider("other", "account"))
+            .unwrap();
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER change_selection AFTER UPDATE OF is_current ON providers
+                 WHEN NEW.is_current=1 AND NEW.id='fyagent-v2-quick-setup-codex'
+                 BEGIN
+                   UPDATE providers SET is_current=0, notes='external' WHERE id=NEW.id;
+                   UPDATE providers SET is_current=1 WHERE id='other';
+                 END;",
+            )
+            .unwrap();
+        let provider = codex_provider_with_usage(
+            QUICK_SETUP_CODEX_PROVIDER_ID,
+            "https://quick.example.test/v1",
+            "safe-test-key",
+            None,
+            None,
+            None,
+        );
+        let error = ProviderService::apply_quick_setup(state, AppType::Codex, provider)
+            .expect_err("selection changed");
+        assert_eq!(
+            error.code,
+            QuickSetupApplyFailureCode::RollbackPartialStateUnknown
+        );
+        assert_eq!(
+            state.db.get_current_provider("codex").unwrap().as_deref(),
+            Some("other")
+        );
+        let edited = state
+            .db
+            .get_provider_by_id(QUICK_SETUP_CODEX_PROVIDER_ID, "codex")
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.notes.as_deref(), Some("external"));
+        assert_eq!(
+            crate::settings::snapshot_current_provider(&AppType::Codex).unwrap(),
+            None
+        );
     });
 }
 

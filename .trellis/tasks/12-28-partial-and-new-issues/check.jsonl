@@ -1,0 +1,3 @@
+{"file": ".trellis/spec/backend/mcp-management.md", "reason": "复核 #546 MCP 目录变更"}
+{"file": ".trellis/spec/backend/external-agent-configuration.md", "reason": "复核 #381/#523 配置能力声明"}
+{"file": ".trellis/spec/backend/codex-session-usage.md", "reason": "复核 #536 用量账本不变量"}

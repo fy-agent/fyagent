@@ -348,6 +348,8 @@ export interface Settings {
   usageDashboardRefreshIntervalMs?: number;
   // 会话用量自动扫描开关（默认开启=自动模式；关闭后仅手动同步时扫描会话日志，代理记账不受影响）
   sessionAutoSyncEnabled?: boolean;
+  // Codex 经验建议与自动带入，旧设置默认开启。
+  codexExperienceEnabled?: boolean;
   // Whether to show the failover toggle independently on the main page
   enableFailoverToggle?: boolean;
   // Whether to show the project profile switcher on the main page header
@@ -407,7 +409,7 @@ export interface Settings {
   currentProviderGemini?: string;
 
   // ===== Skill 同步设置 =====
-  // Skill 同步方式：auto（默认，优先 symlink）、symlink、copy
+  // Skill 同步方式：auto（默认复制，便于后续停用）、symlink、copy
   skillSyncMethod?: SkillSyncMethod;
   // Skill 存储位置：fyagent（默认）或 unified（~/.agents/skills/）
   skillStorageLocation?: SkillStorageLocation;

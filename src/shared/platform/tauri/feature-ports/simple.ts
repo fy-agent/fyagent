@@ -272,22 +272,20 @@ export function createSimpleFeaturePorts(): Pick<
           throw new Error("暂时无法核对本机环境");
         return { node: raw.node, npx: raw.npx };
       },
-      create: async (server) => {
-        await writeConfig("mcp.upsert", { server, createOnly: true }, (write) =>
+      create: (server) =>
+        writeConfig("mcp.upsert", { server, createOnly: true }, (write) =>
           invoke<unknown>("upsert_mcp_server", {
             server,
             createOnly: true,
             write,
           }),
-        );
-      },
+        ),
       getAll: async () =>
         parseMcpSourceMetadata(await invoke<McpServersMap>("get_mcp_servers")),
-      upsert: async (server, expected) => {
-        await writeConfig("mcp.upsert", { server, expected }, (write) =>
+      upsert: (server, expected) =>
+        writeConfig("mcp.upsert", { server, expected }, (write) =>
           invoke<unknown>("upsert_mcp_server", { server, expected, write }),
-        );
-      },
+        ),
       delete: (id) =>
         writeConfig("mcp.delete", { id }, (write) =>
           invoke<unknown>("delete_mcp_server", { id, write }),

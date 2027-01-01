@@ -217,12 +217,31 @@ describe("MCP management", () => {
     renderFeature(<McpPage />, ports);
     await screen.findByRole("heading", { name: "Local MCP" });
     expect(writeText).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "本地协议诊断" }));
-    const dialog = await screen.findByRole("dialog", { name: "本地协议诊断" });
+    await user.click(screen.getByRole("button", { name: "终端调试命令" }));
+    const dialog = await screen.findByRole("dialog", { name: "终端调试命令" });
     expect(dialog).toHaveTextContent("可能包含凭据");
+    expect(dialog).toHaveTextContent("尚未在本机运行测试");
     expect(dialog).toHaveTextContent("Ctrl+C");
     expect(dialog).not.toHaveTextContent("fixture-secret");
     expect(writeText).not.toHaveBeenCalled();
+    await user.click(
+      within(dialog).getByRole("button", { name: "复制第 1 步命令" }),
+    );
+    expect(
+      await within(dialog).findByText(
+        "已复制第 1 步命令，请粘贴到本机终端运行",
+      ),
+    ).toBeVisible();
+    expect(writeText.mock.calls[0][0]).toContain("--method initialize");
+    await user.click(
+      within(dialog).getByRole("button", { name: "复制第 2 步命令" }),
+    );
+    expect(
+      await within(dialog).findByText(
+        "已复制第 2 步命令，请粘贴到本机终端运行",
+      ),
+    ).toBeVisible();
+    expect(writeText.mock.calls[1][0]).toContain("--method tools/list");
     await user.click(
       within(dialog).getByRole("button", { name: "复制 Inspector 配置" }),
     );
@@ -232,7 +251,7 @@ describe("MCP management", () => {
       ),
     ).toBeVisible();
     expect(
-      JSON.parse(writeText.mock.calls[0][0]).mcpServers["fyagent-diagnostic"]
+      JSON.parse(writeText.mock.calls[2][0]).mcpServers["fyagent-diagnostic"]
         .env.API_KEY,
     ).toBe("••••••");
     expect(upsert).not.toHaveBeenCalled();
@@ -240,7 +259,7 @@ describe("MCP management", () => {
     expect(screen.getByText("已分配 1 个目标")).toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "关闭" }));
     expect(
-      screen.queryByRole("dialog", { name: "本地协议诊断" }),
+      screen.queryByRole("dialog", { name: "终端调试命令" }),
     ).not.toBeInTheDocument();
   });
 
@@ -265,8 +284,8 @@ describe("MCP management", () => {
     });
     renderFeature(<McpPage />, ports);
     await screen.findByRole("heading", { name: "Local MCP" });
-    await user.click(screen.getByRole("button", { name: "本地协议诊断" }));
-    const dialog = await screen.findByRole("dialog", { name: "本地协议诊断" });
+    await user.click(screen.getByRole("button", { name: "终端调试命令" }));
+    const dialog = await screen.findByRole("dialog", { name: "终端调试命令" });
     const copy = within(dialog).getByRole("button", {
       name: "复制 Inspector 配置",
     });
@@ -833,7 +852,10 @@ describe("MCP management", () => {
         .getAllByRole("switch")
         .map((node) => node.getAttribute("aria-label")),
     ).toEqual(MCP_TARGETS.map((app) => `${app.label} MCP 分配`));
-    expect(screen.getByText(/stdio · 3 个分配/)).toBeVisible();
+    expect(
+      screen.queryByRole("region", { name: "MCP 列表" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("已分配 3 个目标")).toBeVisible();
     const detail = screen.getByRole("region", { name: "MCP 详情" });
     expect(
       within(detail).getAllByText("未记录导入来源", { exact: true }).length,

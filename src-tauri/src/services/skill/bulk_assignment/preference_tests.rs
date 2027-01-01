@@ -34,10 +34,10 @@ fn prefs499_skill_reinstallation_and_clear_invalidate_old_preference() {
     f.db.clear_skills().unwrap();
     assert_eq!(f.install("demo"), id);
     let domain = ManagedSnapshotDomain(&state);
-    assert_eq!(
-        undo(&old_disable, false, None, &domain).unwrap().status,
-        "conflict"
-    );
+    assert!(matches!(
+        undo(&old_disable, false, None, &domain),
+        Err(AppError::Config(code)) if code == "snapshot_unrestorable"
+    ));
     assert!(!selected());
     assert!(!f.apps(&id).codex);
 }

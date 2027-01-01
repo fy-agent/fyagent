@@ -41,6 +41,7 @@ const WRITE_SCOPE: Record<string, string> = {
   "chrome-devtools": "可控制本机 Chrome 页面",
   git: "可修改本地 Git 仓库",
   "edgeone-pages": "可向公网发布网页",
+  martllm: "可付费生成图片和视频",
   cloudbase: "可修改云数据库并部署应用",
   "aliyun-dms": "可修改数据库记录与表结构",
   "aliyun-rds": "可操作 RDS 实例与账号",

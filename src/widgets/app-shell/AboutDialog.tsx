@@ -28,16 +28,12 @@ export default function AboutDialog({
   originRef,
   databaseRecoveryOriginRef,
   onOpenDatabaseRecovery,
-  changeHistoryOriginRef,
-  onOpenChangeHistory,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   originRef: DialogOriginRef;
   databaseRecoveryOriginRef: DialogOriginRef;
   onOpenDatabaseRecovery: () => void;
-  changeHistoryOriginRef?: DialogOriginRef;
-  onOpenChangeHistory?: () => void;
 }) {
   const closeRef = useRef<HTMLButtonElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -83,16 +79,6 @@ export default function AboutDialog({
           <UpdateSection dialogReturnRef={closeRef} />
         </Suspense>
         <div className="fy-about-links">
-          {onOpenChangeHistory ? (
-            <Button
-              aria-haspopup="dialog"
-              dialogOriginRef={changeHistoryOriginRef}
-              dialogReturnRef={originRef}
-              onClick={onOpenChangeHistory}
-            >
-              变更历史
-            </Button>
-          ) : null}
           <Button
             aria-haspopup="dialog"
             dialogOriginRef={databaseRecoveryOriginRef}

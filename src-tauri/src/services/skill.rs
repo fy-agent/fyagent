@@ -28,11 +28,13 @@ mod backups;
 pub(crate) mod bulk_assignment;
 mod catalog;
 mod curated;
+pub(crate) mod deepseek_harness;
 mod discovery;
 mod installation;
 mod inventory;
 mod marketplace;
 mod migration;
+pub(crate) mod omp;
 mod pack_import;
 mod preview;
 mod preview_fetch;
@@ -41,6 +43,7 @@ mod preview_skillhub;
 mod projection;
 mod repo_download;
 mod repository;
+pub(crate) mod scoped;
 mod source_paths;
 mod storage;
 mod update;
@@ -92,10 +95,10 @@ pub(crate) fn skill_state_write_guard() -> RwLockWriteGuard<'static, ()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SyncMethod {
-    /// 自动选择：优先 symlink，失败时回退到 copy
+    /// 自动同步为普通目录，后续可以继续管理和取消分配。
     #[default]
     Auto,
-    /// 符号链接（推荐，节省磁盘空间）
+    /// 显式选择符号链接。已有链接按只读处理。
     Symlink,
     /// 文件复制（兼容模式）
     Copy,
@@ -276,6 +279,7 @@ struct ZipInstallProvenance {
     repo_name: String,
     repo_branch: String,
     readme_url: Option<String>,
+    fallback_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

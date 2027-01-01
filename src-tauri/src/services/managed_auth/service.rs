@@ -275,9 +275,7 @@ where
         if self.recover_opencode().is_err() {
             log::warn!("[ManagedAuth] OpenCode ownership could not be verified");
         }
-        if self.recover_codex_handoff().is_err() {
-            log::warn!("[ManagedAuth] Codex ownership remains suspended pending reconciliation");
-        }
+        // Codex settlement runs separately after AppState registration (recover_codex_on_startup).
         match migration::prepare_legacy_stores(self, &self.config_dir) {
             Ok(()) => {}
             Err(ManagedAuthCoreError::SecretUnavailable) => {

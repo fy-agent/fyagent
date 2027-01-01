@@ -76,13 +76,37 @@ fn validate_updater_settings(settings: &mut crate::settings::AppSettings) -> Res
     Ok(())
 }
 
+/// 旧版保存整份设置时不带经验开关。区分未提供和明确开启，避免把首次
+/// 加载的默认值写回到已经关闭的设备上。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSettingsInput {
+    codex_experience_enabled: Option<bool>,
+    #[serde(flatten)]
+    settings: crate::settings::AppSettings,
+}
+
+impl SaveSettingsInput {
+    fn persist(
+        self,
+    ) -> Result<(crate::settings::AppSettings, crate::settings::AppSettings), String> {
+        crate::settings::update_settings_with_latest(self.settings, |mut incoming, latest| {
+            incoming.codex_experience_enabled = self
+                .codex_experience_enabled
+                .unwrap_or(latest.codex_experience_enabled);
+            merge_settings_for_save(incoming, latest)
+        })
+        .map_err(|e| e.to_string())
+    }
+}
+
 /// 保存设置
 #[tauri::command]
 pub async fn save_settings(
     state: tauri::State<'_, crate::store::AppState>,
-    mut settings: crate::settings::AppSettings,
+    mut settings: SaveSettingsInput,
 ) -> Result<bool, String> {
-    validate_updater_settings(&mut settings)?;
+    validate_updater_settings(&mut settings.settings)?;
     // Configuration directory changes must not split a Provider mutation
     // across old/new live paths. Lock both affected apps in stable order,
     // persist the latest-merged settings, then release before any helper that
@@ -93,9 +117,7 @@ pub async fn save_settings(
     // Merge backend-owned fields against the value observed after acquiring
     // the settings write lock. A separate read followed by update would allow
     // a Provider switch in between to be overwritten by this stale payload.
-    let (existing, merged) =
-        crate::settings::update_settings_with_latest(settings, merge_settings_for_save)
-            .map_err(|e| e.to_string())?;
+    let (existing, merged) = settings.persist()?;
     let unify_codex_changed =
         merged.unify_codex_session_history != existing.unify_codex_session_history;
     let unify_codex_enabled = merged.unify_codex_session_history;
@@ -114,7 +136,13 @@ pub async fn save_settings(
         {
             log::warn!("统一 Codex 会话历史开关变更后重写 live 配置失败，回滚设置: {err}");
             if let Err(rollback_err) =
-                crate::settings::update_settings_with_latest(existing, merge_settings_for_save)
+                crate::settings::update_settings_with_latest(existing, |mut previous, latest| {
+                    // 回滚期间用户可能已单独修改经验开关。
+                    if latest.codex_experience_enabled != merged.codex_experience_enabled {
+                        previous.codex_experience_enabled = latest.codex_experience_enabled;
+                    }
+                    merge_settings_for_save(previous, latest)
+                })
             {
                 log::error!("回滚统一会话开关设置失败: {rollback_err}");
             }
@@ -287,6 +315,49 @@ mod tests {
         AppSettings, CodexOfficialHistoryUnifyMigration, CodexProviderTemplateMigration,
         CodexThirdPartyHistoryProviderBucketMigration, LocalMigrations,
     };
+
+    #[test]
+    #[serial_test::serial]
+    fn codex_experience_setting_survives_legacy_saves_and_reload() {
+        use crate::settings;
+        use serde_json::json;
+
+        struct Restore(AppSettings);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                settings::replace_settings_in_memory_for_test(std::mem::take(&mut self.0));
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::config::TestHomeGuard::set(temp.path());
+        let _restore = Restore(settings::get_settings());
+        let save = |wire| {
+            serde_json::from_value::<super::SaveSettingsInput>(wire)
+                .unwrap()
+                .persist()
+                .unwrap();
+        };
+        assert!(AppSettings::default().codex_experience_enabled);
+        let legacy: AppSettings = serde_json::from_value(json!({})).unwrap();
+        assert!(legacy.codex_experience_enabled);
+        settings::replace_settings_in_memory_for_test(legacy);
+        save(json!({"codexExperienceEnabled": false}));
+        assert!(!settings::codex_experience_enabled());
+        save(json!({"startupCheckUpdate": false}));
+        settings::replace_settings_in_memory_for_test(AppSettings::default());
+        settings::reload_settings().unwrap();
+        assert!(!settings::codex_experience_enabled());
+        let wire = serde_json::to_value(settings::get_settings_for_frontend()).unwrap();
+        assert_eq!(wire["codexExperienceEnabled"], false);
+        assert_eq!(wire["startupCheckUpdate"], false);
+        save(json!({"codexExperienceEnabled": true}));
+        assert!(settings::codex_experience_enabled());
+        assert!(serde_json::from_value::<super::SaveSettingsInput>(
+            json!({"codexExperienceEnabled": "false"})
+        )
+        .is_err());
+    }
 
     #[test]
     fn updater_settings_legacy_defaults_round_trip_and_protect_skip() {

@@ -140,12 +140,12 @@ fn cooldown_survives_restart_then_background_reads_do_not_extend_the_deadline() 
     restarted.lock_if_idle();
     assert_eq!(reads(&restarted, &binding), Err(VaultError::Locked));
     restarted.unlock(pass()).unwrap();
-    restarted.set_idle_seconds(5).unwrap();
+    restarted.set_idle_seconds(60).unwrap();
     restarted.clock = || 1994;
     restarted.user_activity();
-    restarted.clock = || 1998;
+    restarted.clock = || 2053;
     assert_eq!(reads(&restarted, &binding), Ok(true));
-    restarted.clock = || 1999;
+    restarted.clock = || 2054;
     assert_eq!(reads(&restarted, &binding), Err(VaultError::Locked));
 }
 
@@ -290,4 +290,35 @@ fn state_diagnostics_local_lock_observation_never_creates_or_unlocks_storage() {
     }
     b.lock();
     assert_eq!(b.diagnostic_locked(), Some(true));
+}
+
+#[test]
+fn idle_timeout_survives_reopen_and_enforces_bounds() {
+    let (_dir, mut backend) = root();
+    backend.clock = || 10_000;
+    backend.create(&operation(), 0, pass(), true).unwrap();
+    backend.unlock(pass()).unwrap();
+    let binding = backend.create_new(&operation(), 1, material(API)).unwrap();
+
+    for invalid in [0, MIN_IDLE_SECONDS - 1, MAX_IDLE_SECONDS + 1] {
+        assert_eq!(
+            backend.set_idle_seconds(invalid),
+            Err(VaultError::InvalidInput)
+        );
+    }
+    assert_eq!(backend.status().unwrap().idle_seconds, 900);
+
+    backend.set_idle_seconds(120).unwrap();
+    assert_eq!(backend.status().unwrap().idle_seconds, 120);
+    drop(backend);
+
+    let mut reopened = LocalEncryptedVaultBackend::new(_dir.path().join("vault"));
+    reopened.clock = || 10_000;
+    assert_eq!(reopened.status().unwrap().idle_seconds, 120);
+    let unlocked = reopened.unlock(pass()).unwrap();
+    assert_eq!(unlocked.idle_seconds, 120);
+    reopened.clock = || 10_119;
+    assert_eq!(reads(&reopened, &binding), Ok(true));
+    reopened.clock = || 10_120;
+    assert_eq!(reads(&reopened, &binding), Err(VaultError::Locked));
 }

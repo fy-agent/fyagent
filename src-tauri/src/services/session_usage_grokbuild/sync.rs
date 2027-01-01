@@ -467,7 +467,7 @@ pub(super) fn sync_single_grok_file(
     } else if still_has_session_ambiguity {
         result.suspected_duplicates = result.suspected_duplicates.saturating_add(1);
         result.errors.push(format!(
-            "{}: 先前碰撞组歧义尚未经原组正面对账消解，待核验状态持续保留",
+            "{}: 先前冲突记录尚未经原组确认核对结果，待核验状态持续保留",
             file_path.display()
         ));
     }

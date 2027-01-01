@@ -54,6 +54,8 @@ describe("MCP curated catalog", () => {
       "duckduckgo",
       "keenable",
       "aimlapi",
+      "martllm",
+      "health-vietnam",
       "cloudbase",
       "aliyun-dms",
       "aliyun-dataworks",
@@ -63,7 +65,7 @@ describe("MCP curated catalog", () => {
       "dbhub",
       "starrocks",
     ]);
-    expect(MCP_CATALOG).toHaveLength(37);
+    expect(MCP_CATALOG).toHaveLength(39);
     expect(MCP_CATALOG.every((entry) => entry.installable)).toBe(true);
     expect(catalogRequiresConfig(item("playwright"))).toBe(false);
     expect(catalogRequiresConfig(item("antv-chart"))).toBe(false);
@@ -686,5 +688,76 @@ describe("MCP curated catalog", () => {
     expect(JSON.stringify({ ...aiml, build: undefined })).not.toContain(
       "sk-live-123",
     );
+  });
+
+  it("builds the billable MartLLM endpoint with one sanitized Bearer key", () => {
+    const mart = item("martllm");
+    expect(mart.categories).toEqual(["multimodal", "basics"]);
+    expect(mart.docs).toBe("https://martllm.com/docs/mcp");
+    expect(mart.privilege).toBe("write");
+    expect(mart.risk).toContain("发送到 MartLLM");
+    expect(mart.risk).toContain("账户余额");
+    expect(mart.fields).toEqual([
+      expect.objectContaining({
+        key: "apiKey",
+        type: "password",
+        required: true,
+        placeholder: "mart_...",
+        help: expect.stringContaining("https://martllm.com/dashboard/keys"),
+      }),
+    ]);
+
+    expect(() => mart.build({}, ["claude"], "windows")).toThrow(
+      new UserFacingError("请填写 API Key"),
+    );
+    expect(() =>
+      mart.build({ apiKey: "Bearer " }, ["claude"], "windows"),
+    ).toThrow(new UserFacingError("请填写 MartLLM 的 API Key"));
+    expect(() =>
+      mart.build(
+        { apiKey: "mart_test\r\nX-Injected: 1" },
+        ["claude"],
+        "windows",
+      ),
+    ).toThrow(
+      new UserFacingError(
+        "MartLLM 的 API Key 包含无效字符，请直接粘贴密钥本身，不要包含空格、换行或引号。",
+      ),
+    );
+
+    const key = "mart_synthetic_test";
+    for (const apiKey of [key, `Bearer ${key}`, `  "BEARER Bearer ${key}"  `]) {
+      for (const platform of ["macos", "windows"] as const) {
+        const { server, ...metadata } = mart.build(
+          { apiKey },
+          ["codex"],
+          platform,
+        );
+        expect(server).toEqual({
+          type: "http",
+          url: "https://api.martllm.com/mcp",
+          headers: { Authorization: `Bearer ${key}` },
+        });
+        expect(JSON.stringify(metadata)).not.toContain(key);
+      }
+    }
+    expect(catalogSearchText(mart)).not.toContain(key);
+  });
+
+  it("builds Health Vietnam zero-auth read-only clinical MCP preset", () => {
+    const hv = item("health-vietnam");
+    expect(hv.categories).toEqual(["basics"]);
+    expect(hv.providerGroup).toBe("general");
+    expect(hv.provenance).toBe("official");
+    expect(hv.privilege).toBe("read");
+    expect(hv.fields).toEqual([]);
+    expect(catalogRequiresConfig(hv)).toBe(false);
+    expect(() => hv.build({}, [], "macos")).toThrow(UserFacingError);
+    for (const platform of ["macos", "windows"] as const) {
+      expect(hv.build({}, ["claude", "codex"], platform).server).toEqual({
+        type: "http",
+        url: "https://healthvietnam.com/mcp",
+      });
+    }
   });
 });

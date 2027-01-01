@@ -16,9 +16,11 @@ import {
   type ProductDirectoryEntry,
 } from "../../shared/features/directory";
 import { useOptionalFeatures } from "../../shared/features/provider";
+import { CodexExperiencePreference } from "../../shared/features/controls/CodexExperiencePreference";
 import { StateDiagnosticsPanel } from "../../shared/features/state-diagnostics-ui";
 import { useAppUpdaterBadge } from "../../shared/features/app-updater";
 import { synchronizeWindowTheme } from "../../shared/platform/theme";
+import { detectRuntime } from "../../shared/platform/runtime";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
@@ -173,6 +175,10 @@ function SystemSafetyInner({
             ))}
           </div>
         </section>
+
+        {open && features && detectRuntime().isNative && (
+          <CodexExperiencePreference />
+        )}
 
         <section className="fy-system-safety-section">
           <h3>凭据与安全</h3>

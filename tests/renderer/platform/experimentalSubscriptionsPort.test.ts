@@ -127,7 +127,40 @@ describe("Experimental subscriptions transport", () => {
           provider: "xai",
           target: "claude",
           policy: "opt_in_with_consent",
-          adapter: "managed_proxy",
+          adapter: "unknown_adapter",
+        },
+      ],
+    },
+    {
+      ...validSnapshot,
+      capabilities: [
+        {
+          provider: "claude",
+          target: "codex",
+          policy: "hard_blocked",
+          reasonCode: "unknown_reason",
+        },
+      ],
+    },
+    {
+      ...validSnapshot,
+      capabilities: [
+        {
+          provider: "claude",
+          target: "codex",
+          policy: "hard_blocked",
+          recommendedAlternative: "custom_proxy",
+        },
+      ],
+    },
+    {
+      ...validSnapshot,
+      capabilities: [
+        {
+          provider: "claude",
+          target: "codex",
+          policy: "hard_blocked",
+          termsUrl: "javascript:alert(1)",
         },
       ],
     },
@@ -142,6 +175,52 @@ describe("Experimental subscriptions transport", () => {
     const ports = await tauriPorts();
     invoke.mockResolvedValueOnce(malformed);
     await expect(ports.experimentalSubscriptions.get()).rejects.toThrow();
+  });
+
+  it("parses adapter metadata and explicit hard_blocked entries for claude and gemini", async () => {
+    const ports = await tauriPorts();
+    const enriched: ExperimentalSubscriptionsSnapshot = {
+      visible: false,
+      riskVersion: "2026-12-13.2",
+      capabilities: [
+        {
+          provider: "openai",
+          target: "codex",
+          policy: "opt_in_with_consent",
+          adapter: "managed_proxy",
+          termsUrl: "https://openai.com/policies/terms-of-use/",
+        },
+        {
+          provider: "xai",
+          target: "claude",
+          policy: "paused_by_maintainer",
+          adapter: "managed_proxy",
+          reasonCode: "paused_by_maintainer",
+          recommendedAlternative: "official_login_or_api_key",
+        },
+        {
+          provider: "claude",
+          target: "codex",
+          policy: "hard_blocked",
+          adapter: "managed_proxy",
+          reasonCode: "vendor_subscription_proxy_blocked",
+          recommendedAlternative: "official_login_or_api_key",
+          termsUrl: "https://www.anthropic.com/legal/consumer-terms",
+        },
+        {
+          provider: "gemini",
+          target: "codex",
+          policy: "hard_blocked",
+          adapter: "managed_proxy",
+          reasonCode: "vendor_subscription_proxy_blocked",
+          recommendedAlternative: "official_login_or_api_key",
+        },
+      ],
+    };
+    invoke.mockResolvedValueOnce(enriched);
+    await expect(ports.experimentalSubscriptions.get()).resolves.toEqual(
+      enriched,
+    );
   });
 
   it.each([{ visible: "yes" }, { visible: 1 }, { visible: null }])(
@@ -495,10 +574,57 @@ describe("退出实验性订阅", () => {
       { disconnected: true, restored: 1 },
       { disconnected: false, restored: true },
       { disconnected: true, restored: true, token: "private-secret" },
+      {
+        disconnected: true,
+        restored: true,
+        conflict: {
+          reasonCode: "external_drift_conflict",
+          affectedPaths: ["config.toml"],
+          guidance: "should not exist when restored",
+        },
+      },
+      {
+        disconnected: false,
+        restored: false,
+        conflict: {
+          reasonCode: "external_drift_conflict",
+          affectedPaths: ["config.toml"],
+          guidance: "should not exist when absent",
+        },
+      },
+      {
+        disconnected: true,
+        restored: false,
+        conflict: {
+          reasonCode: "unknown_reason",
+          affectedPaths: ["config.toml"],
+          guidance: "invalid reason",
+        },
+      },
+      {
+        disconnected: true,
+        restored: false,
+        conflict: {
+          reasonCode: "external_drift_conflict",
+          affectedPaths: ["config.toml\nnewline"],
+          guidance: "invalid path",
+        },
+      },
     ]) {
       invoke.mockResolvedValueOnce(bad);
       await expect(port.disconnect("codex")).rejects.toThrow();
     }
+    const validConflict = {
+      disconnected: true,
+      restored: false,
+      conflict: {
+        reasonCode: "external_drift_conflict",
+        affectedPaths: ["~/.codex/config.toml"],
+        guidance: "请先退出目标软件并保留外部修改后再核对配置。",
+      },
+    };
+    invoke.mockResolvedValueOnce(validConflict);
+    await expect(port.disconnect("codex")).resolves.toEqual(validConflict);
     invoke.mockRejectedValueOnce(new Error("private-secret"));
     await expect(port.disconnect("codex")).rejects.not.toThrow(
       /private-secret/,

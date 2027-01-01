@@ -222,12 +222,29 @@ impl SkillService {
     }
 
     /// 按实际上传字节卡住压缩体大小，不信 Content-Length。
+    /// 复用 preview_fetch 的 HTTPS:443、DNS 校验（含显式 socks5://）与单跳白名单重定向。
     pub(super) async fn download_bounded_bytes(
         url: url::Url,
         timeout: Duration,
     ) -> Result<Vec<u8>> {
-        let client = crate::proxy::http_client::get();
-        Self::download_bounded_bytes_with_client(&client, url, timeout).await
+        let (status, body) =
+            preview_fetch::fetch_archive(url, MAX_ARCHIVE_DOWNLOAD_BYTES as usize, timeout)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+        if !status.is_success() {
+            let status_code = status.as_u16().to_string();
+            return Err(anyhow::anyhow!(format_skill_error(
+                "DOWNLOAD_FAILED",
+                &[("status", &status_code)],
+                match status_code.as_str() {
+                    "403" => Some("http403"),
+                    "404" => Some("http404"),
+                    "429" => Some("http429"),
+                    _ => Some("checkNetwork"),
+                },
+            )));
+        }
+        Ok(body)
     }
 
     async fn download_bounded_bytes_with_client(

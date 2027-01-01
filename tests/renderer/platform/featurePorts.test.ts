@@ -28,6 +28,7 @@ import type {
   AgentCatalogResult,
   HermesMemoryKind,
   ManagedPrompt,
+  McpServer,
   MemoryDocumentId,
   PromptAppId,
   QoderWorkHooksSnapshot,
@@ -2545,8 +2546,8 @@ describe("recorded config changes", () => {
       .mockResolvedValueOnce(write)
       .mockRejectedValueOnce(new Error("lost"))
       .mockResolvedValueOnce(recordedFor(write.targetId));
-    await expect(createTauriFeaturePorts().mcp.delete("demo")).resolves.toBe(
-      true,
+    await expect(createTauriFeaturePorts().mcp.delete("demo")).resolves.toEqual(
+      { changed: true, snapshotId: null },
     );
     expect(invoke.mock.calls).toEqual([
       ...expectedConfigCalls("mcp.delete", "delete_mcp_server", { id: "demo" }),
@@ -2589,5 +2590,89 @@ describe("recorded config changes", () => {
       createTauriFeaturePorts().mcp.delete("demo"),
     ).rejects.toThrow();
     expect(invoke).toHaveBeenCalledTimes(1);
+  });
+  it("preserves snapshotId across MCP and Prompt CRUD writes and returns null when unchanged or absent", async () => {
+    const { createTauriFeaturePorts } = await import(
+      "@/shared/platform/tauri/features"
+    );
+    const ports = createTauriFeaturePorts();
+    const snap = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+    const withSnapshot = (targetId: string) => ({
+      ...recordedFor(targetId),
+      snapshotId: snap,
+      items: [
+        { index: 0, state: "confirmed", committed: true, snapshotId: snap },
+      ],
+    });
+    const unchanged = (targetId: string) => ({
+      ...recordedFor(targetId),
+      state: "unchanged",
+      confirmedNetChangedCount: 0,
+      items: [{ index: 0, state: "unchanged", committed: false }],
+    });
+    const server: McpServer = {
+      id: "demo",
+      name: "Demo",
+      server: { type: "stdio", command: "npx" },
+      apps: {
+        claude: true,
+        codex: false,
+        gemini: false,
+        grokbuild: false,
+        opencode: false,
+        hermes: false,
+        workbuddy: false,
+        qoderwork: false,
+        "trae-work": false,
+      },
+    };
+    const prompt: ManagedPrompt = {
+      id: "prompt-a",
+      name: "Prompt A",
+      content: "body",
+      enabled: false,
+    };
+
+    invoke
+      .mockReset()
+      .mockResolvedValueOnce(previewFor("mcp.upsert"))
+      .mockResolvedValueOnce(withSnapshot("mcp.upsert"))
+      .mockResolvedValueOnce(previewFor("mcp.upsert"))
+      .mockResolvedValueOnce(unchanged("mcp.upsert"))
+      .mockResolvedValueOnce(previewFor("mcp.delete"))
+      .mockResolvedValueOnce(withSnapshot("mcp.delete"))
+      .mockResolvedValueOnce(previewFor("prompt.upsert"))
+      .mockResolvedValueOnce(withSnapshot("prompt.upsert"))
+      .mockResolvedValueOnce(previewFor("prompt.enable"))
+      .mockResolvedValueOnce(withSnapshot("prompt.enable"))
+      .mockResolvedValueOnce(previewFor("prompt.delete"))
+      .mockResolvedValueOnce(recordedFor("prompt.delete"));
+
+    await expect(ports.mcp.create(server)).resolves.toEqual({
+      changed: true,
+      snapshotId: snap,
+    });
+    await expect(
+      ports.mcp.upsert(server, { original: server, retainOnly: [] }),
+    ).resolves.toEqual({
+      changed: false,
+      snapshotId: null,
+    });
+    await expect(ports.mcp.delete("demo")).resolves.toEqual({
+      changed: true,
+      snapshotId: snap,
+    });
+    await expect(ports.prompts.upsert("claude", prompt)).resolves.toEqual({
+      changed: true,
+      snapshotId: snap,
+    });
+    await expect(ports.prompts.enable("claude", prompt.id)).resolves.toEqual({
+      changed: true,
+      snapshotId: snap,
+    });
+    await expect(ports.prompts.delete("claude", prompt.id)).resolves.toEqual({
+      changed: true,
+      snapshotId: null,
+    });
   });
 });

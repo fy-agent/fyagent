@@ -45,6 +45,13 @@ impl SkillService {
         let ssot_dir = Self::get_ssot_dir()?;
         let mut installed = Vec::new();
         let existing_skills = db.get_all_installed_skills()?;
+        let mut occupied_dirs: std::collections::HashSet<String> = existing_skills
+            .values()
+            .map(|s| s.directory.to_lowercase())
+            .collect();
+        let mut occupied_ids: std::collections::HashSet<String> =
+            existing_skills.keys().cloned().collect();
+        let is_multi_skill = skill_dirs.len() > 1;
         let zip_stem = zip_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -72,23 +79,22 @@ impl SkillService {
                     || dir_name.is_empty()
                     || dir_name.starts_with('.')
                 {
-                    // SKILL.md 在根目录：优先用元数据 name，否则用 ZIP 文件名
+                    // SKILL.md 在根目录：优先用元数据 name，其次 provenance fallback_name（如 slug），否则用 ZIP 文件名
                     meta.as_ref()
                         .and_then(|m| m.name.as_deref())
                         .and_then(Self::sanitize_install_name)
-                        .or_else(|| zip_stem.as_deref().and_then(Self::sanitize_install_name))
-                } else {
-                    Self::sanitize_install_name(&dir_name)
                         .or_else(|| {
-                            meta.as_ref()
-                                .and_then(|m| m.name.as_deref())
+                            provenance
+                                .and_then(|p| p.fallback_name.as_deref())
                                 .and_then(Self::sanitize_install_name)
                         })
                         .or_else(|| zip_stem.as_deref().and_then(Self::sanitize_install_name))
+                } else {
+                    Self::sanitize_install_name(&dir_name)
                 }
             };
             let install_name = match install_name {
-                Some(name) => name,
+                Some(name) => Self::require_valid_directory(&name)?,
                 None => {
                     return Err(anyhow!(format_skill_error(
                         "INVALID_SKILL_DIRECTORY",
@@ -98,18 +104,26 @@ impl SkillService {
                 }
             };
 
-            // 检查是否已有同名 directory 的 skill
-            let conflict = existing_skills
-                .values()
-                .find(|s| s.directory.eq_ignore_ascii_case(&install_name));
-
-            if let Some(existing) = conflict {
+            // 检查是否已有同名 directory 的 skill（大小写无关，且在循环内实时更新）
+            let normalized_dir_key = install_name.to_lowercase();
+            if occupied_dirs.contains(&normalized_dir_key) {
                 log::warn!(
-                    "Skill directory '{}' already exists (from {}), skipping",
-                    install_name,
-                    existing.id
+                    "Skill directory '{}' already exists, skipping",
+                    install_name
                 );
                 continue;
+            }
+
+            let skill_id = match provenance {
+                Some(source) if is_multi_skill => format!("{}:{install_name}", source.id),
+                Some(source) => source.id.clone(),
+                None => format!("local:{install_name}"),
+            };
+            if occupied_ids.contains(&skill_id) {
+                return Err(anyhow!(
+                    "Skill ID '{}' already exists; refusing to overwrite existing record",
+                    skill_id
+                ));
             }
 
             let (name, description) = match meta {
@@ -122,11 +136,18 @@ impl SkillService {
 
             Self::require_available_skill_projection(&install_name, current_app, false)?;
 
-            // 复制到 SSOT
+            // 复制到 SSOT：绝不覆盖或删除磁盘上已存在的未受管目录或悬空符号链接
             let dest = ssot_dir.join(&install_name);
             Self::require_writable_skill_path(&dest)?;
-            if dest.exists() {
-                let _ = Self::remove_skill_tree(&dest);
+            match fs::symlink_metadata(&dest) {
+                Ok(_) => {
+                    return Err(anyhow!(
+                        "Skill directory '{}' already exists on disk and is not managed; refusing to overwrite",
+                        install_name
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
             }
             Self::copy_dir_recursive(&skill_dir, &dest)?;
 
@@ -135,9 +156,7 @@ impl SkillService {
 
             // 创建 InstalledSkill 记录
             let skill = InstalledSkill {
-                id: provenance
-                    .map(|source| source.id.clone())
-                    .unwrap_or_else(|| format!("local:{install_name}")),
+                id: skill_id,
                 name,
                 description,
                 directory: install_name.clone(),
@@ -154,7 +173,10 @@ impl SkillService {
 
             // 保存到数据库
             let before = SkillInstallReceipt::capture(&skill);
-            db.save_skill(&skill)?;
+            if let Err(err) = db.save_skill(&skill) {
+                let _ = Self::remove_skill_tree(&dest);
+                return Err(err.into());
+            }
 
             // 同步到当前应用目录
             if let Err(err) = Self::sync_skill_projection(&install_name, current_app, false) {
@@ -162,6 +184,9 @@ impl SkillService {
                 let _ = Self::remove_skill_tree(&dest);
                 return Err(err);
             }
+
+            occupied_dirs.insert(normalized_dir_key);
+            occupied_ids.insert(skill.id.clone());
 
             log::info!(
                 "Skill {} installed from ZIP, enabled for {:?}",
@@ -293,9 +318,11 @@ impl SkillService {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    // 跳过隐藏目录
+                    // 跳过未列入白名单的隐藏目录；受控容器（如 .curated）与 preview_repository 对齐。
                     let dir_name = entry.file_name().to_string_lossy().to_string();
-                    if dir_name.starts_with('.') {
+                    if dir_name.starts_with('.')
+                        && !preview_repository::is_allowed_skill_dot_dir(&dir_name)
+                    {
                         continue;
                     }
                     Self::scan_skills_recursive(&path, results)?;

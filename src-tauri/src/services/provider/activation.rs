@@ -47,10 +47,11 @@ impl ProviderService {
             .db
             .get_provider_by_id(&provider.id, app_type.as_str())
             .map_err(QuickSetupApplyError::before_write)?;
-        let local_current = crate::settings::get_current_provider(&app_type);
+        let local_current = crate::settings::snapshot_current_provider(&app_type)
+            .map_err(QuickSetupApplyError::before_write)?;
         let db_current = state
             .db
-            .get_current_provider(app_type.as_str())
+            .activation_current_provider(app_type.as_str())
             .map_err(QuickSetupApplyError::before_write)?;
         let mut live_snapshots = match claude_projection {
             Some(projection) => projection.snapshots(),
@@ -171,6 +172,10 @@ impl ProviderService {
             None
         };
         let mut stage = Stage::Write;
+        let mut written_provider = None;
+        let mut local_written = false;
+        let mut current_written = false;
+        let selected = Some(provider.id.as_str());
         let mutation = (|| -> Result<(SwitchResult, Option<Vec<u8>>), AppError> {
             if let Some(review) = palette {
                 // Selection must patch the exact reviewed route. A full direct
@@ -244,12 +249,24 @@ impl ProviderService {
             // Commit the exact normalized request provider only after every
             // fallible live/backup preparation and observation has succeeded.
             if !reuse {
-                state.db.save_provider(app_type.as_str(), &provider)?;
+                written_provider = Some(ProviderCredentials::save(
+                    &state.db,
+                    app_type.as_str(),
+                    &provider,
+                )?);
             }
-            crate::settings::set_current_provider(&app_type, Some(&provider.id))?;
-            state
-                .db
-                .set_current_provider(app_type.as_str(), &provider.id)?;
+            crate::settings::restore_current_provider(
+                &app_type,
+                local_current.as_deref(),
+                selected,
+            )?;
+            local_written = local_current.as_deref() != selected;
+            state.db.compare_exchange_current_provider(
+                app_type.as_str(),
+                db_current.as_deref(),
+                selected,
+            )?;
+            current_written = db_current.as_deref() != selected;
 
             let mut result = SwitchResult::default();
             // Neither a palette patch nor a reviewed model switch authorizes
@@ -272,7 +289,7 @@ impl ProviderService {
                     result.warnings.push("mcp_sync_failed".to_string());
                 }
             }
-            // `set_current_provider` and later database work can execute
+            // Current-marker updates and later database work can execute
             // imported SQLite triggers. Success is authoritative only after
             // rereading both the complete Provider row and DB current marker
             // after those trigger-sensitive statements have finished.
@@ -286,10 +303,12 @@ impl ProviderService {
                     )
                 })?;
             if !Self::quick_setup_persisted_provider_matches(&state.db, &provider, &persisted)?
-                || state.db.get_current_provider(app_type.as_str())?.as_deref()
-                    != Some(provider.id.as_str())
-                || crate::settings::get_current_provider(&app_type).as_deref()
-                    != Some(provider.id.as_str())
+                || state
+                    .db
+                    .activation_current_provider(app_type.as_str())?
+                    .as_deref()
+                    != selected
+                || crate::settings::snapshot_current_provider(&app_type)?.as_deref() != selected
             {
                 return Err(AppError::Message(
                     "Provider quick setup persistence verification failed".to_string(),
@@ -310,19 +329,7 @@ impl ProviderService {
                         })?,
                     )
                     .map_err(|e| AppError::Message(e.safe_code()))?;
-                // Never retain an approved draft or its decrypted values in runtime state.
-                if let Some(meta) = provider.meta.as_mut() {
-                    meta.native_header_projection = None;
-                    meta.native_header_plan = None;
-                }
             }
-            // Runtime target update is intentionally the final, non-fallible
-            // projection; no rollback-capable operation follows it.
-            futures::executor::block_on(
-                state
-                    .proxy_service
-                    .set_active_target_for_provider_inner(&app_type, &provider),
-            );
             Ok((result, live_after))
         })();
 
@@ -342,25 +349,35 @@ impl ProviderService {
                         "Managed target changed externally; recovery evidence retained".to_string(),
                     );
                 }
-                let restore_provider = match &existing_provider {
-                    _ if reuse => Ok(()),
-                    Some(previous) => state.db.save_provider_record(app_type.as_str(), previous),
-                    None => state.db.delete_provider(app_type.as_str(), &provider.id),
-                };
-                if let Err(error) = restore_provider {
-                    rollback_errors.push(format!("restore provider: {error}"));
+                // Undo only completed writes. Restore the marker before the row:
+                // deleting a selected provider would itself clear the marker.
+                if current_written {
+                    if let Err(error) = state.db.compare_exchange_current_provider(
+                        app_type.as_str(),
+                        selected,
+                        db_current.as_deref(),
+                    ) {
+                        rollback_errors.push(format!("restore database current: {error}"));
+                    }
                 }
-                let restore_current = match db_current.as_deref() {
-                    Some(id) => state.db.set_current_provider(app_type.as_str(), id),
-                    None => state.db.clear_current_provider(app_type.as_str()),
-                };
-                if let Err(error) = restore_current {
-                    rollback_errors.push(format!("restore database current: {error}"));
+                if local_written {
+                    if let Err(error) = crate::settings::restore_current_provider(
+                        &app_type,
+                        selected,
+                        local_current.as_deref(),
+                    ) {
+                        rollback_errors.push(format!("restore local current: {error}"));
+                    }
                 }
-                if let Err(error) =
-                    crate::settings::set_current_provider(&app_type, local_current.as_deref())
-                {
-                    rollback_errors.push(format!("restore local current: {error}"));
+                if let Some(written) = written_provider {
+                    if let Err(error) = state.db.restore_provider_if_owned(
+                        app_type.as_str(),
+                        &written,
+                        existing_provider.as_ref(),
+                        db_current.as_deref() == selected,
+                    ) {
+                        rollback_errors.push(format!("restore provider: {error}"));
+                    }
                 }
                 if owns_live {
                     let mut files_restored = true;
@@ -427,7 +444,7 @@ impl ProviderService {
                     Err(error) => rollback_errors
                         .push(format!("provider rollback verification failed: {error}")),
                 }
-                match state.db.get_current_provider(app_type.as_str()) {
+                match state.db.activation_current_provider(app_type.as_str()) {
                     Ok(restored) if restored == db_current => {}
                     Ok(_) => rollback_errors
                         .push("database current rollback verification failed".to_string()),
@@ -435,7 +452,8 @@ impl ProviderService {
                         "database current rollback verification failed: {error}"
                     )),
                 }
-                if crate::settings::get_current_provider(&app_type) != local_current {
+                if !matches!(crate::settings::snapshot_current_provider(&app_type), Ok(restored) if restored == local_current)
+                {
                     rollback_errors.push("local current rollback verification failed".to_string());
                 }
                 match futures::executor::block_on(state.db.get_live_backup(app_type.as_str())) {
@@ -495,6 +513,19 @@ impl ProviderService {
             }
         };
 
+        if header_commit.is_some() {
+            // Never retain an approved draft or its decrypted values in runtime state.
+            if let Some(meta) = provider.meta.as_mut() {
+                meta.native_header_projection = None;
+                meta.native_header_plan = None;
+            }
+        }
+        // Runtime projection is non-fallible and follows all rollback-capable work.
+        futures::executor::block_on(
+            state
+                .proxy_service
+                .set_active_target_for_provider_inner(&app_type, &provider),
+        );
         if app_type == AppType::Codex {
             ProviderCredentials::settle(&state.db);
         }

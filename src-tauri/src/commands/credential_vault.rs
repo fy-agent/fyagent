@@ -5,7 +5,8 @@ use crate::{
         change_plan::{is_safe_opaque_id, sanitize_display_name},
         provider::ProviderCredentials,
         secret::{
-            local_vault::{VaultError as E, VaultState, VaultStatus},
+            header_migration,
+            local_vault::{self, VaultError as E, VaultState, VaultStatus},
             session::{NativeState, SecretRouter, StorageChoice},
             SecretPurpose, TrialAdmission,
         },
@@ -13,9 +14,24 @@ use crate::{
     store::AppState,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 use tauri::State;
 use zeroize::Zeroizing;
+
+fn map_save_error(e: crate::error::AppError) -> E {
+    match &e {
+        crate::error::AppError::Message(code) => match code.as_str() {
+            "provider_secret_stale" => E::Stale,
+            "provider_secret_locked" => E::Locked,
+            "provider_secret_denied" => E::NativeDenied,
+            "provider_secret_missing" => E::Missing,
+            #[cfg(any(target_os = "macos", test))]
+            "provider_wrap_key_missing" => E::WrapKeyMissing,
+            _ => E::Storage,
+        },
+        _ => E::Storage,
+    }
+}
 
 // Absent means an explicit manual clear. Reject a present null instead
 // of letting serde turn it into an unrestricted clear.
@@ -170,6 +186,14 @@ fn local_references(rows: &[(Connection, ProviderCredentialRecord)]) -> Vec<(Str
 }
 
 fn overview(db: &Database, reset: Option<Reset>) -> Result<VaultOverview, E> {
+    overview_with_headers(db, reset, &header_migration::default_ledger_path())
+}
+
+fn overview_with_headers(
+    db: &Database,
+    reset: Option<Reset>,
+    header_path: &Path,
+) -> Result<VaultOverview, E> {
     let stores = &db.credential_stores;
     let vault = stores.local.status()?;
     let native = native(db)?;
@@ -178,22 +202,36 @@ fn overview(db: &Database, reset: Option<Reset>) -> Result<VaultOverview, E> {
     if vault.state == VaultState::Unlocked {
         let (pending, bindings) = stores.local.migration_inventory(vault.revision)?;
         if let Some(pending) = pending {
-            let (c,_)=rows.iter().find(|(_,r)|{
-                r.handle==pending.target && r.storage.is_none() ||
-                matches!(&r.storage,Some(CredentialStorage::Local(b)) if b==&pending.binding)
-            }).ok_or(E::MigrationPending)?;
+            let provider_id = if pending.binding.purpose() == SecretPurpose::CustomHeaderSecret {
+                header_migration::find_pending(header_path, &pending)?
+                    .ok_or(E::MigrationPending)?
+                    .0
+            } else {
+                rows.iter()
+                    .find(|(_, r)| {
+                        r.handle == pending.target && r.storage.is_none()
+                            || matches!(&r.storage, Some(CredentialStorage::Local(b)) if b == &pending.binding)
+                    })
+                    .ok_or(E::MigrationPending)?
+                    .0
+                    .provider_id
+                    .clone()
+            };
             pending_migration = Some(Pending {
-                provider_id: c.provider_id.clone(),
+                provider_id,
                 revision: pending.expected_revision,
                 operation_id: pending.operation_id,
             });
         }
+        let local_headers = header_migration::local_providers(header_path, &bindings)?;
         for (c, r) in &mut rows {
+            let api_can_migrate = r.status == "ready"
+                && matches!(&r.storage, Some(CredentialStorage::Local(binding))
+                    if binding.purpose() == SecretPurpose::CodexApiKey && bindings.contains(binding));
+            let header_can_migrate = local_headers.contains(&c.provider_id);
             c.can_migrate = pending_migration.is_none()
-                && r.status == "ready"
                 && native == NativeState::Ready
-                && matches!(&r.storage,Some(CredentialStorage::Local(binding))
-                    if binding.purpose()==SecretPurpose::CodexApiKey && bindings.contains(binding));
+                && (api_can_migrate || header_can_migrate);
         }
     }
     #[cfg(any(test, target_os = "macos"))]
@@ -241,14 +279,37 @@ fn admit(db: &Database, request: &VaultAction) -> Result<Option<TrialAdmission>,
 
 #[cfg(test)]
 fn act(db: &Database, request: VaultAction) -> Result<VaultOverview, E> {
+    act_with_headers(db, request, &header_migration::default_ledger_path())
+}
+
+#[cfg(test)]
+fn act_with_headers(
+    db: &Database,
+    request: VaultAction,
+    header_path: &Path,
+) -> Result<VaultOverview, E> {
     let ticket = admit(db, &request)?;
-    perform(db, request, ticket)
+    perform_with_headers(db, request, ticket, header_path)
 }
 
 fn perform(
     db: &Database,
     request: VaultAction,
     ticket: Option<TrialAdmission>,
+) -> Result<VaultOverview, E> {
+    perform_with_headers(
+        db,
+        request,
+        ticket,
+        &header_migration::default_ledger_path(),
+    )
+}
+
+fn perform_with_headers(
+    db: &Database,
+    request: VaultAction,
+    ticket: Option<TrialAdmission>,
+    header_path: &Path,
 ) -> Result<VaultOverview, E> {
     let mut trial = None;
     let stores = &db.credential_stores;
@@ -298,18 +359,8 @@ fn perform(
                 .map_err(|_| E::InvalidInput)?;
             let _guard =
                 crate::services::change_snapshot::transaction_lock().map_err(|_| E::Busy)?;
-            ProviderCredentials::save_inactive_copy(db, provider, id, revision).map_err(|e| {
-                match &e {
-                    crate::error::AppError::Message(code) => match code.as_str() {
-                        "provider_secret_stale" => E::Stale,
-                        "provider_secret_locked" => E::Locked,
-                        "provider_secret_denied" => E::NativeDenied,
-                        "provider_secret_missing" => E::Missing,
-                        _ => E::Storage,
-                    },
-                    _ => E::Storage,
-                }
-            })?;
+            ProviderCredentials::save_inactive_copy(db, provider, id, revision)
+                .map_err(map_save_error)?;
         }
         VaultAction::SessionOnly {
             operation_id,
@@ -335,7 +386,7 @@ fn perform(
         VaultAction::Lock => stores.lock_vaults(),
         VaultAction::ClearSession { .. } => {}
         VaultAction::SetIdle { seconds } => {
-            if !(60..=3600).contains(&seconds) {
+            if !(local_vault::MIN_IDLE_SECONDS..=local_vault::MAX_IDLE_SECONDS).contains(&seconds) {
                 return Err(E::InvalidInput);
             }
             local.set_idle_seconds(seconds)?;
@@ -349,7 +400,36 @@ fn perform(
             if !is_safe_opaque_id(&provider_id) {
                 return Err(E::InvalidInput);
             }
-            ProviderCredentials::migrate_to_native(db, &provider_id, &operation_id, revision)?;
+            let pending = local.pending_migration()?;
+            let is_header = match &pending {
+                Some(p) => p.binding.purpose() == SecretPurpose::CustomHeaderSecret,
+                None => !db
+                    .get_provider_by_id(&provider_id, "codex")
+                    .ok()
+                    .flatten()
+                    .and_then(|p| {
+                        p.settings_config
+                            .get("credentialRef")
+                            .and_then(|v| v.as_str())
+                            .map(|k| db.provider_credential(k, &provider_id))
+                    })
+                    .transpose()
+                    .ok()
+                    .flatten()
+                    .flatten()
+                    .is_some_and(|r| matches!(r.storage, Some(CredentialStorage::Local(_)))),
+            };
+            if is_header {
+                header_migration::migrate_to_native(
+                    header_path,
+                    db,
+                    &provider_id,
+                    &operation_id,
+                    revision,
+                )?;
+            } else {
+                ProviderCredentials::migrate_to_native(db, &provider_id, &operation_id, revision)?;
+            }
         }
         VaultAction::PrepareReset => {
             let _guard = db.provider_secret_guard.lock().map_err(|_| E::Busy)?;
@@ -397,7 +477,7 @@ fn perform(
             stores.clear_session();
         }
     }
-    let snapshot = overview(db, reset);
+    let snapshot = overview_with_headers(db, reset, header_path);
     if let Some(owner) = trial {
         if snapshot.is_err() {
             stores.end_trial(&owner)?;
@@ -744,6 +824,271 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<VaultAction>(bad).is_err())
         }
+    }
+
+    #[test]
+    fn wrap_key_missing_maps_to_explicit_error_code() {
+        assert_eq!(
+            map_save_error(crate::error::AppError::Message(
+                "provider_wrap_key_missing".into()
+            )),
+            E::WrapKeyMissing
+        );
+        assert_eq!(
+            map_save_error(crate::error::AppError::Message(
+                "provider_secret_stale".into()
+            )),
+            E::Stale
+        );
+        assert_eq!(
+            map_save_error(crate::error::AppError::Message(
+                "unexpected_internal_error".into()
+            )),
+            E::Storage
+        );
+    }
+
+    #[test]
+    fn set_idle_persists_across_reopen_and_rejects_out_of_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_dir = dir.path().join("vault");
+        let header_path = dir.path().join("missing-headers.sqlite3");
+        let mut db = Database::memory().unwrap();
+        let native = MemorySecretBackend::new();
+        native.set_mode(MemoryFailureMode::Unavailable);
+        db.provider_secrets = SecretService::new(Box::new(native));
+        db.credential_stores.local = Arc::new(local_vault::LocalEncryptedVaultBackend::new(
+            vault_dir.clone(),
+        ));
+        let pass = || "isolated idle test phrase".to_string();
+        act_with_headers(
+            &db,
+            VaultAction::Create {
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                revision: 0,
+                passphrase: pass(),
+                risk_acknowledged: true,
+            },
+            &header_path,
+        )
+        .unwrap();
+        act_with_headers(
+            &db,
+            VaultAction::Unlock { passphrase: pass() },
+            &header_path,
+        )
+        .unwrap();
+        for bad in [0, 59, 3601] {
+            assert_eq!(
+                act_with_headers(&db, VaultAction::SetIdle { seconds: bad }, &header_path).err(),
+                Some(E::InvalidInput)
+            );
+        }
+        let updated =
+            act_with_headers(&db, VaultAction::SetIdle { seconds: 300 }, &header_path).unwrap();
+        assert_eq!(updated.vault.idle_seconds, 300);
+        drop(db);
+
+        let mut reopened = Database::memory().unwrap();
+        reopened.credential_stores.local =
+            Arc::new(local_vault::LocalEncryptedVaultBackend::new(vault_dir));
+        let status = overview_with_headers(&reopened, None, &header_path).unwrap();
+        assert_eq!(status.vault.idle_seconds, 300);
+    }
+
+    #[test]
+    fn custom_header_secret_migrates_vault_to_native_and_preserves_old_entry_on_failure() {
+        use crate::database::dao::provider_headers::{Admission, Ledger, Row};
+        use crate::services::secret::SecretMaterial;
+        let dir = tempfile::tempdir().unwrap();
+        let headers_dir = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("credentials-headers");
+        let _header_lease = crate::services::change_snapshot::private_lease(&headers_dir).unwrap();
+        let header_path = headers_dir.join("headers.sqlite3");
+        std::fs::File::create(&header_path).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&header_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut ledger = Ledger::open(&header_path, true).unwrap();
+        drop(_header_lease);
+
+        let mut db = Database::memory().unwrap();
+        let native = MemorySecretBackend::new();
+        db.provider_secrets = SecretService::new(Box::new(native.clone()));
+        db.credential_stores.local = Arc::new(local_vault::LocalEncryptedVaultBackend::new(
+            dir.path().join("vault"),
+        ));
+
+        // Save a Codex provider whose API key is in native store, plus a
+        // CustomHeaderSecret bound to LocalVault.
+        let provider_id = "provider-hdr-1".to_string();
+        let request: super::super::provider::ProviderQuickSetupRequest =
+            serde_json::from_value(serde_json::json!({
+                "name": "Header Migrate Provider",
+                "baseUrl": "https://example.invalid/v1",
+                "apiKey": "native-api-key-fixture",
+                "modelId": "model-a"
+            }))
+            .unwrap();
+        let mut provider = request
+            .into_provider(&crate::app_config::AppType::Codex)
+            .unwrap();
+        provider.id = provider_id.clone();
+        db.save_provider("codex", &provider).unwrap();
+
+        // Create and unlock vault, then store a CustomHeaderSecret entry.
+        let vault = &db.credential_stores.local;
+        let pass = || Zeroizing::new("header migration test phrase".to_string());
+        vault
+            .create(&uuid::Uuid::new_v4().to_string(), 0, pass(), true)
+            .unwrap();
+        let rev = vault.unlock(pass()).unwrap().revision;
+        let header_payload = b"fyh1:deadbeef:synthetic-header-secret";
+        let header_material = SecretMaterial::from_native_input(
+            header_payload.to_vec(),
+            SecretPurpose::CustomHeaderSecret,
+        )
+        .unwrap();
+        let header_ref = "hc_vault_migrate_1";
+        let header_binding = vault
+            .create_with_admission(
+                &uuid::Uuid::new_v4().to_string(),
+                rev,
+                header_material,
+                |b| {
+                    let admission = Admission {
+                        operation: "hdr-op-1",
+                        stamp: "s1",
+                        preview: "hdr-prev-1",
+                        provider: &provider_id,
+                        owner: "owner-1",
+                        origin: "https://example.invalid",
+                        expected: 0,
+                    };
+                    ledger.admit(&admission).map_err(|_| E::Storage)?;
+                    let encoded =
+                        serde_json::to_string(&header_migration::HeaderBinding::LocalVault {
+                            binding: b.clone(),
+                        })
+                        .map_err(|_| E::Storage)?;
+                    ledger
+                        .reserve(&admission, "row-1", "x-custom-auth", header_ref, &encoded)
+                        .map_err(|_| E::Storage)?;
+                    ledger
+                        .publishing(
+                            &admission,
+                            &[Row {
+                                id: "row-1".into(),
+                                name: "X-Custom-Auth".into(),
+                                source: "credential".into(),
+                                argument: header_ref.into(),
+                                sensitive: true,
+                            }],
+                        )
+                        .map_err(|_| E::Storage)?;
+                    ledger
+                        .verified(&admission, "proof")
+                        .map_err(|_| E::Storage)?;
+                    ledger
+                        .finish(&admission, "def", "proof")
+                        .map_err(|_| E::Storage)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        drop(ledger);
+
+        let before = overview_with_headers(&db, None, &header_path).unwrap();
+        assert_eq!(before.vault.entries, 1);
+        assert!(before
+            .connections
+            .iter()
+            .any(|c| c.provider_id == provider_id && c.can_migrate));
+
+        // Failure before native copy must preserve the old LocalVault entry and binding.
+        let migrate_op = uuid::Uuid::new_v4().to_string();
+        let migrate_rev = before.vault.revision;
+        native.set_mode(MemoryFailureMode::Denied);
+        assert_eq!(
+            act_with_headers(
+                &db,
+                VaultAction::Migrate {
+                    operation_id: migrate_op.clone(),
+                    revision: migrate_rev,
+                    provider_id: provider_id.clone(),
+                },
+                &header_path,
+            )
+            .err(),
+            Some(E::NativeDenied)
+        );
+        // Old entry is still readable from LocalVault and pendingMigration is reported.
+        assert_eq!(
+            vault.with_material(
+                &header_binding,
+                SecretPurpose::CustomHeaderSecret,
+                crate::services::secret::MaterialMatches::new(header_payload),
+            ),
+            Ok(true)
+        );
+        let mid = overview_with_headers(&db, None, &header_path).unwrap();
+        let pending = mid.pending_migration.expect("pending header migration");
+        assert_eq!(pending.provider_id, provider_id);
+        assert_eq!(pending.operation_id, migrate_op);
+        assert_eq!(pending.revision, migrate_rev);
+
+        // Resume with native healthy completes copy -> verify -> switch -> delete.
+        native.set_mode(MemoryFailureMode::Healthy);
+        let after = act_with_headers(
+            &db,
+            VaultAction::Migrate {
+                operation_id: migrate_op,
+                revision: migrate_rev,
+                provider_id: provider_id.clone(),
+            },
+            &header_path,
+        )
+        .unwrap();
+        assert!(after.pending_migration.is_none());
+        assert_eq!(after.vault.entries, 0);
+        assert!(!after
+            .connections
+            .iter()
+            .any(|c| c.provider_id == provider_id && c.can_migrate));
+        // Old LocalVault entry was deleted.
+        assert_eq!(
+            vault.with_material(
+                &header_binding,
+                SecretPurpose::CustomHeaderSecret,
+                crate::services::secret::MaterialMatches::new(header_payload),
+            ),
+            Err(E::Missing)
+        );
+        // Ledger binding now points to Native with the exact migrated payload.
+        let ledger = Ledger::open(&header_path, false).unwrap();
+        let set = ledger.get(&provider_id).unwrap().unwrap();
+        let raw_binding = ledger
+            .binding(&provider_id, &set, "row-1", "x-custom-auth", header_ref)
+            .unwrap()
+            .unwrap();
+        let header_migration::HeaderBinding::Native { handle } =
+            serde_json::from_str(&raw_binding).unwrap()
+        else {
+            panic!("expected header binding switched to native");
+        };
+        assert_eq!(
+            db.provider_secrets.with_material(
+                &handle,
+                SecretPurpose::CustomHeaderSecret,
+                crate::services::secret::MaterialMatches::new(header_payload),
+            ),
+            Ok(true)
+        );
     }
 }
 

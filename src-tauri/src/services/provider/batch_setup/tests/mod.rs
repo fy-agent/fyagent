@@ -241,6 +241,58 @@ fn review_native_ticket_is_single_use_and_binds_the_ordered_request() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
+async fn workbuddy_batch_reports_snapshot_contention_before_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let _home = crate::config::TestHomeGuard::set(temp.path());
+    let mut spec = review_spec();
+    spec.target = BatchSetupTargetId::Workbuddy;
+    let paths = crate::services::workbuddy::current_paths();
+    let _held = crate::services::change_snapshot::SnapshotDraft::capture(
+        "model_save",
+        "WorkBuddy",
+        vec!["workbuddy".into()],
+        vec![paths.models.clone()],
+    )
+    .unwrap();
+    let result = apply_workbuddy(&spec, "synthetic-private-key");
+    assert_eq!(
+        result.receipt,
+        TargetReceipt::failure(
+            "workbuddy",
+            Stage::Lock,
+            "lock_unavailable",
+            Outcome::NotWritten
+        )
+        .revisions("missing", None)
+    );
+    assert!(!paths.models.exists());
+    assert!(!paths.backup.exists());
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .contains("synthetic-private-key"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn workbuddy_batch_reports_invalid_request_without_exposing_the_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let _home = crate::config::TestHomeGuard::set(temp.path());
+    let mut spec = review_spec();
+    spec.target = BatchSetupTargetId::Workbuddy;
+    spec.base_url = "not-a-url".into();
+    let result = apply_workbuddy(&spec, "synthetic-private-key");
+    assert_eq!(result.receipt.stage, Stage::PathPolicy);
+    assert_eq!(result.receipt.reason, "invalid_request");
+    assert_eq!(result.receipt.outcome, Outcome::NotWritten);
+    assert_eq!(result.receipt.before_revision, "missing");
+    let serialized = serde_json::to_string(&result).unwrap();
+    assert!(!serialized.contains("synthetic-private-key"));
+    assert!(!serialized.contains(&spec.base_url));
+    assert!(!crate::services::workbuddy::current_paths().models.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
 async fn review_workbuddy_same_id_changed_key_is_not_confirmed() {
     let temp = tempfile::tempdir().unwrap();
     let _home = crate::config::TestHomeGuard::set(temp.path());

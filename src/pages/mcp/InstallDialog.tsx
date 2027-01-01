@@ -131,6 +131,14 @@ export function InstallDialog({
     [detectedIds],
   );
 
+  const orderedTargets = useMemo(
+    () => [
+      ...MCP_TARGETS.filter((target) => detectedIds.has(target.id)),
+      ...MCP_TARGETS.filter((target) => !detectedIds.has(target.id)),
+    ],
+    [detectedIds],
+  );
+
   const autoTargets = useMemo<McpTargetId[]>(() => {
     if (!overwrite && detectedMcpIds.length > 0) {
       return detectedMcpIds;
@@ -308,7 +316,7 @@ export function InstallDialog({
                   setUserTargets(next);
                   setError(null);
                 }}
-                targets={MCP_TARGETS}
+                targets={orderedTargets}
                 values={chosenTargets}
               />
               {directInstall && chosenTargets.length > 0 && (

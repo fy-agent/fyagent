@@ -180,23 +180,112 @@ fn cache_directory_open_refuses_a_child_on_another_device() {
 }
 
 #[cfg(target_os = "windows")]
+fn junction(link: &Path, target: &Path) {
+    use std::os::windows::process::CommandExt;
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/j"])
+        .arg(link)
+        .arg(target)
+        .creation_flags(0x08000000)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[serial_test::serial]
+fn cache_uses_resolved_paths_and_rejects_retargeting_during_handoff() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::config::TestHomeGuard::set(home.path());
+    let (user, _) = crate::windows_runtime::test_snapshot_sids().unwrap();
+    let local = home.path().join("local");
+    let target = home.path().join("storage");
+    let other = home.path().join("other");
+    fs::create_dir(&target).unwrap();
+    fs::create_dir(&other).unwrap();
+    junction(&local, &target);
+    for path in [home.path(), &local, &target, &other] {
+        crate::config::set_fixture_owner(path, &user);
+    }
+    let cache = Cache::new(local.join("app"));
+    let root = target.canonicalize().unwrap().join("app").join("updater");
+    cache
+        .open_part("update.part", false)
+        .unwrap()
+        .write_all(b"original")
+        .unwrap();
+    let _pins = cache.pin_download_directory().unwrap();
+    let download = cache.download_path("update.part").unwrap();
+    let script = cache.write_handoff("verified").unwrap();
+    assert_eq!(download, root.join("downloads").join("update.part"));
+    assert_eq!(script, root.join(HANDOFF));
+    assert_eq!(cache.info().unwrap().downloads_bytes, 8);
+
+    fs::remove_dir(&local).unwrap();
+    junction(&local, &other);
+    crate::config::set_fixture_owner(&local, &user);
+    let redirected = Cache::new(local.join("app"));
+    redirected.open_part("update.part", false).unwrap();
+    redirected.write_handoff("replacement").unwrap();
+    assert!(cache.download_path("update.part").is_err());
+    assert!(cache.open_handoff().is_err());
+    assert_eq!(fs::read(download).unwrap(), b"original");
+    assert_eq!(fs::read(script).unwrap(), b"verified");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[serial_test::serial]
+fn cache_rejects_escape_and_even_in_home_junctions_below_the_cache_root() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let _home = crate::config::TestHomeGuard::set(home.path());
+    let (user, _) = crate::windows_runtime::test_snapshot_sids().unwrap();
+    let target = home.path().join("storage");
+    fs::create_dir(&target).unwrap();
+    for path in [home.path(), outside.path(), &target] {
+        crate::config::set_fixture_owner(path, &user);
+    }
+    let local = home.path().join("local");
+    junction(&local, outside.path());
+    crate::config::set_fixture_owner(&local, &user);
+    let escaped = Cache::new(local.join("app"));
+    assert!(escaped.info().is_err() && escaped.clear().is_err());
+    assert!(!outside.path().join("app").exists());
+
+    let cache = Cache::new(home.path().join("app"));
+    fs::create_dir(&cache.app_cache_dir).unwrap();
+    let root = cache.root();
+    let downloads = root.join("downloads");
+    let leaf = downloads.join("update.part");
+    fs::write(target.join("keep"), b"private").unwrap();
+    for path in [&root, &downloads, &leaf] {
+        junction(path, &target);
+        crate::config::set_fixture_owner(path, &user);
+        assert!(cache.info().is_err() && cache.clear().is_err());
+        assert!(cache.open_part("update.part", false).is_err());
+        assert!(cache.download_path("update.part").is_err());
+        fs::remove_dir(path).unwrap();
+        fs::create_dir(path).unwrap();
+    }
+    assert_eq!(fs::read(target.join("keep")).unwrap(), b"private");
+}
+
+#[cfg(target_os = "windows")]
 #[test]
 fn updater_cache_blocks_external_directory_junction() {
-    use std::os::windows::process::CommandExt;
-    let (_temp, cache) = fixture();
+    let (temp, cache) = fixture();
     let outside = tempfile::tempdir().unwrap();
     let secret = outside.path().join("secret");
     fs::write(&secret, b"keep").unwrap();
     cache.downloads().unwrap();
-    let link = cache.root().join("downloads/junction");
-    let status = std::process::Command::new("cmd.exe")
-        .args(["/d", "/c", "mklink", "/j"])
-        .arg(&link)
-        .arg(outside.path())
-        .creation_flags(0x08000000)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let link = temp
+        .path()
+        .join("updater")
+        .join("downloads")
+        .join("junction");
+    junction(&link, outside.path());
     assert!(cache.info().is_err() && cache.clear().is_err());
     assert_eq!(fs::read(&secret).unwrap(), b"keep");
     fs::remove_dir(link).unwrap();

@@ -36,7 +36,7 @@
                     sync_grokbuild_usage_from_roots(&db10, std::slice::from_ref(&s10))?;
                 assert_eq!((r10_rb.imported, r10_rb.errors.len()), (0, 1));
                 assert!(
-                    r10_rb.errors[0].contains("尚未经原组正面对账消解"),
+                    r10_rb.errors[0].contains("尚未经原组确认核对结果"),
                     "unexpected warning: {}",
                     r10_rb.errors[0]
                 );
@@ -60,7 +60,7 @@
                     (expected_imported, 1)
                 );
                 assert!(
-                    r10_res.errors[0].contains("尚未经原组正面对账消解"),
+                    r10_res.errors[0].contains("尚未经原组确认核对结果"),
                     "unexpected warning: {}",
                     r10_res.errors[0]
                 );

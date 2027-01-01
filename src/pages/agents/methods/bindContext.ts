@@ -18,6 +18,7 @@ export function isEligibleBindContextItem(
     !Number.isSafeInteger(item.version) ||
     item.version < 1 ||
     item.confidence !== "user_confirmed" ||
+    item.proposal !== undefined ||
     (item.scope !== "project" && item.scope !== "personal") ||
     item.paused ||
     item.expired

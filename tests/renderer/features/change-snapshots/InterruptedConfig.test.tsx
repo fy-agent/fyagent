@@ -77,7 +77,12 @@ it("只给中断记录提供核对入口，键盘取消不写，普通历史仍�
   await screen.findByText(interrupted.summary);
   const action = screen.getByRole("button", check);
   expect(screen.getAllByRole("button", { name: "撤销" })).toHaveLength(1);
-  expect(screen.getByText("无法自动撤销")).toBeVisible();
+  const legacyEntry = screen.getByText("旧版变更").closest("article")!;
+  expect(within(legacyEntry).getByText("不可撤销")).toBeVisible();
+  const interruptedEntry = screen
+    .getByText(interrupted.summary)
+    .closest("article")!;
+  expect(within(interruptedEntry).getByText("待核对")).toBeVisible();
   expect(invoke).toHaveBeenCalledTimes(1);
   invoke.mockResolvedValueOnce(preview);
   action.focus();

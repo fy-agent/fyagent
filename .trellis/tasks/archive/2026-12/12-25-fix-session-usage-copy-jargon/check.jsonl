@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/frontend/user-facing-copy.md", "reason": "Verify user-facing copy gate passes with zero violations."}
+{"file": ".trellis/spec/backend/supported-platform-governance.md", "reason": "Verify resealed digest for session_usage_grokbuild.rs."}

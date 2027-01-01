@@ -236,8 +236,7 @@ fn toggle_every_v2_skill_target_preserves_copy_roundtrip_and_owned_links() {
             db.save_skill(&poisoned_skill(&id, &directory))
                 .expect("seed skill");
 
-            // Symlink mode must create a real link or fail this fixture;
-            // Auto's privilege-dependent fallback must not hide the contract.
+            // Explicit Symlink must create a real link on targets that support it.
             SkillService::toggle_target(&db, &id, &target, true).unwrap_or_else(|err| {
                 panic!("assign {} ({method:?}) failed: {err}", target.as_str())
             });

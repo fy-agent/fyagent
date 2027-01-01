@@ -446,10 +446,24 @@ describe("Certum SimplySign adapter", () => {
 
   it("keeps the adapter on the RFC 3161 signtool contract without embedded secrets", () => {
     const source = readFileSync(certumAdapterPath, "utf8");
-    const releaseWorkflow = readFileSync(
-      path.join(repositoryRoot, ".github", "workflows", "release.yml"),
-      "utf8",
+    const releaseEntryPath = path.join(
+      repositoryRoot,
+      ".github",
+      "workflows",
+      "release.yml",
     );
+    const releaseEntry = readFileSync(releaseEntryPath, "utf8");
+    const reusableRefs = [
+      ...releaseEntry.matchAll(
+        /^\s+uses:\s+\.\/(\.github\/workflows\/_reusable-[a-z0-9-]+\.yml)\s*$/gmu,
+      ),
+    ].map((match) => match[1]);
+    const releaseWorkflow = [
+      releaseEntry,
+      ...reusableRefs.map((ref) =>
+        readFileSync(path.join(repositoryRoot, ref), "utf8"),
+      ),
+    ].join("\n");
     const identity = readFileSync(
       path.join(repositoryRoot, "docs", "release", "release-identity.md"),
       "utf8",

@@ -1,7 +1,14 @@
 #!/usr/bin/env node
 
 import { createHash } from "node:crypto";
-import { cpSync, lstatSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  lstatSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -29,6 +36,10 @@ export const OFFLINE_RETURN_WORKFLOW_PATH =
 // Native build jobs do not execute these paths. release.yml is further pinned:
 // its product build jobs must stay byte-identical except the admission gate.
 export const WORKFLOW_ONLY_PATHS = Object.freeze([
+  ".github/workflows/_reusable-build-macos.yml",
+  ".github/workflows/_reusable-build-windows.yml",
+  ".github/workflows/_reusable-publish.yml",
+  ".github/workflows/_reusable-verify-sign.yml",
   ".github/workflows/release.yml",
   ".trellis/spec/backend/github-release-workflow.md",
   "docs/fyagent/development/ci-release/release.md",
@@ -69,10 +80,18 @@ const PRODUCT_JOBS = Object.freeze([
 ]);
 const BUILD_WINDOWS_SKIP_IF =
   "    if: needs.eligibility.outputs.windows_byte_source != 'offline-sealed'\n";
+const BUILD_WINDOWS_SKIP_IF_REUSABLE =
+  "    if: inputs.windows_byte_source != 'offline-sealed'\n";
 const FORMAL_REBUILD_IF =
   "    if: needs.eligibility.outputs.release_mode == 'formal' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')\n";
 const FORMAL_REBUILD_IF_WITH_GATE =
   "    if: \"${{ !cancelled() && needs.eligibility.result == 'success' && needs['pin-release-build-inputs'].result == 'success' && needs.eligibility.outputs.release_mode == 'formal' && needs.eligibility.outputs.windows_byte_source != 'offline-sealed' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}\"\n";
+const FORMAL_REBUILD_IF_REUSABLE =
+  "    if: inputs.release_mode == 'formal' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')\n";
+const FORMAL_REBUILD_IF_WITH_GATE_REUSABLE =
+  "    if: \"${{ !cancelled() && inputs.eligibility_result == 'success' && inputs.pin_result == 'success' && inputs.release_mode == 'formal' && inputs.windows_byte_source != 'offline-sealed' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}\"\n";
+const FORMAL_REBUILD_IF_WITH_GATE_SEAL_REUSABLE =
+  "    if: \"${{ !cancelled() && inputs.eligibility_result == 'success' && inputs.pin_result == 'success' && inputs.sign_windows_result == 'success' && inputs.release_mode == 'formal' && inputs.windows_byte_source != 'offline-sealed' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}\"\n";
 const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
 const SOURCE_SHA_PATTERN = /^[0-9a-f]{40}$/u;
 const RUN_ID_PATTERN = /^[1-9][0-9]{0,18}$/u;
@@ -339,6 +358,121 @@ function assertWorkflowOnlyDiff(diffStatusText) {
   return [...new Set(paths)].sort((left, right) => left.localeCompare(right, "en"));
 }
 
+const LOCAL_REUSABLE_WORKFLOW_REF =
+  /^\.\/\.github\/workflows\/(_reusable-[a-z0-9-]+\.yml)$/u;
+const JOB_USES_LINE = /^    uses:\s+(\S+?)(?:\s+#.*)?\s*$/mu;
+
+function assertRegularFile(filePath, label) {
+  let stats;
+  try {
+    stats = lstatSync(filePath);
+  } catch (error) {
+    fail(
+      `${label} is missing: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  assert(
+    stats.isFile() && !stats.isSymbolicLink(),
+    `${label} must be a regular file (symlinks are forbidden)`,
+  );
+}
+
+function splitWorkflowJobBlocks(source) {
+  const jobsMarker = "\njobs:\n";
+  const jobsStart = source.indexOf(jobsMarker);
+  assert(jobsStart >= 0, "Release workflow is missing jobs mapping");
+  const jobsBody = source.slice(jobsStart + jobsMarker.length);
+  const lines = jobsBody.split("\n");
+  const starts = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!/^  \S/u.test(line) || /^  #/u.test(line)) continue;
+    const match = /^  ([A-Za-z0-9_-]+):$/u.exec(line);
+    assert(match, `Unsupported Release job key header: ${line.trimEnd()}`);
+    starts.push({ id: match[1], lineIndex: index });
+  }
+  return starts.map((entry, index) => {
+    const endLine =
+      index + 1 < starts.length ? starts[index + 1].lineIndex : lines.length;
+    const block = lines.slice(entry.lineIndex, endLine).join("\n").trimEnd();
+    return { id: entry.id, block };
+  });
+}
+
+export function resolveReleaseWorkflowText(workflowPath) {
+  const entryPath = path.resolve(workflowPath);
+  assertRegularFile(entryPath, "release workflow");
+  const entryText = readTextFile(entryPath, "release workflow");
+  const normalizedEntry = entryText.replace(/\r\n/gu, "\n");
+  const entryJobs = splitWorkflowJobBlocks(normalizedEntry);
+  const entryHasJobUses = entryJobs.some(({ block }) =>
+    JOB_USES_LINE.test(block),
+  );
+  if (!entryHasJobUses) return entryText;
+
+  // Entry lives at <repo>/.github/workflows/<name>.yml
+  const repoRoot = path.resolve(path.dirname(entryPath), "..", "..");
+  const workflowsRoot = path.join(repoRoot, ".github", "workflows");
+  const realWorkflowsRoot = realpathSync(workflowsRoot);
+  const visited = new Set([path.basename(entryPath)]);
+  const seenJobIds = new Set();
+  const implementationJobBlocks = [];
+
+  const queue = [];
+  const collectJobs = (jobs, label) => {
+    for (const { id, block } of jobs) {
+      const usesMatch = JOB_USES_LINE.exec(block);
+      if (usesMatch) {
+        const ref = usesMatch[1];
+        const localMatch = LOCAL_REUSABLE_WORKFLOW_REF.exec(ref);
+        assert(
+          localMatch !== null,
+          `Invalid reusable workflow reference in ${label}/${id}: ${ref}`,
+        );
+        queue.push(ref);
+        continue;
+      }
+      assert(
+        !seenJobIds.has(id),
+        `Release workflow contains more than one ${id} job`,
+      );
+      seenJobIds.add(id);
+      implementationJobBlocks.push(block);
+    }
+  };
+
+  collectJobs(entryJobs, path.basename(entryPath));
+  while (queue.length > 0) {
+    const ref = queue.shift();
+    const localMatch = LOCAL_REUSABLE_WORKFLOW_REF.exec(ref);
+    assert(localMatch !== null, `Invalid local reusable workflow reference: ${ref}`);
+    const targetPath = path.resolve(repoRoot, ref);
+    const relativeToWorkflows = path.relative(workflowsRoot, targetPath);
+    assert(
+      relativeToWorkflows &&
+        !relativeToWorkflows.startsWith("..") &&
+        !path.isAbsolute(relativeToWorkflows) &&
+        /^_reusable-[a-z0-9-]+\.yml$/u.test(relativeToWorkflows),
+      `Invalid local reusable workflow reference: ${ref}`,
+    );
+    if (visited.has(relativeToWorkflows)) continue;
+    visited.add(relativeToWorkflows);
+    assertRegularFile(targetPath, ref);
+    const realTargetPath = realpathSync(targetPath);
+    const realRelative = path.relative(realWorkflowsRoot, realTargetPath);
+    assert(
+      realRelative &&
+        !realRelative.startsWith("..") &&
+        !path.isAbsolute(realRelative) &&
+        /^_reusable-[a-z0-9-]+\.yml$/u.test(realRelative),
+      `Reusable workflow escapes workflows root: ${ref}`,
+    );
+    const reusableText = readTextFile(targetPath, ref).replace(/\r\n/gu, "\n");
+    collectJobs(splitWorkflowJobBlocks(reusableText), relativeToWorkflows);
+  }
+  return `name: Release\n\njobs:\n${implementationJobBlocks.join("\n")}\n`;
+}
+
 export function extractWorkflowJob(workflowText, name) {
   assert(typeof workflowText === "string", "Release workflow must be text");
   const source = workflowText.endsWith("\n")
@@ -360,17 +494,36 @@ export function extractWorkflowJob(workflowText, name) {
 function normalizeProductJob(name, block) {
   if (name === "build-windows") {
     assert(
-      block.split(BUILD_WINDOWS_SKIP_IF).length <= 2,
+      block.split(BUILD_WINDOWS_SKIP_IF).length <= 2 &&
+        block.split(BUILD_WINDOWS_SKIP_IF_REUSABLE).length <= 2,
       "build-windows admission gate is duplicated",
     );
-    return block.replace(BUILD_WINDOWS_SKIP_IF, "");
+    assert(
+      !(
+        block.includes(BUILD_WINDOWS_SKIP_IF) &&
+        block.includes(BUILD_WINDOWS_SKIP_IF_REUSABLE)
+      ),
+      "build-windows admission gate is duplicated",
+    );
+    return block
+      .replace(BUILD_WINDOWS_SKIP_IF, "")
+      .replace(BUILD_WINDOWS_SKIP_IF_REUSABLE, "");
   }
   if (name === "sign-windows-formal" || name === "seal-windows-formal") {
-    assert(
-      block.split(FORMAL_REBUILD_IF_WITH_GATE).length <= 2,
-      `${name} admission gate is duplicated`,
-    );
-    return block.replace(FORMAL_REBUILD_IF_WITH_GATE, FORMAL_REBUILD_IF);
+    const gates = [
+      [FORMAL_REBUILD_IF_WITH_GATE, FORMAL_REBUILD_IF],
+      [FORMAL_REBUILD_IF_WITH_GATE_REUSABLE, FORMAL_REBUILD_IF_REUSABLE],
+      [FORMAL_REBUILD_IF_WITH_GATE_SEAL_REUSABLE, FORMAL_REBUILD_IF_REUSABLE],
+    ];
+    let matches = 0;
+    let normalized = block;
+    for (const [withGate, withoutGate] of gates) {
+      const count = normalized.split(withGate).length - 1;
+      matches += count;
+      if (count > 0) normalized = normalized.replace(withGate, withoutGate);
+    }
+    assert(matches <= 1, `${name} admission gate is duplicated`);
+    return normalized;
   }
   return block;
 }
@@ -896,13 +1049,11 @@ function runCli(args = process.argv.slice(2)) {
       artifactLsTree: readTextFile(optionValue(options, "--artifact-tree"), "artifact tree"),
       releaseLsTree: readTextFile(optionValue(options, "--release-tree"), "release tree"),
       diffStatus: readTextFile(optionValue(options, "--diff"), "release diff"),
-      artifactWorkflow: readTextFile(
+      artifactWorkflow: resolveReleaseWorkflowText(
         optionValue(options, "--artifact-workflow"),
-        "artifact workflow",
       ),
-      releaseWorkflow: readTextFile(
+      releaseWorkflow: resolveReleaseWorkflowText(
         optionValue(options, "--release-workflow"),
-        "release workflow",
       ),
       preflightRun: readJsonFile(optionValue(options, "--preflight-run"), "preflight run"),
       offlineRun: readJsonFile(optionValue(options, "--offline-run"), "offline run"),
@@ -948,13 +1099,11 @@ function runCli(args = process.argv.slice(2)) {
       artifactLsTree: readTextFile(optionValue(options, "--artifact-tree"), "artifact tree"),
       releaseLsTree: readTextFile(optionValue(options, "--release-tree"), "release tree"),
       diffStatus: readTextFile(optionValue(options, "--diff"), "release diff"),
-      artifactWorkflow: readTextFile(
+      artifactWorkflow: resolveReleaseWorkflowText(
         optionValue(options, "--artifact-workflow"),
-        "artifact workflow",
       ),
-      releaseWorkflow: readTextFile(
+      releaseWorkflow: resolveReleaseWorkflowText(
         optionValue(options, "--release-workflow"),
-        "release workflow",
       ),
       preflightRun: readJsonFile(optionValue(options, "--preflight-run"), "preflight run"),
       offlineRun: readJsonFile(optionValue(options, "--offline-run"), "offline run"),

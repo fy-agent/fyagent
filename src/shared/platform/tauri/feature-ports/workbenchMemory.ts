@@ -64,6 +64,7 @@ export function createWorkbenchMemoryPort(): WorkbenchMemoryPort {
       }
       const parsed = parseWorkbenchMemorySnapshot(raw, sanitizedScope.value, {
         requireRevision: true,
+        update: sanitizedRequest.value,
       });
       return parsed.ok ? parsed.value : rejectCode(parsed.error);
     },

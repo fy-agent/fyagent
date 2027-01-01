@@ -53,16 +53,107 @@ fn trusted_alias(path: &Path, lexical: &Path, link: &fs::Metadata) -> Result<Pat
 }
 
 #[cfg(target_os = "windows")]
+fn require_safe_access(
+    file: &File,
+    user: windows::Win32::Security::PSID,
+    require_user_owner: bool,
+) -> Result<(), AppError> {
+    use std::{mem::offset_of, os::windows::io::AsRawHandle};
+    use windows::{
+        core::Owned,
+        Win32::{
+            Foundation::{GENERIC_EXECUTE, GENERIC_READ, HANDLE, HLOCAL},
+            Security::{
+                Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+                EqualSid, GetAce, GetLengthSid, IsValidAcl, IsValidSid, IsWellKnownSid,
+                WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid,
+                ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+                OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SID,
+            },
+            Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ},
+            System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
+        },
+    };
+    let mut owner = PSID::default();
+    let mut acl = std::ptr::null_mut();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: owner and ACL borrow the same descriptor from this open handle.
+    let status = unsafe {
+        GetSecurityInfo(
+            HANDLE(file.as_raw_handle()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            Some(&mut acl),
+            None,
+            Some(&mut descriptor),
+        )
+    };
+    if status.0 != 0 || descriptor.0.is_null() {
+        return Err(rejected());
+    }
+    let _descriptor = unsafe { Owned::new(HLOCAL(descriptor.0)) };
+    let system = |sid| unsafe {
+        IsWellKnownSid(sid, WinLocalSystemSid).as_bool()
+            || IsWellKnownSid(sid, WinBuiltinAdministratorsSid).as_bool()
+    };
+    if owner.0.is_null()
+        || !unsafe { IsValidSid(owner) }.as_bool()
+        || (unsafe { EqualSid(owner, user) }.is_err() && (require_user_owner || !system(owner)))
+        || acl.is_null()
+        || !unsafe { IsValidAcl(acl) }.as_bool()
+    {
+        return Err(rejected());
+    }
+    // Only read/traverse rights are safe for arbitrary principals. This also
+    // excludes generic write/all, DELETE_CHILD, and changes to owner or DACL.
+    let read_only =
+        FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0 | GENERIC_READ.0 | GENERIC_EXECUTE.0;
+    for index in 0..u32::from(unsafe { (*acl).AceCount }) {
+        let mut ace = std::ptr::null_mut();
+        // SAFETY: GetAce bounds the header within the live, validated ACL.
+        unsafe { GetAce(acl, index, &mut ace) }.map_err(|_| rejected())?;
+        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+        match u32::from(header.AceType) {
+            ACCESS_DENIED_ACE_TYPE => continue,
+            ACCESS_ALLOWED_ACE_TYPE => (),
+            _ => return Err(rejected()),
+        }
+        let size = usize::from(header.AceSize);
+        let offset = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+        if size < offset + offset_of!(SID, SubAuthority) {
+            return Err(rejected());
+        }
+        // SAFETY: the mask and fixed SID header fit; check the variable-length
+        // SID before comparing it to any trusted principal.
+        let entry = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+        let sid = PSID(unsafe { ace.cast::<u8>().add(offset).cast() });
+        if !unsafe { IsValidSid(sid) }.as_bool()
+            || unsafe { GetLengthSid(sid) } as usize > size - offset
+        {
+            return Err(rejected());
+        }
+        if entry.Mask & !read_only != 0
+            && unsafe { EqualSid(sid, user) }.is_err()
+            && !system(sid)
+            && !(header.AceFlags & INHERIT_ONLY_ACE.0 as u8 != 0
+                && unsafe { IsWellKnownSid(sid, WinCreatorOwnerSid) }.as_bool())
+        {
+            return Err(rejected());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
 fn trusted_alias(path: &Path, lexical: &Path, _: &fs::Metadata) -> Result<PathBuf, AppError> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::os::windows::fs::OpenOptionsExt;
     use windows::{
         core::{Owned, PCWSTR},
         Win32::{
-            Foundation::{HANDLE, HLOCAL},
-            Security::{
-                Authorization::{ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT},
-                EqualSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-            },
+            Foundation::HLOCAL,
+            Security::{Authorization::ConvertStringSidToSidW, PSID},
             Storage::FileSystem::{
                 FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
@@ -100,33 +191,8 @@ fn trusted_alias(path: &Path, lexical: &Path, _: &fs::Metadata) -> Result<PathBu
             .open(dir)
             .map_err(|_| rejected())
     };
-    let require_owner = |file: &File| -> Result<(), AppError> {
-        let mut owner = PSID::default();
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: owner points into the returned descriptor, retained until after EqualSid.
-        let status = unsafe {
-            GetSecurityInfo(
-                HANDLE(file.as_raw_handle()),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION,
-                Some(&mut owner),
-                None,
-                None,
-                None,
-                Some(&mut descriptor),
-            )
-        };
-        if status.0 != 0 || descriptor.0.is_null() {
-            return Err(rejected());
-        }
-        let _descriptor = unsafe { Owned::new(HLOCAL(descriptor.0)) };
-        if owner.0.is_null() {
-            return Err(rejected());
-        }
-        unsafe { EqualSid(owner, expected) }.map_err(|_| rejected())
-    };
     let link = open(path, false)?;
-    require_owner(&link)?;
+    require_safe_access(&link, expected, true)?;
     // read_link accepts junctions and symbolic links, not arbitrary reparse providers.
     let destination = fs::read_link(path).map_err(|_| rejected())?;
     let target = fs::canonicalize(path).map_err(|_| rejected())?;
@@ -136,23 +202,48 @@ fn trusted_alias(path: &Path, lexical: &Path, _: &fs::Metadata) -> Result<PathBu
     let direct_target = open(&direct, false)?;
     let identity = |file: &File| Identity::of(file).map_err(|_| rejected());
     let metadata = actual.metadata().map_err(|_| rejected())?;
+    let target_id = identity(&actual)?;
     if !metadata.is_dir()
         || super::recovery::is_link(&metadata)
-        || identity(&actual)? != identity(&followed)?
-        || identity(&actual)? != identity(&direct_target)?
+        || target_id != identity(&followed)?
+        || target_id != identity(&direct_target)?
     {
         return Err(rejected());
     }
-    require_owner(&actual)?;
+    require_safe_access(&actual, expected, true)?;
     if root != lexical {
-        // Compare the frozen root by volume/file ID, not by drive-letter spelling.
+        // A writable parent can replace a protected child. Verify both sides
+        // through the frozen home by volume/file ID, not drive-letter spelling.
         let boundary = identity(&open(root, true)?)?;
-        if !target.ancestors().any(|dir| {
-            open(dir, false)
-                .and_then(|file| identity(&file))
-                .is_ok_and(|id| id == boundary)
-        }) {
-            return Err(rejected());
+        let check_parents = |child: &Path| {
+            for dir in child.ancestors().skip(1) {
+                let file = open(dir, false)?;
+                let meta = file.metadata().map_err(|_| rejected())?;
+                let id = identity(&file)?;
+                if super::recovery::is_link(&meta) {
+                    // A destination may spell the checked home junction, but
+                    // must not hide a second, unchecked reparse point.
+                    if id == identity(&open(root, false)?)? {
+                        return require_safe_access(&file, expected, true);
+                    }
+                    return Err(rejected());
+                }
+                if !meta.is_dir() {
+                    return Err(rejected());
+                }
+                require_safe_access(&file, expected, false)?;
+                if id == boundary {
+                    return Ok(());
+                }
+            }
+            Err(rejected())
+        };
+        check_parents(path)?;
+        if target_id != boundary {
+            check_parents(&target)?;
+            if direct != target {
+                check_parents(&direct)?;
+            }
         }
     }
     Ok(target)
@@ -397,11 +488,12 @@ fn review_home_alias_under_system_alias() {
 fn review_home_junction_and_external_child() {
     use std::os::windows::process::CommandExt;
     let base = tempfile::tempdir().unwrap();
-    fs::create_dir(base.path().join("real")).unwrap();
-    fs::create_dir(base.path().join("real").join("inside")).unwrap();
+    fs::create_dir_all(base.path().join(r"real\links")).unwrap();
+    fs::create_dir_all(base.path().join(r"real\storage\inside")).unwrap();
     fs::create_dir(base.path().join("outside")).unwrap();
     let junction = |name: &str, destination: &str| {
-        let result = std::process::Command::new("cmd.exe")
+        let command = crate::windows_runtime::system_command_path().unwrap();
+        let result = std::process::Command::new(command)
             .creation_flags(0x08000000)
             .current_dir(base.path())
             .args(["/d", "/c", "mklink", "/J", name, destination])
@@ -410,64 +502,123 @@ fn review_home_junction_and_external_child() {
         assert!(result.status.success());
     };
     junction("home", "real");
-    junction(r"real\local", r"real\inside");
+    junction(r"real\links\local", r"real\storage\inside");
+    junction(r"real\redirect", r"real\storage");
+    junction(r"real\indirect", r"real\redirect\inside");
     junction(r"real\escape", "outside");
     let home = base.path().join("home");
     let _home = super::TestHomeGuard::set(&home);
-    // An elevated process can assign Administrators as the default owner.
-    // Create the user-owned fixture explicitly, including the junctions
-    // themselves. Keep the runtime SID check identical in both environments.
-    let (user, default_owner) = crate::windows_runtime::test_snapshot_sids().unwrap();
-    if user != default_owner {
-        for name in [
-            "home",
-            "real",
-            r"real\local",
-            r"real\inside",
-            r"real\escape",
-            "outside",
-        ] {
-            set_fixture_owner(&base.path().join(name), &user);
-        }
+    let (user, _) = crate::windows_runtime::test_snapshot_sids().unwrap();
+    for name in [
+        "home",
+        "real",
+        r"real\links",
+        r"real\links\local",
+        r"real\storage",
+        r"real\storage\inside",
+        r"real\redirect",
+        r"real\indirect",
+        r"real\escape",
+        "outside",
+    ] {
+        set_fixture_owner(&base.path().join(name), &user);
     }
     assert_eq!(
         resolved_parent(&home).unwrap(),
         base.path().join("real").canonicalize().unwrap()
     );
-    assert_eq!(
-        resolved_parent(&home.join("local")).unwrap(),
-        base.path()
-            .join("real")
-            .join("inside")
-            .canonicalize()
-            .unwrap()
-    );
+    let local = home.join(r"links\local");
+    let inside = base
+        .path()
+        .join(r"real\storage\inside")
+        .canonicalize()
+        .unwrap();
+    assert_eq!(resolved_parent(&local).unwrap(), inside);
+    assert!(super::validate_user_file_path(&local).is_err());
     assert!(resolved_parent(&home.join("escape")).is_err());
+    set_fixture_access(&base.path().join(r"real\redirect"), &user, "FW");
+    assert!(resolved_parent(&home.join("indirect")).is_err());
+
+    // Change only one DACL at a time, including both sides of the junction.
+    for (name, rights) in [
+        (r"real\links\local", "FW"),
+        (r"real\storage\inside", "WD"),
+        (r"real\links", "0x40"), // FILE_DELETE_CHILD
+        (r"real\storage", "FA"),
+    ] {
+        let path = base.path().join(name);
+        set_fixture_access(&path, &user, rights);
+        assert!(resolved_parent(&local).is_err(), "writable {name}");
+        set_fixture_owner(&path, &user);
+        assert_eq!(resolved_parent(&local).unwrap(), inside);
+    }
 }
 
 #[cfg(all(test, target_os = "windows"))]
-fn set_fixture_owner(path: &Path, user: &str) {
+pub(crate) fn set_fixture_owner(path: &Path, user: &str) {
+    set_fixture_access(path, user, "FR");
+}
+
+#[cfg(all(test, target_os = "windows"))]
+fn set_fixture_access(path: &Path, user: &str, everyone: &str) {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows::{
         core::{Owned, PCWSTR},
         Win32::{
             Foundation::{HANDLE, HLOCAL},
             Security::{
-                Authorization::{ConvertStringSidToSidW, SetSecurityInfo, SE_FILE_OBJECT},
-                OWNER_SECURITY_INFORMATION, PSID,
+                Authorization::{
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo,
+                    SDDL_REVISION_1, SE_FILE_OBJECT,
+                },
+                GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, DACL_SECURITY_INFORMATION,
+                OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+                PSECURITY_DESCRIPTOR, PSID,
             },
             Storage::FileSystem::{
-                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, WRITE_OWNER,
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, READ_CONTROL, WRITE_DAC,
+                WRITE_OWNER,
             },
         },
     };
-    let encoded = user.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    // Elevated tokens can default to Administrators as owner. Pin both the
+    // owner and the DACL instead of relying on the temp directory's defaults.
+    let sddl = format!(
+        "O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;{everyone};;;WD)"
+    );
+    let encoded = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
     let mut sid = PSID::default();
-    // SAFETY: encoded is NUL-terminated and the allocated SID remains live until after SetSecurityInfo.
-    unsafe { ConvertStringSidToSidW(PCWSTR(encoded.as_ptr()), &mut sid) }.unwrap();
-    let _sid = unsafe { Owned::new(HLOCAL(sid.0)) };
+    let mut acl = std::ptr::null_mut();
+    let mut present = Default::default();
+    let mut defaulted = Default::default();
+    // SAFETY: the NUL-terminated SDDL yields an owned descriptor. Both outputs
+    // borrow its storage until SetSecurityInfo returns.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(encoded.as_ptr()),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+        .unwrap();
+    }
+    let _descriptor = unsafe { Owned::new(HLOCAL(descriptor.0)) };
+    unsafe {
+        GetSecurityDescriptorOwner(descriptor, &mut sid, &mut defaulted).unwrap();
+        GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted).unwrap();
+    }
+    assert!(present.as_bool() && !acl.is_null());
+    let (_, default_owner) = crate::windows_runtime::test_snapshot_sids().unwrap();
+    let mut access = READ_CONTROL | WRITE_DAC;
+    let mut flags = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+    let owner = (default_owner != user).then(|| {
+        access |= WRITE_OWNER;
+        flags |= OWNER_SECURITY_INFORMATION;
+        sid
+    });
     let file = fs::OpenOptions::new()
-        .access_mode(WRITE_OWNER.0)
+        .access_mode(access.0)
         .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
         .open(path)
         .unwrap();
@@ -476,12 +627,12 @@ fn set_fixture_owner(path: &Path, user: &str) {
         SetSecurityInfo(
             HANDLE(file.as_raw_handle()),
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            Some(sid),
+            flags,
+            owner,
             None,
-            None,
+            Some(acl),
             None,
         )
     };
-    assert_eq!(status.0, 0, "could not set temporary directory owner");
+    assert_eq!(status.0, 0, "could not secure temporary directory");
 }

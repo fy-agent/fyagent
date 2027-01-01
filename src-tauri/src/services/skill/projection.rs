@@ -195,18 +195,15 @@ impl SkillService {
     }
 
     /// 获取当前同步方式配置
-    fn get_sync_method() -> SyncMethod {
+    pub(super) fn get_sync_method() -> SyncMethod {
         crate::settings::get_skill_sync_method()
     }
 
     /// 同步 Skill 到应用目录（使用 symlink 或 copy）
     ///
-    /// 根据配置和平台选择最佳同步方式：
-    /// - Auto: 优先尝试 symlink，失败时回退到 copy
-    /// - Symlink: 仅使用 symlink
-    /// - Copy: 仅使用文件复制
+    /// 固定复制目标始终使用普通目录。其他目标仅在明确选择 Symlink 时创建链接。
     pub fn sync_to_app_dir(directory: &str, app: &SkillTargetId) -> Result<()> {
-        Self::sync_skill_projection_inner(directory, app, false, false)
+        Self::sync_skill_projection_inner(directory, app, false, false, Self::get_sync_method())
     }
 
     pub(super) fn sync_skill_projection(
@@ -214,14 +211,21 @@ impl SkillService {
         app: &SkillTargetId,
         previously_enabled: bool,
     ) -> Result<()> {
-        Self::sync_skill_projection_inner(directory, app, previously_enabled, !app.requires_copy())
+        Self::sync_skill_projection_inner(
+            directory,
+            app,
+            previously_enabled,
+            !app.requires_copy(),
+            Self::get_sync_method(),
+        )
     }
 
-    fn sync_skill_projection_inner(
+    pub(super) fn sync_skill_projection_inner(
         directory: &str,
         app: &SkillTargetId,
         previously_enabled: bool,
         allow_current_link: bool,
+        sync_method: SyncMethod,
     ) -> Result<()> {
         // directory 可能来自被污染的 DB 行（如同步导入的远端快照），join 前必须校验。
         let directory = Self::require_valid_directory(directory)?;
@@ -251,31 +255,9 @@ impl SkillService {
 
         fs::create_dir_all(&app_dir)?;
 
-        let sync_method = Self::get_sync_method();
-
         match sync_method {
-            SyncMethod::Auto => {
-                if dest.exists() && !Self::is_symlink(&dest) {
-                    Self::replace_dest_with_copy(&source, &dest, &directory, previously_enabled)?;
-                    log::debug!("Skill {directory} 已通过复制同步到 {app:?}");
-                    return Ok(());
-                }
-
-                // 优先尝试 symlink
-                match Self::create_symlink(&source, &dest) {
-                    Ok(()) => {
-                        log::debug!("Skill {directory} 已通过 symlink 同步到 {app:?}");
-                        return Ok(());
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "Symlink 创建失败，将回退到文件复制: {} -> {}. 错误: {err:#}",
-                            source.display(),
-                            dest.display()
-                        );
-                    }
-                }
-                // Fallback 到 copy
+            // 所有已有链接均受只读保护，自动创建链接会使新分配无法正常停用。
+            SyncMethod::Auto | SyncMethod::Copy => {
                 Self::replace_dest_with_copy(&source, &dest, &directory, previously_enabled)?;
                 log::debug!("Skill {directory} 已通过复制同步到 {app:?}");
             }
@@ -285,10 +267,6 @@ impl SkillService {
                 }
                 Self::create_symlink(&source, &dest)?;
                 log::debug!("Skill {directory} 已通过 symlink 同步到 {app:?}");
-            }
-            SyncMethod::Copy => {
-                Self::replace_dest_with_copy(&source, &dest, &directory, previously_enabled)?;
-                log::debug!("Skill {directory} 已通过复制同步到 {app:?}");
             }
         }
 

@@ -192,6 +192,18 @@ struct ReportedConflicts {
 }
 static REPORTED: Mutex<VecDeque<ReportedConflicts>> = Mutex::new(VecDeque::new());
 
+fn forget_conflicts(id: &str) {
+    REPORTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|entry| entry.id != id);
+}
+
+fn unrestorable(id: &str) -> AppError {
+    forget_conflicts(id);
+    error("snapshot_unrestorable")
+}
+
 fn remember_conflicts(
     id: &str,
     paths: &[String],
@@ -322,13 +334,9 @@ fn undo_reviewed_at(
     );
     let mut writes = vec![];
     let mut conflicts = vec![];
-    let mut unrestorable = false;
     let guarded_config = document.get("kind").and_then(Value::as_str) == Some("configWrite");
-    if guarded_config {
-        if let Some(conflict) = super::config_write::newer_owner(&db, &cipher, id, &document)? {
-            conflicts.push(conflict);
-            unrestorable = true;
-        }
+    if guarded_config && super::config_write::newer_owner(&db, &cipher, id, &document)?.is_some() {
+        return Err(unrestorable(id));
     }
     let reviewed = if force {
         REPORTED
@@ -388,37 +396,38 @@ fn undo_reviewed_at(
                         | "config_file_size_or_type_invalid"
                 ) =>
             {
-                conflicts.push(config::display_user_path(&path));
-                unrestorable = true;
-                continue;
+                return Err(unrestorable(id));
             }
             Err(err) => return Err(err),
         };
         if current.as_deref().is_some_and(private_image::rotating) {
-            conflicts.push(config::display_user_path(&path));
-            unrestorable = true;
-            continue;
+            return Err(unrestorable(id));
         }
         let observed = digest(current.as_deref());
         let codex_config =
             codex_provider && path.file_name().is_some_and(|name| name == "config.toml");
         if codex_config && path != crate::codex_config::get_codex_config_path() {
-            conflicts.push(config::display_user_path(&path));
-            unrestorable = true;
+            return Err(unrestorable(id));
         }
         if (guarded_assignment || guarded_headers || codex_config || guarded_config)
             && newer_file_owner(&db, &row.get::<_, String>(0)?, id)?
         {
             // A later operation still owns this file, even when it reproduced
             // exactly the same bytes. Undo that operation first.
-            conflicts.push(config::display_user_path(&path));
-            unrestorable = true;
+            return Err(unrestorable(id));
         }
         if row.get::<_, Option<String>>(2)? != observed {
-            if force && (guarded_assignment || review.is_some()) && !was_shown(&path, &observed) {
-                unrestorable = true;
+            let display = config::display_user_path(&path);
+            if guarded_headers
+                || guarded_config
+                || (force
+                    && (guarded_assignment || review.is_some())
+                    && confirmed.contains(&display)
+                    && !was_shown(&path, &observed))
+            {
+                return Err(unrestorable(id));
             }
-            conflicts.push(config::display_user_path(&path));
+            conflicts.push(display);
         }
         let encoded: Vec<u8> = row.get(1)?;
         let preimage = cipher.open_file(
@@ -437,8 +446,7 @@ fn undo_reviewed_at(
                 current.as_deref(),
             )
         {
-            conflicts.push(config::display_user_path(&path));
-            unrestorable = true;
+            return Err(unrestorable(id));
         }
         writes.push(ChangeSnapshotFileEntry {
             path,
@@ -452,46 +460,25 @@ fn undo_reviewed_at(
     let mut current_domain = Value::Null;
     if !document.is_null() {
         domain.verify_database_binding(&document, &snapshot.affected_paths)?;
-        conflicts.extend(domain.conflict_paths(&document)?);
-        match domain.preflight(&document, confirmed) {
-            Ok(current) => current_domain = current,
-            Err(AppError::Conflict(resource)) => {
-                if !conflicts.contains(&resource) {
-                    // The state changed during preflight. Include any other
-                    // newly changed resources in the replacement prompt.
-                    conflicts.extend(domain.conflict_paths(&document)?);
-                }
-                conflicts.push(resource);
-                unrestorable = true;
-            }
+        let drift = domain.conflict_paths(&document)?;
+        // Probe whether approval could resolve the observed drift. Only the
+        // caller's actual confirmation below can authorize a write.
+        current_domain = match domain.preflight(&document, &drift) {
+            Ok(current) => current,
+            Err(AppError::Conflict(_)) => return Err(unrestorable(id)),
             Err(err) => return Err(err),
+        };
+        if guarded_headers && !drift.is_empty() {
+            return Err(unrestorable(id));
         }
+        conflicts.extend(drift);
     }
     let mut trees = Vec::new();
     if document.get("kind").and_then(Value::as_str) == Some("skillAssignment") {
-        trees = match crate::services::skill::bulk_assignment::SkillAssignmentDomain::observed_trees(
+        trees = crate::services::skill::bulk_assignment::SkillAssignmentDomain::observed_trees(
             &document,
             &current_domain,
-        ) {
-            Ok(trees) => trees,
-            Err(AppError::Conflict(path)) if unrestorable && conflicts.contains(&path) => {
-                // A foreign projection link already blocked preflight. No
-                // approval can be bound to it, including an earlier prompt.
-                REPORTED
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|entry| entry.id != id);
-                conflicts.sort();
-                conflicts.dedup();
-                return Ok(UndoChangeSnapshotResult {
-                    status: "conflict".into(),
-                    snapshot,
-                    conflict_paths: conflicts,
-                    conflict_review_id: None,
-                });
-            }
-            Err(err) => return Err(err),
-        };
+        )?;
         for image in &trees {
             let display = config::display_user_path(&image.0);
             // Confirming a path neither releases another snapshot's ownership
@@ -502,19 +489,11 @@ fn undo_reviewed_at(
                     && confirmed.contains(&display)
                     && !was_shown(&image.0, &image.1))
             {
-                conflicts.push(display);
-                unrestorable = true;
+                return Err(unrestorable(id));
             }
         }
     }
-    // Guarded catalogue writes never overwrite an external edit, including
-    // when an older renderer resubmits a confirmed list of conflict paths.
-    if (guarded_headers || document.get("kind").and_then(Value::as_str) == Some("configWrite"))
-        && !conflicts.is_empty()
-    {
-        unrestorable = true;
-    }
-    if unrestorable || conflicts.iter().any(|path| !confirmed.contains(path)) {
+    if conflicts.iter().any(|path| !confirmed.contains(path)) {
         conflicts.sort();
         conflicts.dedup();
         let token = remember_conflicts(id, &conflicts, force, &writes, &trees);
@@ -588,10 +567,7 @@ fn undo_reviewed_at(
         }
         return Err(err);
     }
-    REPORTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|entry| entry.id != id);
+    forget_conflicts(id);
     Ok(UndoChangeSnapshotResult {
         status: "undone".into(),
         snapshot,
