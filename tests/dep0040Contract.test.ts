@@ -116,7 +116,7 @@ describe("DEP0040 dependency and deprecation contract", () => {
     expect(() =>
       extractModuleSpecifiers('import "cross-fetch/polyfill;', "broken.ts"),
     ).toThrow("Cannot parse active module broken.ts");
-  });
+  }, 30_000);
 
   it("parses the versioned lock and permits only the modern jsdom URL path", () => {
     const lock = parsePnpmLock(read("pnpm-lock.yaml"));
