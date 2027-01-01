@@ -499,7 +499,7 @@ describe("Codex Windows interactive-user contract", () => {
     expect(shellRegistryTests).toContain(
       "any_leaf_or_intermediate_symbolic_link_marker_rejects_the_traversal",
     );
-    expect(shellRegistryTests).toContain(
+    expect(shellRegistry).toContain(
       "isolated_native_open_link_accepts_normal_keys_and_rejects_link_components",
     );
     expect(shellRegistry).not.toContain("KEY_ALL_ACCESS");
