@@ -9,6 +9,13 @@ const read = (relativePath: string) =>
 const startup = read("src-tauri/src/windows_runtime/native.rs");
 const startupDomain = read("src-tauri/src/windows_runtime/mod.rs");
 const shellRegistry = read("src-tauri/src/windows_runtime/registry.rs");
+const shellRegistryTests = read(
+  "src-tauri/src/windows_runtime/registry/tests.rs",
+);
+const adapterTests = [
+  read("src-tauri/src/codex_desktop/platform/windows/tests/mod.rs"),
+  read("src-tauri/src/codex_desktop/platform/windows/tests/launch.rs"),
+].join("\n");
 const cargoManifest = read("src-tauri/Cargo.toml");
 const autoLaunch = read("src-tauri/src/auto_launch.rs");
 const envChecker = read("src-tauri/src/services/env_checker.rs");
@@ -489,10 +496,10 @@ describe("Codex Windows interactive-user contract", () => {
     expect(shellRegistry).toContain("REG_CREATED_NEW_KEY");
     expect(shellRegistry).toContain("REG_OPENED_EXISTING_KEY");
     expect(shellRegistry).toContain("drop(created_handle)");
-    expect(shellRegistry).toContain(
+    expect(shellRegistryTests).toContain(
       "any_leaf_or_intermediate_symbolic_link_marker_rejects_the_traversal",
     );
-    expect(shellRegistry).toContain(
+    expect(shellRegistryTests).toContain(
       "isolated_native_open_link_accepts_normal_keys_and_rejects_link_components",
     );
     expect(shellRegistry).not.toContain("KEY_ALL_ACCESS");
@@ -511,10 +518,7 @@ describe("Codex Windows interactive-user contract", () => {
   });
 
   it("keeps Windows-only test targets connected to their compile-time dependencies", () => {
-    const adapterTests = adapter.match(
-      /#\[cfg\(test\)\]\s+mod tests \{[\s\S]*$/,
-    )?.[0];
-    expect(adapterTests).toBeDefined();
+    expect(adapter).toContain("mod tests;");
     expect(adapterTests).toContain("SuggestedAction::ResolvePathConflict");
     expect(adapterTests).toMatch(
       /error::\{[^}]*InstallerErrorCode[^}]*SuggestedAction[^}]*\}/,
