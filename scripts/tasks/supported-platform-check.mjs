@@ -256,7 +256,7 @@ const DEVELOPMENT_HOST_CONTENT_RULE_IDS = new Set([
 ]);
 export const WINDOWS_SUBSYSTEM_SYNC_ADMISSION_PATHS = Object.freeze([
   "src-tauri/permissions/workspace-transfer.toml",
-  "src-tauri/src/commands/agent_catalog.rs",
+  "src-tauri/src/commands/agent_catalog/tests.rs",
   "src-tauri/src/commands/workspace_transfer.rs",
   "src-tauri/src/lib.rs",
   "src-tauri/src/services/remote_push/mod.rs",
@@ -475,7 +475,7 @@ export const RUST_ALLOWANCE_CONTRACT = Object.freeze([
   }),
   Object.freeze({
     id: "opencode-auth-json-mode-assert-unix",
-    file: "src-tauri/src/services/managed_auth/consumers/opencode.rs",
+    file: "src-tauri/src/services/managed_auth/consumers/opencode/inline_tests.rs",
     condition: "#[cfg(unix)]",
     next: "{",
   }),
@@ -639,7 +639,7 @@ export const RUST_ALLOWANCE_CONTRACT = Object.freeze([
   }),
   Object.freeze({
     id: "guarded-config-alias-test",
-    file: "src-tauri/src/config/recovery.rs",
+    file: "src-tauri/src/config/recovery/tests.rs",
     condition: "#[cfg(unix)]",
     next: "#[test]",
     block:
@@ -736,9 +736,16 @@ const RUST_CFG_MACRO_CONTRACT = Object.freeze(
     [
       "src-tauri/src/settings.rs",
       'cfg!(target_os="macos")',
-      2,
+      1,
       [
         'fn preferred_terminal_configuration() -> Option<PreferredTerminalConfiguration> { if cfg!(target_os = "macos") { Some(MACOS_PREFERRED_TERMINAL_CONFIGURATION) } else if cfg!(target_os = "windows") { Some(WINDOWS_PREFERRED_TERMINAL_CONFIGURATION) } else { None } }',
+      ],
+    ],
+    [
+      "src-tauri/src/settings/tests.rs",
+      'cfg!(target_os="macos")',
+      1,
+      [
         'if cfg!(target_os = "macos") { assert!(crate::session_manager::terminal::is_supported_terminal_target(&effective)); }',
       ],
     ],
@@ -954,7 +961,7 @@ const SYNTHETIC_OPENCODE_PATH =
 const SYNTHETIC_OPENCODE_RESULT_PATH =
   "research/session-recovery-20260921/opencode-synthetic-result.json";
 const SYNTHETIC_OPENCODE_NATIVE_PATH =
-  "src-tauri/src/session_manager/migrate/native/opencode.rs";
+  "src-tauri/src/session_manager/migrate/native/opencode/tests.rs";
 const SYNTHETIC_OPENCODE_SCOPE = `synthetic final-only native JSON import/export, isolated ${SURFACE_MARKERS.directoryConvention.toUpperCase()} stores`;
 const SYNTHETIC_OPENCODE_ISOLATION = `with tempfile.TemporaryDirectory(prefix='fyagent-opencode-session-') as folder:
     root = Path(folder)
@@ -969,32 +976,32 @@ const SYNTHETIC_OPENCODE_ISOLATION = `with tempfile.TemporaryDirectory(prefix='f
         (root/sub).mkdir()
     env['OPENCODE_DISABLE_MODELS_FETCH'] = 'true'
     env['OPENCODE_DISABLE_AUTOUPDATE'] = 'true'`;
-const SYNTHETIC_OPENCODE_NATIVE_GUARD = `    #[cfg(target_os = "macos")]
-    #[test]
-    #[ignore = "requires FYAGENT_OPENCODE_PROBE_ROOT and isolated native CLI harness"]
-    #[serial_test::serial]
-    fn isolated_actual_writer_create_only_probe() {
-        use std::cell::RefCell;
-        let root = PathBuf::from(
-            std::env::var_os("FYAGENT_OPENCODE_PROBE_ROOT").expect("explicit isolated probe root"),
+const SYNTHETIC_OPENCODE_NATIVE_GUARD = `#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires FYAGENT_OPENCODE_PROBE_ROOT and isolated native CLI harness"]
+#[serial_test::serial]
+fn isolated_actual_writer_create_only_probe() {
+    use std::cell::RefCell;
+    let root = PathBuf::from(
+        std::env::var_os("FYAGENT_OPENCODE_PROBE_ROOT").expect("explicit isolated probe root"),
+    );
+    assert!(root.is_absolute());
+    for key in [
+        "HOME",
+        "FYAGENT_TEST_HOME",
+        "OPENCODE_DB",
+        "OPENCODE_CONFIG_DIR",
+        "${SURFACE_MARKERS.directoryConvention.toUpperCase()}_CONFIG_HOME",
+        "${DATA_HOME_VARIABLE}",
+        "${SURFACE_MARKERS.directoryConvention.toUpperCase()}_CACHE_HOME",
+        "${SURFACE_MARKERS.directoryConvention.toUpperCase()}_STATE_HOME",
+        "TMPDIR",
+    ] {
+        assert!(
+            PathBuf::from(std::env::var_os(key).expect(key)).starts_with(&root),
+            "nonisolated {key}"
         );
-        assert!(root.is_absolute());
-        for key in [
-            "HOME",
-            "FYAGENT_TEST_HOME",
-            "OPENCODE_DB",
-            "OPENCODE_CONFIG_DIR",
-            "${SURFACE_MARKERS.directoryConvention.toUpperCase()}_CONFIG_HOME",
-            "${DATA_HOME_VARIABLE}",
-            "${SURFACE_MARKERS.directoryConvention.toUpperCase()}_CACHE_HOME",
-            "${SURFACE_MARKERS.directoryConvention.toUpperCase()}_STATE_HOME",
-            "TMPDIR",
-        ] {
-            assert!(
-                PathBuf::from(std::env::var_os(key).expect(key)).starts_with(&root),
-                "nonisolated {key}"
-            );
-        }`;
+    }`;
 const SUBSCRIPTION_TEST_HOME_GUARD = `struct TestHome(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
 impl TestHome {
     fn set(path: &std::path::Path) -> Self {
@@ -1073,7 +1080,7 @@ export const MACOS_POSIX_CONTRACT = Object.freeze([
   Object.freeze({
     id: "session-synthetic-opencode-native-test-module",
     file: SYNTHETIC_OPENCODE_NATIVE_PATH,
-    snippet: "#[cfg(test)]\nmod tests {\n    use super::*;",
+    snippet: "#![cfg(test)]\nuse super::*;",
   }),
   Object.freeze({
     id: "session-synthetic-opencode-native-guard",
@@ -1161,8 +1168,8 @@ export const MACOS_POSIX_CONTRACT = Object.freeze([
   }),
   Object.freeze({
     id: "workbuddy-subscription-plan-tests-module",
-    file: "src-tauri/src/services/workbuddy/subscription.rs",
-    snippet: "#[cfg(test)]\npub(crate) mod plan_tests {",
+    file: "src-tauri/src/services/workbuddy/subscription/plan_tests.rs",
+    snippet: "#![cfg(test)]\nuse super::*;",
   }),
   Object.freeze({
     id: "workbuddy-subscription-test-home-guard",
@@ -1273,9 +1280,9 @@ const DIRECTORY_OCCURRENCE_CONTRACT = Object.freeze(
       `std::env::set_var("${DATA_HOME_VARIABLE}", value);`,
       `std::env::remove_var("${DATA_HOME_VARIABLE}");`,
     ].map((snippet) => [
-      "src-tauri/src/services/workbuddy/subscription.rs",
+      "src-tauri/src/services/workbuddy/subscription/plan_tests.rs",
       snippet,
-      "#[cfg(test)]\npub(crate) mod plan_tests {",
+      "#![cfg(test)]\nuse super::*;",
     ]),
     ...[
       `let data_home = std::env::var_os("${DATA_HOME_VARIABLE}");`,
@@ -1313,15 +1320,15 @@ const DATA_HOME_REFERENCE_CONTRACT = Object.freeze(
       `#[cfg(target_os = "macos")] pub(crate) fn get_opencode_data_dir() -> PathBuf { resolve_opencode_data_dir( &crate::config::get_home_dir(), std::env::var_os(${DATA_HOME_IDENTIFIER}).as_deref(), ) }`,
     ],
     [
-      "src-tauri/src/opencode_config.rs",
+      "src-tauri/src/opencode_config/tests.rs",
       `let _data_home_guard = EnvVarGuard::remove(${DATA_HOME_IDENTIFIER});`,
     ],
     [
-      "src-tauri/src/opencode_config.rs",
+      "src-tauri/src/opencode_config/tests.rs",
       `let _guard = EnvVarGuard::set(${DATA_HOME_IDENTIFIER}, override_root.as_os_str());`,
     ],
     [
-      "src-tauri/src/opencode_config.rs",
+      "src-tauri/src/opencode_config/tests.rs",
       `let _ambient_guard = EnvVarGuard::set(${DATA_HOME_IDENTIFIER}, ambient_root.as_os_str());`,
     ],
     [

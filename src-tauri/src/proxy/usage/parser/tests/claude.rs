@@ -1,0 +1,746 @@
+#![cfg(test)]
+use super::*;
+
+#[test]
+fn transformed_usage_requires_original_field_evidence() {
+    let raw = serde_json::json!({"usage":{"prompt_tokens":5,"completion_tokens":1}});
+    let synthesized = serde_json::json!({"usage":{"input_tokens":5,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}});
+    let mut converted = TokenUsage::from_codex_response(&synthesized).unwrap();
+    assert!(converted.cache_read_reported);
+    converted.copy_reported_fields(TokenUsage::from_openai_response(&raw).as_ref());
+    assert!(converted.input_reported && converted.output_reported);
+    assert!(!converted.cache_read_reported);
+}
+
+#[test]
+fn cache_field_presence_distinguishes_measured_zero_from_omission() {
+    for (expected, details) in [
+        (false, serde_json::json!({})),
+        (
+            false,
+            serde_json::json!({"cached_tokens":null,"cache_write_tokens":"unknown"}),
+        ),
+        (
+            true,
+            serde_json::json!({"cached_tokens":0,"cache_write_tokens":0}),
+        ),
+    ] {
+        let response = serde_json::json!({"usage":{"prompt_tokens":8,"completion_tokens":1,"prompt_tokens_details": details}});
+        let parsed = TokenUsage::from_openai_response(&response).unwrap();
+        assert_eq!(
+            (parsed.cache_read_reported, parsed.cache_creation_reported),
+            (expected, expected)
+        );
+        assert_eq!(
+            (parsed.cache_read_tokens, parsed.cache_creation_tokens),
+            (0, 0)
+        );
+    }
+}
+
+#[test]
+fn response_ids_produce_scoped_dedup_keys_and_empty_ids_fall_back() {
+    let response = json!({
+        "id": "resp_123",
+        "model": "gpt-5.6",
+        "usage": { "input_tokens": 10, "output_tokens": 2 }
+    });
+    let usage = TokenUsage::from_codex_response(&response).unwrap();
+    assert_eq!(usage.message_id.as_deref(), Some("resp_123"));
+    assert_eq!(
+        usage.dedup_request_id(Some(("codex", "provider-a"))),
+        "session:codex:provider-a:resp_123"
+    );
+
+    let empty = json!({
+        "id": "",
+        "usage": { "input_tokens": 10, "output_tokens": 2 }
+    });
+    let empty_usage = TokenUsage::from_codex_response(&empty).unwrap();
+    assert!(empty_usage.message_id.is_none());
+    assert!(!empty_usage
+        .dedup_request_id(Some(("codex", "provider-a")))
+        .starts_with("session:"));
+}
+
+#[test]
+fn claude_apps_share_the_session_request_id_namespace() {
+    let usage = TokenUsage {
+        message_id: Some("msg_123".to_string()),
+        ..Default::default()
+    };
+
+    for app_type in ["claude", "claude-desktop"] {
+        assert_eq!(
+            usage.dedup_request_id(dedup_scope_for_app(app_type, "provider-a")),
+            "session:msg_123"
+        );
+    }
+    assert_eq!(
+        usage.dedup_request_id(dedup_scope_for_app("codex", "provider-a")),
+        "session:codex:provider-a:msg_123"
+    );
+}
+
+#[test]
+fn stream_parsers_recover_ids_from_envelope_chunks() {
+    let openai = vec![
+        json!({"id": "chatcmpl_123", "choices": []}),
+        json!({
+            "usage": { "prompt_tokens": 10, "completion_tokens": 2 },
+            "choices": []
+        }),
+    ];
+    assert_eq!(
+        TokenUsage::from_openai_stream_events(&openai)
+            .unwrap()
+            .message_id
+            .as_deref(),
+        Some("chatcmpl_123")
+    );
+
+    let gemini = vec![json!({
+        "responseId": "gemini_123",
+        "usageMetadata": { "promptTokenCount": 10, "totalTokenCount": 12 }
+    })];
+    assert_eq!(
+        TokenUsage::from_gemini_stream_chunks(&gemini)
+            .unwrap()
+            .message_id
+            .as_deref(),
+        Some("gemini_123")
+    );
+}
+
+#[test]
+fn test_claude_response_parsing() {
+    let response = json!({
+        "model": "claude-sonnet-4-20250514",
+        "usage": {
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "cache_read_input_tokens": 20,
+            "cache_creation_input_tokens": 10
+        }
+    });
+
+    let usage = TokenUsage::from_claude_response(&response).unwrap();
+    assert_eq!(usage.input_tokens, 100);
+    assert_eq!(usage.output_tokens, 50);
+    assert_eq!(usage.cache_read_tokens, 20);
+    assert_eq!(usage.cache_creation_tokens, 10);
+    assert_eq!(usage.model, Some("claude-sonnet-4-20250514".to_string()));
+}
+
+#[test]
+fn test_has_billable_tokens_gates_empty_usage() {
+    // 全 0 usage（如上游省略 usage 时合成的全 0 终止事件）不应计费——
+    // 这是 Codex 流式空行多记修复（D）的闸门依据。
+    assert!(!TokenUsage::default().has_billable_tokens());
+    // 仅有 cache_read 也属于真实计费 token，必须计入。
+    let only_cache = TokenUsage {
+        cache_read_tokens: 100,
+        ..Default::default()
+    };
+    assert!(only_cache.has_billable_tokens());
+    let normal = TokenUsage {
+        input_tokens: 10,
+        output_tokens: 5,
+        ..Default::default()
+    };
+    assert!(normal.has_billable_tokens());
+}
+
+#[test]
+fn test_claude_stream_cache_only_request_is_recorded() {
+    // P2 回归：完全缓存命中、无输出的流式请求（input==0 && output==0 但 cache_read>0）
+    // 是真实计费，必须保留——旧 gate `input>0 || output>0` 会把它丢弃。
+    let events = vec![
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_cacheonly",
+                "model": "claude-opus-4-8",
+                "usage": {
+                    "input_tokens": 0,
+                    "cache_read_input_tokens": 50000,
+                    "cache_creation_input_tokens": 0
+                }
+            }
+        }),
+        json!({
+            "type": "message_delta",
+            "usage": { "output_tokens": 0 }
+        }),
+    ];
+    let usage = TokenUsage::from_claude_stream_events(&events)
+        .expect("cache-only 流式请求必须被记录，不能被 input/output gate 丢弃");
+    assert_eq!(usage.input_tokens, 0);
+    assert_eq!(usage.output_tokens, 0);
+    assert_eq!(usage.cache_read_tokens, 50000);
+    assert_eq!(usage.message_id, Some("msg_cacheonly".to_string()));
+}
+
+#[test]
+fn test_codex_response_auto_returns_some_for_synthetic_all_zero() {
+    // P3 回归：上游非流式 Chat 省略 usage 时转换器合成的全 0 usage，from_codex_response_auto
+    // 仍返回 Some（字段存在、无 positivity check）——证明 handlers 必须用 has_billable_tokens
+    // 闸门才能挡住空行，单靠 `if let Some` 不够。
+    let synthetic = json!({
+        "usage": { "input_tokens": 0, "output_tokens": 0, "total_tokens": 0 }
+    });
+    let usage = TokenUsage::from_codex_response_auto(&synthetic)
+        .expect("全 0 usage 字段存在时 from_codex_response_auto 返回 Some");
+    assert!(
+        !usage.has_billable_tokens(),
+        "全 0 usage 必须被 has_billable_tokens 判为非计费，由 handlers 闸门跳过"
+    );
+}
+
+#[test]
+fn test_claude_response_parsing_no_model() {
+    let response = json!({
+        "usage": {
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "cache_read_input_tokens": 20,
+            "cache_creation_input_tokens": 10
+        }
+    });
+
+    let usage = TokenUsage::from_claude_response(&response).unwrap();
+    assert_eq!(usage.input_tokens, 100);
+    assert_eq!(usage.output_tokens, 50);
+    assert_eq!(usage.cache_read_tokens, 20);
+    assert_eq!(usage.cache_creation_tokens, 10);
+    assert_eq!(usage.model, None);
+}
+
+#[test]
+fn test_claude_stream_parsing() {
+    let events = vec![
+        json!({
+            "type": "message_start",
+            "message": {
+                "model": "claude-sonnet-4-20250514",
+                "usage": {
+                    "input_tokens": 100,
+                    "cache_read_input_tokens": 20,
+                    "cache_creation_input_tokens": 10
+                }
+            }
+        }),
+        json!({
+            "type": "message_delta",
+            "usage": {
+                "output_tokens": 50
+            }
+        }),
+    ];
+
+    let usage = TokenUsage::from_claude_stream_events(&events).unwrap();
+    assert_eq!(usage.input_tokens, 100);
+    assert_eq!(usage.output_tokens, 50);
+    assert_eq!(usage.cache_read_tokens, 20);
+    assert_eq!(usage.cache_creation_tokens, 10);
+    assert_eq!(usage.model, Some("claude-sonnet-4-20250514".to_string()));
+}
+
+#[test]
+fn test_claude_stream_parsing_no_model() {
+    let events = vec![
+        json!({
+            "type": "message_start",
+            "message": {
+                "usage": {
+                    "input_tokens": 100,
+                    "cache_read_input_tokens": 20,
+                    "cache_creation_input_tokens": 10
+                }
+            }
+        }),
+        json!({
+            "type": "message_delta",
+            "usage": {
+                "output_tokens": 50
+            }
+        }),
+    ];
+
+    let usage = TokenUsage::from_claude_stream_events(&events).unwrap();
+    assert_eq!(usage.input_tokens, 100);
+    assert_eq!(usage.output_tokens, 50);
+    assert_eq!(usage.cache_read_tokens, 20);
+    assert_eq!(usage.cache_creation_tokens, 10);
+    assert_eq!(usage.model, None);
+}
+
+#[test]
+fn test_gemini_response_parsing() {
+    let response = json!({
+        "modelVersion": "gemini-3-pro-high",
+        "usageMetadata": {
+            "promptTokenCount": 8383,
+            "candidatesTokenCount": 50,
+            "thoughtsTokenCount": 114,
+            "totalTokenCount": 8547,
+            "cachedContentTokenCount": 20
+        }
+    });
+
+    let usage = TokenUsage::from_gemini_response(&response).unwrap();
+    assert_eq!(usage.input_tokens, 8383);
+    // output_tokens = totalTokenCount - promptTokenCount = 8547 - 8383 = 164
+    assert_eq!(usage.output_tokens, 164);
+    assert_eq!(usage.cache_read_tokens, 20);
+    assert_eq!(usage.cache_creation_tokens, 0);
+    assert_eq!(usage.model, Some("gemini-3-pro-high".to_string()));
+}
+
+#[test]
+fn test_gemini_response_parsing_no_model() {
+    // 测试没有 modelVersion 字段的情况
+    let response = json!({
+        "usageMetadata": {
+            "promptTokenCount": 100,
+            "totalTokenCount": 150,
+            "cachedContentTokenCount": 20
+        }
+    });
+
+    let usage = TokenUsage::from_gemini_response(&response).unwrap();
+    assert_eq!(usage.input_tokens, 100);
+    // output_tokens = totalTokenCount - promptTokenCount = 150 - 100 = 50
+    assert_eq!(usage.output_tokens, 50);
+    assert_eq!(usage.cache_read_tokens, 20);
+    assert_eq!(usage.cache_creation_tokens, 0);
+    assert_eq!(usage.model, None);
+}
+
+#[test]
+fn test_gemini_response_with_thoughts() {
+    // 测试包含 thoughtsTokenCount 的实际响应
+    // 这是用户报告的真实场景
+    let response = json!({
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "text": "",
+                            "thoughtSignature": "EvcECvQE..."
+                        }
+                    ],
+                    "role": "model"
+                },
+                "finishReason": "STOP"
+            }
+        ],
+        "modelVersion": "gemini-3-pro-high",
+        "responseId": "yupTafqLDu-PjMcPhrOx4QQ",
+        "usageMetadata": {
+            "candidatesTokenCount": 50,
+            "promptTokenCount": 8383,
+            "thoughtsTokenCount": 114,
+            "totalTokenCount": 8547
+        }
+    });
+
+    let usage = TokenUsage::from_gemini_response(&response).unwrap();
+    assert_eq!(usage.input_tokens, 8383);
+    // output_tokens = totalTokenCount - promptTokenCount
+    // = 8547 - 8383 = 164 (包含 candidatesTokenCount 50 + thoughtsTokenCount 114)
+    assert_eq!(usage.output_tokens, 164);
+    assert_eq!(usage.cache_read_tokens, 0);
+    assert_eq!(usage.cache_creation_tokens, 0);
+    assert_eq!(usage.model, Some("gemini-3-pro-high".to_string()));
+}
+
+#[test]
+fn test_codex_response_parsing_cached_tokens_in_details() {
+    let response = json!({
+        "usage": {
+            "input_tokens": 1000,
+            "output_tokens": 500,
+            "input_tokens_details": {
+                "cached_tokens": 300
+            }
+        }
+    });
+
+    let usage = TokenUsage::from_codex_response(&response).unwrap();
+    // 非调整模式：input_tokens 保持原值，但应记录缓存命中
+    assert_eq!(usage.input_tokens, 1000);
+    assert_eq!(usage.output_tokens, 500);
+    assert_eq!(usage.cache_read_tokens, 300);
+}
+
+#[test]
+fn test_codex_response_parsing_cache_write_tokens_in_details() {
+    let response = json!({
+        "usage": {
+            "input_tokens": 1000,
+            "output_tokens": 500,
+            "input_tokens_details": {
+                "cached_tokens": 300,
+                "cache_write_tokens": 200
+            }
+        }
+    });
+
+    let usage = TokenUsage::from_codex_response(&response).unwrap();
+    assert_eq!(usage.input_tokens, 1000);
+    assert_eq!(usage.cache_read_tokens, 300);
+    assert_eq!(usage.cache_creation_tokens, 200);
+}
+
+#[test]
+fn test_openrouter_stream_parsing() {
+    // 测试 OpenRouter 转换后的流式响应解析
+    // OpenRouter 流式响应经过转换后，input_tokens 在 message_delta 中
+    let events = vec![
+        json!({
+            "type": "message_start",
+            "message": {
+                "model": "claude-sonnet-4-20250514",
+                "usage": {
+                    "input_tokens": 0,
+                    "output_tokens": 0
+                }
+            }
+        }),
+        json!({
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": "end_turn"
+            },
+            "usage": {
+                "input_tokens": 150,
+                "output_tokens": 75
+            }
+        }),
+    ];
+
+    let usage = TokenUsage::from_claude_stream_events(&events).unwrap();
+    assert_eq!(usage.input_tokens, 150);
+    assert_eq!(usage.output_tokens, 75);
+    assert_eq!(usage.model, Some("claude-sonnet-4-20250514".to_string()));
+}
+
+#[test]
+fn test_claude_stream_prefers_smaller_delta_input_and_cache_pair() {
+    // 部分 Anthropic-compatible provider 会在 message_start 给出包含缓存的总上下文，
+    // 再在 message_delta 给出修正后的 fresh input，需要以 delta usage 为准。
+    let events = vec![
+        json!({
+            "type": "message_start",
+            "message": {
+                "model": "qwen-max",
+                "usage": {
+                    "input_tokens": 200_000,
+                    "cache_read_input_tokens": 180_000,
+                    "cache_creation_input_tokens": 2_000
+                }
+            }
+        }),
+        json!({
+            "type": "message_delta",
+            "usage": {
+                "input_tokens": 80_000,
+                "output_tokens": 1_000,
+                "cache_read_input_tokens": 120_000,
+                "cache_creation_input_tokens": 500
+            }
+        }),
+    ];
+
+    let usage = TokenUsage::from_claude_stream_events(&events).unwrap();
+    assert_eq!(usage.input_tokens, 80_000);
+    assert_eq!(usage.output_tokens, 1_000);
+    assert_eq!(usage.cache_read_tokens, 120_000);
+    assert_eq!(usage.cache_creation_tokens, 500);
+    assert_eq!(usage.model, Some("qwen-max".to_string()));
+}
+
+#[test]
+fn test_claude_stream_updates_cache_pair_from_later_delta_input() {
+    // 有些 provider 会多次发送带 input 的 message_delta；一旦采用过 delta input，
+    // 后续相同/更小 input 的 delta 应继续更新同一块里的缓存计数。
+    let events = vec![
+        json!({
+            "type": "message_start",
+            "message": {
+                "model": "qwen-max",
+                "usage": {
+                    "input_tokens": 200_000,
+                    "cache_read_input_tokens": 180_000,
+                    "cache_creation_input_tokens": 2_000
+                }
+            }
+        }),
+        json!({
+            "type": "message_delta",
+            "usage": {
+                "input_tokens": 80_000,
+                "output_tokens": 100,
+                "cache_read_input_tokens": 110_000,
+                "cache_creation_input_tokens": 300
+            }
+        }),
+        json!({
+            "type": "message_delta",
+            "usage": {
+                "input_tokens": 80_000,
+                "output_tokens": 1_000,
+                "cache_read_input_tokens": 120_000,
+                "cache_creation_input_tokens": 500
+            }
+        }),
+    ];
+
+    let usage = TokenUsage::from_claude_stream_events(&events).unwrap();
+    assert_eq!(usage.input_tokens, 80_000);
+    assert_eq!(usage.output_tokens, 1_000);
+    assert_eq!(usage.cache_read_tokens, 120_000);
+    assert_eq!(usage.cache_creation_tokens, 500);
+    assert_eq!(usage.model, Some("qwen-max".to_string()));
+}
+
+#[test]
+fn test_claude_stream_keeps_start_when_delta_input_is_larger() {
+    // 正常 Anthropic 语义下，message_start 的 input_tokens 已经可信；
+    // 如果 delta input 变大，不应覆盖 start input/cache。
+    let events = vec![
+        json!({
+            "type": "message_start",
+            "message": {
+                "usage": {
+                    "input_tokens": 100,
+                    "cache_read_input_tokens": 20
+                }
+            }
+        }),
+        json!({
+            "type": "message_delta",
+            "usage": {
+                "input_tokens": 150,
+                "output_tokens": 75,
+                "cache_read_input_tokens": 30
+            }
+        }),
+    ];
+
+    let usage = TokenUsage::from_claude_stream_events(&events).unwrap();
+    assert_eq!(usage.input_tokens, 100);
+    assert_eq!(usage.output_tokens, 75);
+    assert_eq!(usage.cache_read_tokens, 20);
+}
+
+#[test]
+fn test_native_claude_stream_parsing() {
+    // 测试原生 Claude API 流式响应解析
+    // 原生 Claude API 的 input_tokens 在 message_start 中
+    let events = vec![
+        json!({
+            "type": "message_start",
+            "message": {
+                "model": "claude-sonnet-4-20250514",
+                "usage": {
+                    "input_tokens": 200,
+                    "cache_read_input_tokens": 50
+                }
+            }
+        }),
+        json!({
+            "type": "message_delta",
+            "usage": {
+                "output_tokens": 100
+            }
+        }),
+    ];
+
+    let usage = TokenUsage::from_claude_stream_events(&events).unwrap();
+    assert_eq!(usage.input_tokens, 200);
+    assert_eq!(usage.output_tokens, 100);
+    assert_eq!(usage.cache_read_tokens, 50);
+    assert_eq!(usage.model, Some("claude-sonnet-4-20250514".to_string()));
+}
+
+// ============================================================================
+// 智能 Codex 解析测试
+// ============================================================================
+
+#[test]
+fn test_codex_response_auto_openai_format() {
+    // OpenAI 格式 (prompt_tokens/completion_tokens)
+    let response = json!({
+        "model": "gpt-4o",
+        "usage": {
+            "prompt_tokens": 1000,
+            "completion_tokens": 500,
+            "prompt_tokens_details": {
+                "cached_tokens": 200
+            }
+        }
+    });
+
+    let usage = TokenUsage::from_codex_response_auto(&response).unwrap();
+    assert_eq!(usage.input_tokens, 1000);
+    assert_eq!(usage.output_tokens, 500);
+    assert_eq!(usage.cache_read_tokens, 200);
+    assert_eq!(usage.model, Some("gpt-4o".to_string()));
+}
+
+#[test]
+fn test_openai_response_deepseek_cache_hit_fields() {
+    // DeepSeek Chat 格式（issue #6073 关联）：缓存命中/未命中单列在文档化的
+    // prompt_cache_hit_tokens / prompt_cache_miss_tokens，prompt_tokens 含两者。
+    // 当上游只发这套文档字段、不镜像 prompt_tokens_details.cached_tokens 时
+    // （如部分中转），缺了本兜底缓存命中会被记 0、费用相对官网按全价虚高。
+    let response = json!({
+        "model": "deepseek-v4-flash",
+        "usage": {
+            "prompt_tokens": 1000,
+            "completion_tokens": 100,
+            "prompt_cache_hit_tokens": 600,
+            "prompt_cache_miss_tokens": 400,
+            "total_tokens": 1100
+        }
+    });
+
+    let usage = TokenUsage::from_openai_response(&response).unwrap();
+    assert_eq!(usage.input_tokens, 1000);
+    assert_eq!(usage.output_tokens, 100);
+    assert_eq!(usage.cache_read_tokens, 600);
+    assert_eq!(usage.cache_creation_tokens, 0);
+    assert_eq!(usage.model, Some("deepseek-v4-flash".to_string()));
+}
+
+#[test]
+fn openai_cache_read_prefers_standard_field_over_deepseek_specific() {
+    // 两套字段同现时标准字段权威（含显式 0：Some(0) 短路 or_else 链）——
+    // 顺位是有意设计：某中转若硬编码 cached_tokens: 0 又透传
+    // prompt_cache_hit_tokens，仍读 0，与本兜底合入前行为一致。
+    let response = json!({
+        "model": "deepseek-v4-flash",
+        "usage": {
+            "prompt_tokens": 1000,
+            "completion_tokens": 10,
+            "prompt_tokens_details": { "cached_tokens": 0 },
+            "prompt_cache_hit_tokens": 600
+        }
+    });
+    let usage = TokenUsage::from_openai_response(&response).unwrap();
+    assert_eq!(usage.cache_read_tokens, 0);
+}
+
+#[test]
+fn test_openai_stream_deepseek_cache_hit_fields() {
+    // 流式路径：usage 在末尾 chunk 上，DeepSeek 缓存命中同样要被提取。
+    let events = vec![
+        json!({
+            "id": "chatcmpl-ds",
+            "model": "deepseek-v4-flash",
+            "choices": [{"delta": {"content": "Hi"}}]
+        }),
+        json!({
+            "id": "chatcmpl-ds",
+            "model": "deepseek-v4-flash",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 800,
+                "completion_tokens": 50,
+                "prompt_cache_hit_tokens": 512,
+                "prompt_cache_miss_tokens": 288,
+                "total_tokens": 850
+            }
+        }),
+    ];
+
+    let usage = TokenUsage::from_openai_stream_events(&events).unwrap();
+    assert_eq!(usage.input_tokens, 800);
+    assert_eq!(usage.output_tokens, 50);
+    assert_eq!(usage.cache_read_tokens, 512);
+    assert_eq!(usage.message_id.as_deref(), Some("chatcmpl-ds"));
+}
+
+#[test]
+fn test_codex_response_auto_codex_format() {
+    // Codex 格式 (input_tokens/output_tokens)
+    let response = json!({
+        "model": "o3",
+        "usage": {
+            "input_tokens": 1000,
+            "output_tokens": 500,
+            "input_tokens_details": {
+                "cached_tokens": 300
+            }
+        }
+    });
+
+    let usage = TokenUsage::from_codex_response_auto(&response).unwrap();
+    // 记录原始 input_tokens，不调整
+    assert_eq!(usage.input_tokens, 1000);
+    assert_eq!(usage.output_tokens, 500);
+    assert_eq!(usage.cache_read_tokens, 300);
+    assert_eq!(usage.model, Some("o3".to_string()));
+}
+
+#[test]
+fn test_codex_stream_events_auto_codex_format() {
+    // Codex Responses API 流式格式 (response.completed 事件)
+    let events = vec![
+        json!({
+            "type": "response.created",
+            "response": {
+                "id": "resp_123"
+            }
+        }),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "model": "o3",
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 500,
+                    "input_tokens_details": {
+                        "cached_tokens": 200
+                    }
+                }
+            }
+        }),
+    ];
+
+    let usage = TokenUsage::from_codex_stream_events_auto(&events).unwrap();
+    // 记录原始 input_tokens，不调整
+    assert_eq!(usage.input_tokens, 1000);
+    assert_eq!(usage.output_tokens, 500);
+    assert_eq!(usage.cache_read_tokens, 200);
+    assert_eq!(usage.model, Some("o3".to_string()));
+}
+
+#[test]
+fn test_codex_stream_events_auto_openai_format() {
+    // OpenAI Chat Completions 流式格式 (最后一个 chunk 包含 usage)
+    let events = vec![
+        json!({
+            "id": "chatcmpl-123",
+            "model": "gpt-4o",
+            "choices": [{"delta": {"content": "Hello"}}]
+        }),
+        json!({
+            "id": "chatcmpl-123",
+            "model": "gpt-4o",
+            "choices": [{"delta": {}}],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 50
+            }
+        }),
+    ];
+
+    let usage = TokenUsage::from_codex_stream_events_auto(&events).unwrap();
+    assert_eq!(usage.input_tokens, 100);
+    assert_eq!(usage.output_tokens, 50);
+    assert_eq!(usage.model, Some("gpt-4o".to_string()));
+}

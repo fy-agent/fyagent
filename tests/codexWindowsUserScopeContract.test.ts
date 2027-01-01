@@ -9,6 +9,13 @@ const read = (relativePath: string) =>
 const startup = read("src-tauri/src/windows_runtime/native.rs");
 const startupDomain = read("src-tauri/src/windows_runtime/mod.rs");
 const shellRegistry = read("src-tauri/src/windows_runtime/registry.rs");
+const shellRegistryTests = read(
+  "src-tauri/src/windows_runtime/registry/tests.rs",
+);
+const adapterTests = [
+  read("src-tauri/src/codex_desktop/platform/windows/tests/mod.rs"),
+  read("src-tauri/src/codex_desktop/platform/windows/tests/launch.rs"),
+].join("\n");
 const cargoManifest = read("src-tauri/Cargo.toml");
 const autoLaunch = read("src-tauri/src/auto_launch.rs");
 const envChecker = read("src-tauri/src/services/env_checker.rs");
@@ -46,7 +53,10 @@ const commandHost = read("src-tauri/src/services/tooling.rs");
 const commandDiscovery = read("src-tauri/src/services/tooling/discovery.rs");
 const claudeMcp = read("src-tauri/src/claude_mcp.rs");
 const databaseBackup = read("src-tauri/src/database/backup.rs");
-const skillService = read("src-tauri/src/services/skill.rs");
+const skillService = [
+  read("src-tauri/src/services/skill.rs"),
+  read("src-tauri/src/services/skill/repo_download.rs"),
+].join("\n");
 const domainTest = read("src-tauri/tests/codex_desktop_domain.rs");
 const ci = read(".github/workflows/ci.yml");
 const releaseCheck = read("scripts/tasks/release-check.mjs");
@@ -486,7 +496,7 @@ describe("Codex Windows interactive-user contract", () => {
     expect(shellRegistry).toContain("REG_CREATED_NEW_KEY");
     expect(shellRegistry).toContain("REG_OPENED_EXISTING_KEY");
     expect(shellRegistry).toContain("drop(created_handle)");
-    expect(shellRegistry).toContain(
+    expect(shellRegistryTests).toContain(
       "any_leaf_or_intermediate_symbolic_link_marker_rejects_the_traversal",
     );
     expect(shellRegistry).toContain(
@@ -508,10 +518,7 @@ describe("Codex Windows interactive-user contract", () => {
   });
 
   it("keeps Windows-only test targets connected to their compile-time dependencies", () => {
-    const adapterTests = adapter.match(
-      /#\[cfg\(test\)\]\s+mod tests \{[\s\S]*$/,
-    )?.[0];
-    expect(adapterTests).toBeDefined();
+    expect(adapter).toContain("mod tests;");
     expect(adapterTests).toContain("SuggestedAction::ResolvePathConflict");
     expect(adapterTests).toMatch(
       /error::\{[^}]*InstallerErrorCode[^}]*SuggestedAction[^}]*\}/,

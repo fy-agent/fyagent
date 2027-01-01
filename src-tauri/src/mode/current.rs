@@ -146,6 +146,18 @@ mod tests {
                 continue;
             }
             let text = fs::read_to_string(&path).unwrap();
+            // 整个文件本身就是测试模块（顶部声明 `#![cfg(test)]`）时直接跳过；
+            // 若放在嵌套 `mod` 或字符串里则不予豁免，避免意外漏扫生产代码。
+            let is_test_only_file = text
+                .lines()
+                .map(str::trim)
+                .take_while(|line| {
+                    line.is_empty() || line.starts_with("//") || line.starts_with("#![")
+                })
+                .any(|line| line == "#![cfg(test)]");
+            if is_test_only_file {
+                continue;
+            }
             // 测试模块里造数据可以直接读写，只查生产代码：跳过顶层的
             // `#[cfg(test)] mod xxx { … }`（到原始字符串外下一个顶格的 `}` 为止）。
             let mut in_tests = false;
