@@ -75,7 +75,9 @@ fn database_open_rejects_symlink_without_changing_target() -> Result<(), Box<dyn
 
     assert!(matches!(Database::init(), Err(AppError::InvalidInput(_))));
     // A link swapped in after the permission check is also rejected by SQLite.
-    assert!(super::open_existing_database(&db_path, rusqlite::OpenFlags::default()).is_err());
+    assert!(
+        crate::database::open_existing_database(&db_path, rusqlite::OpenFlags::default()).is_err()
+    );
     assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o7777, 0o644);
     assert_eq!(fs::read_to_string(&target)?, "unchanged");
     Ok(())
